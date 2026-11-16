@@ -1461,6 +1461,48 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(generated_source_file_ids_by_type_id.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_paths_by_type_id.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_paths.size(), generated_source_file_ids.size());
+    // Ghidra stores TYPEDESC's generated union helper below a category named after the owner. This storage category
+    // must not become a C++ namespace when the owner structure is the only entity associated with its name.
+    constexpr std::string_view typedesc_owner_id{"ghidra.type.72057594037928245"};
+    constexpr std::string_view typedesc_union_id{"ghidra.type.72057594037928246"};
+    const auto composite_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Composite Data Types" && table.indexed_column == -1;
+    });
+    const auto component_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Component Data Types" && table.indexed_column == -1;
+    });
+    ASSERT_NE(composite_table, source_catalog->end());
+    ASSERT_NE(component_table, source_catalog->end());
+    const auto composite_rows = gzf::GzfDatabaseReader::read_table_records(output.path(), *composite_table);
+    const auto component_rows = gzf::GzfDatabaseReader::read_table_records(output.path(), *component_table);
+    ASSERT_TRUE(composite_rows.has_value());
+    ASSERT_TRUE(component_rows.has_value());
+    constexpr std::string_view ghidra_type_prefix{"ghidra.type."};
+    const auto owner_row = std::ranges::find(
+        *composite_rows, std::string{typedesc_owner_id.substr(ghidra_type_prefix.size())},
+        &gzf::GzfDatabaseRecord::key);
+    const auto nested_union_row = std::ranges::find(
+        *composite_rows, std::string{typedesc_union_id.substr(ghidra_type_prefix.size())},
+        &gzf::GzfDatabaseRecord::key);
+    ASSERT_NE(owner_row, composite_rows->end());
+    ASSERT_NE(nested_union_row, composite_rows->end());
+    EXPECT_EQ(field_value(owner_row->fields_json, "Name").get<std::string>(), "tagTYPEDESC");
+    EXPECT_EQ(field_value(nested_union_row->fields_json, "Name").get<std::string>(), "tagTYPEDESC_u_0");
+    EXPECT_TRUE(std::ranges::any_of(*component_rows, [&](const auto& component) {
+        return field_value(component.fields_json, "Parent") ==
+                   static_cast<std::uint64_t>(std::stoull(owner_row->key)) &&
+               field_value(component.fields_json, "Data Type ID") ==
+                   static_cast<std::uint64_t>(std::stoull(nested_union_row->key));
+    })) << "The fixture must preserve the owner-to-generated-union component relationship";
+    ASSERT_TRUE(data_type_models_by_id.contains(std::string{typedesc_owner_id}));
+    ASSERT_TRUE(data_type_models_by_id.contains(std::string{typedesc_union_id}));
+    EXPECT_EQ(data_type_models_by_id.at(std::string{typedesc_owner_id}).at("namespace_name").get<std::string>(), "tag");
+    EXPECT_EQ(data_type_models_by_id.at(std::string{typedesc_union_id}).at("namespace_name").get<std::string>(), "tag");
+    const auto typedesc_union_path = generated_source_paths_by_type_id.find(std::string{typedesc_union_id});
+    ASSERT_NE(typedesc_union_path, generated_source_paths_by_type_id.end());
+    EXPECT_TRUE(typedesc_union_path->second.starts_with("types/ghidra/tag/"));
+    EXPECT_EQ(typedesc_union_path->second.find("/TYPEDESC/"), std::string::npos)
+        << "The generated member type's Ghidra category must not become a source directory";
     EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
         const auto file = generated_source_file_ids_by_type_id.find(type_id);
         if (type_id.starts_with("type."))

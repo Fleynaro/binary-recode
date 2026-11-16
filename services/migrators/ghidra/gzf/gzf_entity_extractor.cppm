@@ -422,6 +422,8 @@ class GzfEntityExtractor final {
         std::unordered_set<std::uint64_t> function_signature_type_ids;
         /// One-hop pointer, array, and typedef relationships used to resolve aggregate callback fields.
         std::unordered_map<std::uint64_t, std::uint64_t> function_signature_wrapper_targets;
+        /// Owner category IDs for generated composite member types stored under a synthetic Ghidra category.
+        std::unordered_map<std::uint64_t, std::uint64_t> nested_composite_type_category_ids;
         /// Shared prefix plan applied to datatype, function, symbol, and namespace payloads before emission.
         core::EntityNamespaceInferencePlan entity_namespace_plan;
         /// Number of candidate observations accumulated in the temporary frequency table.
@@ -1376,7 +1378,8 @@ public:
                     "The GZF datatype worker has no active source table"));
             return build_record_payload(*table, row, *address_decoder, worker_index, instruction_decoder,
                                         builtin_type_widths, instruction_prototypes, &data_type_lookup, nullptr,
-                                        &generated_source_grouping_plan.entity_namespace_plan);
+                                        &generated_source_grouping_plan.entity_namespace_plan,
+                                        &generated_source_grouping_plan.nested_composite_type_category_ids);
         };
         for (const auto* table_pointer : extraction_tables) {
             const auto& table = *table_pointer;
@@ -2138,7 +2141,8 @@ public:
                                        : build_record_payload(
                                              table, row, *address_decoder, source_index, instruction_decoder,
                                              builtin_type_widths, instruction_prototypes, &data_type_lookup, nullptr,
-                                             &generated_source_grouping_plan.entity_namespace_plan);
+                                             &generated_source_grouping_plan.entity_namespace_plan,
+                                             &generated_source_grouping_plan.nested_composite_type_category_ids);
                     if (!payload)
                         return std::unexpected(payload.error());
                     auto record_payload = std::move(*payload);
@@ -3274,6 +3278,8 @@ private:
               namespace_inference_namespace_path_insert_(
                   std::exchange(other.namespace_inference_namespace_path_insert_, nullptr)),
               namespace_inference_candidates_scan_(std::exchange(other.namespace_inference_candidates_scan_, nullptr)),
+              nested_composite_owner_insert_(std::exchange(other.nested_composite_owner_insert_, nullptr)),
+              nested_composite_owner_scan_(std::exchange(other.nested_composite_owner_scan_, nullptr)),
               namespace_inference_data_address_lookup_(
                   std::exchange(other.namespace_inference_data_address_lookup_, nullptr)),
               named_data_symbol_address_insert_(std::exchange(other.named_data_symbol_address_insert_, nullptr)),
@@ -3839,6 +3845,118 @@ private:
             const auto indexed_data_symbols = execute(data_symbol_sql);
             if (!indexed_data_symbols)
                 return indexed_data_symbols;
+            return {};
+        }
+
+        /// Begins a compact owner-name index used to recognize generated composite member types.
+        /// @return Success when owner rows may be staged, or a source-index state diagnostic.
+        [[nodiscard]] core::Result<void> begin_nested_composite_owner_writes() {
+            if (write_transaction_open_ || !source_indexes_created_)
+                return std::unexpected(storage_error(
+                    "The GZF nested-composite owner index requires a committed source-row index", database_));
+            const auto begun = execute("BEGIN IMMEDIATE;");
+            if (!begun)
+                return begun;
+            write_transaction_open_ = true;
+            return {};
+        }
+
+        /// Adds one composite owner under its exact name and, when present, its Ghidra trailing-underscore alias.
+        /// @param category_id Category containing the owner type.
+        /// @param owner_name Original composite type name.
+        /// @param source_key Primary key of the owner row in Composite Data Types.
+        /// @return Success after both keys are staged, or the first SQLite diagnostic.
+        [[nodiscard]] core::Result<void> insert_nested_composite_owner(
+            std::uint64_t category_id, std::string_view owner_name, std::string_view source_key) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF nested-composite owner index is not writable", database_));
+            const auto insert_name = [&](std::string_view indexed_name) -> core::Result<void> {
+                constexpr std::string_view sql{
+                    "INSERT INTO nested_composite_owners(category_id,owner_name,source_key) "
+                    "VALUES(?,?,?) ON CONFLICT(owner_name,source_key,category_id) DO NOTHING;"};
+                if (!prepare_cached(nested_composite_owner_insert_, sql))
+                    return std::unexpected(storage_error(
+                        "Unable to prepare a GZF nested-composite owner write", database_));
+                reset_statement(nested_composite_owner_insert_);
+                if (!bind_text(nested_composite_owner_insert_, 1, std::to_string(category_id)) ||
+                    !bind_text(nested_composite_owner_insert_, 2, indexed_name) ||
+                    !bind_text(nested_composite_owner_insert_, 3, source_key) ||
+                    sqlite3_step(nested_composite_owner_insert_) != SQLITE_DONE) {
+                    const auto error = storage_error("Unable to stage a GZF nested-composite owner", database_);
+                    reset_statement(nested_composite_owner_insert_);
+                    return std::unexpected(error);
+                }
+                reset_statement(nested_composite_owner_insert_);
+                return {};
+            };
+            const auto exact = insert_name(owner_name);
+            if (!exact || owner_name.empty() || owner_name.back() != '_')
+                return exact;
+            auto normalized = owner_name;
+            while (!normalized.empty() && normalized.back() == '_')
+                normalized.remove_suffix(1U);
+            if (normalized.empty() || normalized == owner_name)
+                return exact;
+            return insert_name(normalized);
+        }
+
+        /// Commits the indexed composite owner names before nested component relationships are probed.
+        /// @return Success after the owner B-tree is available to read.
+        [[nodiscard]] core::Result<void> finish_nested_composite_owner_writes() {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF nested-composite owner index is not writable", database_));
+            const auto committed = execute("COMMIT;");
+            if (!committed)
+                return committed;
+            write_transaction_open_ = false;
+            return {};
+        }
+
+        /// Visits candidate composite owners with the inferred source spelling.
+        /// @param owner_name Raw source name preceding a generated `_u_N`, `_s_N`, or `_e_N` suffix.
+        /// @param accept Receiver for the owner's category ID and primary key.
+        /// @return Success after indexed candidates are consumed, or the first lookup/receiver diagnostic.
+        [[nodiscard]] core::Result<void> for_each_nested_composite_owner(
+            std::string_view owner_name,
+            const std::function<core::Result<void>(std::uint64_t, std::string_view)>& accept) {
+            constexpr std::string_view sql{
+                "SELECT category_id,source_key FROM nested_composite_owners "
+                "WHERE owner_name=? ORDER BY category_id,source_key;"};
+            if (!prepare_cached(nested_composite_owner_scan_, sql))
+                return std::unexpected(storage_error(
+                    "Unable to prepare a GZF nested-composite owner scan", database_));
+            reset_statement(nested_composite_owner_scan_);
+            if (!bind_text(nested_composite_owner_scan_, 1, owner_name)) {
+                reset_statement(nested_composite_owner_scan_);
+                return std::unexpected(storage_error("A GZF nested-composite owner name exceeds SQLite's supported size"));
+            }
+            int step{};
+            while ((step = sqlite3_step(nested_composite_owner_scan_)) == SQLITE_ROW) {
+                const auto category_id_text = column_text(nested_composite_owner_scan_, 0);
+                const auto source_key = column_text(nested_composite_owner_scan_, 1);
+                if (!category_id_text || !source_key || source_key->empty()) {
+                    reset_statement(nested_composite_owner_scan_);
+                    return std::unexpected(storage_error("A GZF nested-composite owner row is malformed"));
+                }
+                std::uint64_t category_id{};
+                const auto [category_end, category_error] = std::from_chars(
+                    category_id_text->data(), category_id_text->data() + category_id_text->size(), category_id);
+                if (category_error != std::errc{} || category_end != category_id_text->data() + category_id_text->size()) {
+                    reset_statement(nested_composite_owner_scan_);
+                    return std::unexpected(storage_error("A GZF nested-composite owner category ID is invalid"));
+                }
+                const auto accepted = accept(category_id, *source_key);
+                if (!accepted) {
+                    reset_statement(nested_composite_owner_scan_);
+                    return accepted;
+                }
+            }
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to scan GZF nested-composite owners", database_);
+                reset_statement(nested_composite_owner_scan_);
+                return std::unexpected(error);
+            }
+            reset_statement(nested_composite_owner_scan_);
             return {};
         }
 
@@ -4867,6 +4985,8 @@ private:
                 "CREATE TABLE entity_namespace_inference_candidates(candidate TEXT PRIMARY KEY,support_count INTEGER "
                 "NOT NULL) WITHOUT ROWID; "
                 "CREATE TABLE entity_namespace_inference_nodes(path TEXT PRIMARY KEY) WITHOUT ROWID; "
+                "CREATE TABLE nested_composite_owners(category_id TEXT NOT NULL,owner_name TEXT NOT NULL,"
+                "source_key TEXT NOT NULL,PRIMARY KEY(owner_name,source_key,category_id)) WITHOUT ROWID; "
                 "CREATE TABLE entity_namespace_inference_data_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE named_data_symbol_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE import_iat_slots(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
@@ -4916,6 +5036,7 @@ private:
         void finalize_statements() {
                 for (auto* statement : {source_row_insert_, namespace_inference_candidate_insert_,
                                      namespace_inference_namespace_path_insert_, namespace_inference_candidates_scan_,
+                                     nested_composite_owner_insert_, nested_composite_owner_scan_,
                                      namespace_inference_data_address_lookup_,
                                      named_data_symbol_address_insert_,
                                      named_data_symbol_lookup_, named_symbol_data_type_insert_,
@@ -5052,6 +5173,9 @@ private:
         sqlite3_stmt* namespace_inference_namespace_path_insert_{};
         /// Reused grouped read that returns only prefixes with sufficient support.
         sqlite3_stmt* namespace_inference_candidates_scan_{};
+        /// Reused write/scan statements for the disk-backed composite owner name index.
+        sqlite3_stmt* nested_composite_owner_insert_{};
+        sqlite3_stmt* nested_composite_owner_scan_{};
         /// Reused lookup for LABEL addresses joined to actual Data rows.
         sqlite3_stmt* namespace_inference_data_address_lookup_{};
         /// Reused insert statement for the bounded set of named labels and global variables with source addresses.
@@ -5973,6 +6097,88 @@ private:
         return "database_record";
     }
 
+    /// Resolves a generated composite member type to its owner's category only when an owner really references it.
+    ///
+    /// Ghidra commonly assigns anonymous union/structure helpers to a category named after the owning type. Their raw
+    /// names may still carry a frequent prefix (`tagTYPEDESC_u_0`) that namespace inference has not split yet. The
+    /// generated ordinal suffix narrows candidates; the indexed owner and component relationship proves ownership.
+    /// @param source_index Disk-backed source rows and the composite-owner B-tree.
+    /// @param row Candidate composite datatype row.
+    /// @param category_path Original Ghidra category path for the candidate.
+    /// @return Owner category ID for a confirmed member type, or no override for an ordinary type.
+    [[nodiscard]] static core::Result<std::optional<std::uint64_t>> find_nested_composite_member_category(
+        SourceRecordIndex& source_index, const GzfDatabaseRecord& row, std::string_view category_path) {
+        const auto separator = category_path.rfind("::");
+        const auto category_leaf = separator == std::string_view::npos
+                                       ? category_path
+                                       : category_path.substr(separator + 2U);
+        const auto raw_name = field_value(row.fields_json, "Name");
+        if (category_leaf.empty() || !raw_name.is_string())
+            return std::optional<std::uint64_t>{};
+        const auto& type_name = raw_name.get_ref<const std::string&>();
+
+        // The original type name can still carry a common prefix which inference later moves into the namespace.
+        // Ghidra's category leaf has that prefix removed, so parse the final generated `_u_N`, `_s_N`, or `_e_N` suffix
+        // before looking up the owner by its complete raw name.
+        std::size_t marker{std::string::npos};
+        for (const auto candidate : {type_name.rfind("_u_"), type_name.rfind("_s_"), type_name.rfind("_e_")})
+            if (candidate != std::string::npos && (marker == std::string::npos || candidate > marker))
+                marker = candidate;
+        if (marker == std::string::npos || marker + 3U >= type_name.size())
+            return std::optional<std::uint64_t>{};
+        const auto generated_suffix = std::string_view{type_name}.substr(marker + 1U);
+        std::size_t digit_end{2U};
+        while (digit_end < generated_suffix.size() && generated_suffix[digit_end] >= '0' &&
+               generated_suffix[digit_end] <= '9')
+            ++digit_end;
+        if (digit_end != generated_suffix.size() || digit_end == 2U)
+            return std::optional<std::uint64_t>{};
+        const auto owner_name = std::string_view{type_name}.substr(0U, marker);
+        if (owner_name.empty() || !(owner_name == category_leaf || owner_name.ends_with(category_leaf)))
+            return std::optional<std::uint64_t>{};
+
+        std::uint64_t child_type_id{};
+        const auto [key_end, key_error] = std::from_chars(
+            row.key.data(), row.key.data() + row.key.size(), child_type_id);
+        if (key_error != std::errc{} || key_end != row.key.data() + row.key.size()) {
+            const auto signed_id = parse_signed_key(row.key);
+            if (!signed_id)
+                return std::unexpected(record_error(
+                    "A GZF nested composite key is not numeric", "Composite Data Types", row.key));
+            child_type_id = static_cast<std::uint64_t>(*signed_id);
+        }
+
+        bool matched_owner{};
+        bool ambiguous_owner_category{};
+        std::uint64_t owner_category_id{};
+        const auto owners = source_index.for_each_nested_composite_owner(
+            owner_name, [&](std::uint64_t candidate_category_id, std::string_view candidate_key) {
+                bool references_child{};
+                const auto components = source_index.for_each_related_record(
+                    "Component Data Types", candidate_key,
+                    [&](const GzfDatabaseRecord& component) -> core::Result<void> {
+                        if (unsigned_value(field_value(component.fields_json, "Data Type ID")) == child_type_id)
+                            references_child = true;
+                        return {};
+                    });
+                if (!components)
+                    return components;
+                if (references_child) {
+                    if (!matched_owner)
+                        owner_category_id = candidate_category_id;
+                    else if (owner_category_id != candidate_category_id)
+                        ambiguous_owner_category = true;
+                    matched_owner = true;
+                }
+                return core::Result<void>{};
+            });
+        if (!owners)
+            return std::unexpected(owners.error());
+        if (!matched_owner || ambiguous_owner_category)
+            return std::optional<std::uint64_t>{};
+        return std::optional<std::uint64_t>{owner_category_id};
+    }
+
     /// Counts complete namespace groups and plans bounded shards before publishing migration progress.
     /// @param catalog Validated MasterTable descriptors for the source Program database.
     /// @param source_index Disk-backed manager index containing the already staged datatype primary rows.
@@ -5980,15 +6186,44 @@ private:
     [[nodiscard]] static core::Result<SourceFileGroupingPlan> count_unique_generated_source_groups(
         const std::vector<GzfTableDescriptor>& catalog, SourceRecordIndex& source_index) {
         const auto namespace_inference_started = std::chrono::steady_clock::now();
-        const auto inference_writes = source_index.begin_entity_namespace_inference_writes();
-        if (!inference_writes)
-            return std::unexpected(inference_writes.error());
         static constexpr std::size_t maximum_source_key_cache_entries{131'072U};
         telemetry::Span count_span{"migration.ghidra.gzf.count_type_headers", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "project"};
         static constexpr std::array<std::string_view, 7U> type_tables{
             "Built-in datatypes", "Arrays", "Typedefs", "Composite Data Types", "Function Definitions",
             "Pointers", "Enumeration Data Types"};
+
+        // Ghidra stores implementation-only composite member types in a category named after their owner. Build a
+        // disk-backed owner index once so only a generated name actually referenced by that owner can collapse its
+        // category during inference and materialization.
+        const auto owner_index_started = source_index.begin_nested_composite_owner_writes();
+        if (!owner_index_started)
+            return std::unexpected(owner_index_started.error());
+        const auto owners_indexed = source_index.for_each_record(
+            "Composite Data Types", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                             .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
+                                                           .value_or(0U));
+                const auto raw_name = field_value(row.fields_json, "Name");
+                if (!raw_name.is_string() || raw_name.get_ref<const std::string&>().empty())
+                    return {};
+                return source_index.insert_nested_composite_owner(
+                    category_id, raw_name.get_ref<const std::string&>(), row.key);
+            });
+        if (!owners_indexed) {
+            count_span.fail(owners_indexed.error(), "index_nested_composite_owners");
+            return std::unexpected(owners_indexed.error());
+        }
+        const auto owner_index_finished = source_index.finish_nested_composite_owner_writes();
+        if (!owner_index_finished) {
+            count_span.fail(owner_index_finished.error(), "finish_nested_composite_owners");
+            return std::unexpected(owner_index_finished.error());
+        }
+        const auto inference_writes = source_index.begin_entity_namespace_inference_writes();
+        if (!inference_writes)
+            return std::unexpected(inference_writes.error());
+
+        std::unordered_map<std::uint64_t, std::uint64_t> nested_composite_type_category_ids;
         std::uint64_t source_rows_total{};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || std::ranges::find(type_tables, table.name) == type_tables.end())
@@ -6028,14 +6263,38 @@ private:
                         const auto category_path = resolve_category_path(source_index, category_id);
                         if (!category_path)
                             return std::unexpected(category_path.error());
-                        const auto group_root = GzfSourceFileGrouping::root_key(*category_path, table_name);
                         const auto raw_name = field_value(row.fields_json, "Name");
                         const auto type_name = raw_name.is_string()
                                                    ? std::string_view{raw_name.get_ref<const std::string&>()}
                                                    : std::string_view{};
+                        std::string inference_namespace = *category_path;
+                        if (table_name == "Composite Data Types") {
+                            const auto nested_category =
+                                find_nested_composite_member_category(source_index, row, *category_path);
+                            if (!nested_category)
+                                return std::unexpected(nested_category.error());
+                            if (*nested_category) {
+                                std::uint64_t source_type_id{};
+                                const auto [key_end, key_error] = std::from_chars(
+                                    row.key.data(), row.key.data() + row.key.size(), source_type_id);
+                                if (key_error != std::errc{} || key_end != row.key.data() + row.key.size()) {
+                                    const auto signed_id = parse_signed_key(row.key);
+                                    if (!signed_id)
+                                        return std::unexpected(record_error(
+                                            "A GZF nested composite key is not numeric", table_name, row.key));
+                                    source_type_id = static_cast<std::uint64_t>(*signed_id);
+                                }
+                                nested_composite_type_category_ids.try_emplace(source_type_id, **nested_category);
+                                const auto owner_namespace = resolve_category_path(source_index, **nested_category);
+                                if (!owner_namespace)
+                                    return std::unexpected(owner_namespace.error());
+                                inference_namespace = *owner_namespace;
+                            }
+                        }
+                        const auto group_root = GzfSourceFileGrouping::root_key(inference_namespace, table_name);
                         if (GzfSourceFileGrouping::is_namespace_inference_type_table(table_name)) {
                             const auto recorded_type = source_index.record_entity_namespace_inference_observation(
-                                type_name, *category_path, false, true);
+                                type_name, inference_namespace, false, true);
                             if (!recorded_type)
                                 return recorded_type;
                         }
@@ -6141,7 +6400,27 @@ private:
                     const auto type_name = raw_name.is_string()
                                                ? std::string_view{raw_name.get_ref<const std::string&>()}
                                                : std::string_view{};
-                    const auto inferred = namespace_plan->apply(type_name, *category_path);
+                    auto source_namespace = *category_path;
+                    if (table_name == "Composite Data Types") {
+                        std::uint64_t source_type_id{};
+                        const auto [key_end, key_error] = std::from_chars(
+                            row.key.data(), row.key.data() + row.key.size(), source_type_id);
+                        if (key_error != std::errc{} || key_end != row.key.data() + row.key.size()) {
+                            const auto signed_id = parse_signed_key(row.key);
+                            if (!signed_id)
+                                return std::unexpected(record_error(
+                                    "A GZF nested composite key is not numeric", table_name, row.key));
+                            source_type_id = static_cast<std::uint64_t>(*signed_id);
+                        }
+                        if (const auto nested = nested_composite_type_category_ids.find(source_type_id);
+                            nested != nested_composite_type_category_ids.end()) {
+                            const auto nested_namespace = resolve_category_path(source_index, nested->second);
+                            if (!nested_namespace)
+                                return std::unexpected(nested_namespace.error());
+                            source_namespace = *nested_namespace;
+                        }
+                    }
+                    const auto inferred = namespace_plan->apply(type_name, source_namespace);
                     const auto group_root = GzfSourceFileGrouping::root_key(inferred.namespace_name, table_name);
                     ++transformed_namespace_type_counts[group_root];
                     return {};
@@ -6155,6 +6434,7 @@ private:
 
         SourceFileGroupingPlan plan;
         plan.entity_namespace_plan = std::move(*namespace_plan);
+        plan.nested_composite_type_category_ids = std::move(nested_composite_type_category_ids);
         plan.namespace_inference_candidate_observations =
             source_index.namespace_inference_candidate_observations();
         plan.namespace_inference_namespace_nodes = source_index.namespace_inference_namespace_nodes();
@@ -7595,7 +7875,8 @@ private:
     [[nodiscard]] static core::Result<Json> build_data_type_model(
         std::string_view table_name, const GzfDatabaseRecord& row, SourceRecordIndex& source_index,
         const GzfBuiltinTypeWidths& builtin_type_widths, const GzfDataTypeLookup* data_type_lookup,
-        const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr) {
+        const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr,
+        const std::unordered_map<std::uint64_t, std::uint64_t>* nested_composite_type_category_ids = nullptr) {
         std::uint64_t source_type_id{};
         const auto [key_end, key_error] = std::from_chars(
             row.key.data(), row.key.data() + row.key.size(), source_type_id);
@@ -7826,9 +8107,19 @@ private:
         if (entity_namespace_plan != nullptr) {
             const auto source_name = field_value(row.fields_json, "Name");
             const bool has_source_name = source_name.is_string() && !source_name.get<std::string>().empty();
+            auto source_namespace = model.value("namespace_name", std::string{});
+            if (nested_composite_type_category_ids != nullptr) {
+                if (const auto nested = nested_composite_type_category_ids->find(source_type_id);
+                    nested != nested_composite_type_category_ids->end()) {
+                    const auto nested_namespace = resolve_category_path(source_index, nested->second);
+                    if (!nested_namespace)
+                        return std::unexpected(nested_namespace.error());
+                    source_namespace = *nested_namespace;
+                }
+            }
             const auto inferred = entity_namespace_plan->apply(
                 has_source_name ? std::string_view{model.value("name", std::string{})} : std::string_view{},
-                model.value("namespace_name", std::string{}));
+                source_namespace);
             if (has_source_name)
                 model["name"] = inferred.name;
             model["namespace_name"] = inferred.namespace_name;
@@ -9347,7 +9638,8 @@ private:
         const GzfInstructionPrototypeCache& instruction_prototypes,
         const GzfDataTypeLookup* data_type_lookup = nullptr,
         const GzfInstructionBytes* prefetched_instruction_bytes = nullptr,
-        const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr) {
+        const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr,
+        const std::unordered_map<std::uint64_t, std::uint64_t>* nested_composite_type_category_ids = nullptr) {
         const auto fields = parsed_fields(row);
         if (!fields)
             return std::unexpected(fields.error());
@@ -9444,7 +9736,8 @@ private:
         }
         if (entity_kind(table.name) == "data_type") {
             const auto model = build_data_type_model(
-                table.name, row, source_index, builtin_type_widths, data_type_lookup, entity_namespace_plan);
+                table.name, row, source_index, builtin_type_widths, data_type_lookup, entity_namespace_plan,
+                nested_composite_type_category_ids);
             if (!model)
                 return std::unexpected(model.error());
             payload["model"] = *model;
