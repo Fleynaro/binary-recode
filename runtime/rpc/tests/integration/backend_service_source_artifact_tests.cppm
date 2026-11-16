@@ -203,23 +203,19 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     // Generated paths follow the stable entry-based stem even when the body exposes a PDB-backed source name.
     EXPECT_EQ(editable_path, generated_source);
     // Preserve both vtable calls as indirect calls; the typed displacement reflects the current native body facts.
-    EXPECT_NE(editable_source.find("iVar1 = recode_materialized_assignment_detail::convert"), std::string::npos)
-        << editable_source;
+    EXPECT_NE(editable_source.find("iVar1 ="), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("(*(code *)**(undefined8 **)param_1)(param_1,"), std::string::npos)
         << editable_source;
-    EXPECT_NE(editable_source.find("pcVar2 = recode_materialized_assignment_detail::convert"), std::string::npos)
-        << editable_source;
+    EXPECT_NE(editable_source.find("pcVar2 ="), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("(**(code **)(*(int8 *)param_1 + 8))(param_1)"), std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
     // The fixture's PE export supplies a semantic name, so the transformed global write must keep that name instead
     // of falling back to an address label or a synthetic data-reference expression.
-    EXPECT_NE(editable_source.find("engine_state = recode_materialized_assignment_detail::convert"),
-              std::string::npos)
+    EXPECT_NE(editable_source.find("engine_state = engine_state ^ (int4)*pcVar2"), std::string::npos)
         << editable_source;
-    EXPECT_NE(editable_source.find("engine_state ^ (int4)*pcVar2"), std::string::npos)
-        << editable_source;
+    EXPECT_EQ(editable_source.find("recode_materialized_assignment_detail"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("DAT_"), std::string::npos) << editable_source;
     std::ifstream editable_header_file{editable_header_path, std::ios::binary};
     ASSERT_TRUE(editable_header_file) << editable_header_path.string();

@@ -2936,20 +2936,19 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     core::contracts::DecompileRequest request;
     request.function.key.entity = core::EntityId{"decompiler-pinned-function"};
     request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
-    request.function.name = "empty_pinned_function";
-    request.providers.pcode = std::make_shared<SetupFailurePcodeDecoder>();
-    request.providers.memory = std::make_shared<SetupFailureMemoryProvider>();
+    request.function.name = "pinned_query_function";
+    request.function.body.add(core::AddressRange{request.function.key.entry, request.function.key.entry});
+    request.providers.pcode = std::make_shared<DisjointBodyPcodeDecoder>();
+    request.providers.memory = std::make_shared<DisjointBodyMemoryProvider>();
     request.providers.project = query;
     DecompilerService service({}, query, request.providers.memory);
 
-    // Empty body exits after required provider checks and project/architecture setup, before native code analysis.
+    // The one-byte RET reaches native analysis and opens a pinned project view for this request.
     const auto result = service.decompile_now(request);
 
     ASSERT_TRUE(result.has_value()) << (result ? "" : result.error().message);
     EXPECT_EQ(result->status, core::DecompilationStatus::complete);
-    ASSERT_FALSE(result->diagnostics.empty());
-    EXPECT_EQ(result->diagnostics.front().message,
-              "The function has no imported body range; generated a compile-only empty function body.");
+    EXPECT_TRUE(result->diagnostics.empty());
 
     // A function publication advances the global projection revision but leaves the type-family watermark intact.
     // The shared type cache should survive it, while the pinned SQLite reader from the first request is released.
@@ -3142,6 +3141,7 @@ TEST(DecompilerServiceProvider, MissingMemoryProviderHasSingleRequiredErrorAndFa
     request.function.key.entity = core::EntityId{"missing-memory-provider"};
     request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
     request.function.name = "missing_memory_provider";
+    request.function.body.add(core::AddressRange{request.function.key.entry, request.function.key.entry});
     DecompilerService service({}, nullptr, nullptr);
 
     const auto result = service.decompile_now(request);

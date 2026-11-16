@@ -1356,8 +1356,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
 
         phase = "match source lines to instruction mappings";
         const auto condition_line = line_containing("if (param_1 != 1000)");
-        const auto assignment_line =
-            line_containing("iVar1 = recode_materialized_assignment_detail::convert<::std::remove_reference_t<decltype(iVar1)>>(0);");
+        const auto assignment_line = line_containing("iVar1 = 0;");
         ASSERT_TRUE(condition_line.has_value()) << source;
         ASSERT_TRUE(assignment_line.has_value()) << source;
         const auto comparison_mapping = mapping_for_address("0x140001271");
@@ -1480,8 +1479,7 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
 
     // The merged qsort source has a similar predicate in each arm; the address sequence under test belongs to the else arm.
     constexpr std::string_view condition_marker = "if (param_1 < pxVar6)";
-    constexpr std::string_view body_marker =
-        "auStack_438[iStack_448] = recode_materialized_assignment_detail::convert<::std::remove_reference_t<decltype(auStack_438[iStack_448])>>((uint8)param_1);";
+    constexpr std::string_view body_marker = "auStack_438[iStack_448] = (uint8)param_1;";
     const auto body_offset = source.find(body_marker);
     ASSERT_NE(body_offset, std::string::npos) << source;
     // The decompiler can repeat an identical condition elsewhere; bind this test to the nearest one before its body.

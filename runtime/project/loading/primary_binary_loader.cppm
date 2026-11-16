@@ -677,7 +677,7 @@ public:
         listing_commit_span.result("committed");
         if (function_count != 0U) {
             decompiler = std::make_shared<decompiler_service::DecompilerService>(config.sleigh_specification,
-                                                                                 projection, image_output);
+                                                                                 projection, image_output, true);
             state.status = ProjectStatus::ready;
             span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_output->regions().size()));
             span.attribute("recode.sleigh.instruction_count", static_cast<std::int64_t>(decoded_instructions));

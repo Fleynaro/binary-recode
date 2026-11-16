@@ -531,9 +531,6 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
     EXPECT_NE(header.find("using float4 = float;"), std::string::npos) << header;
     EXPECT_NE(header.find("using float8 = double;"), std::string::npos) << header;
     EXPECT_NE(header.find("class recode_materialized_subpiece_reference"), std::string::npos) << header;
-    EXPECT_NE(header.find("namespace recode_materialized_assignment_detail"), std::string::npos) << header;
-    EXPECT_NE(header.find("std::is_pointer_v<Target> && ::std::is_pointer_v<SourceValue>"), std::string::npos)
-        << header;
     EXPECT_NE(header.find("operator=(Result value) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("recode_materialized_subpiece(const Value& value) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, ::std::uint8_t low)"),

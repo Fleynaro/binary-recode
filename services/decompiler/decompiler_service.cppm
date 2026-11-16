@@ -7301,9 +7301,12 @@ public:
     /// @param sla_path Architecture specification resource required by the native frontend.
     /// @param query Revision-pinned project facts used to resolve immutable native inputs.
     /// @param memory Read-only image memory provider used during flow and SSA analysis.
+    /// @param cpp_features_enabled Enables C++-specific native printing for project runtime sources; defaults off.
     DecompilerService(std::filesystem::path sla_path, std::shared_ptr<const core::contracts::IProjectQuery> query,
-                      std::shared_ptr<const core::contracts::IMemoryProvider> memory)
-        : sla_path_(std::move(sla_path)), query_(std::move(query)), memory_(std::move(memory)) {
+                      std::shared_ptr<const core::contracts::IMemoryProvider> memory,
+                      bool cpp_features_enabled = false)
+        : sla_path_(std::move(sla_path)), query_(std::move(query)), memory_(std::move(memory)),
+          cpp_features_enabled_(cpp_features_enabled) {
     }
 
     /// Runs the existing native flow/SSA/C printer pipeline synchronously.
@@ -7765,6 +7768,8 @@ public:
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
             native_context.analysis_options.readonly_propagate = readonly_propagate;
+            native_context.analysis_options.cpp_features_enabled =
+                cpp_features_enabled_ || native_context.analysis_options.cpp_features_enabled;
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_range_count));
             span.attribute("recode.decompiler.readonly_initializer_pcode_enriched_instruction_count",
                            static_cast<std::int64_t>(readonly_initializer_pcode_enriched_instruction_count));
@@ -9108,6 +9113,8 @@ private:
     std::filesystem::path sla_path_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
+    /// Runtime source projects are C++; standalone consumers and tests keep the default C-printer behavior.
+    bool cpp_features_enabled_{};
     mutable std::mutex type_snapshot_mutex_;
     mutable std::optional<std::uint64_t> type_snapshot_family_revision_;
     mutable std::shared_ptr<const ProjectTypeSnapshot> type_snapshot_;

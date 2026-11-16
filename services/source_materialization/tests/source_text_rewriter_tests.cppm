@@ -20,37 +20,6 @@ TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes)
     EXPECT_EQ(text.find("type.pdb.primitive.void_pointer"), std::string::npos) << text;
 }
 
-TEST(SourceMaterializationTextRewrite, AdaptsStandaloneCStylePointerAssignmentsForCpp) {
-    std::string text =
-        "void f() {\n"
-        "    void_t* raw;\n"
-        "    int1* bytes;\n"
-        "    ulong64 value;\n"
-        "    bytes = raw;\n"
-        "    value = bytes;\n"
-        "    if (bytes == raw) { value = 1; }\n"
-        "    int4 declaration_initializer = 0;\n"
-        "    for (; bytes = raw; value = value) {}\n"
-        "    // bytes = raw;\n"
-        "    const char* literal = \"bytes = raw;\";\n"
-        "}\n";
-
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_c_assignment_conversions(text, 4096U));
-    EXPECT_NE(text.find("bytes = recode_materialized_assignment_detail::convert<"
-                        "::std::remove_reference_t<decltype(bytes)>>(raw);"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("value = recode_materialized_assignment_detail::convert<"
-                        "::std::remove_reference_t<decltype(value)>>(bytes);"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("if (bytes == raw) { value = 1; }"), std::string::npos) << text;
-    EXPECT_NE(text.find("int4 declaration_initializer = 0;"), std::string::npos) << text;
-    EXPECT_NE(text.find("for (; bytes = raw; value = value) {}"), std::string::npos) << text;
-    EXPECT_NE(text.find("// bytes = raw;"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"bytes = raw;\""), std::string::npos) << text;
-}
-
 TEST(SourceMaterializationTextRewrite, AdaptsErasedIndirectCallsToTypedVariadicShim) {
     std::string text =
         "void f() {\n"

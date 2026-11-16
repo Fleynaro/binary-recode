@@ -2529,8 +2529,6 @@ private:
                 definition, maximum_definition_bytes, declared_member_names));
             static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
                 definition, maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_c_assignment_conversions(
-                definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_ghidra_float_constants(
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_unqualified_sqrt_calls(

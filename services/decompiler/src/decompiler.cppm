@@ -60,6 +60,8 @@ struct AnalysisOptions {
     NanHandling nan_handling = NanHandling::native_default;
     /// Disables explicit C casts and lets the native printer emit its visible warning comment.
     bool disable_cast_printing = false;
+    /// Enables targeted C++ compatibility syntax for conversions that C permits implicitly but C++ rejects.
+    bool cpp_features_enabled = false;
     /// Overrides the maximum number of flowed instructions when set; zero intentionally stops at function entry.
     std::optional<std::uint32_t> maximum_instructions;
     /// Keeps instruction-limit exhaustion recoverable when false; the native default treats it as fatal.

@@ -470,6 +470,84 @@ advanced_parameters(std::initializer_list<std::tuple<std::string, std::string, s
     return make_metadata(std::move(symbols), std::move(types), std::move(prototypes), std::move(locals));
 }
 
+/// Applies C++ mode only where a pointer or enum conversion requires explicit C++ syntax.
+TEST(DecompilerLowPcode, EmitsNativeCastsOnlyForRequiredConversionsInCppMode) {
+    constexpr std::uint64_t entry = 0x4052;
+    const auto decompile = [entry](bool cpp_mode) {
+        AdvancedLowPcodeProgram program{entry};
+        const auto typed_pointer = advanced_unique(0x150, 8);
+        const auto erased_pointer = advanced_unique(0x158, 8);
+        const auto typed_value = advanced_unique(0x160, 4);
+        const auto erased_value = advanced_unique(0x168, 4);
+        const auto sum = advanced_unique(0x170, 4);
+        program.add(low_pcode::STORE(advanced_const(0x2000, 8), advanced_reg(0x10, 8), "data"));
+        program.add(low_pcode::STORE(advanced_const(0x2008, 8), advanced_reg(0x18, 8), "data"));
+        program.add(low_pcode::STORE(advanced_const(0x2010, 8), advanced_reg(0x20, 8), "data"));
+        program.add(low_pcode::LOAD(typed_pointer, advanced_const(0x2000, 8), "data"));
+        program.add(low_pcode::LOAD(erased_pointer, advanced_const(0x2008, 8), "data"));
+        program.add(low_pcode::LOAD(typed_value, typed_pointer, "data"));
+        program.add(low_pcode::LOAD(erased_value, erased_pointer, "data"));
+        program.add(low_pcode::INT_ADD(sum, typed_value, erased_value));
+        program.add(low_pcode::COPY(advanced_reg(0, 4), sum));
+        program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+        auto types = advanced_common_types();
+        types.push_back(legacy_type("void", 1, TypeKind::void_type));
+        types.push_back(pointer_type("void *", "void"));
+        SymbolDescription typed_symbol;
+        typed_symbol.address = 0x2000;
+        typed_symbol.name = "typed";
+        typed_symbol.kind = SymbolKind::data;
+        typed_symbol.size = 8;
+        typed_symbol.type_name = "uint8_t *";
+        typed_symbol.identity = 0x2000;
+        SymbolDescription erased_symbol;
+        erased_symbol.address = 0x2008;
+        erased_symbol.name = "erased";
+        erased_symbol.kind = SymbolKind::data;
+        erased_symbol.size = 8;
+        erased_symbol.type_name = "void *";
+        erased_symbol.identity = 0x2008;
+        SymbolDescription object_pointer_symbol;
+        object_pointer_symbol.address = 0x2010;
+        object_pointer_symbol.name = "typed_from_record";
+        object_pointer_symbol.kind = SymbolKind::data;
+        object_pointer_symbol.size = 8;
+        object_pointer_symbol.type_name = "uint8_t *";
+        object_pointer_symbol.identity = 0x2010;
+        auto providers = advanced_metadata(
+            entry, "uint32", Storage{"registers", 0, 4},
+            advanced_parameters({{"opaque", "void *", 0x10, 8}, {"typed_source", "uint8_t *", 0x18, 8},
+                                 {"record_source", "Record *", 0x20, 8}}),
+            std::move(types), {},
+            {std::move(typed_symbol), std::move(erased_symbol), std::move(object_pointer_symbol)});
+        if (cpp_mode)
+            providers.analysis_options.cpp_features_enabled = true;
+        return run_advanced_low_pcode(entry, std::move(program), "void_pointer_assignment", std::move(providers));
+    };
+
+    const auto c_output = decompile(false);
+    ASSERT_TRUE(c_output.has_value());
+    EXPECT_NE(c_output->result.c_source.find("typed = opaque;"), std::string::npos) << c_output->result.c_source;
+    EXPECT_NE(c_output->result.c_source.find("erased = typed_source;"), std::string::npos) << c_output->result.c_source;
+    EXPECT_NE(c_output->result.c_source.find("typed_from_record = (uint8_t *)record_source;"), std::string::npos)
+        << c_output->result.c_source;
+    EXPECT_EQ(c_output->result.c_source.find("static_cast<"), std::string::npos) << c_output->result.c_source;
+
+    const auto cpp_output = decompile(true);
+    ASSERT_TRUE(cpp_output.has_value());
+    const auto cast_offset = cpp_output->result.c_source.find("typed = static_cast<");
+    ASSERT_NE(cast_offset, std::string::npos) << cpp_output->result.c_source;
+    const auto cast_end = cpp_output->result.c_source.find(">(opaque);", cast_offset);
+    ASSERT_NE(cast_end, std::string::npos) << cpp_output->result.c_source;
+    EXPECT_NE(cpp_output->result.c_source.find("erased = typed_source;"), std::string::npos)
+        << cpp_output->result.c_source;
+    EXPECT_NE(cpp_output->result.c_source.find(
+                  "typed_from_record = static_cast<uint8_t *>(static_cast<void *>(record_source));"),
+              std::string::npos)
+        << cpp_output->result.c_source;
+}
+
 /// Verifies that a user-selected stack-structure type controls native C member selection.
 /// The Low P-Code loads one complete stack aggregate, extracts both adjacent fields, and returns their sum. Type
 /// metadata locks the stack object to `Ped`; the C assertion and complete report protect behavior that must occur

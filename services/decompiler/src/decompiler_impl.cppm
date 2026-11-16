@@ -3519,6 +3519,9 @@ private:
             // The option owns a visible user-facing warning, so provider runs can verify printer diagnostics too.
             options->set(ghidra::ElementId::find("nocastprinting", 0), "on");
         }
+        if (auto* c_printer = dynamic_cast<ghidra::PrintC*>(print); c_printer != nullptr) {
+            c_printer->setCppFeaturesEnabled(analysis_options_.cpp_features_enabled);
+        }
         if (analysis_options_.maximum_instructions) {
             if (*analysis_options_.maximum_instructions >
                 static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max())) {

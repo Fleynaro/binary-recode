@@ -7246,7 +7246,7 @@ public:
         architecture_ = std::move(architecture);
         decompiler_ = std::make_shared<decompiler_service::DecompilerService>(
             config_.sleigh_specification, std::static_pointer_cast<const core::contracts::IProjectQuery>(projection_),
-            memory_read_handle_.load(std::memory_order_acquire));
+            memory_read_handle_.load(std::memory_order_acquire), true);
         decoder_read_handle_.store(decoder_, std::memory_order_release);
         state_.status = ProjectStatus::ready;
         return {};
