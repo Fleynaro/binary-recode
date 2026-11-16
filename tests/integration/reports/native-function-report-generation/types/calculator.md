@@ -53,7 +53,7 @@ static_assert(alignof(Calculator) == 1, "ReCode type alignment mismatch: Calcula
 
 - **Identity:** `type.pdb.named.d536af2ea5799a7ea5b2123aaa43d8c471679944687e8fbe7c35e06304c58924`
 - **Name:** `Calculator_`
-- **Namespace:** `demangle::fixture`
+- **Namespace:** `demangle_fixture`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -70,15 +70,12 @@ static_assert(alignof(Calculator) == 1, "ReCode type alignment mismatch: Calcula
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace demangle {
-namespace fixture {
+namespace demangle_fixture {
 struct Calculator_;
-} // namespace fixture
-} // namespace demangle
+} // namespace demangle_fixture
 
 
-namespace demangle {
-namespace fixture {
+namespace demangle_fixture {
 // <recode-type id="type.pdb.named.d536af2ea5799a7ea5b2123aaa43d8c471679944687e8fbe7c35e06304c58924">
 #ifndef RECODE_TYPE_DECL_aa15c1ccbc17a028
 #define RECODE_TYPE_DECL_aa15c1ccbc17a028
@@ -95,7 +92,6 @@ static_assert(alignof(Calculator_) == 1, "ReCode type alignment mismatch: Calcul
 
 #endif // RECODE_TYPE_DECL_aa15c1ccbc17a028
 
-} // namespace fixture
-} // namespace demangle
+} // namespace demangle_fixture
 
 ```

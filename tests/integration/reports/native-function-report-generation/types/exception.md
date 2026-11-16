@@ -42,7 +42,7 @@ namespace std_ {
 #pragma pack(push, 1)
 struct alignas(1) exception_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    __std_exception_data _Data; // offset 8 | No comment
+    ::__std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -61,12 +61,12 @@ static_assert(offsetof(exception_, _Data) == 8, "ReCode field offset mismatch: _
 
 ---
 
-# Type `exception`
+# Type `exception_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c`
-- **Name:** `exception`
+- **Name:** `exception_`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -93,7 +93,7 @@ static_assert(offsetof(exception_, _Data) == 8, "ReCode field offset mismatch: _
 struct __std_exception_data;
 namespace std_ {
 namespace bad {
-struct exception;
+struct exception_;
 } // namespace bad
 } // namespace std_
 
@@ -106,15 +106,15 @@ namespace bad {
 #ifndef RECODE_TYPE_DECL_264639bdc11c30b7
 #define RECODE_TYPE_DECL_264639bdc11c30b7
 #pragma pack(push, 1)
-struct alignas(1) exception {
+struct alignas(1) exception_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    __std_exception_data _Data; // offset 8 | No comment
+    ::__std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(exception) == 24, "ReCode type size mismatch: exception");
-static_assert(alignof(exception) == 1, "ReCode type alignment mismatch: exception");
-static_assert(offsetof(exception, _Data) == 8, "ReCode field offset mismatch: _Data");
+static_assert(sizeof(exception_) == 24, "ReCode type size mismatch: exception_");
+static_assert(alignof(exception_) == 1, "ReCode type alignment mismatch: exception_");
+static_assert(offsetof(exception_, _Data) == 8, "ReCode field offset mismatch: _Data");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

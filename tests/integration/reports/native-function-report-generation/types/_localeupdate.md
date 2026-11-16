@@ -30,7 +30,9 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _LocaleUpdate__;
-struct __acrt_ptd;
+namespace acrt {
+struct ptd;
+} // namespace acrt
 namespace crt {
 namespace locale {
 struct pointers;
@@ -45,8 +47,8 @@ struct pointers;
 #define RECODE_TYPE_DECL_c044bba3526418b2
 #pragma pack(push, 1)
 struct alignas(8) _LocaleUpdate__ {
-    __acrt_ptd *_ptd; // offset 0 | No comment
-    crt::locale::pointers _locale_pointers; // offset 8 | No comment
+    ::acrt::ptd *_ptd; // offset 0 | No comment
+    ::crt::locale::pointers _locale_pointers; // offset 8 | No comment
     bool _updated; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };

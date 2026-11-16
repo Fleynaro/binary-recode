@@ -45,7 +45,7 @@ struct qualified_locale_data;
 struct alignas(8) _expandlocale_locale_name_cache {
     wchar_t *_localeNameOutput; // offset 0 | No comment
     uint8 _localeNameSizeInChars; // offset 8 | No comment
-    crt::qualified_locale_data *_psetloc_data; // offset 16 | No comment
+    ::crt::qualified_locale_data *_psetloc_data; // offset 16 | No comment
     bool _committed; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };

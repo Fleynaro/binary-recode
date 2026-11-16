@@ -41,7 +41,7 @@
 | 22 | `0x80` | `GuardCFFunctionTable` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 23 | `0x88` | `GuardCFFunctionCount` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 24 | `0x90` | `GuardFlags` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 25 | `0x94` | `CodeIntegrity` | [`_IMAGE_LOAD_CONFIG_CODE_INTEGRITY`](_image_load_config_code_integrity.md) | `12 bytes` |  |
+| 25 | `0x94` | `CodeIntegrity` | [`LOAD_CONFIG_CODE_INTEGRITY`](load_config_code_integrity.md) | `12 bytes` |  |
 | 26 | `0xA0` | `GuardAddressTakenIatEntryTable` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 27 | `0xA8` | `GuardAddressTakenIatEntryCount` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 28 | `0xB0` | `GuardLongJumpTargetTable` | [`uint8`](uint8.md) | `8 bytes` |  |
@@ -75,12 +75,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _IMAGE_LOAD_CONFIG_CODE_INTEGRITY;
+namespace IMAGE {
+struct LOAD_CONFIG_CODE_INTEGRITY;
+} // namespace IMAGE
 struct _RS5_IMAGE_LOAD_CONFIG_DIRECTORY64;
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/IMAGE/IMAGE.h"
 
 // <recode-type id="type.pdb.named.f99a5208754c53b2dc63b44063ff9659c11e06b2cb325bdcb4997fcd3c312d8e">
 #ifndef RECODE_TYPE_DECL_335c9d26ef4c3674
@@ -112,7 +114,7 @@ struct alignas(8) _RS5_IMAGE_LOAD_CONFIG_DIRECTORY64 {
     uint8 GuardCFFunctionTable; // offset 128 | No comment
     uint8 GuardCFFunctionCount; // offset 136 | No comment
     uint4 GuardFlags; // offset 144 | No comment
-    _IMAGE_LOAD_CONFIG_CODE_INTEGRITY CodeIntegrity; // offset 148 | No comment
+    ::IMAGE::LOAD_CONFIG_CODE_INTEGRITY CodeIntegrity; // offset 148 | No comment
     uint8 GuardAddressTakenIatEntryTable; // offset 160 | No comment
     uint8 GuardAddressTakenIatEntryCount; // offset 168 | No comment
     uint8 GuardLongJumpTargetTable; // offset 176 | No comment

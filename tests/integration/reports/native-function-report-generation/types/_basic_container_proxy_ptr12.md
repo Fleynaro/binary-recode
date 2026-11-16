@@ -39,7 +39,7 @@ namespace std_ {
 #define RECODE_TYPE_DECL_627056a40f6a3a3b
 #pragma pack(push, 1)
 struct alignas(1) _Basic_container_proxy_ptr12 {
-    std_::_Container_proxy *_Ptr; // offset 0 | No comment
+    ::std_::_Container_proxy *_Ptr; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

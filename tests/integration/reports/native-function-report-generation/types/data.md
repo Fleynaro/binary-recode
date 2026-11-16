@@ -63,21 +63,21 @@ namespace locale {
 #define RECODE_TYPE_DECL_3d8c84b842deeb2d
 #pragma pack(push, 1)
 struct alignas(8) data {
-    crt::locale::data_public _public; // offset 0 | No comment
+    ::crt::locale::data_public _public; // offset 0 | No comment
     int4 refcount; // offset 16 | No comment
     uint4 lc_collate_cp; // offset 20 | No comment
     uint4 lc_time_cp; // offset 24 | No comment
     int4 lc_clike; // offset 28 | No comment
-    crt::locale::refcount lc_category[6]; // offset 32 | No comment
+    ::crt::locale::refcount lc_category[6]; // offset 32 | No comment
     int4 *lconv_intl_refcount; // offset 224 | No comment
     int4 *lconv_num_refcount; // offset 232 | No comment
     int4 *lconv_mon_refcount; // offset 240 | No comment
-    lconv *lconv; // offset 248 | No comment
+    ::lconv *lconv; // offset 248 | No comment
     int4 *ctype1_refcount; // offset 256 | No comment
     uint2 *ctype1; // offset 264 | No comment
     uint1 *pclmap; // offset 272 | No comment
     uint1 *pcumap; // offset 280 | No comment
-    crt::lc_time_data *lc_time_curr; // offset 288 | No comment
+    ::crt::lc_time_data *lc_time_curr; // offset 288 | No comment
     wchar_t *locale_name[6]; // offset 296 | No comment
 };
 #pragma pack(pop)

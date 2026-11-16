@@ -21,6 +21,21 @@ public:
     /// Keeps generated category files small enough for incremental source lookup and rendering.
     static constexpr std::uint64_t maximum_members_per_file{512U};
 
+    /// Identifies source datatype tables that contain independent named declarations for prefix-frequency evidence.
+    /// Built-ins and pointer/array wrappers are still retained as type-graph dependencies, but are not separate
+    /// declarations in materialized headers and must not let a field-heavy aggregate manufacture a namespace.
+    [[nodiscard]] static bool is_namespace_inference_type_table(std::string_view table_name) noexcept {
+        return table_name == "Typedefs" || table_name == "Composite Data Types" ||
+               table_name == "Function Definitions" || table_name == "Enumeration Data Types";
+    }
+
+    /// Restricts symbol evidence to namespaces, functions, and globals rather than labels or scope scaffolding.
+    /// @param symbol_type Ghidra SymbolType numeric ID.
+    /// @return Whether the row represents an eligible project entity for namespace inference.
+    [[nodiscard]] static bool is_namespace_inference_symbol(std::uint64_t symbol_type) noexcept {
+        return symbol_type == 3U || symbol_type == 5U || symbol_type == 8U;
+    }
+
     /// Follows Ghidra wrapper datatypes when a field uses a pointer, array, or typedef to a function definition.
     /// @param referenced_type_id Numeric identity of the type referenced by a field.
     /// @param function_type_ids Numeric identities of imported function-definition types.

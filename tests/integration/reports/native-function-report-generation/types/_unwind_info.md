@@ -51,7 +51,7 @@ struct alignas(2) _UNWIND_INFO {
     uint1 CountOfCodes; // offset 2 | No comment
     ::std::uint8_t FrameRegister : 4; // offset 3 | bit offset 0 | No comment
     ::std::uint8_t FrameOffset : 4; // offset 3 | bit offset 4 | No comment
-    _UNWIND_CODE UnwindCode[1]; // offset 4 | No comment
+    ::_UNWIND_CODE UnwindCode[1]; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -47,7 +47,7 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_2a8addcd72ed6585
 #pragma pack(push, 1)
 struct alignas(8) HandlerType4 {
-    FH4::HandlerTypeHeader_ header; // offset 0 | No comment
+    ::FH4::HandlerTypeHeader_ header; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
     uint4 adjectives; // offset 4 | No comment
     int4 dispType; // offset 8 | No comment

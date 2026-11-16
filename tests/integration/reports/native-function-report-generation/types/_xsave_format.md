@@ -67,8 +67,8 @@ struct alignas(8) _XSAVE_FORMAT {
     uint2 Reserved3; // offset 22 | No comment
     uint4 MxCsr; // offset 24 | No comment
     uint4 MxCsr_Mask; // offset 28 | No comment
-    _M128A FloatRegisters[8]; // offset 32 | No comment
-    _M128A XmmRegisters[16]; // offset 160 | No comment
+    ::_M128A FloatRegisters[8]; // offset 32 | No comment
+    ::_M128A XmmRegisters[16]; // offset 160 | No comment
     uint1 Reserved4[96]; // offset 416 | No comment
 };
 #pragma pack(pop)

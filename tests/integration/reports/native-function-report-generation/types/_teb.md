@@ -184,12 +184,12 @@ struct _UNICODE_STRING;
 #define RECODE_TYPE_DECL_e9123531b5402222
 #pragma pack(push, 1)
 struct alignas(8) _TEB {
-    _NT_TIB NtTib; // offset 0 | No comment
+    ::_NT_TIB NtTib; // offset 0 | No comment
     void_t *EnvironmentPointer; // offset 56 | No comment
-    _CLIENT_ID ClientId; // offset 64 | No comment
+    ::_CLIENT_ID ClientId; // offset 64 | No comment
     void_t *ActiveRpcHandle; // offset 80 | No comment
     void_t *ThreadLocalStoragePointer; // offset 88 | No comment
-    _PEB *ProcessEnvironmentBlock; // offset 96 | No comment
+    ::_PEB *ProcessEnvironmentBlock; // offset 96 | No comment
     uint4 LastErrorValue; // offset 104 | No comment
     uint4 CountOfOwnedCriticalSections; // offset 108 | No comment
     void_t *CsrClientThread; // offset 112 | No comment
@@ -208,11 +208,11 @@ struct alignas(8) _TEB {
     uint1 PlaceholderHydrationAlwaysExplicit; // offset 641 | No comment
     int1 PlaceholderReserved[10]; // offset 642 | No comment
     uint4 ProxiedProcessId; // offset 652 | No comment
-    _ACTIVATION_CONTEXT_STACK _ActivationStack; // offset 656 | No comment
+    ::_ACTIVATION_CONTEXT_STACK _ActivationStack; // offset 656 | No comment
     uint1 WorkingOnBehalfTicket[8]; // offset 696 | No comment
     int4 ExceptionCode; // offset 704 | No comment
     uint1 Padding0[4]; // offset 708 | No comment
-    _ACTIVATION_CONTEXT_STACK *ActivationContextStackPointer; // offset 712 | No comment
+    ::_ACTIVATION_CONTEXT_STACK *ActivationContextStackPointer; // offset 712 | No comment
     uint8 InstrumentationCallbackSp; // offset 720 | No comment
     uint8 InstrumentationCallbackPreviousPc; // offset 728 | No comment
     uint8 InstrumentationCallbackPreviousSp; // offset 736 | No comment
@@ -220,8 +220,8 @@ struct alignas(8) _TEB {
     uint1 InstrumentationCallbackDisabled; // offset 748 | No comment
     uint1 UnalignedLoadStoreExceptions; // offset 749 | No comment
     uint1 Padding1[2]; // offset 750 | No comment
-    _GDI_TEB_BATCH GdiTebBatch; // offset 752 | No comment
-    _CLIENT_ID RealClientId; // offset 2008 | No comment
+    ::_GDI_TEB_BATCH GdiTebBatch; // offset 752 | No comment
+    ::_CLIENT_ID RealClientId; // offset 2008 | No comment
     void_t *GdiCachedProcessHandle; // offset 2024 | No comment
     uint4 GdiClientPID; // offset 2032 | No comment
     uint4 GdiClientTID; // offset 2036 | No comment
@@ -237,26 +237,26 @@ struct alignas(8) _TEB {
     void_t *glContext; // offset 4680 | No comment
     uint4 LastStatusValue; // offset 4688 | No comment
     uint1 Padding2[4]; // offset 4692 | No comment
-    _UNICODE_STRING StaticUnicodeString; // offset 4696 | No comment
+    ::_UNICODE_STRING StaticUnicodeString; // offset 4696 | No comment
     wchar_t StaticUnicodeBuffer[261]; // offset 4712 | No comment
     uint1 Padding3[6]; // offset 5234 | No comment
     void_t *DeallocationStack; // offset 5240 | No comment
     void_t *TlsSlots[64]; // offset 5248 | No comment
-    _LIST_ENTRY TlsLinks; // offset 5760 | No comment
+    ::_LIST_ENTRY TlsLinks; // offset 5760 | No comment
     void_t *Vdm; // offset 5776 | No comment
     void_t *ReservedForNtRpc; // offset 5784 | No comment
     void_t *DbgSsReserved[2]; // offset 5792 | No comment
     uint4 HardErrorMode; // offset 5808 | No comment
     uint1 Padding4[4]; // offset 5812 | No comment
     void_t *Instrumentation[11]; // offset 5816 | No comment
-    _GUID ActivityId; // offset 5904 | No comment
+    ::_GUID ActivityId; // offset 5904 | No comment
     void_t *SubProcessTag; // offset 5920 | No comment
     void_t *PerflibData; // offset 5928 | No comment
     void_t *EtwTraceData; // offset 5936 | No comment
     void_t *WinSockData; // offset 5944 | No comment
     uint4 GdiBatchCount; // offset 5952 | No comment
     union {
-        _PROCESSOR_NUMBER CurrentIdealProcessor; // offset 5956 | No comment
+        ::_PROCESSOR_NUMBER CurrentIdealProcessor; // offset 5956 | No comment
         uint4 IdealProcessorValue; // offset 5956 | No comment
         struct {
             uint1 ReservedPad0; // offset 5956 | No comment
@@ -284,7 +284,7 @@ struct alignas(8) _TEB {
     uint4 HeapData; // offset 6064 | No comment
     uint1 Padding7[4]; // offset 6068 | No comment
     void_t *CurrentTransactionHandle; // offset 6072 | No comment
-    _TEB_ACTIVE_FRAME *ActiveFrame; // offset 6080 | No comment
+    ::_TEB_ACTIVE_FRAME *ActiveFrame; // offset 6080 | No comment
     void_t *FlsData; // offset 6088 | No comment
     void_t *PreferredLanguages; // offset 6096 | No comment
     void_t *UserPrefLanguages; // offset 6104 | No comment
@@ -325,14 +325,14 @@ struct alignas(8) _TEB {
     void_t *ResourceRetValue; // offset 6160 | No comment
     void_t *ReservedForWdf; // offset 6168 | No comment
     uint8 ReservedForCrt; // offset 6176 | No comment
-    _GUID EffectiveContainerId; // offset 6184 | No comment
+    ::_GUID EffectiveContainerId; // offset 6184 | No comment
     uint8 LastSleepCounter; // offset 6200 | No comment
     uint4 SpinCallCount; // offset 6208 | No comment
     uint1 Padding8[4]; // offset 6212 | No comment
     uint8 ExtendedFeatureDisableMask; // offset 6216 | No comment
     void_t *SchedulerSharedDataSlot; // offset 6224 | No comment
     void_t *HeapWalkContext; // offset 6232 | No comment
-    _GROUP_AFFINITY PrimaryGroupAffinity; // offset 6240 | No comment
+    ::_GROUP_AFFINITY PrimaryGroupAffinity; // offset 6240 | No comment
     uint4 Rcu[2]; // offset 6256 | No comment
 };
 #pragma pack(pop)

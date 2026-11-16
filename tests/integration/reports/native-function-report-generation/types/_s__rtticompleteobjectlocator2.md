@@ -47,9 +47,9 @@ struct alignas(8) _s__RTTICompleteObjectLocator2_ {
     uint4 signature; // offset 0 | No comment
     uint4 offset; // offset 4 | No comment
     uint4 cdOffset; // offset 8 | No comment
-    _TypeDescriptor_ *pTypeDescriptor; // offset 12 | No comment
-    _s__RTTIClassHierarchyDescriptor_ *pClassDescriptor; // offset 20 | No comment
-    _s__RTTICompleteObjectLocator2_ *pSelf; // offset 28 | No comment
+    ::_TypeDescriptor_ *pTypeDescriptor; // offset 12 | No comment
+    ::_s__RTTIClassHierarchyDescriptor_ *pClassDescriptor; // offset 20 | No comment
+    ::_s__RTTICompleteObjectLocator2_ *pSelf; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

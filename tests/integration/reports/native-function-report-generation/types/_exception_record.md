@@ -44,7 +44,7 @@ struct _EXCEPTION_RECORD;
 struct alignas(8) _EXCEPTION_RECORD {
     uint4 ExceptionCode; // offset 0 | No comment
     uint4 ExceptionFlags; // offset 4 | No comment
-    _EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment
+    ::_EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment
     void_t *ExceptionAddress; // offset 16 | No comment
     uint4 NumberParameters; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)

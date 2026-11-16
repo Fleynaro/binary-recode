@@ -103,6 +103,26 @@ TEST(CoreDomainTest, EntityNamespaceInferenceRequiresTwoCharacterComponents) {
     EXPECT_EQ(plan.apply("x_type_one", {}), (InferredEntityNamespace{"x_type_one", {}}));
 }
 
+/// Verifies member-only evidence cannot make one aggregate look like a frequent entity prefix.
+TEST(CoreDomainTest, EntityNamespaceInferenceIgnoresIneligibleMemberObservations) {
+    std::array<EntityNamespaceInferenceObservation, 9U> observations{
+        EntityNamespaceInferenceObservation{"TYPEDESC_", "tag", false, true},
+        EntityNamespaceInferenceObservation{"TYPEDESC_lptdesc", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_lpadesc", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_hreftype", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_field_0", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_vt", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_tdescAlias", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_tdescElem", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_tdesc", "tag", false, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("TYPEDESC"));
+    EXPECT_EQ(plan.apply("TYPEDESC_u_0", "tag"), (InferredEntityNamespace{"TYPEDESC_u_0", "tag"}));
+    EXPECT_TRUE(EntityNamespaceInferencePlan::candidate_prefixes(observations[1]).count == 0U);
+}
+
 /// Verifies ordinary PascalCase word boundaries do not turn repeated type-name words into namespace prefixes.
 TEST(CoreDomainTest, EntityNamespaceInferencePreservesPascalCaseEntityNames) {
     const std::array observations{
@@ -245,14 +265,14 @@ TEST(CoreDomainTest, EntityNamespaceInferenceDoesNotRepeatInferredPathComponents
               (InferredEntityNamespace{"processor", "crt::stdio::output"}));
 }
 
-/// Verifies existing namespace segments and namespace records contribute to one shared support count.
+/// Verifies namespace nodes and independently prefixed types contribute one vote each to shared support.
 TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSegments) {
     const std::array observations{
-        EntityNamespaceInferenceObservation{"Actor", "rage_graphics", false},
-        EntityNamespaceInferenceObservation{"Scene", "rage_graphics", false},
-        EntityNamespaceInferenceObservation{"RenderTarget", "rage_graphics", false},
-        EntityNamespaceInferenceObservation{"Shader", "rage_graphics", false},
-        EntityNamespaceInferenceObservation{"Texture", "rage_graphics", false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Actor", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Scene", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_RenderTarget", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Shader", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Texture", {}, false},
         EntityNamespaceInferenceObservation{"rage_graphics", {}, true},
     };
     const auto plan = EntityNamespaceInferencePlan::build(observations);
@@ -263,6 +283,25 @@ TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSeg
     const auto flattened_name = plan.apply("rage_graphics_draw", {});
     EXPECT_EQ(flattened_name.name, "draw");
     EXPECT_EQ(flattened_name.namespace_name, "rage::graphics");
+}
+
+/// Verifies a single namespace and its member types do not multiply namespace-prefix support.
+TEST(CoreDomainTest, EntityNamespaceInferenceDoesNotCountOneNamespaceOncePerMember) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"TYPEDESC", "tag", true},
+        EntityNamespaceInferenceObservation{"lptdesc", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"lpadesc", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"hreftype", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"field_0", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"vt", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"tdescAlias", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"tdescElem", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"tdesc", "tag::TYPEDESC", false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("TYPEDESC"));
+    EXPECT_EQ(plan.apply("TYPEDESC_u_0", "tag::TYPEDESC").namespace_name, "tag::TYPEDESC");
 }
 
 /// Verifies namespace entities with long flattened names use their supported leading prefixes even when the complete

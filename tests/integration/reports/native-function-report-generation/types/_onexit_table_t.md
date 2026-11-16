@@ -40,11 +40,11 @@ using recode__onexit_table_t_prototype_1 = ::std::uint8_t(*) ();
 
 #pragma pack(push, 1)
 struct alignas(1) _onexit_table_t {
-    // Prototype: PdbFunctionType_4196 *_first
+    // Prototype: ::PdbFunctionType_4196 *_first
     recode__onexit_table_t_prototype_1 _first; // offset 0 | No comment
-    // Prototype: PdbFunctionType_4196 *_last
+    // Prototype: ::PdbFunctionType_4196 *_last
     recode__onexit_table_t_prototype_1 _last; // offset 8 | No comment
-    // Prototype: PdbFunctionType_4196 *_end
+    // Prototype: ::PdbFunctionType_4196 *_end
     recode__onexit_table_t_prototype_1 _end; // offset 16 | No comment
 };
 #pragma pack(pop)

@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `lock` | [`_RTL_CRITICAL_SECTION`](_rtl_critical_section.md) | `40 bytes` |  |
+| 0 | `0x0` | `lock` | [`CRITICAL_SECTION`](critical_section.md) | `40 bytes` |  |
 | 1 | `0x28` | `osfhnd` | [`int8`](int8.md) | `8 bytes` |  |
 | 2 | `0x30` | `startpos` | [`int8`](int8.md) | `8 bytes` |  |
 | 3 | `0x38` | `osfile` | [`uint1`](uint1.md) | `1 bytes` |  |
@@ -36,7 +36,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _RTL_CRITICAL_SECTION;
+namespace RTL {
+struct CRITICAL_SECTION;
+} // namespace RTL
 namespace crt {
 struct lowio_handle_data;
 enum class lowio_text_mode : ::std::int8_t;
@@ -44,7 +46,7 @@ enum class lowio_text_mode : ::std::int8_t;
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/RTL/RTL.h"
 #include "types/pdb/crt/crt.h"
 
 namespace crt {
@@ -53,11 +55,11 @@ namespace crt {
 #define RECODE_TYPE_DECL_34766916bcd7429c
 #pragma pack(push, 1)
 struct alignas(8) lowio_handle_data {
-    _RTL_CRITICAL_SECTION lock; // offset 0 | No comment
+    ::RTL::CRITICAL_SECTION lock; // offset 0 | No comment
     int8 osfhnd; // offset 40 | No comment
     int8 startpos; // offset 48 | No comment
     uint1 osfile; // offset 56 | No comment
-    crt::lowio_text_mode textmode; // offset 57 | No comment
+    ::crt::lowio_text_mode textmode; // offset 57 | No comment
     int1 _pipe_lookahead[3]; // offset 58 | No comment
     ::std::uint8_t unicode : 1; // offset 61 | bit offset 0 | No comment
     ::std::uint8_t utf8translations : 1; // offset 61 | bit offset 1 | No comment

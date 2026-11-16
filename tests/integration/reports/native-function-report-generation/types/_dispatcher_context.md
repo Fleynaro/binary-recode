@@ -37,9 +37,11 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
+namespace IMAGE {
+struct RUNTIME_FUNCTION_ENTRY;
+} // namespace IMAGE
 struct _CONTEXT;
 struct _DISPATCHER_CONTEXT;
-struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
 struct _UNWIND_HISTORY_TABLE;
 
 
@@ -49,20 +51,20 @@ struct _UNWIND_HISTORY_TABLE;
 #ifndef RECODE_TYPE_DECL_07350441215057c9
 #define RECODE_TYPE_DECL_07350441215057c9
 // Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__DISPATCHER_CONTEXT_prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1, void_t *param_2, _CONTEXT *param_3, void_t *param_4);
+using recode__DISPATCHER_CONTEXT_prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1, void_t *param_2, ::_CONTEXT *param_3, void_t *param_4);
 
 #pragma pack(push, 1)
 struct alignas(8) _DISPATCHER_CONTEXT {
     uint8 ControlPc; // offset 0 | No comment
     uint8 ImageBase; // offset 8 | No comment
-    _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 16 | No comment
+    ::IMAGE::RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 16 | No comment
     uint8 EstablisherFrame; // offset 24 | No comment
     uint8 TargetIp; // offset 32 | No comment
-    _CONTEXT *ContextRecord; // offset 40 | No comment
-    // Prototype: PdbFunctionType_4459 *LanguageHandler
+    ::_CONTEXT *ContextRecord; // offset 40 | No comment
+    // Prototype: ::PdbFunctionType_4459 *LanguageHandler
     recode__DISPATCHER_CONTEXT_prototype_1 LanguageHandler; // offset 48 | No comment
     void_t *HandlerData; // offset 56 | No comment
-    _UNWIND_HISTORY_TABLE *HistoryTable; // offset 64 | No comment
+    ::_UNWIND_HISTORY_TABLE *HistoryTable; // offset 64 | No comment
     uint4 ScopeIndex; // offset 72 | No comment
     uint4 Fill0; // offset 76 | No comment
 };

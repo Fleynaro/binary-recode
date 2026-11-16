@@ -47,7 +47,7 @@ struct alignas(8) EHParameters {
     uint4 magicNumber; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     void_t *pExceptionObject; // offset 8 | No comment
-    _s_ThrowInfo *pThrowInfo; // offset 16 | No comment
+    ::_s_ThrowInfo *pThrowInfo; // offset 16 | No comment
     void_t *pThrowImageBase; // offset 24 | No comment
 };
 #pragma pack(pop)

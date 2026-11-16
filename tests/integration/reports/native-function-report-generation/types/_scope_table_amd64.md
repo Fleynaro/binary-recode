@@ -41,7 +41,7 @@ struct _SCOPE_TABLE_AMD64;
 #pragma pack(push, 1)
 struct alignas(4) _SCOPE_TABLE_AMD64 {
     uint4 Count; // offset 0 | No comment
-    PdbNestedType_7673 ScopeRecord[1]; // offset 4 | No comment
+    ::PdbNestedType_7673 ScopeRecord[1]; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

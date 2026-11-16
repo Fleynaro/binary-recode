@@ -32,7 +32,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct tagEXCEPINFO;
+namespace tag {
+struct EXCEPINFO;
+} // namespace tag
 
 
 #include "types/builtins.h"
@@ -41,7 +43,7 @@ struct tagEXCEPINFO;
 // Parameter param_1: No comment
 #ifndef RECODE_TYPE_DECL_c559d7139bd85ae3
 #define RECODE_TYPE_DECL_c559d7139bd85ae3
-using PdbFunctionType_8198 = int4(*) (tagEXCEPINFO *param_1);
+using PdbFunctionType_8198 = int4(*) (::tag::EXCEPINFO *param_1);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_c559d7139bd85ae3

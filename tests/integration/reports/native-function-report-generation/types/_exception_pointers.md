@@ -38,8 +38,8 @@ struct _EXCEPTION_RECORD;
 #define RECODE_TYPE_DECL_923bfb435aa976f7
 #pragma pack(push, 1)
 struct alignas(8) _EXCEPTION_POINTERS {
-    _EXCEPTION_RECORD *ExceptionRecord; // offset 0 | No comment
-    _CONTEXT *ContextRecord; // offset 8 | No comment
+    ::_EXCEPTION_RECORD *ExceptionRecord; // offset 0 | No comment
+    ::_CONTEXT *ContextRecord; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

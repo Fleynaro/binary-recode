@@ -47,7 +47,7 @@ using recode_signal_action_t_prototype_1 = ::std::uint8_t(*) (int4 param_1);
 struct alignas(4) signal_action_t {
     uint4 _exception_number; // offset 0 | No comment
     int4 _signal_number; // offset 4 | No comment
-    // Prototype: PdbFunctionType_4414 *_action
+    // Prototype: ::PdbFunctionType_4414 *_action
     recode_signal_action_t_prototype_1 _action; // offset 8 | No comment
 };
 #pragma pack(pop)

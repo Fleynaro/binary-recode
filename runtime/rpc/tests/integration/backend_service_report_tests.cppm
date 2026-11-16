@@ -64,7 +64,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         "search/global", object({{"query", "FlsGetValue"}, {"filter", "functions"}, {"requestId", "h6-import"}}));
     const auto wrapper_function = std::ranges::find_if(function_results.at("results").array(), [](const JsonValue& row) {
         const auto& name = row.at("name").string();
-        return name == "__acrt_FlsGetValue" && row.at("category").string() == "internal";
+        return name == "acrt::FlsGetValue" && row.at("category").string() == "internal";
     });
     ASSERT_NE(wrapper_function, function_results.at("results").array().end()) << function_results.stringify();
     EXPECT_EQ(wrapper_function->at("navigation").at("address").string(), "0x140003C8C");
@@ -79,14 +79,14 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << wrapper_instruction.stringify();
 
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 5> expectations{{
-        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl __acrt_FlsGetValue(uint4 param_1)"},
+        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl FlsGetValue(uint4 param_1)"},
         {"0x140003CA0", "FlsSetValue(param_1,param_2)",
-         "int4 __cdecl __acrt_FlsSetValue(uint4 param_1, void_t* param_2)"},
+         "int4 __cdecl FlsSetValue(uint4 param_1, void_t* param_2)"},
         {"0x140003CA8", "InitializeCriticalSectionEx(param_1,param_2,param_3)",
-         "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint4 param_2, "
+         "int4 __cdecl InitializeCriticalSectionEx(::RTL::CRITICAL_SECTION* param_1, uint4 param_2, "
          "uint4 param_3)"},
-        {"0x140009884", "EnterCriticalSection(param_1 + 6)", "void_t __cdecl _lock_file(_iobuf* param_1)"},
-        {"0x140009890", "LeaveCriticalSection(param_1 + 6)", "void_t __cdecl _unlock_file(_iobuf* param_1)"},
+        {"0x140009884", "EnterCriticalSection(param_1 + 6)", "void_t __cdecl _lock_file(::_iobuf* param_1)"},
+        {"0x140009890", "LeaveCriticalSection(param_1 + 6)", "void_t __cdecl _unlock_file(::_iobuf* param_1)"},
     }};
     JsonValue::Array function_ids;
     for (const auto& expectation : expectations)
@@ -133,7 +133,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     const auto c_source_end = named_markdown.find("```", c_source_start);
     ASSERT_NE(c_source_end, std::string::npos) << named_markdown;
     const auto named_c_source = std::string_view{named_markdown}.substr(c_source_start, c_source_end - c_source_start);
-    EXPECT_NE(named_c_source.find("__acrt_errno_map_os_error_ptd("), std::string_view::npos) << named_markdown;
+    EXPECT_NE(named_c_source.find("errno_map_os_error_ptd("), std::string_view::npos) << named_markdown;
     EXPECT_EQ(named_c_source.find("FUN_140002AB4("), std::string_view::npos) << named_markdown;
 
     // The eight-argument fixture wraps its native declaration, so this RPC check protects name propagation across lines.
@@ -266,7 +266,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << invalid_parameter_markdown;
 }
 
-/// Verifies PDB-backed C++ methods retain namespace paths while function declarations use their short basenames.
+/// Verifies PDB-backed methods preserve qualified scopes unless independent entity names support a prefix split.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethodNamespaces) {
     const auto close_shared_project = [this](void*) noexcept {
         try {
@@ -294,8 +294,10 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+    // The `demangle_fixture` class scope occurs on fewer than six independent declarations; member names and
+    // CodeView nested records must not provide the missing support votes.
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> member_namespaces{{
-        {"0x140001070", "add", "demangle::fixture::Calculator"},
+        {"0x140001070", "add", "demangle_fixture::Calculator"},
         {"0x140001E90", "Asset", "engine::Asset"},
         {"0x140002090", "kind", "engine::Entity"},
     }};
@@ -323,7 +325,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
                   std::string::npos)
             << markdown;
         if (address == "0x140001E90")
-            EXPECT_NE(markdown.find("- **Signature:** `engine::Asset_* __thiscall Asset("),
+            EXPECT_NE(markdown.find("- **Signature:** `::engine::Asset_* __thiscall Asset("),
                       std::string::npos)
                 << markdown;
         const auto c_fence_start = markdown.find("```c", markdown.find("## Decompiled C"));

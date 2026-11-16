@@ -41,7 +41,7 @@ struct DNameStatusNode;
 #pragma pack(push, 1)
 struct alignas(4) DNameStatusNode {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    DNameStatus me; // offset 8 | No comment
+    ::DNameStatus me; // offset 8 | No comment
     int4 myLen; // offset 12 | No comment
 };
 #pragma pack(pop)

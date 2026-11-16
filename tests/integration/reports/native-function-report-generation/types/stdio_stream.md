@@ -39,7 +39,7 @@ namespace crt {
 #define RECODE_TYPE_DECL_782a56bf50e7a6e1
 #pragma pack(push, 1)
 struct alignas(8) stdio_stream {
-    crt::stdio_stream_data *_stream; // offset 0 | No comment
+    ::crt::stdio_stream_data *_stream; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

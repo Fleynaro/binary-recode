@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.729cd23170ce28571da6eeec2385cc1e752d747832ba04fc823470191b58b339`
 - **Name:** `begin_thread_init_policy_properties`
-- **Namespace:** `__acrt_get_begin_thread_init_policy::__l2`
+- **Namespace:** `acrt::get::begin_thread_init_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,14 +21,20 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __acrt_get_begin_thread_init_policy {
+namespace acrt {
+namespace get {
+namespace begin_thread_init_policy {
 namespace __l2 {
 struct begin_thread_init_policy_properties;
 } // namespace __l2
-} // namespace __acrt_get_begin_thread_init_policy
+} // namespace begin_thread_init_policy
+} // namespace get
+} // namespace acrt
 
 
-namespace __acrt_get_begin_thread_init_policy {
+namespace acrt {
+namespace get {
+namespace begin_thread_init_policy {
 namespace __l2 {
 // <recode-type id="type.pdb.named.729cd23170ce28571da6eeec2385cc1e752d747832ba04fc823470191b58b339">
 #ifndef RECODE_TYPE_DECL_3eb1accb3ffcdbfa
@@ -47,6 +53,8 @@ static_assert(alignof(begin_thread_init_policy_properties) == 1, "ReCode type al
 #endif // RECODE_TYPE_DECL_3eb1accb3ffcdbfa
 
 } // namespace __l2
-} // namespace __acrt_get_begin_thread_init_policy
+} // namespace begin_thread_init_policy
+} // namespace get
+} // namespace acrt
 
 ```

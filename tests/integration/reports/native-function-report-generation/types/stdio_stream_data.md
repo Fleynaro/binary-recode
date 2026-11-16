@@ -25,7 +25,7 @@
 | 6 | `0x1C` | `_charbuf` | [`int4`](int4.md) | `4 bytes` |  |
 | 7 | `0x20` | `_bufsiz` | [`int4`](int4.md) | `4 bytes` |  |
 | 8 | `0x28` | `_tmpfname` | `PdbSimplePointer_9` | `8 bytes` |  |
-| 9 | `0x30` | `_lock` | [`_RTL_CRITICAL_SECTION`](_rtl_critical_section.md) | `40 bytes` |  |
+| 9 | `0x30` | `_lock` | [`CRITICAL_SECTION`](critical_section.md) | `40 bytes` |  |
 
 ## Generated C++
 
@@ -36,7 +36,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _RTL_CRITICAL_SECTION;
+namespace RTL {
+struct CRITICAL_SECTION;
+} // namespace RTL
 struct _iobuf;
 namespace crt {
 struct stdio_stream_data;
@@ -44,6 +46,7 @@ struct stdio_stream_data;
 
 
 #include "types/builtins.h"
+#include "types/pdb/RTL/RTL.h"
 #include "types/pdb/_global/_global.h"
 
 namespace crt {
@@ -54,7 +57,7 @@ namespace crt {
 struct alignas(8) stdio_stream_data {
     union {
         int1 *_ptr; // offset 0 | No comment
-        _iobuf _public_file; // offset 0 | No comment
+        ::_iobuf _public_file; // offset 0 | No comment
     };
     int1 *_base; // offset 8 | No comment
     int4 _cnt; // offset 16 | No comment
@@ -64,7 +67,7 @@ struct alignas(8) stdio_stream_data {
     int4 _bufsiz; // offset 32 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     int1 *_tmpfname; // offset 40 | No comment
-    _RTL_CRITICAL_SECTION _lock; // offset 48 | No comment
+    ::RTL::CRITICAL_SECTION _lock; // offset 48 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

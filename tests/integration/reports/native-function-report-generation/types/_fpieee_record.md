@@ -52,12 +52,12 @@ struct alignas(4) _FPIEEE_RECORD {
     ::std::uint32_t Precision : 3; // offset 0 | bit offset 2 | No comment
     ::std::uint32_t Operation : 12; // offset 0 | bit offset 5 | No comment
     ::std::uint32_t : 15; // trailing synthetic bit padding
-    _FPIEEE_EXCEPTION_FLAGS Cause; // offset 4 | No comment
-    _FPIEEE_EXCEPTION_FLAGS Enable; // offset 8 | No comment
-    _FPIEEE_EXCEPTION_FLAGS Status; // offset 12 | No comment
-    _FPIEEE_VALUE Operand1; // offset 16 | No comment
-    _FPIEEE_VALUE Operand2; // offset 48 | No comment
-    _FPIEEE_VALUE Result; // offset 80 | No comment
+    ::_FPIEEE_EXCEPTION_FLAGS Cause; // offset 4 | No comment
+    ::_FPIEEE_EXCEPTION_FLAGS Enable; // offset 8 | No comment
+    ::_FPIEEE_EXCEPTION_FLAGS Status; // offset 12 | No comment
+    ::_FPIEEE_VALUE Operand1; // offset 16 | No comment
+    ::_FPIEEE_VALUE Operand2; // offset 48 | No comment
+    ::_FPIEEE_VALUE Result; // offset 80 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

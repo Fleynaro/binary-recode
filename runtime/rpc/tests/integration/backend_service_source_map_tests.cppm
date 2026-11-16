@@ -45,7 +45,7 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     // Exercise the identity emitted by Global Search. Its row ID is the projected symbol identity used to open
     // source; `dependencyEntityId` is the address-based identity used by function references and overlays.
     const auto search = service().handle(
-        "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
+        "search/global", object({{"query", "state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
     // A preceding integration case may rename the fixture symbol while retaining its export address. Resolve
     // the address-backed dependency identity directly so this test does not depend on mutable display text.
     const auto image = service().handle("workspace/load", object({})).at("image");

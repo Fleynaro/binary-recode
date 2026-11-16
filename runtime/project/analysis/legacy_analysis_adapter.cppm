@@ -644,11 +644,10 @@ public:
                 namespace_observations.push_back({name, namespace_name, true});
             };
             for (const auto& type : legacy_context.pdb_types()) {
-                if (type.name.empty()) {
-                    if (!type.namespace_name.empty())
-                        add_entity_observation({}, type.namespace_name);
+                // Named nested aggregates are still independent type entities. Only anonymous graph nodes are
+                // dependency details; actual PDB fields are held inside PdbTypeRecord::fields and never observed here.
+                if (type.name.empty())
                     continue;
-                }
                 if (!seen_named_types.emplace(type.namespace_name, type.name).second)
                     continue;
                 add_entity_observation(type.name, type.namespace_name);
@@ -694,6 +693,9 @@ public:
                         add_entity_observation(display_name, pdb_symbol.namespace_name);
                 } else if (is_namespace_entity_kind(pdb_symbol.type)) {
                     add_namespace_record_observation(display_name, pdb_symbol.namespace_name);
+                } else if (is_namespace_symbol_kind(pdb_symbol.type)) {
+                    // Class and library scopes are not global variables or namespace entities.
+                    continue;
                 } else if (seen_global_symbols.emplace(pdb_symbol.address, display_name).second) {
                     add_entity_observation(display_name, pdb_symbol.namespace_name);
                 }
@@ -712,17 +714,24 @@ public:
                     continue;
                 if (is_namespace_entity_kind(symbol.kind)) {
                     add_namespace_record_observation(display_name, symbol.namespace_name);
+                } else if (is_namespace_symbol_kind(symbol.kind)) {
+                    // Class and library records describe scopes; named class types are counted from PDB type rows.
+                    continue;
                 } else if (symbol.source == legacy::SymbolSource::default_source) {
-                    // Analyzer-generated FUN_/DAT_ labels are project entities but do not provide meaningful prefix
-                    // evidence that could manufacture namespaces shared only by placeholders. Their existing scope
-                    // still contributes one entity to the containing namespace group.
+                    // Analyzer-generated FUN_/DAT_ labels do not provide prefix evidence, but their scope path can
+                    // still identify unique source namespace nodes for the path split pass above.
                     add_entity_observation({}, symbol.namespace_name);
                     continue;
-                } else if (symbol.kind == "function") {
+                } else if (symbol.kind == "function" || legacy_context.functions().contains(symbol.address)) {
                     if (seen_function_entries.emplace(symbol.address).second)
                         add_entity_observation(display_name, symbol.namespace_name);
-                } else if (seen_global_symbols.emplace(symbol.address, display_name).second) {
-                    add_entity_observation(display_name, symbol.namespace_name);
+                } else if (symbol.kind == "data" || symbol.kind == "global_data") {
+                    if (seen_global_symbols.emplace(symbol.address, display_name).second)
+                        add_entity_observation(display_name, symbol.namespace_name);
+                } else {
+                    // Labels from references, address-table helpers, analyzers, and other non-global symbol kinds do
+                    // not provide prefix evidence. Real PDB globals were collected from pdb_symbols above.
+                    continue;
                 }
             }
             auto entity_namespace_plan = core::EntityNamespaceInferencePlan::build(namespace_observations);
@@ -1279,7 +1288,8 @@ public:
                     imported_signature = import_legacy_signature(
                         legacy_function, signature_types,
                         snapshot.architecture ? snapshot.architecture->pointer_size : 0U,
-                        snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{});
+                        snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{},
+                        &entity_namespace_plan);
 
                 const bool unresolved_analysis_placeholder = current_signature &&
                     current_signature->source == "analysis" && current_signature->parameters.empty();
@@ -1856,7 +1866,8 @@ public:
     [[nodiscard]] static std::optional<LegacyImportedSignature>
     import_legacy_signature(const legacy::Function& function,
                             const std::map<std::string, core::DataTypeDescriptor>& known_types,
-                            std::uint32_t pointer_size, const std::string& compiler_spec_id) {
+                            std::uint32_t pointer_size, const std::string& compiler_spec_id,
+                            const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr) {
         if (!function.signature_committed || function.return_type.empty() || function.calling_convention.empty())
             return std::nullopt;
         if (function.signature_source == legacy::SymbolSource::analysis && function.parameters.empty()) {
@@ -1966,6 +1977,22 @@ public:
                     character = static_cast<char>(character - 'A' + 'a');
 
             std::optional<core::DataTypeId> type_id;
+            std::string type_lookup_spelling = base_spelling;
+            if (type_lookup_spelling.starts_with("::"))
+                type_lookup_spelling.erase(0U, 2U);
+            if (function.signature_source == legacy::SymbolSource::imported && entity_namespace_plan != nullptr) {
+                const auto separator = type_lookup_spelling.rfind("::");
+                const auto type_name = separator == std::string::npos
+                                           ? std::string_view{type_lookup_spelling}
+                                           : std::string_view{type_lookup_spelling}.substr(separator + 2U);
+                const auto namespace_name = separator == std::string::npos
+                                                ? std::string_view{}
+                                                : std::string_view{type_lookup_spelling}.substr(0U, separator);
+                auto inferred = entity_namespace_plan->apply(type_name, namespace_name);
+                type_lookup_spelling = inferred.namespace_name.empty()
+                                           ? std::move(inferred.name)
+                                           : inferred.namespace_name + "::" + inferred.name;
+            }
             const auto primitive = [&]() -> std::optional<std::string_view> {
                 static const std::map<std::string, std::string_view> primitive_ids{
                     {"void", "type.void"},
@@ -2036,7 +2063,7 @@ public:
                         const auto qualified = item.second.namespace_name.empty()
                                                    ? item.second.name
                                                    : item.second.namespace_name + "::" + item.second.name;
-                        return qualified == base_spelling &&
+                        return qualified == type_lookup_spelling &&
                                (item.second.kind == core::DataTypeKind::structure ||
                                 item.second.kind == core::DataTypeKind::enumeration ||
                                 item.second.kind == core::DataTypeKind::typedef_type);

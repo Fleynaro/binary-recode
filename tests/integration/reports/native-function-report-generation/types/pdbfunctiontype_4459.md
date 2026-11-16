@@ -50,7 +50,7 @@ struct _EXCEPTION_RECORD;
 // Parameter param_4: No comment
 #ifndef RECODE_TYPE_DECL_b028db36e43c8ea3
 #define RECODE_TYPE_DECL_b028db36e43c8ea3
-using PdbFunctionType_4459 = _EXCEPTION_DISPOSITION(*) (_EXCEPTION_RECORD *param_1, void_t *param_2, _CONTEXT *param_3, void_t *param_4);
+using PdbFunctionType_4459 = ::_EXCEPTION_DISPOSITION(*) (::_EXCEPTION_RECORD *param_1, void_t *param_2, ::_CONTEXT *param_3, void_t *param_4);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_b028db36e43c8ea3

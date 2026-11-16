@@ -41,8 +41,8 @@ namespace std_ {
 #define RECODE_TYPE_DECL_24df6fa7727e2dc3
 #pragma pack(push, 1)
 struct alignas(1) _Container_proxy {
-    std_::_Container_base12 *_Mycont; // offset 0 | No comment
-    std_::_Iterator_base12 *_Myfirstiter; // offset 8 | No comment
+    ::std_::_Container_base12 *_Mycont; // offset 0 | No comment
+    ::std_::_Iterator_base12 *_Myfirstiter; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

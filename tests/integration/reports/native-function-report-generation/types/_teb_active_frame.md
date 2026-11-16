@@ -42,8 +42,8 @@ struct _TEB_ACTIVE_FRAME_CONTEXT;
 struct alignas(4) _TEB_ACTIVE_FRAME {
     uint4 Flags; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
-    _TEB_ACTIVE_FRAME *Previous; // offset 8 | No comment
-    _TEB_ACTIVE_FRAME_CONTEXT *Context; // offset 16 | No comment
+    ::_TEB_ACTIVE_FRAME *Previous; // offset 8 | No comment
+    ::_TEB_ACTIVE_FRAME_CONTEXT *Context; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

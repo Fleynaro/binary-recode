@@ -50,7 +50,7 @@ enum class DNameStatus : ::std::int32_t;
 #define RECODE_TYPE_DECL_9db1621bd9e598e8
 #pragma pack(push, 1)
 struct alignas(4) DName {
-    DNameNode *node; // offset 0 | No comment
+    ::DNameNode *node; // offset 0 | No comment
     union {
         struct {
             ::std::uint32_t stat : 8; // offset 8 | bit offset 0 | No comment

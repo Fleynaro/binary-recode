@@ -39,8 +39,8 @@ struct UnDecorator_;
 #define RECODE_TYPE_DECL_ac32fa441aabd720
 #pragma pack(push, 1)
 struct alignas(4) UnDecorator_ {
-    Replicator ArgList; // offset 0 | No comment
-    Replicator ZNameList; // offset 88 | No comment
+    ::Replicator ArgList; // offset 0 | No comment
+    ::Replicator ZNameList; // offset 88 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

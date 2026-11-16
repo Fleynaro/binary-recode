@@ -40,7 +40,7 @@ struct SnapshotHeapNode;
 struct alignas(4) SnapshotHeapNode {
     uint4 value; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
-    SnapshotHeapNode *next; // offset 8 | No comment
+    ::SnapshotHeapNode *next; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -115,7 +115,7 @@ enum class PlayerKind : ::std::uint32_t;
 #pragma pack(push, 1)
 struct alignas(8) Player {
     uint32_t id; // offset 0 | Stable player ID
-    PlayerKind kind; // offset 4 | Player category
+    ::PlayerKind kind; // offset 4 | Player category
     uint64_t health; // offset 8 | Health points
 };
 #pragma pack(pop)

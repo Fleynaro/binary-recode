@@ -619,9 +619,9 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeaders
                                    {"projectName", "GZF namespace rename integration"}}));
 
     constexpr std::string_view relative_path =
-        "types/ghidra/__acrt_EnumSystemLocalesEx/__l2/__l2.h";
-    constexpr std::string_view namespace_path = "__acrt_EnumSystemLocalesEx::__l2";
-    constexpr std::string_view renamed_namespace_path = "__acrt_EnumSystemLocalesEx::NamespaceRenamed";
+        "types/ghidra/acrt/EnumSystemLocalesEx/__l2/__l2.h";
+    constexpr std::string_view namespace_path = "acrt::EnumSystemLocalesEx::__l2";
+    constexpr std::string_view renamed_namespace_path = "acrt::EnumSystemLocalesEx::NamespaceRenamed";
     const auto document_path = (project_root / "recode" / relative_path).string();
     const auto selected_file = wait_for_generated_source_file_layout(migration_service, relative_path);
     const auto source_map = migration_service.handle("source/map", object({{"documentPath", document_path}}));
@@ -941,7 +941,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(generated_global_shard_count, 0U);
     EXPECT_EQ(generated_global_text.find("extern "), std::string::npos)
         << "Generated global headers define inline variables and do not retain extern declarations";
-    EXPECT_NE(generated_global_text.find("namespace engine {"), std::string::npos)
+    EXPECT_NE(generated_global_text.find(canonical_uint4_name + " engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
     EXPECT_EQ(generated_global_text.find("extern uint1 _guard_dispatch_icall;"), std::string::npos)
         << "A data-symbol classification at a function entry must not emit an overlapping global declaration";
@@ -986,14 +986,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     std::istringstream global_header_lines{generated_global_text};
     for (std::string line; std::getline(global_header_lines, line);) {
         if (line.find("inline ") == std::string::npos ||
-            line.find(canonical_uint4_name + " state") == std::string::npos)
+            line.find(canonical_uint4_name + " engine_state") == std::string::npos)
             continue;
         ++engine_state_declaration_count;
         engine_state_declaration = std::move(line);
     }
     EXPECT_EQ(engine_state_declaration_count, 1U)
         << "One imported Ghidra global identity must produce one generated declaration";
-    EXPECT_NE(engine_state_declaration.find(canonical_uint4_name + " state"), std::string::npos)
+    EXPECT_NE(engine_state_declaration.find(canonical_uint4_name + " engine_state"), std::string::npos)
         << "The generated declaration must use ReCode's canonical built-in type " << canonical_uint4_name << ": "
         << engine_state_declaration;
     std::size_t disable_flags_declaration_count{};
@@ -1029,7 +1029,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         (c_exit_declaration_line_end == std::string::npos ? generated_global_text.size()
                                                           : c_exit_declaration_line_end) -
             (c_exit_declaration_line_start == std::string::npos ? 0U : c_exit_declaration_line_start + 1U));
-    EXPECT_NE(generated_global_text.find("namespace c {"), std::string::npos) << generated_global_text;
+    EXPECT_EQ(generated_global_text.find("namespace c {"), std::string::npos)
+        << "A one-off `c_` global must not manufacture a namespace";
     EXPECT_NE(c_exit_declaration_line.find("bool"), std::string::npos) << c_exit_declaration_line;
     EXPECT_EQ(generated_global_text.find("ghidra.type.18446744073709551615"), std::string::npos)
         << "Ghidra's NULL_DATATYPE_ID must render as ReCode's canonical void type";
@@ -1193,7 +1194,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                  {"requestId", "migration-c-exit-global-navigation"}}));
     const auto c_exit_global = std::ranges::find_if(
         c_exit_search.at("results").array(), [](const auto& result) {
-            return result.at("name").string() == "c::exit_complete";
+            return result.at("name").string() == "c_exit_complete";
         });
     ASSERT_NE(c_exit_global, c_exit_search.at("results").array().end()) << c_exit_search.stringify();
     const auto c_exit_memory_rows = (*global_projection)->query_text_rows(
@@ -1235,7 +1236,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(c_exit_type_detail.at("name").string(), "bool") << c_exit_type_detail.stringify();
     EXPECT_EQ(c_exit_entry->at("dataTypeName").string(), "bool") << c_exit_entry->stringify();
     ASSERT_NE(c_exit_entry->find("symbolName"), nullptr) << c_exit_entry->stringify();
-    EXPECT_EQ(c_exit_entry->at("symbolName").string(), "exit_complete") << c_exit_entry->stringify();
+    EXPECT_EQ(c_exit_entry->at("symbolName").string(), "c_exit_complete") << c_exit_entry->stringify();
     ASSERT_NE(c_exit_entry->find("globalId"), nullptr) << c_exit_entry->stringify();
     EXPECT_EQ(c_exit_entry->at("globalId").string(), c_exit_global->at("id").string())
         << c_exit_entry->stringify();
@@ -1522,11 +1523,11 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // carries no datatype layout of its own.
     const auto searched_global = checked_migration_rpc(
         "named global search", "search/global",
-        object({{"query", "engine::state"}, {"filter", "globals"}, {"categoryFilter", "all"},
+        object({{"query", "engine_state"}, {"filter", "globals"}, {"categoryFilter", "all"},
                 {"limit", std::int64_t{5}}, {"requestId", "migration-engine-state-search"}}));
     EXPECT_GT(searched_global.at("totalCount").integer(), 0);
     EXPECT_TRUE(std::ranges::any_of(searched_global.at("results").array(), [](const auto& result) {
-        return result.at("name").string() == "engine::state" &&
+        return result.at("name").string() == "engine_state" &&
                result.at("navigation").at("address").string() == "0x140017AB4";
     })) << searched_global.stringify();
 
@@ -1643,7 +1644,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 {"startPosition", friday_position.at("position")}, {"count", std::int64_t{2}}}));
     ASSERT_FALSE(friday_listing.at("entries").array().empty()) << friday_listing.stringify();
     const auto& friday_root = friday_listing.at("entries").array().front();
-    EXPECT_EQ(friday_root.at("dataTypeName").string(), "TerminatedCString") << friday_listing.stringify();
+    EXPECT_EQ(friday_root.at("dataTypeName").string(), "::TerminatedCString") << friday_listing.stringify();
     EXPECT_EQ(friday_root.at("dataTypeKind").string(), "string") << friday_listing.stringify();
     EXPECT_EQ(friday_root.at("value").string(), "Friday") << friday_listing.stringify();
     EXPECT_EQ(friday_root.at("bytes").string(), "46 72 69 64 61 79 00") << friday_listing.stringify();
@@ -1667,7 +1668,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 {"startPosition", unicode_friday_position.at("position")}, {"count", std::int64_t{3}}}));
     ASSERT_EQ(unicode_friday_listing.at("entries").array().size(), 3U) << unicode_friday_listing.stringify();
     const auto& unicode_friday_root = unicode_friday_listing.at("entries").array().front();
-    EXPECT_EQ(unicode_friday_root.at("dataTypeName").string(), "unicode") << unicode_friday_listing.stringify();
+    EXPECT_EQ(unicode_friday_root.at("dataTypeName").string(), "::unicode") << unicode_friday_listing.stringify();
     EXPECT_EQ(unicode_friday_root.at("value").string(), "Friday") << unicode_friday_listing.stringify();
     EXPECT_EQ(unicode_friday_root.at("bytes").string(), "46 00 72 00 69 00 64 00 61 00 79 00 00 00")
         << unicode_friday_listing.stringify();
@@ -1736,7 +1737,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 {"startPosition", local_alloc_position.at("position")}, {"count", std::int64_t{2}}}));
     ASSERT_FALSE(local_alloc_listing.at("entries").array().empty()) << local_alloc_listing.stringify();
     const auto& local_alloc_root = local_alloc_listing.at("entries").array().front();
-    EXPECT_EQ(local_alloc_root.at("dataTypeName").string(), "TerminatedCString") << local_alloc_listing.stringify();
+    EXPECT_EQ(local_alloc_root.at("dataTypeName").string(), "::TerminatedCString") << local_alloc_listing.stringify();
     EXPECT_EQ(local_alloc_root.at("value").string(), "LocalAlloc") << local_alloc_listing.stringify();
     EXPECT_EQ(local_alloc_root.at("bytes").string(), "4C 6F 63 61 6C 41 6C 6C 6F 63 00")
         << local_alloc_listing.stringify();
@@ -2102,7 +2103,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto& target_source = target_decompilation.at("source").string();
     EXPECT_NE(target_source.find("filler_engine_a(void)"), std::string::npos)
         << target_decompilation.stringify();
-    EXPECT_NE(target_source.find("engine::state = engine::state + 0x11"), std::string::npos)
+    EXPECT_NE(target_source.find("engine_state = engine_state + 0x11"), std::string::npos)
         << target_decompilation.stringify();
     EXPECT_EQ(target_source.find("type.void"), std::string::npos) << target_source;
     EXPECT_EQ(target_source.find("DAT_140017ab4"), std::string::npos) << target_source;
@@ -2420,17 +2421,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto current_function_namespace = migrated_function.at("namespace").string();
         auto comparable_namespace = expected_namespace == "Global" ? std::string{} : expected_namespace;
         // The fixture includes a repeated namespace entity/path group, so this flattened Ghidra path is now split.
-        if (comparable_namespace == "demangle_fixture::Calculator")
-            comparable_namespace = "demangle::fixture::Calculator";
+        if (comparable_namespace == "demangle::fixture::Calculator")
+            comparable_namespace = "demangle_fixture::Calculator";
         EXPECT_EQ(current_function_namespace, comparable_namespace)
             << report_path.filename().string() << " should use the inferred namespace path";
         if (current_function_name != expected_name)
             comparable_expected_c = recode::services::source_materialization::SourceTextRewriter::replace_identifier(
                 std::move(comparable_expected_c), expected_name, current_function_name);
         comparable_expected_c = recode::services::source_materialization::SourceTextRewriter::replace_identifier(
-            std::move(comparable_expected_c), "engine_state", "engine::state");
+            std::move(comparable_expected_c), "demangle_fixture_Calculator", "::demangle_fixture::Calculator_");
         comparable_expected_c = recode::services::source_materialization::SourceTextRewriter::replace_identifier(
-            std::move(comparable_expected_c), "demangle_fixture_Calculator", "demangle::fixture::Calculator");
+            std::move(comparable_expected_c), "engine::state", "engine_state");
         if (!expected_namespace.empty() && expected_namespace != "Global" &&
             comparable_namespace != expected_namespace) {
             std::size_t position{};
@@ -2486,7 +2487,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         comparable_expected_signature =
             recode::services::source_materialization::SourceTextRewriter::replace_identifier(
                 std::move(comparable_expected_signature), "demangle_fixture_Calculator",
-                "demangle::fixture::Calculator");
+                "::demangle_fixture::Calculator_");
+        if (comparable_expected_signature.find("::engine::Entity_") == std::string::npos)
+            comparable_expected_signature =
+                recode::services::source_materialization::SourceTextRewriter::replace_identifier(
+                    std::move(comparable_expected_signature), "engine::Entity_", "::engine::Entity_");
+        comparable_expected_signature =
+            recode::services::source_materialization::SourceTextRewriter::replace_identifier(
+                std::move(comparable_expected_signature), " this", " this_");
         if (!expected_namespace.empty() && expected_namespace != "Global" &&
             comparable_namespace != expected_namespace) {
             std::size_t position{};
@@ -2537,12 +2545,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             EXPECT_NE(generated_c.find("**(undefined8 **)param_1"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("+ 8"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("CONCAT44"), std::string::npos) << generated_c;
-            EXPECT_NE(generated_c.find("engine::state = engine::state ^"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("engine_state = engine_state ^"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return iVar1"), std::string::npos) << generated_c;
         } else if (expected_name == "scale") {
             // The migrated analyzer resolves the report's uninitialized `in_RCX` temporary back to the declared
             // parameter; preserve the resulting global write and return expression rather than the bad temporary.
-            EXPECT_NE(generated_c.find("engine::state = param_1 * 3"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("engine_state = param_1 * 3"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return param_1 * 3"), std::string::npos) << generated_c;
         } else {
             EXPECT_EQ(canonical_source_tokens(generated_c),
@@ -2806,7 +2814,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(update_entity_pointer_text.find("param_1"), std::string::npos) << update_entity_pointer_text;
     EXPECT_NE(update_entity_pointer_text.find("param_2"), std::string::npos) << update_entity_pointer_text;
     EXPECT_EQ(canonical_source_tokens(update_signature),
-              canonical_source_tokens("int4 __cdecl update_entity_pointer(engine::Entity* param_1, int4 param_2)"))
+              canonical_source_tokens("int4 __cdecl update_entity_pointer(::engine::Entity_* param_1, int4 param_2)"))
         << update_signature;
     EXPECT_NE(update_entity_pointer_text.find("update_entity("), std::string::npos)
         << update_entity_pointer_text << "\nDecompiler spans:\n"
@@ -2967,11 +2975,11 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
               std::string::npos);
 
     const auto engine_state_search = reopened_service.handle(
-        "search/global", object({{"query", "engine::state"}, {"filter", "globals"},
+        "search/global", object({{"query", "engine_state"}, {"filter", "globals"},
                                  {"requestId", "migration-global-mutation"}}));
     const auto engine_state_global = std::ranges::find_if(
         engine_state_search.at("results").array(), [](const auto& result) {
-            return result.at("name").string() == "engine::state";
+            return result.at("name").string() == "engine_state";
         });
     ASSERT_NE(engine_state_global, engine_state_search.at("results").array().end())
         << engine_state_search.stringify();

@@ -35,7 +35,9 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct PdbNestedType_4565;
 struct PdbNestedType_4607;
-struct __acrt_ptd;
+namespace acrt {
+struct ptd;
+} // namespace acrt
 namespace crt {
 namespace cached_ptd_host {
 enum class locale_status : ::std::uint8_t;
@@ -57,15 +59,15 @@ namespace crt {
 #define RECODE_TYPE_DECL_3743bb1ae55e803f
 #pragma pack(push, 1)
 struct alignas(8) cached_ptd_host_ {
-    __acrt_ptd *_ptd; // offset 0 | No comment
+    ::acrt::ptd *_ptd; // offset 0 | No comment
     uint8 _current_global_state_index; // offset 8 | No comment
     bool _current_global_state_index_valid; // offset 16 | No comment
     ::std::uint8_t recode_padding_0[7]; // layout gap (synthetic)
-    crt::locale::pointers _locale_pointers; // offset 24 | No comment
+    ::crt::locale::pointers _locale_pointers; // offset 24 | No comment
     ::std::uint8_t _locale_status[1]; // offset 40 | No comment
     ::std::uint8_t recode_padding_1[3]; // layout gap (synthetic)
-    PdbNestedType_4607 _current_errno; // offset 44 | No comment
-    PdbNestedType_4565 _current_doserrno; // offset 52 | No comment
+    ::PdbNestedType_4607 _current_errno; // offset 44 | No comment
+    ::PdbNestedType_4565 _current_doserrno; // offset 52 | No comment
     ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)

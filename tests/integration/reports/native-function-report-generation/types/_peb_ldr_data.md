@@ -51,9 +51,9 @@ struct alignas(8) _PEB_LDR_DATA {
     uint1 Initialized; // offset 4 | No comment
     ::std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
     void_t *SsHandle; // offset 8 | No comment
-    _LIST_ENTRY InLoadOrderModuleList; // offset 16 | No comment
-    _LIST_ENTRY InMemoryOrderModuleList; // offset 32 | No comment
-    _LIST_ENTRY InInitializationOrderModuleList; // offset 48 | No comment
+    ::_LIST_ENTRY InLoadOrderModuleList; // offset 16 | No comment
+    ::_LIST_ENTRY InMemoryOrderModuleList; // offset 32 | No comment
+    ::_LIST_ENTRY InInitializationOrderModuleList; // offset 48 | No comment
     void_t *EntryInProgress; // offset 64 | No comment
     uint1 ShutdownInProgress; // offset 72 | No comment
     ::std::uint8_t recode_padding_1[7]; // layout gap (synthetic)

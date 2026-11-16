@@ -28,7 +28,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
+namespace IMAGE {
+struct RUNTIME_FUNCTION_ENTRY;
+} // namespace IMAGE
 struct _UNWIND_HISTORY_TABLE_ENTRY;
 
 
@@ -40,7 +42,7 @@ struct _UNWIND_HISTORY_TABLE_ENTRY;
 #pragma pack(push, 1)
 struct alignas(8) _UNWIND_HISTORY_TABLE_ENTRY {
     uint8 ImageBase; // offset 0 | No comment
-    _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 8 | No comment
+    ::IMAGE::RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

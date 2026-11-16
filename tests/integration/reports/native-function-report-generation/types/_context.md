@@ -142,30 +142,30 @@ struct alignas(8) _CONTEXT {
     uint8 R15; // offset 240 | No comment
     uint8 Rip; // offset 248 | No comment
     union {
-        _XSAVE_FORMAT FltSave; // offset 256 | No comment
+        ::_XSAVE_FORMAT FltSave; // offset 256 | No comment
         struct {
-            _M128A Header[2]; // offset 256 | No comment
-            _M128A Legacy[8]; // offset 288 | No comment
-            _M128A Xmm0; // offset 416 | No comment
-            _M128A Xmm1; // offset 432 | No comment
-            _M128A Xmm2; // offset 448 | No comment
-            _M128A Xmm3; // offset 464 | No comment
-            _M128A Xmm4; // offset 480 | No comment
-            _M128A Xmm5; // offset 496 | No comment
-            _M128A Xmm6; // offset 512 | No comment
-            _M128A Xmm7; // offset 528 | No comment
-            _M128A Xmm8; // offset 544 | No comment
-            _M128A Xmm9; // offset 560 | No comment
-            _M128A Xmm10; // offset 576 | No comment
-            _M128A Xmm11; // offset 592 | No comment
-            _M128A Xmm12; // offset 608 | No comment
-            _M128A Xmm13; // offset 624 | No comment
-            _M128A Xmm14; // offset 640 | No comment
-            _M128A Xmm15; // offset 656 | No comment
+            ::_M128A Header[2]; // offset 256 | No comment
+            ::_M128A Legacy[8]; // offset 288 | No comment
+            ::_M128A Xmm0; // offset 416 | No comment
+            ::_M128A Xmm1; // offset 432 | No comment
+            ::_M128A Xmm2; // offset 448 | No comment
+            ::_M128A Xmm3; // offset 464 | No comment
+            ::_M128A Xmm4; // offset 480 | No comment
+            ::_M128A Xmm5; // offset 496 | No comment
+            ::_M128A Xmm6; // offset 512 | No comment
+            ::_M128A Xmm7; // offset 528 | No comment
+            ::_M128A Xmm8; // offset 544 | No comment
+            ::_M128A Xmm9; // offset 560 | No comment
+            ::_M128A Xmm10; // offset 576 | No comment
+            ::_M128A Xmm11; // offset 592 | No comment
+            ::_M128A Xmm12; // offset 608 | No comment
+            ::_M128A Xmm13; // offset 624 | No comment
+            ::_M128A Xmm14; // offset 640 | No comment
+            ::_M128A Xmm15; // offset 656 | No comment
             ::std::uint8_t recode_padding_0[96]; // alternative extent (synthetic)
         };
     };
-    _M128A VectorRegister[26]; // offset 768 | No comment
+    ::_M128A VectorRegister[26]; // offset 768 | No comment
     uint8 VectorControl; // offset 1184 | No comment
     uint8 DebugControl; // offset 1192 | No comment
     uint8 LastBranchToRip; // offset 1200 | No comment

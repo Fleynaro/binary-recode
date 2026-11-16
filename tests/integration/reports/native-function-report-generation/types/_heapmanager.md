@@ -49,12 +49,12 @@ using recode__HeapManager__prototype_2 = ::std::uint8_t(*) (::std::uint8_t param
 
 #pragma pack(push, 1)
 struct alignas(8) _HeapManager_ {
-    // Prototype: PdbFunctionType_5473 *pOpNew
+    // Prototype: ::PdbFunctionType_5473 *pOpNew
     recode__HeapManager__prototype_1 pOpNew; // offset 0 | No comment
-    // Prototype: PdbFunctionType_4722 *pOpDelete
+    // Prototype: ::PdbFunctionType_4722 *pOpDelete
     recode__HeapManager__prototype_2 pOpDelete; // offset 8 | No comment
-    _HeapManager::Block *head; // offset 16 | No comment
-    _HeapManager::Block *tail; // offset 24 | No comment
+    ::_HeapManager::Block *head; // offset 16 | No comment
+    ::_HeapManager::Block *tail; // offset 24 | No comment
     uint8 blockLeft; // offset 32 | No comment
 };
 #pragma pack(pop)

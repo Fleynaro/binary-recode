@@ -40,7 +40,7 @@
 // Parameter player: No comment
 #ifndef RECODE_TYPE_DECL_ef2e10cbb9228362
 #define RECODE_TYPE_DECL_ef2e10cbb9228362
-using PlayerCallback = void_t(*) (PlayerId player);
+using PlayerCallback = void_t(*) (::PlayerId player);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_ef2e10cbb9228362

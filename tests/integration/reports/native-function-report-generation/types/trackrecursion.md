@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.5c111b727771957eca330ad4cb42cd40498a4d9b5f3f1345fb5821b9fc63fe28`
 - **Name:** `TrackRecursion`
-- **Namespace:** `UnDecorator::getDecoratedName::__l2`
+- **Namespace:** `UnDecorator::get::DecoratedName::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -22,16 +22,19 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace UnDecorator {
-namespace getDecoratedName {
+namespace get {
+namespace DecoratedName {
 namespace __l2 {
 struct TrackRecursion;
 } // namespace __l2
-} // namespace getDecoratedName
+} // namespace DecoratedName
+} // namespace get
 } // namespace UnDecorator
 
 
 namespace UnDecorator {
-namespace getDecoratedName {
+namespace get {
+namespace DecoratedName {
 namespace __l2 {
 // <recode-type id="type.pdb.named.5c111b727771957eca330ad4cb42cd40498a4d9b5f3f1345fb5821b9fc63fe28">
 #ifndef RECODE_TYPE_DECL_c1452cd1268ddcd1
@@ -50,7 +53,8 @@ static_assert(alignof(TrackRecursion) == 1, "ReCode type alignment mismatch: Tra
 #endif // RECODE_TYPE_DECL_c1452cd1268ddcd1
 
 } // namespace __l2
-} // namespace getDecoratedName
+} // namespace DecoratedName
+} // namespace get
 } // namespace UnDecorator
 
 ```

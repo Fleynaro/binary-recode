@@ -44,8 +44,8 @@ namespace locale {
 #define RECODE_TYPE_DECL_b4707ad97f663d3d
 #pragma pack(push, 1)
 struct alignas(8) pointers {
-    crt::locale::data *locinfo; // offset 0 | No comment
-    crt::multibyte_data *mbcinfo; // offset 8 | No comment
+    ::crt::locale::data *locinfo; // offset 0 | No comment
+    ::crt::multibyte_data *mbcinfo; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

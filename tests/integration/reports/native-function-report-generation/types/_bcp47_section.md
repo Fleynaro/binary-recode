@@ -43,7 +43,7 @@ enum class _bcp47_section_delimiter : ::std::int32_t;
 struct alignas(8) _bcp47_section {
     wchar_t *ptr; // offset 0 | No comment
     uint8 length; // offset 8 | No comment
-    _bcp47_section_delimiter delimiter; // offset 16 | No comment
+    ::_bcp47_section_delimiter delimiter; // offset 16 | No comment
     ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)

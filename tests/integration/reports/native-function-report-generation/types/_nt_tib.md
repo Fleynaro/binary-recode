@@ -45,7 +45,7 @@ struct _NT_TIB;
 #define RECODE_TYPE_DECL_378d35142eff10e3
 #pragma pack(push, 1)
 struct alignas(8) _NT_TIB {
-    _EXCEPTION_REGISTRATION_RECORD *ExceptionList; // offset 0 | No comment
+    ::_EXCEPTION_REGISTRATION_RECORD *ExceptionList; // offset 0 | No comment
     void_t *StackBase; // offset 8 | No comment
     void_t *StackLimit; // offset 16 | No comment
     void_t *SubSystemTib; // offset 24 | No comment
@@ -57,7 +57,7 @@ struct alignas(8) _NT_TIB {
         };
     };
     void_t *ArbitraryUserPointer; // offset 40 | No comment
-    _NT_TIB *Self; // offset 48 | No comment
+    ::_NT_TIB *Self; // offset 48 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

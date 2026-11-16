@@ -45,7 +45,7 @@ namespace bad {
 #pragma pack(push, 1)
 struct alignas(1) typeid_ {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    __std_exception_data _Data; // offset 8 | No comment
+    ::__std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

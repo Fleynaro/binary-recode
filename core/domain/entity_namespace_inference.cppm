@@ -17,7 +17,7 @@ inline constexpr std::size_t entity_namespace_inference_minimum_prefix_length{2U
 /// The maximum number of leading name components that may be moved into namespaces.
 inline constexpr std::size_t entity_namespace_inference_maximum_name_components{2U};
 
-/// Bounds path-component evidence per observation while leaving arbitrarily deep source paths unchanged.
+/// Bounds source namespace-path traversal while leaving deeper path components unchanged.
 inline constexpr std::size_t entity_namespace_inference_maximum_path_components{8U};
 
 /// One already-deduplicated logical entity presented to the prefix-frequency planner.
@@ -28,13 +28,14 @@ struct EntityNamespaceInferenceObservation final {
     std::string_view namespace_name;
     /// True when `name` is itself an existing namespace path component and can be split as a whole component.
     bool namespace_entity{};
+    /// False for member fields and dependency-only records that are not independent project entities.
+    bool eligible_entity{true};
 };
 
 /// Small allocation-free candidate list for one entity observation.
 struct EntityNamespaceInferenceCandidates final {
-    /// At most three name prefixes, two candidates per scope component, and one whole namespace-entity name.
-    std::array<std::string_view, entity_namespace_inference_maximum_path_components * 2U +
-                                     entity_namespace_inference_maximum_name_components + 2U> values{};
+    /// At most three name prefixes and one whole namespace-entity name.
+    std::array<std::string_view, entity_namespace_inference_maximum_name_components + 2U> values{};
     /// Number of populated candidate entries.
     std::size_t count{};
 };
@@ -134,12 +135,14 @@ public:
         return plan;
     }
 
-    /// Enumerates up to three leading name prefixes and supported existing scope-component prefixes.
+    /// Enumerates prefixes from this entity's own name; its containing namespace is context, not another vote.
     /// @param observation One logical entity; returned views point into its source name and namespace strings.
     /// @return Allocation-free candidates, with duplicate keys removed for this entity.
     [[nodiscard]] static EntityNamespaceInferenceCandidates candidate_prefixes(
         const EntityNamespaceInferenceObservation& observation) noexcept {
         EntityNamespaceInferenceCandidates result;
+        if (!observation.eligible_entity)
+            return result;
         const auto append = [&](std::string_view candidate) {
             if (!valid_candidate(candidate))
                 return;
@@ -154,7 +157,6 @@ public:
             append_name_prefixes(observation.name, append);
         if (observation.namespace_entity)
             append(whole_component_candidate(observation.name));
-        append_namespace_component_candidates(observation.namespace_name, append);
         return result;
     }
 
@@ -333,28 +335,6 @@ private:
         const auto camel_case_prefix = leading_camel_case_prefix(name);
         if (!camel_case_prefix.empty())
             visitor(camel_case_prefix);
-    }
-
-    /// Emits supported complete underscore components and their case-transition prefixes.
-    template <class Visitor>
-    static void append_namespace_component_candidates(std::string_view namespace_name, Visitor&& visitor) {
-        std::size_t begin{};
-        std::size_t component_count{};
-        while (begin < namespace_name.size() && component_count < entity_namespace_inference_maximum_path_components) {
-            const auto separator = namespace_name.find("::", begin);
-            const auto end = separator == std::string_view::npos ? namespace_name.size() : separator;
-            const auto component = namespace_name.substr(begin, end - begin);
-            const auto candidate = whole_component_candidate(component);
-            if (candidate.find('_') != std::string_view::npos)
-                visitor(candidate);
-            const auto camel_case_prefix = leading_camel_case_prefix(component);
-            if (!camel_case_prefix.empty())
-                visitor(camel_case_prefix);
-            ++component_count;
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
-        }
     }
 
     /// Prefers a supported case-boundary prefix, then the longest supported underscore-delimited prefix.

@@ -61,7 +61,7 @@ struct alignas(4) qualified_locale_data {
     uint4 _cachecp; // offset 32 | No comment
     wchar_t _cachein[131]; // offset 36 | No comment
     wchar_t _cacheout[131]; // offset 298 | No comment
-    crt::ctype_compatibility_data _Loc_c[5]; // offset 560 | No comment
+    ::crt::ctype_compatibility_data _Loc_c[5]; // offset 560 | No comment
     wchar_t _cacheLocaleName[85]; // offset 600 | No comment
     ::std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };

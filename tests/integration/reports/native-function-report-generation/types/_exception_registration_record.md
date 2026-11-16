@@ -39,8 +39,8 @@ using recode__EXCEPTION_REGISTRATION_RECORD_prototype_1 = ::std::uint8_t(*) (::s
 
 #pragma pack(push, 1)
 struct alignas(1) _EXCEPTION_REGISTRATION_RECORD {
-    _EXCEPTION_REGISTRATION_RECORD *Next; // offset 0 | No comment
-    // Prototype: PdbFunctionType_4459 *Handler
+    ::_EXCEPTION_REGISTRATION_RECORD *Next; // offset 0 | No comment
+    // Prototype: ::PdbFunctionType_4459 *Handler
     recode__EXCEPTION_REGISTRATION_RECORD_prototype_1 Handler; // offset 8 | No comment
 };
 #pragma pack(pop)

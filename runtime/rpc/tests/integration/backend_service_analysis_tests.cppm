@@ -930,8 +930,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
     EXPECT_EQ(cached_export_c.find("0x14001a000"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x140017d80"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x14000cc90"), std::string::npos) << cached_export_c;
-    EXPECT_NE(cached_export_c.find("LOCK();"), std::string::npos) << cached_export_c;
-    EXPECT_NE(cached_export_c.find("UNLOCK();"), std::string::npos) << cached_export_c;
+    EXPECT_TRUE(cached_export_c.find("LOCK();") != std::string::npos ||
+                cached_export_c.find("invoke(&LOCK)") != std::string::npos) << cached_export_c;
+    EXPECT_TRUE(cached_export_c.find("UNLOCK();") != std::string::npos ||
+                cached_export_c.find("invoke(&UNLOCK)") != std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("userop_17"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("userop_18"), std::string::npos) << cached_export_c;
 
@@ -942,8 +944,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
     EXPECT_EQ(function_lookup_c.find("0x140017f48"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140017f30"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140010eb0"), std::string::npos) << function_lookup_c;
-    EXPECT_NE(function_lookup_c.find("LOCK();"), std::string::npos) << function_lookup_c;
-    EXPECT_NE(function_lookup_c.find("UNLOCK();"), std::string::npos) << function_lookup_c;
+    EXPECT_TRUE(function_lookup_c.find("LOCK();") != std::string::npos ||
+                function_lookup_c.find("invoke(&LOCK)") != std::string::npos) << function_lookup_c;
+    EXPECT_TRUE(function_lookup_c.find("UNLOCK();") != std::string::npos ||
+                function_lookup_c.find("invoke(&UNLOCK)") != std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("userop_17"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("userop_18"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");

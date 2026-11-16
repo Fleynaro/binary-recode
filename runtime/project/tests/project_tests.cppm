@@ -447,6 +447,42 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
         << "An analysis-only empty signature must leave decompiler parameter recovery available";
 }
 
+/// Verifies spelling-based PDB member signatures follow prefix namespaces inferred for named PDB types.
+TEST(ProjectRuntimeTest, ImportedPdbFallbackSignatureUsesInferredTypeNamespace) {
+    const std::vector<recode::core::EntityNamespaceInferenceObservation> observations{
+        {"__acrt_get_begin", {}, false}, {"__acrt_get_end", {}, false}, {"__acrt_get_current", {}, false},
+        {"__acrt_get_value", {}, false}, {"__acrt_get_state", {}, false}, {"__acrt_get_context", {}, false},
+    };
+    const auto namespace_plan = recode::core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("acrt"));
+
+    recode::core::DataTypeDescriptor imported_type;
+    imported_type.id = "type.pdb.named.acrt.ptd";
+    imported_type.name = "ptd";
+    imported_type.namespace_name = "acrt";
+    imported_type.kind = recode::core::DataTypeKind::structure;
+    imported_type.size = 16U;
+    imported_type.alignment = 8U;
+    const std::map<std::string, recode::core::DataTypeDescriptor> known_types{{imported_type.id, imported_type}};
+
+    recode::analyzer::Function member;
+    member.signature_committed = true;
+    member.signature_source = recode::analyzer::SymbolSource::imported;
+    member.calling_convention = "__thiscall";
+    member.return_type = "__acrt_ptd *";
+    member.parameters = {recode::analyzer::FunctionParameter{"this", "__acrt_ptd *", {}, 0U, 8U, false}};
+
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_legacy_signature(
+        member, known_types, 8U, "windows-x64", &namespace_plan);
+    ASSERT_TRUE(converted);
+    const auto return_pointer = converted->synthesized_types.find(converted->signature.return_type.value());
+    ASSERT_NE(return_pointer, converted->synthesized_types.end());
+    EXPECT_EQ(return_pointer->second.kind, recode::core::DataTypeKind::pointer);
+    EXPECT_EQ(return_pointer->second.element_type, imported_type.id);
+    ASSERT_EQ(converted->signature.parameters.size(), 1U);
+    EXPECT_EQ(converted->signature.parameters.front().type, converted->signature.return_type);
+}
+
 /// Verifies imported PDB signatures resolve primitive pointers and function-pointer returns from CodeView TPI indexes.
 TEST(ProjectRuntimeTest, ImportedPdbSignatureUsesExactTypeIndicesForPointerAndCallbackTypes) {
     recode::analyzer::Function imported;
@@ -698,7 +734,7 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesClassScopes) 
         core::EntityNamespaceInferenceObservation{"ChildType5", "rage_graphics", false},
     };
     const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
-    ASSERT_TRUE(namespace_plan.supports("rage_graphics"));
+    ASSERT_FALSE(namespace_plan.supports("rage_graphics"));
 
     recode::analyzer::PdbTypeRecord class_scope;
     class_scope.type_index = 0x1800U;
@@ -719,7 +755,7 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesClassScopes) 
     const auto nested_id = "type.pdb.named." + core::sha256_digest_hex("rage_graphics::ChildType0");
     const auto descriptor = imported.descriptors.find(nested_id);
     ASSERT_NE(descriptor, imported.descriptors.end());
-    EXPECT_EQ(descriptor->second.namespace_name, "rage::graphics");
+    EXPECT_EQ(descriptor->second.namespace_name, "rage_graphics");
     const auto class_type_id = "type.pdb.named." + core::sha256_digest_hex("rage_graphics");
     const auto imported_class = imported.descriptors.find(class_type_id);
     ASSERT_NE(imported_class, imported.descriptors.end());
@@ -729,12 +765,12 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesClassScopes) 
 /// Verifies normalizing a system CRT namespace does not make its type eligible for a duplicate generated header.
 TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesSystemHeaderExclusions) {
     const std::array observations{
-        core::EntityNamespaceInferenceObservation{"Type0", "__crt_simd", false},
-        core::EntityNamespaceInferenceObservation{"Type1", "__crt_simd", false},
-        core::EntityNamespaceInferenceObservation{"Type2", "__crt_simd", false},
-        core::EntityNamespaceInferenceObservation{"Type3", "__crt_simd", false},
-        core::EntityNamespaceInferenceObservation{"Type4", "__crt_simd", false},
-        core::EntityNamespaceInferenceObservation{"Type5", "__crt_simd", false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector0", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector1", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector2", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector3", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector4", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector5", {}, false},
     };
     const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
     ASSERT_TRUE(namespace_plan.supports("crt_simd"));

@@ -47,7 +47,7 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_27e8614b53374c68
 #pragma pack(push, 1)
 struct alignas(4) FuncInfo4 {
-    FH4::FuncInfoHeader header; // offset 0 | No comment
+    ::FH4::FuncInfoHeader header; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
     uint4 bbtFlags; // offset 4 | No comment
     int4 dispUnwindMap; // offset 8 | No comment

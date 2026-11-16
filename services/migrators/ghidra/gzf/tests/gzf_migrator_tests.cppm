@@ -163,6 +163,27 @@ TEST(GzfSourceFileGroupingTest, GroupsByFullNamespaceAndBoundsLargeNamespaceHead
     EXPECT_TRUE(std::ranges::equal(first_allocation, second_allocation));
 }
 
+/// Verifies prefix support comes from declaration/entity records rather than field type wrappers or scope labels.
+TEST(GzfSourceFileGroupingTest, NamespaceInferenceCountsOnlyIndependentEntities) {
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Composite Data Types"));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Typedefs"));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Function Definitions"));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Enumeration Data Types"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Built-in datatypes"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Arrays"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Pointers"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Component Data Types"));
+
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(3U));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(5U));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(8U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(0U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(1U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(4U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(6U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(7U));
+}
+
 /// Verifies vfunction field types resolve through bounded pointer/array/typedef wrapper chains.
 TEST(GzfSourceFileGroupingTest, ResolvesFunctionDefinitionsThroughDatatypeWrappers) {
     const std::unordered_set<std::uint64_t> function_types{432345564227587997ULL};
@@ -1203,13 +1224,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             EXPECT_TRUE(payload.at("name_status") == "source_name" ||
                         payload.at("name_status") == "source_name_missing") << entity.source_id;
             const bool named_global_address = payload.value("address", std::string{}) == "0x140017ab4";
-            if (named_global_address) {
-                const auto& name = payload.at("name").get_ref<const std::string&>();
-                const auto& namespace_name = payload.at("namespace").get_ref<const std::string&>();
-                if (name == "state" && namespace_name == "engine") {
-                    named_global_payload = payload.dump();
-                    named_global_symbol_found = true;
-                }
+            if (named_global_address && payload.at("name") == "engine_state") {
+                named_global_payload = payload.dump();
+                named_global_symbol_found = true;
             }
         } else if (entity.kind == "data_type") {
             const auto payload =
@@ -1419,8 +1436,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(named_global_symbol_found) << named_global_payload;
     ASSERT_FALSE(named_global_payload.empty());
     const auto named_global = parse_json_with_context(named_global_payload, "named global symbol payload");
-    EXPECT_EQ(named_global.at("name"), "state");
-    EXPECT_EQ(named_global.at("namespace"), "engine");
+    EXPECT_EQ(named_global.at("name"), "engine_state");
+    EXPECT_EQ(named_global.at("namespace"), "");
     ASSERT_TRUE(named_global.contains("data_type_id")) << named_global_payload;
     EXPECT_EQ(named_global.at("data_type_id"), "type.uint4") << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);
