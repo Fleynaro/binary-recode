@@ -59,16 +59,15 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
-    // The matching project symbol and BRANCHIND input are the two canonical facts the decompiler adapter combines.
-    const auto import_results = service().handle(
+    // The wrapper snapshot remains searchable by its own name; the indirect branch below verifies the imported call.
+    const auto function_results = service().handle(
         "search/global", object({{"query", "FlsGetValue"}, {"filter", "functions"}, {"requestId", "h6-import"}}));
-    const auto import_symbol = std::ranges::find_if(import_results.at("results").array(), [](const JsonValue& row) {
+    const auto wrapper_function = std::ranges::find_if(function_results.at("results").array(), [](const JsonValue& row) {
         const auto& name = row.at("name").string();
-        return (name == "FlsGetValue" || name.ends_with("::FlsGetValue")) &&
-               row.at("category").string() == "import";
+        return name == "__acrt_FlsGetValue" && row.at("category").string() == "internal";
     });
-    ASSERT_NE(import_symbol, import_results.at("results").array().end()) << import_results.stringify();
-    EXPECT_EQ(import_symbol->at("navigation").at("address").string(), "0x14000C0D8");
+    ASSERT_NE(wrapper_function, function_results.at("results").array().end()) << function_results.stringify();
+    EXPECT_EQ(wrapper_function->at("navigation").at("address").string(), "0x140003C8C");
     const auto image = service().handle("workspace/load", object({})).at("image").at("imageId").string();
     const auto wrapper_instruction = service().handle(
         "instructions/get", object({{"imageId", image}, {"startAddress", "0x140003C8C"},
