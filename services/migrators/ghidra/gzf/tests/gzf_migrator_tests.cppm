@@ -1078,6 +1078,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool update_entity_tail_jump_bytes_found{};
     bool msize_tail_jump_bytes_found{};
     bool incoming_reference_to_engine_state_found{};
+    bool exported_entry_point_reference_found{};
     std::set<std::uint64_t> engine_state_reference_sources;
     bool typed_reference_batch_seen{};
     bool typed_instruction_batch_seen{};
@@ -1270,7 +1271,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 EXPECT_FALSE(reference.source.space.empty()) << entity.source_id;
                 EXPECT_TRUE(reference.target.has_value()) << entity.source_id;
                 EXPECT_FALSE(reference.source_reference) << entity.source_id;
-                EXPECT_FALSE(reference.entry_point) << entity.source_id;
+                const bool is_ghidra_external_entry_point =
+                    reference.kind == recode::core::ReferenceKind::external_reference &&
+                    reference.source.space == "ghidra-key" &&
+                    reference.source.offset == std::numeric_limits<std::uint64_t>::max() - 1U;
+                EXPECT_EQ(reference.entry_point, is_ghidra_external_entry_point) << entity.source_id;
+                exported_entry_point_reference_found |= is_ghidra_external_entry_point;
                 EXPECT_EQ(reference.provenance, "ghidra_gzf") << entity.source_id;
                 incoming_reference_to_engine_state_found |=
                     reference.target && reference.target->offset == 0x140017ab4ULL;
@@ -1600,6 +1606,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(qsort_parameters_found);
     EXPECT_TRUE(direct_tail_target_found);
     EXPECT_TRUE(incoming_reference_to_engine_state_found);
+    EXPECT_TRUE(exported_entry_point_reference_found);
     EXPECT_TRUE(typed_reference_batch_seen);
     EXPECT_TRUE(engine_state_reference_sources.contains(0x140001000ULL));
     EXPECT_TRUE(engine_state_reference_sources.contains(0x140001009ULL));

@@ -82,6 +82,8 @@ namespace core = recode::core;
         "CREATE INDEX IF NOT EXISTS references_projection_target_key ON "
         "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id,kind);"};
     indexes += control_flow_reference_index_statements();
+    indexes += "CREATE INDEX IF NOT EXISTS references_projection_export_entry_target ON "
+               "references_projection(target_space_id,target_address,kind) WHERE entry_point=1;";
     indexes += "CREATE INDEX IF NOT EXISTS reference_set_parts_owner ON "
                "reference_set_parts(producer_id,resource_scope,set_id,part_index);";
     return connection.execute(indexes);

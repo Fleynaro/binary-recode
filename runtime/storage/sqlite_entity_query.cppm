@@ -1289,12 +1289,23 @@ public:
         const bool use_trigram_index = !query_all && fts_match.has_value();
         // PE export identity is carried by the export-table symbol ID. Ordinary function labels at the same entry
         // address do not make a function exported; using them here would classify nearly every analyzed function as
-        // an export and leave Internal empty.
+        // an export and leave Internal empty. Ghidra's Address.EXT_FROM_ADDRESS also represents the executable's
+        // entry point, so GZF references count as PE exports only when Ghidra's PE loader's Ordinal_* export label
+        // exists at the same address.
+        const auto external_reference_kind =
+            std::to_string(std::to_underlying(core::ReferenceKind::external_reference));
         const std::string export_predicate =
             "EXISTS (SELECT 1 FROM functions exported_snapshot WHERE exported_snapshot.entity_id=n.entity_id AND "
-            "EXISTS (SELECT 1 FROM symbols exported_symbol WHERE exported_symbol.space=exported_snapshot.space AND "
+            "(EXISTS (SELECT 1 FROM symbols exported_symbol WHERE exported_symbol.space=exported_snapshot.space AND "
             "exported_symbol.address=exported_snapshot.entry_address AND exported_symbol.entity_id LIKE 'export-%' "
-            "AND exported_symbol.kind='function'))";
+            "AND exported_symbol.kind='function') OR EXISTS (SELECT 1 FROM references_projection export_reference "
+            "INDEXED BY references_projection_export_entry_target JOIN reference_address_spaces export_space ON "
+            "export_space.space_id=export_reference.target_space_id WHERE export_reference.entry_point=1 AND "
+            "export_reference.target_address=CAST(exported_snapshot.entry_address AS TEXT) AND "
+            "export_space.name=exported_snapshot.space AND export_reference.kind='" + external_reference_kind + "' AND "
+            "EXISTS (SELECT 1 FROM symbols export_ordinal WHERE export_ordinal.space=exported_snapshot.space AND "
+            "export_ordinal.address=exported_snapshot.entry_address AND export_ordinal.kind IN ('label','function') "
+            "AND substr(export_ordinal.name,1,8)='Ordinal_'))))";
         std::string external_predicate = request.exclude_external ? " AND n.external=0" : "";
         if (request.category_filter == "internal")
             external_predicate += " AND n.external=0 AND NOT " + export_predicate;

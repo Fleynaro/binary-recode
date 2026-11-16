@@ -6028,6 +6028,12 @@ private:
                                                                         : core::ReferenceLocationKind::memory;
         reference.primary = primary;
         reference.external = external;
+        // Ghidra persists exported entry points as EXTERNAL references whose source is the
+        // special Address.EXT_FROM_ADDRESS sentinel in the Entry Point address space.
+        // Keep that semantic bit so migrated FunctionSnapshots can be classified as exports.
+        reference.entry_point = reference.kind == core::ReferenceKind::external_reference &&
+                                source->space == "ghidra-key" &&
+                                source->offset == std::numeric_limits<std::uint64_t>::max() - 1U;
         reference.provenance = "ghidra_gzf";
         if (symbol_id) {
             reference.target_entity = core::EntityId{"Symbols:" + std::to_string(*symbol_id)};

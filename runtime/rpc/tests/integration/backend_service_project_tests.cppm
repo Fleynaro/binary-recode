@@ -1788,10 +1788,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << decompilable_function_search.stringify();
     const auto snapshot_category = (*database)->query_text_rows(
         "SELECT n.external,CASE WHEN EXISTS (SELECT 1 FROM symbols s WHERE s.space=f.space AND "
-        "s.address=f.entry_address AND s.entity_id LIKE 'export-%' AND s.kind='function') THEN 'export' "
+        "s.address=f.entry_address AND s.entity_id LIKE 'export-%' AND s.kind='function') OR EXISTS (SELECT 1 FROM "
+        "references_projection r JOIN reference_address_spaces a ON a.space_id=r.target_space_id WHERE "
+        "r.entry_point=1 AND r.kind=? AND r.target_address=CAST(f.entry_address AS TEXT) AND a.name=f.space AND "
+        "EXISTS (SELECT 1 FROM symbols ord WHERE ord.space=f.space AND ord.address=f.entry_address AND "
+        "ord.kind IN ('label','function') AND substr(ord.name,1,8)='Ordinal_')) "
+        "THEN 'export' "
         "ELSE 'internal' END FROM functions f JOIN function_current_by_name n ON n.entity_id=f.entity_id "
         "WHERE n.project_id=? AND f.entity_id=?;",
-        std::array<std::string, 2U>{project_id.front(), workspace_function->at("id").string()});
+        std::array<std::string, 3U>{
+            std::to_string(std::to_underlying(recode::core::ReferenceKind::external_reference)), project_id.front(),
+            workspace_function->at("id").string()});
     ASSERT_TRUE(snapshot_category.has_value())
         << (snapshot_category ? "" : snapshot_category.error().message);
     ASSERT_EQ(snapshot_category->size(), 1U);
@@ -1801,6 +1808,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                                 : snapshot_category->front()[1];
     EXPECT_EQ(first_function_result->at("category").string(), expected_function_category)
         << first_function_result->stringify();
+    const auto fixture_entry_export_search = checked_migration_rpc(
+        "fixture entry export search", "search/global",
+        object({{"query", "fixture_entry"}, {"filter", "functions"}, {"categoryFilter", "export"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-fixture-entry-export-search"}}));
+    ASSERT_EQ(fixture_entry_export_search.at("totalCount").integer(), 1)
+        << fixture_entry_export_search.stringify();
+    ASSERT_EQ(fixture_entry_export_search.at("results").array().size(), 1U)
+        << fixture_entry_export_search.stringify();
+    EXPECT_EQ(fixture_entry_export_search.at("results").array().front().at("name").string(), "fixture_entry")
+        << fixture_entry_export_search.stringify();
+    EXPECT_EQ(fixture_entry_export_search.at("results").array().front().at("category").string(), "export")
+        << fixture_entry_export_search.stringify();
     const auto matching_function = checked_migration_rpc("function name search",
         "search/global", object({{"query", first_function_result->at("name").string()}, {"filter", "functions"},
                                  {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
