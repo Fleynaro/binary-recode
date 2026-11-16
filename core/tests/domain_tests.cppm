@@ -87,6 +87,45 @@ TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSeg
     EXPECT_EQ(flattened_name.namespace_name, "rage::graphics");
 }
 
+/// Verifies namespace entities with long flattened names use their supported leading prefixes even when the complete
+/// component contains repeated underscores that make it invalid as one C++ namespace candidate.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsLongCrtNamespaceEntitiesAndPaths) {
+    const std::array namespace_components{
+        std::string_view{"__crt_unique_heap_ptr_char___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_lconv___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_long___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_unsigned_char___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_unsigned_short___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_void___crt_internal_free_policy"},
+        std::string_view{"__crt_simd_element_traits_0_unsigned_char___a46655c7"},
+        std::string_view{"__crt_simd_element_traits_0_unsigned_short___465205af"},
+        std::string_view{"__crt_simd_element_traits_1_unsigned_char___81a3c6a2"},
+        std::string_view{"__crt_simd_element_traits_1_unsigned_short___e10e7d78"},
+        std::string_view{"__crt_simd_traits_0_unsigned_char___b1d25fe4"},
+        std::string_view{"__crt_simd_traits_0_unsigned_short___562f24f2"},
+    };
+    std::vector<EntityNamespaceInferenceObservation> observations;
+    observations.reserve(namespace_components.size());
+    for (const auto component : namespace_components)
+        observations.push_back({component, {}, true});
+
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(plan.supports("crt_unique"));
+    ASSERT_TRUE(plan.supports("crt_simd"));
+
+    const auto unique_path = plan.apply("FunctionPointer", namespace_components.front());
+    EXPECT_EQ(unique_path.namespace_name, "crt::unique::heap_ptr_char___crt_internal_free_policy");
+    const auto unique_namespace = plan.apply(namespace_components.front(), {}, true);
+    EXPECT_EQ(unique_namespace.name, "heap_ptr_char___crt_internal_free_policy");
+    EXPECT_EQ(unique_namespace.namespace_name, "crt::unique");
+
+    const auto simd_path = plan.apply("ElementTraits", namespace_components[6U]);
+    EXPECT_EQ(simd_path.namespace_name, "crt::simd::element_traits_0_unsigned_char___a46655c7");
+    const auto simd_namespace = plan.apply(namespace_components[6U], {}, true);
+    EXPECT_EQ(simd_namespace.name, "element_traits_0_unsigned_char___a46655c7");
+    EXPECT_EQ(simd_namespace.namespace_name, "crt::simd");
+}
+
 /// Verifies unsupported and invalid components preserve their original names and namespace paths.
 TEST(CoreDomainTest, EntityNamespaceInferencePreservesUnmatchedAndInvalidPrefixes) {
     const std::array observations{

@@ -1072,6 +1072,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::size_t default_return_sentinel_count{};
     bool generated_source_file_found{};
     std::size_t generated_source_file_members{};
+    bool inferred_crt_unique_namespace_type_found{};
+    bool inferred_crt_unique_namespace_header_found{};
     bool update_entity_pointer_parameters_found{};
     bool qsort_parameters_found{};
     bool direct_tail_target_found{};
@@ -1218,6 +1220,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(model.at("id").is_string()) << entity.source_id;
             ASSERT_TRUE(model.at("name").is_string()) << entity.source_id;
             ASSERT_TRUE(model.at("kind").is_string()) << entity.source_id;
+            inferred_crt_unique_namespace_type_found |=
+                model.value("namespace_name", std::string{}).starts_with("crt::unique::");
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
@@ -1244,6 +1248,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_FALSE(model.at("members").empty()) << model.dump();
             const auto file_id = model.at("id").get<std::string>();
             const auto relative_path = model.at("relative_path").get<std::string>();
+            inferred_crt_unique_namespace_header_found |=
+                relative_path.starts_with("types/ghidra/crt/unique/");
             EXPECT_TRUE(file_id.starts_with("generated-source:")) << model.dump();
             EXPECT_TRUE(relative_path.starts_with("types/ghidra/")) << model.dump();
             EXPECT_TRUE(relative_path.ends_with(".h")) << model.dump();
@@ -1429,6 +1435,10 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_GT(default_return_sentinel_count, 0U)
         << "The fixture must exercise Ghidra's ID-0 default return-type sentinel";
     EXPECT_TRUE(generated_source_file_found);
+    EXPECT_TRUE(inferred_crt_unique_namespace_type_found)
+        << "Long GZF namespace components sharing `__crt_unique` must be moved under `crt::unique`";
+    EXPECT_TRUE(inferred_crt_unique_namespace_header_found)
+        << "Generated GZF headers must use the inferred nested CRT namespace directory";
     EXPECT_LT(generated_source_file_members, data_type_ids.size());
     EXPECT_LE(generated_source_file_ids.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_file_ids_by_type_id.size(), generated_source_file_members);
