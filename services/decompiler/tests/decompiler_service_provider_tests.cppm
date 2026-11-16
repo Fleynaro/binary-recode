@@ -3256,6 +3256,44 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     EXPECT_EQ(descriptions[2].name, "engine_state_export");
 }
 
+/// Uses the full imported array extent when a typed global symbol describes only its first pointer element.
+TEST(DecompilerServiceSymbolProvider, PreservesTypedImportedArrayGlobalExtent) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address global_address{ram, 0x14001a000U};
+    const core::DataTypeId pointer_type{"function-pointer"};
+    const core::DataTypeId array_type{"function-pointer-array"};
+
+    core::Symbol global;
+    global.id = core::EntityId{"function-pointers"};
+    global.address = global_address;
+    global.name = "function_pointers";
+    global.kind = core::SymbolKind::data;
+    global.primary = true;
+    global.data_type = array_type;
+
+    ProjectTypeSnapshot data_types;
+    data_types.pointer_size = sizeof(std::uint64_t);
+    core::DataTypeDescriptor pointer_descriptor;
+    pointer_descriptor.id = pointer_type.value();
+    pointer_descriptor.kind = core::DataTypeKind::pointer;
+    pointer_descriptor.element_type = "void";
+    core::DataTypeDescriptor array_descriptor;
+    array_descriptor.id = array_type.value();
+    array_descriptor.kind = core::DataTypeKind::array;
+    array_descriptor.element_type = pointer_type.value();
+    array_descriptor.element_count = 32U;
+    data_types.by_id.emplace(pointer_type.value(), pointer_descriptor);
+    data_types.by_id.emplace(array_type.value(), array_descriptor);
+    const std::array symbols{global};
+    const std::array<core::DataObject, 0U> data_objects{};
+    const auto descriptions = project_data_symbol_descriptions(symbols, data_types, nullptr, data_objects, ram);
+
+    ASSERT_EQ(descriptions.size(), 1U);
+    EXPECT_EQ(descriptions.front().name, "function_pointers");
+    EXPECT_EQ(descriptions.front().type_name, array_type.value());
+    EXPECT_EQ(descriptions.front().size, 32U * sizeof(std::uint64_t));
+}
+
 /// Keeps offcut globals available while excluding unrelated globals from one native request's symbol installation.
 TEST(DecompilerServiceSymbolProvider, ScopesProjectGlobalsToOverlappingPcodeAccesses) {
     const core::AddressSpaceId ram{"ram"};

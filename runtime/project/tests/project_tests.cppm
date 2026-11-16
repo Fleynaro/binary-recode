@@ -816,6 +816,15 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
                data.value == "GTA-like native analysis integration fixture";
     })) << "Analyzer string objects must remain visible to Listing when they have no catalog type ID";
 
+    const core::Address string_interior{core::AddressSpaceId{"ram"}, string_address.offset + 1U};
+    const std::array covering_addresses{string_interior};
+    const auto covering_data_objects = facade->query()->data_objects_covering_addresses(covering_addresses);
+    ASSERT_TRUE(covering_data_objects)
+        << (covering_data_objects ? "" : covering_data_objects.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*covering_data_objects, [&](const core::DataObject& data) {
+        return data.range.start == string_address && data.range.end.offset >= string_interior.offset;
+    })) << "A bounded interior-address lookup must find the selected data object's named-symbol root";
+
     const auto user_selection_target = std::ranges::find_if(*generic_data_roots, [](const core::DataObject& data) {
         return data.provenance.starts_with("legacy-analysis:") && !data.string_value;
     });

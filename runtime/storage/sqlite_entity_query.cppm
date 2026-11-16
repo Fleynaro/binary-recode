@@ -4574,6 +4574,78 @@ public:
         return events;
     }
 
+    /// Resolves selected data objects that cover a bounded batch of addresses through the predecessor index.
+    /// @param addresses Distinct or repeated canonical addresses from one Listing page.
+    /// @return Unique verified selected object events covering requested addresses.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    data_objects_covering_addresses(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_objects_covering_addresses",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.page.requested_addresses", static_cast<std::int64_t>(addresses.size()));
+        if (!connection_ || !event_store_ || addresses.size() > contracts::maximum_listing_query_page_size ||
+            std::ranges::any_of(addresses, [](const core::Address& address) { return address.space.empty(); })) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Covering data-object lookup requires a reader and no more than one bounded Listing page");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        std::vector<core::Address> requested_addresses(addresses.begin(), addresses.end());
+        std::ranges::sort(requested_addresses);
+        requested_addresses.erase(std::unique(requested_addresses.begin(), requested_addresses.end()),
+                                  requested_addresses.end());
+        if (requested_addresses.empty()) {
+            span.result("empty_address_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+
+        // Seek the nearest selected predecessor for each address using the same partial index as page-boundary lookup.
+        std::string sql{"WITH requested(ordinal,space,start_key) AS (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(requested_addresses.size() * 2U + 2U);
+        for (std::size_t index{}; index < requested_addresses.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += '(' + std::to_string(index) + ",?,?)";
+            parameters.push_back(requested_addresses[index].space.name());
+            parameters.push_back(padded_decimal(requested_addresses[index].offset));
+        }
+        sql += "), candidates AS (SELECT requested.ordinal,requested.start_key,"
+               "(SELECT predecessor.entity_id FROM data_objects AS predecessor "
+               "INDEXED BY data_objects_selected_by_start WHERE predecessor.space=requested.space "
+               "AND predecessor.selection=1 AND predecessor.start_key<=requested.start_key "
+               "ORDER BY predecessor.start_key DESC,predecessor.end_key DESC,predecessor.entity_id LIMIT 1) "
+               "AS entity_id FROM requested) "
+               "SELECT current.event_id,d.entity_id FROM candidates "
+               "JOIN data_objects AS d ON d.entity_id=candidates.entity_id "
+               "JOIN current_entity_events AS current INDEXED BY current_entity_events_identity "
+               "ON current.project_id=? AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+               "WHERE d.end_key>=candidates.start_key GROUP BY current.event_id,d.entity_id ORDER BY d.entity_id;";
+        parameters.push_back(project_.value());
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_covering_roots");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > requested_addresses.size()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Covering data-object lookup returned more objects than requested addresses");
+            span.fail(error, "validate_address_result_count");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "data_object", "DataObjectStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_covering_roots");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "no_covering_roots" : "covering_roots_loaded");
+        return events;
+    }
+
     /// Finds the nearest selected data-object root before a Listing boundary through its partial start index.
     /// @param address First mapped Listing address in the bounded page.
     /// @return The nearest preceding selected object when its inclusive range covers the address.

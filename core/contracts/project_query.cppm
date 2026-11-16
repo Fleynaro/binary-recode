@@ -2489,6 +2489,19 @@ public:
             "This project query provider cannot resolve data-object roots by a bounded address batch"));
     }
 
+    /// Resolves selected data objects covering any address in one bounded page.
+    /// @param addresses Distinct or repeated canonical addresses from one image and address-space page.
+    /// @return Unique selected objects whose inclusive ranges contain requested addresses.
+    /// @note File-backed implementations seek to each predecessor through the selected start index; work is bounded
+    /// by the address page and returned roots, without enumerating unrelated data objects.
+    [[nodiscard]] virtual Result<std::vector<DataObject>>
+    data_objects_covering_addresses(std::span<const Address> addresses) const {
+        static_cast<void>(addresses);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve covering data objects by a bounded address batch"));
+    }
+
     /// Resolves the nearest selected data-object root before a Listing page boundary when it covers that address.
     /// @param address First mapped Listing address in the bounded page.
     /// @return The preceding selected object covering the boundary, or no value when no such object exists.

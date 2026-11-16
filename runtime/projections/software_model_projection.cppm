@@ -3552,6 +3552,65 @@ public:
         return rows;
     }
 
+    /// Resolves selected data objects covering a bounded address page.
+    /// @param addresses Distinct or repeated canonical addresses from one image and address-space page.
+    /// @return Unique selected data objects whose inclusive extents cover requested addresses.
+    [[nodiscard]] core::Result<std::vector<core::DataObject>>
+    data_objects_covering_addresses(std::span<const core::Address> addresses) const override {
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Covering data-object lookup cannot exceed one bounded Listing page"));
+        if (addresses.empty())
+            return std::vector<core::DataObject>{};
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto events = (*entity_query)->data_objects_covering_addresses(addresses);
+            if (!events) {
+                log_entity_query_failure("data_objects_covering_addresses", events.error());
+                return std::unexpected(events.error());
+            }
+            std::vector<core::DataObject> rows;
+            rows.reserve(events->size());
+            for (const auto& event : *events) {
+                auto data = decode_entity_row<core::DataObject>(
+                    event, [](const auto& model) { return model.data_objects(); });
+                if (!data)
+                    return std::unexpected(data.error());
+                rows.push_back(std::move(*data));
+            }
+            return rows;
+        }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned data-object covering query is unavailable for the selected SQLite revision"));
+
+        // The in-memory provider is a deterministic test/fallback model; production uses the indexed SQL provider.
+        std::set<core::Address> requested(addresses.begin(), addresses.end());
+        std::map<std::string, core::DataObject, std::less<>> selected;
+        std::shared_lock lock(mutex_);
+        for (const auto& [id, data] : data_objects_) {
+            static_cast<void>(id);
+            if (data.selection != core::CandidateSelectionState::selected ||
+                data.range.start.space != data.range.end.space ||
+                data.range.start.offset > data.range.end.offset)
+                continue;
+            if (std::ranges::any_of(requested, [&](const core::Address& address) {
+                    return address.space == data.range.start.space && address.offset >= data.range.start.offset &&
+                           address.offset <= data.range.end.offset;
+                }))
+                selected.insert_or_assign(data.id.value(), data);
+        }
+        std::vector<core::DataObject> rows;
+        rows.reserve(selected.size());
+        for (auto& [id, data] : selected) {
+            static_cast<void>(id);
+            rows.push_back(std::move(data));
+        }
+        return rows;
+    }
+
     /// Finds the nearest selected data-object root before a Listing boundary when its range covers that address.
     /// @param address First mapped Listing address in one bounded Listing page.
     /// @return The covering preceding selected object, no object when absent, or a projection/storage diagnostic.
