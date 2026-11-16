@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.f950c38c55a46439f481638c4051b6fbb178af0babb163270a9ba7738c76d502`
 - **Name:** `formatting_buffer`
-- **Namespace:** `__crt_stdio_output`
+- **Namespace:** `crt::stdio_output`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1040 bytes`
@@ -28,14 +28,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 struct formatting_buffer;
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 // <recode-type id="type.pdb.named.f950c38c55a46439f481638c4051b6fbb178af0babb163270a9ba7738c76d502">
 #ifndef RECODE_TYPE_DECL_229cc16f0d9672b5
 #define RECODE_TYPE_DECL_229cc16f0d9672b5
@@ -56,6 +59,7 @@ static_assert(offsetof(formatting_buffer, _dynamic_buffer_size) == 1024, "ReCode
 
 #endif // RECODE_TYPE_DECL_229cc16f0d9672b5
 
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 ```

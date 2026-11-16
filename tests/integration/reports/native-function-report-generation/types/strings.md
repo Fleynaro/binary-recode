@@ -1,10 +1,10 @@
-# Type `__crt_locale_strings`
+# Type `strings`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.67f0adcd0283d5a31741274b3703bd327f0c22568400c5afa8ba7aea3b490980`
-- **Name:** `__crt_locale_strings`
-- **Namespace:** `Global`
+- **Name:** `strings`
+- **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `458 bytes`
@@ -30,14 +30,20 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_locale_strings;
+namespace crt {
+namespace locale {
+struct strings;
+} // namespace locale
+} // namespace crt
 
 
+namespace crt {
+namespace locale {
 // <recode-type id="type.pdb.named.67f0adcd0283d5a31741274b3703bd327f0c22568400c5afa8ba7aea3b490980">
 #ifndef RECODE_TYPE_DECL_e69899b9f91be212
 #define RECODE_TYPE_DECL_e69899b9f91be212
 #pragma pack(push, 1)
-struct alignas(2) __crt_locale_strings {
+struct alignas(2) strings {
     wchar_t szLanguage[64]; // offset 0 | No comment
     wchar_t szCountry[64]; // offset 128 | No comment
     wchar_t szCodePage[16]; // offset 256 | No comment
@@ -45,16 +51,18 @@ struct alignas(2) __crt_locale_strings {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_strings) == 458, "ReCode type size mismatch: __crt_locale_strings");
-static_assert(alignof(__crt_locale_strings) == 2, "ReCode type alignment mismatch: __crt_locale_strings");
-static_assert(offsetof(__crt_locale_strings, szLanguage) == 0, "ReCode field offset mismatch: szLanguage");
-static_assert(offsetof(__crt_locale_strings, szCountry) == 128, "ReCode field offset mismatch: szCountry");
-static_assert(offsetof(__crt_locale_strings, szCodePage) == 256, "ReCode field offset mismatch: szCodePage");
-static_assert(offsetof(__crt_locale_strings, szLocaleName) == 288, "ReCode field offset mismatch: szLocaleName");
+static_assert(sizeof(strings) == 458, "ReCode type size mismatch: strings");
+static_assert(alignof(strings) == 2, "ReCode type alignment mismatch: strings");
+static_assert(offsetof(strings, szLanguage) == 0, "ReCode field offset mismatch: szLanguage");
+static_assert(offsetof(strings, szCountry) == 128, "ReCode field offset mismatch: szCountry");
+static_assert(offsetof(strings, szCodePage) == 256, "ReCode field offset mismatch: szCodePage");
+static_assert(offsetof(strings, szLocaleName) == 288, "ReCode field offset mismatch: szLocaleName");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_e69899b9f91be212
 
+} // namespace locale
+} // namespace crt
 
 ```

@@ -1,10 +1,10 @@
-# Type `__crt_scoped_get_last_error_reset`
+# Type `scoped_get_last_error_reset`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1ec3cff2a7931fce5869b6cf1b3abd40acafcb1db0e889ae568f07fd491ecaa1`
-- **Name:** `__crt_scoped_get_last_error_reset`
-- **Namespace:** `Global`
+- **Name:** `scoped_get_last_error_reset`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -27,27 +27,31 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_scoped_get_last_error_reset;
+namespace crt {
+struct scoped_get_last_error_reset;
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.1ec3cff2a7931fce5869b6cf1b3abd40acafcb1db0e889ae568f07fd491ecaa1">
 #ifndef RECODE_TYPE_DECL_36cd1318ebe6679e
 #define RECODE_TYPE_DECL_36cd1318ebe6679e
 #pragma pack(push, 1)
-struct alignas(4) __crt_scoped_get_last_error_reset {
+struct alignas(4) scoped_get_last_error_reset {
     uint4 _old_last_error; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_scoped_get_last_error_reset) == 4, "ReCode type size mismatch: __crt_scoped_get_last_error_reset");
-static_assert(alignof(__crt_scoped_get_last_error_reset) == 4, "ReCode type alignment mismatch: __crt_scoped_get_last_error_reset");
-static_assert(offsetof(__crt_scoped_get_last_error_reset, _old_last_error) == 0, "ReCode field offset mismatch: _old_last_error");
+static_assert(sizeof(scoped_get_last_error_reset) == 4, "ReCode type size mismatch: scoped_get_last_error_reset");
+static_assert(alignof(scoped_get_last_error_reset) == 4, "ReCode type alignment mismatch: scoped_get_last_error_reset");
+static_assert(offsetof(scoped_get_last_error_reset, _old_last_error) == 0, "ReCode field offset mismatch: _old_last_error");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_36cd1318ebe6679e
 
+} // namespace crt
 
 ```

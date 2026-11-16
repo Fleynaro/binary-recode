@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.ad31642a1c995134904d22741a7f6cd2f70fd6a44c7cb3822d921de7e35d1980`
 - **Name:** `FLAG`
-- **Namespace:** `__crt_stdio_output`
+- **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -35,14 +35,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 enum class FLAG : ::std::uint32_t;
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 // <recode-type id="type.pdb.named.ad31642a1c995134904d22741a7f6cd2f70fd6a44c7cb3822d921de7e35d1980">
 #ifndef RECODE_TYPE_DECL_aac0f8ec61af1682
 #define RECODE_TYPE_DECL_aac0f8ec61af1682
@@ -64,6 +67,7 @@ static_assert(alignof(FLAG) == 4, "ReCode enum alignment mismatch: FLAG");
 
 #endif // RECODE_TYPE_DECL_aac0f8ec61af1682
 
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 ```

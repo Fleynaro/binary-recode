@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.14a49bef068d4875c1ef65227c272e9bccc795af491a6f0d815f466bebd3c871`
 - **Name:** `locale_status`
-- **Namespace:** `__crt_cached_ptd_host`
+- **Namespace:** `crt::cached_ptd_host`
 - **Kind:** `enumeration`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -30,14 +30,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace crt_cached_ptd_host_ns {
+namespace crt {
+namespace cached_ptd_host {
 enum class locale_status : ::std::uint8_t;
-} // namespace crt_cached_ptd_host_ns
+} // namespace cached_ptd_host
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace crt_cached_ptd_host_ns {
+namespace crt {
+namespace cached_ptd_host {
 // <recode-type id="type.pdb.named.14a49bef068d4875c1ef65227c272e9bccc795af491a6f0d815f466bebd3c871">
 #ifndef RECODE_TYPE_DECL_856d673b7a478ac8
 #define RECODE_TYPE_DECL_856d673b7a478ac8
@@ -54,6 +57,7 @@ static_assert(alignof(locale_status) == 1, "ReCode enum alignment mismatch: loca
 
 #endif // RECODE_TYPE_DECL_856d673b7a478ac8
 
-} // namespace crt_cached_ptd_host_ns
+} // namespace cached_ptd_host
+} // namespace crt
 
 ```

@@ -1,10 +1,10 @@
-# Type `__crt_qualified_locale_data_downlevel`
+# Type `qualified_locale_data_downlevel`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a6fdb19107b07d69b43e12d0ed7f186418c9499e67b1945a394b963ab02c57c8`
-- **Name:** `__crt_qualified_locale_data_downlevel`
-- **Namespace:** `Global`
+- **Name:** `qualified_locale_data_downlevel`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `12 bytes`
@@ -29,31 +29,35 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_qualified_locale_data_downlevel;
+namespace crt {
+struct qualified_locale_data_downlevel;
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.a6fdb19107b07d69b43e12d0ed7f186418c9499e67b1945a394b963ab02c57c8">
 #ifndef RECODE_TYPE_DECL_a4df4be8f3811e2b
 #define RECODE_TYPE_DECL_a4df4be8f3811e2b
 #pragma pack(push, 1)
-struct alignas(4) __crt_qualified_locale_data_downlevel {
+struct alignas(4) qualified_locale_data_downlevel {
     int4 iLcidState; // offset 0 | No comment
     uint4 lcidLanguage; // offset 4 | No comment
     uint4 lcidCountry; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_qualified_locale_data_downlevel) == 12, "ReCode type size mismatch: __crt_qualified_locale_data_downlevel");
-static_assert(alignof(__crt_qualified_locale_data_downlevel) == 4, "ReCode type alignment mismatch: __crt_qualified_locale_data_downlevel");
-static_assert(offsetof(__crt_qualified_locale_data_downlevel, iLcidState) == 0, "ReCode field offset mismatch: iLcidState");
-static_assert(offsetof(__crt_qualified_locale_data_downlevel, lcidLanguage) == 4, "ReCode field offset mismatch: lcidLanguage");
-static_assert(offsetof(__crt_qualified_locale_data_downlevel, lcidCountry) == 8, "ReCode field offset mismatch: lcidCountry");
+static_assert(sizeof(qualified_locale_data_downlevel) == 12, "ReCode type size mismatch: qualified_locale_data_downlevel");
+static_assert(alignof(qualified_locale_data_downlevel) == 4, "ReCode type alignment mismatch: qualified_locale_data_downlevel");
+static_assert(offsetof(qualified_locale_data_downlevel, iLcidState) == 0, "ReCode field offset mismatch: iLcidState");
+static_assert(offsetof(qualified_locale_data_downlevel, lcidLanguage) == 4, "ReCode field offset mismatch: lcidLanguage");
+static_assert(offsetof(qualified_locale_data_downlevel, lcidCountry) == 8, "ReCode field offset mismatch: lcidCountry");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_a4df4be8f3811e2b
 
+} // namespace crt
 
 ```

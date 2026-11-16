@@ -23,6 +23,141 @@ TEST(CoreDomainTest, NamespaceIdentityIsIndependentOfCurrentName) {
     static_assert(!std::is_convertible_v<NamespaceId, EntityId>);
 }
 
+/// Verifies that six logical entities sharing a prefix are organized, while five remain unchanged.
+TEST(CoreDomainTest, EntityNamespaceInferenceUsesSixEntityThreshold) {
+    const std::array supported_observations{
+        EntityNamespaceInferenceObservation{"physics_actor", {}, false},
+        EntityNamespaceInferenceObservation{"physics_scene", {}, false},
+        EntityNamespaceInferenceObservation{"physics_body", {}, false},
+        EntityNamespaceInferenceObservation{"physics_shape", {}, false},
+        EntityNamespaceInferenceObservation{"physics_world", {}, false},
+        EntityNamespaceInferenceObservation{"physics_material", {}, false},
+    };
+    const auto supported = EntityNamespaceInferencePlan::build(supported_observations);
+    EXPECT_EQ(supported.apply("physics_actor", {}).namespace_name, "physics");
+    EXPECT_EQ(supported.apply("physics_actor", {}).name, "actor");
+
+    const auto below_threshold = EntityNamespaceInferencePlan::build(
+        std::span<const EntityNamespaceInferenceObservation>{supported_observations}.first(5U));
+    EXPECT_EQ(below_threshold.apply("physics_actor", {}), (InferredEntityNamespace{"physics_actor", {}}));
+}
+
+/// Verifies shared leading prefixes, nested CRT namespaces, and the two-component depth limit.
+TEST(CoreDomainTest, EntityNamespaceInferencePoolsPrefixSupportAndCapsNestedDepth) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"__crt_simd_element_traits_0", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_element_traits_1", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_pack_traits_0", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_pack_traits_1", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_element_traits_2", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_pack_traits_2", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_void", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_short", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_ushort", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_int", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_uint", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_long", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    const auto simd = plan.apply("__crt_simd_element_traits_0", {});
+    EXPECT_EQ(simd.namespace_name, "crt::simd");
+    EXPECT_EQ(simd.name, "element_traits_0");
+    const auto seh = plan.apply("__crt_seh_guarded_call_void", {});
+    EXPECT_EQ(seh.namespace_name, "crt::seh");
+    EXPECT_EQ(seh.name, "guarded_call_void");
+}
+
+/// Verifies existing namespace segments and namespace records contribute to one shared support count.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSegments) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"Actor", "rage_graphics", false},
+        EntityNamespaceInferenceObservation{"Scene", "rage_graphics", false},
+        EntityNamespaceInferenceObservation{"RenderTarget", "rage_graphics", false},
+        EntityNamespaceInferenceObservation{"Shader", "rage_graphics", false},
+        EntityNamespaceInferenceObservation{"Texture", "rage_graphics", false},
+        EntityNamespaceInferenceObservation{"rage_graphics", {}, true},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    EXPECT_EQ(plan.apply("Actor", "rage_graphics").namespace_name, "rage::graphics");
+    const auto namespace_record = plan.apply("rage_graphics", {}, true);
+    EXPECT_EQ(namespace_record.name, "graphics");
+    EXPECT_EQ(namespace_record.namespace_name, "rage");
+    const auto flattened_name = plan.apply("rage_graphics_draw", {});
+    EXPECT_EQ(flattened_name.name, "draw");
+    EXPECT_EQ(flattened_name.namespace_name, "rage::graphics");
+}
+
+/// Verifies unsupported and invalid components preserve their original names and namespace paths.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesUnmatchedAndInvalidPrefixes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"bad-prefix_one", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_two", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_three", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_four", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_five", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_six", {}, false},
+        EntityNamespaceInferenceObservation{"class_type", {}, false},
+        EntityNamespaceInferenceObservation{"class_object", {}, false},
+        EntityNamespaceInferenceObservation{"class_layout", {}, false},
+        EntityNamespaceInferenceObservation{"class_record", {}, false},
+        EntityNamespaceInferenceObservation{"class_symbol", {}, false},
+        EntityNamespaceInferenceObservation{"class_value", {}, false},
+        EntityNamespaceInferenceObservation{"concept_type", {}, false},
+        EntityNamespaceInferenceObservation{"concept_object", {}, false},
+        EntityNamespaceInferenceObservation{"concept_layout", {}, false},
+        EntityNamespaceInferenceObservation{"concept_record", {}, false},
+        EntityNamespaceInferenceObservation{"concept_symbol", {}, false},
+        EntityNamespaceInferenceObservation{"concept_value", {}, false},
+        EntityNamespaceInferenceObservation{"_internal_one", {}, false},
+        EntityNamespaceInferenceObservation{"_internal_two", {}, false},
+        EntityNamespaceInferenceObservation{"_internal_three", {}, false},
+        EntityNamespaceInferenceObservation{"_internal_four", {}, false},
+        EntityNamespaceInferenceObservation{"_internal_five", {}, false},
+        EntityNamespaceInferenceObservation{"_internal_six", {}, false},
+        EntityNamespaceInferenceObservation{"std_type", {}, false},
+        EntityNamespaceInferenceObservation{"std_object", {}, false},
+        EntityNamespaceInferenceObservation{"std_layout", {}, false},
+        EntityNamespaceInferenceObservation{"std_record", {}, false},
+        EntityNamespaceInferenceObservation{"std_symbol", {}, false},
+        EntityNamespaceInferenceObservation{"std_value", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_alloc", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_free", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_realloc", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_memcpy", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_memset", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_strlen", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    EXPECT_EQ(plan.apply("bad-prefix_one", "unchanged_scope"),
+              (InferredEntityNamespace{"bad-prefix_one", "unchanged_scope"}));
+    EXPECT_FALSE(plan.supports("class"));
+    EXPECT_EQ(plan.apply("class_type", {}).name, "class_type");
+    EXPECT_FALSE(plan.supports("concept"));
+    EXPECT_EQ(plan.apply("concept_type", {}).name, "concept_type");
+    EXPECT_FALSE(plan.supports("_internal"));
+    EXPECT_EQ(plan.apply("_internal_one", {}).name, "_internal_one");
+    EXPECT_FALSE(plan.supports("std"));
+    EXPECT_EQ(plan.apply("std_type", {}).name, "std_type");
+    EXPECT_FALSE(plan.supports("imp"));
+    EXPECT_EQ(plan.apply("__imp_alloc", {}).name, "__imp_alloc");
+    EXPECT_EQ(plan.apply("Physics_actor", {}).name, "Physics_actor");
+}
+
+/// Keeps Ghidra PE export ordinal labels intact because their spelling carries export-category metadata.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesGhidraOrdinalExportMarkers) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"Ordinal_1", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_2", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_3", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_4", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_5", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_6", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    EXPECT_FALSE(plan.supports("Ordinal"));
+    EXPECT_EQ(plan.apply("Ordinal_1", {}), (InferredEntityNamespace{"Ordinal_1", {}}));
+}
+
 /// Verifies reused old spellings resolve by ID and exact current paths stay attached to the new namespace.
 TEST(CoreDomainTest, ReusedNamespacePathDoesNotAliasStableNamespaceIds) {
     const std::array mappings{

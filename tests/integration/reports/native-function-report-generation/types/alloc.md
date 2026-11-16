@@ -1,10 +1,10 @@
-# Type `bad_array_new_length`
+# Type `alloc`
 
 ## Type information
 
-- **Identity:** `type.pdb.named.d005ad9530e14c96ddebf52a295e71faa50a3a1fc5b871eeef59d6b4504b4ede`
-- **Name:** `bad_array_new_length`
-- **Namespace:** `std`
+- **Identity:** `type.pdb.named.b0f42ad4a5256ef307f355091b0ec42f9ae471987a53c151ea12c51886621811`
+- **Name:** `alloc`
+- **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `24 bytes`
@@ -29,31 +29,35 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_exception_data;
 namespace std_ {
-struct bad_array_new_length;
+namespace bad {
+struct alloc;
+} // namespace bad
 } // namespace std_
 
 
 #include "types/pdb/_global/_global.h"
 
 namespace std_ {
-// <recode-type id="type.pdb.named.d005ad9530e14c96ddebf52a295e71faa50a3a1fc5b871eeef59d6b4504b4ede">
-#ifndef RECODE_TYPE_DECL_8e4b2cd80524745a
-#define RECODE_TYPE_DECL_8e4b2cd80524745a
+namespace bad {
+// <recode-type id="type.pdb.named.b0f42ad4a5256ef307f355091b0ec42f9ae471987a53c151ea12c51886621811">
+#ifndef RECODE_TYPE_DECL_00caa3be4d141e2d
+#define RECODE_TYPE_DECL_00caa3be4d141e2d
 #pragma pack(push, 1)
-struct alignas(1) bad_array_new_length {
+struct alignas(1) alloc {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     __std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(bad_array_new_length) == 24, "ReCode type size mismatch: bad_array_new_length");
-static_assert(alignof(bad_array_new_length) == 1, "ReCode type alignment mismatch: bad_array_new_length");
-static_assert(offsetof(bad_array_new_length, _Data) == 8, "ReCode field offset mismatch: _Data");
+static_assert(sizeof(alloc) == 24, "ReCode type size mismatch: alloc");
+static_assert(alignof(alloc) == 1, "ReCode type alignment mismatch: alloc");
+static_assert(offsetof(alloc, _Data) == 8, "ReCode field offset mismatch: _Data");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
-#endif // RECODE_TYPE_DECL_8e4b2cd80524745a
+#endif // RECODE_TYPE_DECL_00caa3be4d141e2d
 
+} // namespace bad
 } // namespace std_
 
 ```

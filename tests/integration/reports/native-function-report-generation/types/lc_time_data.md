@@ -1,10 +1,10 @@
-# Type `__crt_lc_time_data`
+# Type `lc_time_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.97fbaea8c92304ae856f792a50d0501851a3756a1b150522d5e5933c241d2471`
-- **Name:** `__crt_lc_time_data`
-- **Namespace:** `Global`
+- **Name:** `lc_time_data`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `704 bytes`
@@ -45,16 +45,19 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_lc_time_data;
+namespace crt {
+struct lc_time_data;
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.97fbaea8c92304ae856f792a50d0501851a3756a1b150522d5e5933c241d2471">
 #ifndef RECODE_TYPE_DECL_e4f3372107d5a912
 #define RECODE_TYPE_DECL_e4f3372107d5a912
 #pragma pack(push, 1)
-struct alignas(8) __crt_lc_time_data {
+struct alignas(8) lc_time_data {
     int1 *wday_abbr[7]; // offset 0 | No comment
     int1 *wday[7]; // offset 56 | No comment
     int1 *month_abbr[12]; // offset 112 | No comment
@@ -77,31 +80,32 @@ struct alignas(8) __crt_lc_time_data {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_lc_time_data) == 704, "ReCode type size mismatch: __crt_lc_time_data");
-static_assert(alignof(__crt_lc_time_data) == 8, "ReCode type alignment mismatch: __crt_lc_time_data");
-static_assert(offsetof(__crt_lc_time_data, wday_abbr) == 0, "ReCode field offset mismatch: wday_abbr");
-static_assert(offsetof(__crt_lc_time_data, wday) == 56, "ReCode field offset mismatch: wday");
-static_assert(offsetof(__crt_lc_time_data, month_abbr) == 112, "ReCode field offset mismatch: month_abbr");
-static_assert(offsetof(__crt_lc_time_data, month) == 208, "ReCode field offset mismatch: month");
-static_assert(offsetof(__crt_lc_time_data, ampm) == 304, "ReCode field offset mismatch: ampm");
-static_assert(offsetof(__crt_lc_time_data, ww_sdatefmt) == 320, "ReCode field offset mismatch: ww_sdatefmt");
-static_assert(offsetof(__crt_lc_time_data, ww_ldatefmt) == 328, "ReCode field offset mismatch: ww_ldatefmt");
-static_assert(offsetof(__crt_lc_time_data, ww_timefmt) == 336, "ReCode field offset mismatch: ww_timefmt");
-static_assert(offsetof(__crt_lc_time_data, ww_caltype) == 344, "ReCode field offset mismatch: ww_caltype");
-static_assert(offsetof(__crt_lc_time_data, refcount) == 348, "ReCode field offset mismatch: refcount");
-static_assert(offsetof(__crt_lc_time_data, _W_wday_abbr) == 352, "ReCode field offset mismatch: _W_wday_abbr");
-static_assert(offsetof(__crt_lc_time_data, _W_wday) == 408, "ReCode field offset mismatch: _W_wday");
-static_assert(offsetof(__crt_lc_time_data, _W_month_abbr) == 464, "ReCode field offset mismatch: _W_month_abbr");
-static_assert(offsetof(__crt_lc_time_data, _W_month) == 560, "ReCode field offset mismatch: _W_month");
-static_assert(offsetof(__crt_lc_time_data, _W_ampm) == 656, "ReCode field offset mismatch: _W_ampm");
-static_assert(offsetof(__crt_lc_time_data, _W_ww_sdatefmt) == 672, "ReCode field offset mismatch: _W_ww_sdatefmt");
-static_assert(offsetof(__crt_lc_time_data, _W_ww_ldatefmt) == 680, "ReCode field offset mismatch: _W_ww_ldatefmt");
-static_assert(offsetof(__crt_lc_time_data, _W_ww_timefmt) == 688, "ReCode field offset mismatch: _W_ww_timefmt");
-static_assert(offsetof(__crt_lc_time_data, _W_ww_locale_name) == 696, "ReCode field offset mismatch: _W_ww_locale_name");
+static_assert(sizeof(lc_time_data) == 704, "ReCode type size mismatch: lc_time_data");
+static_assert(alignof(lc_time_data) == 8, "ReCode type alignment mismatch: lc_time_data");
+static_assert(offsetof(lc_time_data, wday_abbr) == 0, "ReCode field offset mismatch: wday_abbr");
+static_assert(offsetof(lc_time_data, wday) == 56, "ReCode field offset mismatch: wday");
+static_assert(offsetof(lc_time_data, month_abbr) == 112, "ReCode field offset mismatch: month_abbr");
+static_assert(offsetof(lc_time_data, month) == 208, "ReCode field offset mismatch: month");
+static_assert(offsetof(lc_time_data, ampm) == 304, "ReCode field offset mismatch: ampm");
+static_assert(offsetof(lc_time_data, ww_sdatefmt) == 320, "ReCode field offset mismatch: ww_sdatefmt");
+static_assert(offsetof(lc_time_data, ww_ldatefmt) == 328, "ReCode field offset mismatch: ww_ldatefmt");
+static_assert(offsetof(lc_time_data, ww_timefmt) == 336, "ReCode field offset mismatch: ww_timefmt");
+static_assert(offsetof(lc_time_data, ww_caltype) == 344, "ReCode field offset mismatch: ww_caltype");
+static_assert(offsetof(lc_time_data, refcount) == 348, "ReCode field offset mismatch: refcount");
+static_assert(offsetof(lc_time_data, _W_wday_abbr) == 352, "ReCode field offset mismatch: _W_wday_abbr");
+static_assert(offsetof(lc_time_data, _W_wday) == 408, "ReCode field offset mismatch: _W_wday");
+static_assert(offsetof(lc_time_data, _W_month_abbr) == 464, "ReCode field offset mismatch: _W_month_abbr");
+static_assert(offsetof(lc_time_data, _W_month) == 560, "ReCode field offset mismatch: _W_month");
+static_assert(offsetof(lc_time_data, _W_ampm) == 656, "ReCode field offset mismatch: _W_ampm");
+static_assert(offsetof(lc_time_data, _W_ww_sdatefmt) == 672, "ReCode field offset mismatch: _W_ww_sdatefmt");
+static_assert(offsetof(lc_time_data, _W_ww_ldatefmt) == 680, "ReCode field offset mismatch: _W_ww_ldatefmt");
+static_assert(offsetof(lc_time_data, _W_ww_timefmt) == 688, "ReCode field offset mismatch: _W_ww_timefmt");
+static_assert(offsetof(lc_time_data, _W_ww_locale_name) == 696, "ReCode field offset mismatch: _W_ww_locale_name");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_e4f3372107d5a912
 
+} // namespace crt
 
 ```

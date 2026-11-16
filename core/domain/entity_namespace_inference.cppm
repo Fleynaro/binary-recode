@@ -1,0 +1,338 @@
+// Module purpose: This module owns the shared, deterministic policy for turning repeated imported entity-name
+// prefixes into namespace components. GZF migration and PDB analysis collect provider-specific evidence before they
+// emit project entities, then use this provider-independent plan to keep names, scope paths, and generated file groups
+// consistent without changing stable source identities.
+export module recode.core.entity_namespace_inference;
+
+import std;
+
+export namespace recode::core {
+
+/// The minimum distinct-entity support for accepting one inferred prefix or namespace-component split.
+inline constexpr std::size_t entity_namespace_inference_minimum_support{6U};
+
+/// The maximum number of leading name components that may be moved into namespaces.
+inline constexpr std::size_t entity_namespace_inference_maximum_name_components{2U};
+
+/// Bounds path-component evidence per observation while leaving arbitrarily deep source paths unchanged.
+inline constexpr std::size_t entity_namespace_inference_maximum_path_components{8U};
+
+/// One already-deduplicated logical entity presented to the prefix-frequency planner.
+struct EntityNamespaceInferenceObservation final {
+    /// Unqualified source spelling of a type, function, global, or namespace component.
+    std::string_view name;
+    /// Existing `::`-separated scope path; empty denotes the global scope.
+    std::string_view namespace_name;
+    /// True when `name` is itself an existing namespace path component and can be split as a whole component.
+    bool namespace_entity{};
+};
+
+/// Small allocation-free candidate list for one entity observation.
+struct EntityNamespaceInferenceCandidates final {
+    /// At most two leading name prefixes, eight scope components, and one whole namespace-entity name.
+    std::array<std::string_view, entity_namespace_inference_maximum_path_components +
+                                     entity_namespace_inference_maximum_name_components + 1U> values{};
+    /// Number of populated candidate entries.
+    std::size_t count{};
+};
+
+/// Result of applying an immutable inference plan to one unqualified spelling and its containing namespace.
+struct InferredEntityNamespace final {
+    /// Remaining unqualified source name after any accepted prefix was consumed.
+    std::string name;
+    /// Existing and inferred namespace components joined with `::`.
+    std::string namespace_name;
+    friend bool operator==(const InferredEntityNamespace&, const InferredEntityNamespace&) = default;
+};
+
+/// Counts common name prefixes once before streaming import, then applies the same decisions to every entity.
+class EntityNamespaceInferencePlan final {
+public:
+    /// Builds an immutable plan from a bounded view of already-deduplicated logical entities.
+    /// @param observations Types, functions, globals, and existing namespace nodes to consider together.
+    /// @return Deterministic plan containing only candidates supported by six or more observations.
+    [[nodiscard]] static EntityNamespaceInferencePlan build(
+        std::span<const EntityNamespaceInferenceObservation> observations) {
+        std::vector<std::string_view> references;
+        std::size_t candidate_count{};
+        for (const auto& observation : observations)
+            candidate_count += candidate_prefixes(observation).count;
+        references.reserve(candidate_count);
+        for (const auto& observation : observations) {
+            const auto candidates = candidate_prefixes(observation);
+            for (std::size_t candidate_index{}; candidate_index < candidates.count; ++candidate_index)
+                references.push_back(candidates.values[candidate_index]);
+        }
+        std::ranges::sort(references);
+
+        EntityNamespaceInferencePlan plan;
+        for (std::size_t begin{}; begin < references.size();) {
+            auto end = begin + 1U;
+            while (end < references.size() && references[end] == references[begin])
+                ++end;
+            if (end - begin >= entity_namespace_inference_minimum_support)
+                plan.supported_prefixes_.emplace(references[begin]);
+            begin = end;
+        }
+        return plan;
+    }
+
+    /// Builds a plan from qualifying prefix spellings already counted by a disk-backed importer.
+    /// @param prefixes Exact, normalized candidate keys whose distinct-entity support reached the threshold.
+    /// @return Immutable plan containing the supplied qualifying candidates.
+    [[nodiscard]] static EntityNamespaceInferencePlan from_supported_prefixes(
+        std::span<const std::string> prefixes) {
+        EntityNamespaceInferencePlan plan;
+        for (const auto& prefix : prefixes)
+            if (valid_candidate(prefix))
+                plan.supported_prefixes_.emplace(prefix);
+        return plan;
+    }
+
+    /// Enumerates up to two supported name prefixes and underscore-containing existing scope components.
+    /// @param observation One logical entity; returned views point into its source name and namespace strings.
+    /// @return Allocation-free candidates, with duplicate keys removed for this entity.
+    [[nodiscard]] static EntityNamespaceInferenceCandidates candidate_prefixes(
+        const EntityNamespaceInferenceObservation& observation) noexcept {
+        EntityNamespaceInferenceCandidates result;
+        const auto append = [&](std::string_view candidate) {
+            if (!valid_candidate(candidate))
+                return;
+            for (std::size_t index{}; index < result.count; ++index)
+                if (result.values[index] == candidate)
+                    return;
+            if (result.count < result.values.size())
+                result.values[result.count++] = candidate;
+        };
+
+        if (observation.namespace_entity || !is_ghidra_ordinal_marker(observation.name))
+            append_name_prefixes(observation.name, append);
+        if (observation.namespace_entity)
+            append(whole_component_candidate(observation.name));
+        append_namespace_component_candidates(observation.namespace_name, append);
+        return result;
+    }
+
+    /// Transforms an entity name and existing namespace with this finalized plan.
+    /// @param name Original unqualified spelling.
+    /// @param namespace_name Original `::`-separated scope path.
+    /// @param namespace_entity True when the entity name is itself a namespace component.
+    /// @return Rewritten name and namespace; unsupported names are returned unchanged.
+    [[nodiscard]] InferredEntityNamespace apply(
+        std::string_view name, std::string_view namespace_name, bool namespace_entity = false) const {
+        auto transformed_namespace = apply_namespace_path(namespace_name);
+        if (namespace_entity) {
+            const auto transformed_component = apply_namespace_component(name);
+            const auto separator = transformed_component.find("::");
+            if (separator == std::string::npos)
+                return {std::move(transformed_component), std::move(transformed_namespace)};
+            append_namespace(transformed_namespace, std::string_view{transformed_component}.substr(0U, separator));
+            return {transformed_component.substr(separator + 2U), std::move(transformed_namespace)};
+        }
+        // GZF records PE exports as `Ordinal_*` labels; downstream category detection relies on that spelling.
+        if (is_ghidra_ordinal_marker(name))
+            return {std::string{name}, std::move(transformed_namespace)};
+
+        const auto selected = selected_name_prefix(name);
+        if (selected.empty())
+            return {std::string{name}, std::move(transformed_namespace)};
+
+        const auto normalized_start = leading_underscore_prefix_size(name);
+        const auto separator = name.find('_', normalized_start);
+        const auto second_separator = separator == std::string_view::npos
+                                          ? std::string_view::npos
+                                          : name.find('_', separator + 1U);
+        const bool selected_two_components = second_separator != std::string_view::npos &&
+                                             selected == name.substr(normalized_start,
+                                                                     second_separator - normalized_start);
+        const auto remaining_begin = selected_two_components ? second_separator + 1U : separator + 1U;
+        const auto first_separator = selected.find('_');
+        const auto first = selected.substr(0U, first_separator);
+        append_namespace(transformed_namespace, first);
+        if (selected_two_components)
+            append_namespace(transformed_namespace, selected.substr(first_separator + 1U));
+        return {std::string{name.substr(remaining_begin)}, std::move(transformed_namespace)};
+    }
+
+    /// Normalizes supported underscore-delimited components of an existing namespace path.
+    /// @param namespace_name Existing `::`-separated path.
+    /// @return Rewritten path with each supported component split into at most two components.
+    [[nodiscard]] std::string apply_namespace_path(std::string_view namespace_name) const {
+        std::string result;
+        std::size_t begin{};
+        while (begin < namespace_name.size()) {
+            const auto separator = namespace_name.find("::", begin);
+            const auto end = separator == std::string_view::npos ? namespace_name.size() : separator;
+            const auto component = namespace_name.substr(begin, end - begin);
+            if (!result.empty())
+                result += "::";
+            result += apply_namespace_component(component);
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return result;
+    }
+
+    /// Checks whether a normalized prefix was supported by enough distinct entities.
+    /// @param prefix Candidate spelling without namespace separators.
+    /// @return True only for a qualifying candidate retained by this plan.
+    [[nodiscard]] bool supports(std::string_view prefix) const {
+        return supported_prefixes_.contains(prefix);
+    }
+
+    /// Returns the number of qualifying candidate prefixes retained by the plan.
+    [[nodiscard]] std::size_t supported_prefix_count() const noexcept {
+        return supported_prefixes_.size();
+    }
+
+private:
+    /// Keeps Ghidra PE export metadata labels recognizable by the export classifier.
+    [[nodiscard]] static bool is_ghidra_ordinal_marker(std::string_view name) noexcept {
+        return name.starts_with("Ordinal_") && name.size() > std::string_view{"Ordinal_"}.size();
+    }
+
+    /// Removes the leading double underscore only for the known CRT prefix family, never for symbols like `__imp_*`.
+    [[nodiscard]] static std::size_t leading_underscore_prefix_size(std::string_view value) noexcept {
+        return value == "__crt" || value.starts_with("__crt_") ? 2U : 0U;
+    }
+
+    /// Accepts conservative ASCII C++ identifier spellings while avoiding reserved runtime namespaces.
+    [[nodiscard]] static bool valid_identifier(std::string_view value) noexcept {
+        // A leading underscore or embedded double underscore is reserved to the implementation in generated source.
+        if (value.empty() || value.front() == '_' || value.find("__") != std::string_view::npos)
+            return false;
+        // These runtime namespaces are owned by the C++ standard library or the Windows implementation.
+        if (value == "std" || value == "stdext")
+            return false;
+        const auto valid_initial = [](unsigned char character) {
+            return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                   character == '_';
+        };
+        const auto valid_continuation = [&](unsigned char character) {
+            return valid_initial(character) || (character >= '0' && character <= '9');
+        };
+        if (!valid_initial(static_cast<unsigned char>(value.front())))
+            return false;
+        if (!std::ranges::all_of(value.substr(1U), [&](unsigned char character) {
+            return valid_continuation(character);
+        }))
+            return false;
+        return !is_cpp_keyword(value);
+    }
+
+    /// Rejects reserved C++ words because a lexical identifier can still be invalid as an emitted namespace name.
+    /// @param value Candidate namespace component after lexical validation.
+    /// @return True when the spelling is a language keyword or alternative operator token.
+    [[nodiscard]] static bool is_cpp_keyword(std::string_view value) noexcept {
+        static constexpr auto keywords = std::to_array<std::string_view>({
+            "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case",
+            "catch", "char", "char16_t", "char32_t", "char8_t", "class", "co_await", "co_return", "co_yield",
+            "compl", "concept", "const", "const_cast", "consteval", "constexpr", "constinit", "continue",
+            "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit", "export",
+            "extern", "false", "float", "for", "friend", "goto", "if", "import", "inline", "int", "long", "module",
+            "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq",
+            "private", "protected", "public", "register", "reinterpret_cast", "requires", "return", "short", "signed",
+            "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+            "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void",
+            "volatile", "wchar_t", "while", "xor", "xor_eq"});
+        return std::ranges::binary_search(keywords, value);
+    }
+
+    /// Validates every underscore-separated token of a candidate key.
+    [[nodiscard]] static bool valid_candidate(std::string_view value) noexcept {
+        std::size_t begin{};
+        while (begin < value.size()) {
+            const auto separator = value.find('_', begin);
+            const auto end = separator == std::string_view::npos ? value.size() : separator;
+            if (!valid_identifier(value.substr(begin, end - begin)))
+                return false;
+            if (separator == std::string_view::npos)
+                return true;
+            begin = separator + 1U;
+        }
+        return false;
+    }
+
+    /// Returns the spelling of one whole existing namespace component after optional CRT prefix normalization.
+    [[nodiscard]] static std::string_view whole_component_candidate(std::string_view component) noexcept {
+        return component.substr(leading_underscore_prefix_size(component));
+    }
+
+    /// Emits at most the first one- and two-token prefixes that leave a non-empty local name.
+    template <class Visitor>
+    static void append_name_prefixes(std::string_view name, Visitor&& visitor) {
+        const auto start = leading_underscore_prefix_size(name);
+        if (start >= name.size())
+            return;
+        const auto first_separator = name.find('_', start);
+        if (first_separator == std::string_view::npos || first_separator + 1U >= name.size())
+            return;
+        visitor(name.substr(start, first_separator - start));
+        const auto second_separator = name.find('_', first_separator + 1U);
+        if (second_separator != std::string_view::npos && second_separator + 1U < name.size())
+            visitor(name.substr(start, second_separator - start));
+    }
+
+    /// Emits whole underscore-containing namespace components as exact candidates.
+    template <class Visitor>
+    static void append_namespace_component_candidates(std::string_view namespace_name, Visitor&& visitor) {
+        std::size_t begin{};
+        std::size_t component_count{};
+        while (begin < namespace_name.size() && component_count < entity_namespace_inference_maximum_path_components) {
+            const auto separator = namespace_name.find("::", begin);
+            const auto end = separator == std::string_view::npos ? namespace_name.size() : separator;
+            const auto component = namespace_name.substr(begin, end - begin);
+            const auto candidate = whole_component_candidate(component);
+            if (candidate.find('_') != std::string_view::npos)
+                visitor(candidate);
+            ++component_count;
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+    }
+
+    /// Selects the longest supported name prefix while preserving original spelling unless it qualifies.
+    [[nodiscard]] std::string_view selected_name_prefix(std::string_view name) const {
+        const auto start = leading_underscore_prefix_size(name);
+        if (start >= name.size())
+            return {};
+        const auto first_separator = name.find('_', start);
+        if (first_separator == std::string_view::npos || first_separator + 1U >= name.size())
+            return {};
+        const auto first = name.substr(start, first_separator - start);
+        const auto second_separator = name.find('_', first_separator + 1U);
+        if (second_separator != std::string_view::npos && second_separator + 1U < name.size()) {
+            const auto second = name.substr(start, second_separator - start);
+            if (supports(second))
+                return second;
+        }
+        return supports(first) ? first : std::string_view{};
+    }
+
+    /// Splits a supported existing component at its first underscore and normalizes a leading `__` marker.
+    [[nodiscard]] std::string apply_namespace_component(std::string_view component) const {
+        const auto candidate = whole_component_candidate(component);
+        const auto separator = candidate.find('_');
+        if (separator == std::string_view::npos || !supports(candidate))
+            return std::string{component};
+        std::string result{candidate.substr(0U, separator)};
+        result += "::";
+        result += candidate.substr(separator + 1U);
+        return result;
+    }
+
+    /// Appends a namespace component or multi-component inferred candidate.
+    static void append_namespace(std::string& destination, std::string_view component) {
+        if (component.empty())
+            return;
+        if (!destination.empty())
+            destination += "::";
+        destination += component;
+    }
+
+    std::set<std::string, std::less<>> supported_prefixes_;
+};
+
+} // namespace recode::core

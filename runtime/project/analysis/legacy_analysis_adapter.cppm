@@ -592,10 +592,182 @@ public:
             pdb_data_symbol_type_indices.erase(
                 std::unique(pdb_data_symbol_type_indices.begin(), pdb_data_symbol_type_indices.end()),
                 pdb_data_symbol_type_indices.end());
+            const auto namespace_inference_started = std::chrono::steady_clock::now();
+            std::vector<core::EntityNamespaceInferenceObservation> namespace_observations;
+            namespace_observations.reserve(legacy_context.pdb_types().size() +
+                                           legacy_context.functions().size() +
+                                           legacy_context.pdb_symbols().size() +
+                                           legacy_context.symbols().size());
+            std::set<std::pair<std::string_view, std::string_view>> seen_named_types;
+            std::set<std::pair<std::string_view, std::string_view>> composite_scope_components;
+            for (const auto& type : legacy_context.pdb_types())
+                if (type.kind == "struct" || type.kind == "union" || type.kind == "class")
+                    composite_scope_components.emplace(type.namespace_name, type.name);
+            // A namespace node can arrive both as a path component and as an explicit namespace record. The
+            // `(component, parent path)` key lets those two representations share one support count without owning
+            // copies of every qualified path.
+            std::set<std::pair<std::string_view, std::string_view>> seen_namespace_nodes;
+            std::set<std::pair<legacy::Address, std::string_view>> seen_global_symbols;
+            std::set<legacy::Address> seen_function_entries;
+            const auto add_namespace_path_observations = [&](std::string_view path) {
+                std::size_t begin{};
+                std::size_t component_count{};
+                bool inside_composite_scope{};
+                while (begin < path.size() &&
+                       component_count < core::entity_namespace_inference_maximum_path_components) {
+                    const auto separator = path.find("::", begin);
+                    const auto end = separator == std::string_view::npos ? path.size() : separator;
+                    const auto component = path.substr(begin, end - begin);
+                    const auto parent_path = begin < 2U ? std::string_view{} : path.substr(0U, begin - 2U);
+                    const bool composite_scope = composite_scope_components.contains(
+                        std::pair<std::string_view, std::string_view>{parent_path, component});
+                    if (!component.empty() && !inside_composite_scope && !composite_scope &&
+                        seen_namespace_nodes.emplace(component, parent_path).second) {
+                        namespace_observations.push_back({component, parent_path, true});
+                    }
+                    inside_composite_scope = inside_composite_scope || composite_scope;
+                    ++component_count;
+                    if (separator == std::string_view::npos)
+                        break;
+                    begin = separator + 2U;
+                }
+            };
+            const auto add_entity_observation = [&](std::string_view name, std::string_view namespace_name) {
+                add_namespace_path_observations(namespace_name);
+                namespace_observations.push_back({name, namespace_name, false});
+            };
+            const auto add_namespace_record_observation = [&](std::string_view name,
+                                                              std::string_view namespace_name) {
+                add_namespace_path_observations(namespace_name);
+                if (name.empty() || !seen_namespace_nodes.emplace(name, namespace_name).second)
+                    return;
+                namespace_observations.push_back({name, namespace_name, true});
+            };
+            for (const auto& type : legacy_context.pdb_types()) {
+                if (type.name.empty()) {
+                    if (!type.namespace_name.empty())
+                        add_entity_observation({}, type.namespace_name);
+                    continue;
+                }
+                if (!seen_named_types.emplace(type.namespace_name, type.name).second)
+                    continue;
+                add_entity_observation(type.name, type.namespace_name);
+            }
+            for (const auto& [entry, function] : legacy_context.functions()) {
+                if (function.name_source == legacy::SymbolSource::default_source) {
+                    add_entity_observation({}, function.namespace_name);
+                    continue;
+                }
+                if (seen_function_entries.emplace(entry).second)
+                    add_entity_observation(function.name, function.namespace_name);
+            }
+            const auto ascii_case_equal = [](std::string_view value, std::string_view expected) {
+                if (value.size() != expected.size())
+                    return false;
+                return std::ranges::equal(value, expected, [](unsigned char left, unsigned char right) {
+                    if (left >= 'A' && left <= 'Z')
+                        left = static_cast<unsigned char>(left - 'A' + 'a');
+                    if (right >= 'A' && right <= 'Z')
+                        right = static_cast<unsigned char>(right - 'A' + 'a');
+                    return left == right;
+                });
+            };
+            // Scope records are not promoted as data symbols, but only true namespace records count as namespace
+            // entities; class and library records keep their distinct source semantics.
+            const auto is_namespace_symbol_kind = [&](std::string_view kind) {
+                return ascii_case_equal(kind, "namespace") || ascii_case_equal(kind, "namespace_scope") ||
+                       ascii_case_equal(kind, "class") || ascii_case_equal(kind, "library");
+            };
+            const auto is_namespace_entity_kind = [&](std::string_view kind) {
+                return ascii_case_equal(kind, "namespace") || ascii_case_equal(kind, "namespace_scope");
+            };
+            std::set<std::string> pdb_symbol_names;
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
+                const auto address_prefix = std::to_string(pdb_symbol.address) + "\n";
+                pdb_symbol_names.insert(address_prefix + pdb_symbol.name);
+                if (!pdb_symbol.display_name.empty())
+                    pdb_symbol_names.insert(address_prefix + pdb_symbol.display_name);
+                const auto display_name = pdb_symbol.display_name.empty() ? std::string_view{pdb_symbol.name}
+                                                                           : std::string_view{pdb_symbol.display_name};
+                if (pdb_symbol.function) {
+                    if (seen_function_entries.emplace(pdb_symbol.address).second)
+                        add_entity_observation(display_name, pdb_symbol.namespace_name);
+                } else if (is_namespace_entity_kind(pdb_symbol.type)) {
+                    add_namespace_record_observation(display_name, pdb_symbol.namespace_name);
+                } else if (seen_global_symbols.emplace(pdb_symbol.address, display_name).second) {
+                    add_entity_observation(display_name, pdb_symbol.namespace_name);
+                }
+            }
+            for (const auto& symbol : legacy_context.symbols()) {
+                const auto& display_name = symbol.demangled_name.empty() ? symbol.mangled_name
+                                                                          : symbol.demangled_name;
+                if (display_name.empty())
+                    continue;
+                const auto has_pdb_name = [&](std::string_view name) {
+                    return !name.empty() && pdb_symbol_names.contains(
+                                                std::to_string(symbol.address) + "\n" + std::string{name});
+                };
+                if (symbol.source == legacy::SymbolSource::imported &&
+                    (has_pdb_name(symbol.mangled_name) || has_pdb_name(symbol.demangled_name)))
+                    continue;
+                if (is_namespace_entity_kind(symbol.kind)) {
+                    add_namespace_record_observation(display_name, symbol.namespace_name);
+                } else if (symbol.source == legacy::SymbolSource::default_source) {
+                    // Analyzer-generated FUN_/DAT_ labels are project entities but do not provide meaningful prefix
+                    // evidence that could manufacture namespaces shared only by placeholders. Their existing scope
+                    // still contributes one entity to the containing namespace group.
+                    add_entity_observation({}, symbol.namespace_name);
+                    continue;
+                } else if (symbol.kind == "function") {
+                    if (seen_function_entries.emplace(symbol.address).second)
+                        add_entity_observation(display_name, symbol.namespace_name);
+                } else if (seen_global_symbols.emplace(symbol.address, display_name).second) {
+                    add_entity_observation(display_name, symbol.namespace_name);
+                }
+            }
+            auto entity_namespace_plan = core::EntityNamespaceInferencePlan::build(namespace_observations);
+            span.attribute("recode.analysis.namespace_inference_entity_count",
+                           static_cast<std::int64_t>(namespace_observations.size()));
+            span.attribute("recode.analysis.namespace_inference_supported_prefixes",
+                           static_cast<std::int64_t>(entity_namespace_plan.supported_prefix_count()));
+            span.attribute("recode.analysis.namespace_inference_elapsed_ms",
+                           std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - namespace_inference_started).count());
+            // The source views remain owned by LegacyAnalysisContext, so discard the temporary observation records
+            // and deduplication trees now. Class-scope and PDB-name indexes stay alive for later materialization.
+            std::vector<core::EntityNamespaceInferenceObservation>{}.swap(namespace_observations);
+            std::set<std::pair<std::string_view, std::string_view>>{}.swap(seen_named_types);
+            std::set<std::pair<std::string_view, std::string_view>>{}.swap(seen_namespace_nodes);
+            std::set<std::pair<legacy::Address, std::string_view>>{}.swap(seen_global_symbols);
+            std::set<legacy::Address>{}.swap(seen_function_entries);
+            const auto transform_pdb_scope_path = [&](std::string_view source_path) {
+                std::string transformed_path;
+                std::size_t begin{};
+                bool inside_composite_scope{};
+                while (begin < source_path.size()) {
+                    const auto separator = source_path.find("::", begin);
+                    const auto end = separator == std::string_view::npos ? source_path.size() : separator;
+                    const auto component = source_path.substr(begin, end - begin);
+                    const auto parent_path = begin < 2U ? std::string_view{} : source_path.substr(0U, begin - 2U);
+                    const bool composite_scope = composite_scope_components.contains(
+                        std::pair<std::string_view, std::string_view>{parent_path, component});
+                    inside_composite_scope = inside_composite_scope || composite_scope;
+                    const auto transformed_component = inside_composite_scope
+                                                           ? std::string{component}
+                                                           : entity_namespace_plan.apply_namespace_path(component);
+                    if (!transformed_path.empty())
+                        transformed_path += "::";
+                    transformed_path += transformed_component;
+                    if (separator == std::string_view::npos)
+                        break;
+                    begin = separator + 2U;
+                }
+                return transformed_path;
+            };
             auto pdb_type_graph = import_pdb_type_graph(
                 legacy_context.pdb_types(), signature_types,
                 snapshot.architecture ? snapshot.architecture->pointer_size : 0U, pdb_signature_type_indices,
-                pdb_data_symbol_type_indices);
+                pdb_data_symbol_type_indices, &entity_namespace_plan);
             span.attribute("recode.analysis.pdb_type_graph_node_count",
                            static_cast<std::int64_t>(legacy_context.pdb_types().size()));
             span.attribute("recode.analysis.pdb_imported_type_count",
@@ -1012,6 +1184,13 @@ public:
                 // basename distinct from its containing class or C++ namespace.
                 if (!legacy_function.namespace_name.empty() || function.namespace_name.empty())
                     function.namespace_name = legacy_function.namespace_name;
+                const bool infer_function_name = legacy_function.name_source != legacy::SymbolSource::default_source;
+                const auto inferred_function = entity_namespace_plan.apply(
+                    infer_function_name ? std::string_view{function.name} : std::string_view{},
+                    transform_pdb_scope_path(function.namespace_name));
+                if (infer_function_name)
+                    function.name = inferred_function.name;
+                function.namespace_name = inferred_function.namespace_name;
                 if (profile_reanalyzes_function_bodies || !current_function)
                     function.analysis_status = "analyzed";
                 function.no_return = function.no_return || legacy_function.no_return;
@@ -1283,11 +1462,16 @@ public:
             for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
                 if (pdb_symbol.function)
                     continue;
+                if (is_namespace_symbol_kind(pdb_symbol.type))
+                    continue;
                 core::Symbol symbol;
                 symbol.id = core::EntityId{core::make_identifier("pdb", pdb_symbol.address)};
                 symbol.address = core::Address{core::AddressSpaceId{"ram"}, pdb_symbol.address};
                 symbol.name = pdb_symbol.display_name.empty() ? pdb_symbol.name : pdb_symbol.display_name;
-                symbol.namespace_name = pdb_symbol.namespace_name;
+                const auto inferred_symbol = entity_namespace_plan.apply(
+                    symbol.name, transform_pdb_scope_path(pdb_symbol.namespace_name));
+                symbol.name = inferred_symbol.name;
+                symbol.namespace_name = inferred_symbol.namespace_name;
                 symbol.kind = core::SymbolKind::data;
                 symbol.primary = true;
                 symbol.source = core::SymbolSource::pdb;
@@ -1296,13 +1480,6 @@ public:
                     type != pdb_type_graph.type_ids_by_index.end())
                     symbol.data_type = core::DataTypeId{type->second};
                 promoted_mutations.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
-            }
-            std::set<std::string> pdb_symbol_names;
-            for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
-                const auto address_prefix = std::to_string(pdb_symbol.address) + "\n";
-                pdb_symbol_names.insert(address_prefix + pdb_symbol.name);
-                if (!pdb_symbol.display_name.empty())
-                    pdb_symbol_names.insert(address_prefix + pdb_symbol.display_name);
             }
             std::map<legacy::Address, const legacy::ExternalSymbol*> external_symbols_by_address;
             for (const auto& external_symbol : legacy_context.external_symbols())
@@ -1334,7 +1511,16 @@ public:
 
                 core::Symbol symbol;
                 symbol.name = display_name;
-                symbol.namespace_name = legacy_symbol.namespace_name;
+                const bool namespace_entity = is_namespace_entity_kind(legacy_symbol.kind);
+                const bool infer_symbol_name = legacy_symbol.source != legacy::SymbolSource::default_source ||
+                                               namespace_entity;
+                const auto inferred_symbol = entity_namespace_plan.apply(
+                    infer_symbol_name ? std::string_view{symbol.name} : std::string_view{},
+                    transform_pdb_scope_path(legacy_symbol.namespace_name),
+                    namespace_entity);
+                if (infer_symbol_name)
+                    symbol.name = inferred_symbol.name;
+                symbol.namespace_name = inferred_symbol.namespace_name;
                 symbol.primary = legacy_symbol.primary;
                 symbol.source_priority = static_cast<std::int32_t>(legacy::symbol_source_priority(legacy_symbol.source));
                 switch (legacy_symbol.source) {
@@ -1969,7 +2155,8 @@ public:
                           const std::map<std::string, core::DataTypeDescriptor>& known_types,
                           std::uint32_t pointer_size,
                           std::span<const std::uint32_t> signature_type_indices = {},
-                          std::span<const std::uint32_t> data_symbol_type_indices = {}) {
+                          std::span<const std::uint32_t> data_symbol_type_indices = {},
+                          const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr) {
         LegacyImportedPdbTypes result;
 
         const auto valid_identifier = [](std::string_view name) {
@@ -2005,16 +2192,49 @@ public:
         std::vector<std::string> generated_declaration_type_ids;
         std::set<std::string> composite_scope_names;
         for (const auto& type : records)
-            if ((type.kind == "struct" || type.kind == "union") && valid_identifier(type.name) &&
+            if ((type.kind == "struct" || type.kind == "union" || type.kind == "class") &&
+                valid_identifier(type.name) &&
                 valid_namespace(type.namespace_name))
                 composite_scope_names.insert(qualified_name(type));
+        const auto transform_namespace_path = [&](std::string_view source_path) {
+            if (entity_namespace_plan == nullptr)
+                return std::string{source_path};
+            std::string transformed_path;
+            std::string original_prefix;
+            std::size_t begin{};
+            bool inside_composite_scope{};
+            while (begin < source_path.size()) {
+                const auto separator = source_path.find("::", begin);
+                const auto end = separator == std::string_view::npos ? source_path.size() : separator;
+                const auto component = source_path.substr(begin, end - begin);
+                if (!original_prefix.empty())
+                    original_prefix += "::";
+                original_prefix.append(component);
+                const bool composite_scope = composite_scope_names.contains(original_prefix);
+                inside_composite_scope = inside_composite_scope || composite_scope;
+                const auto transformed_component = inside_composite_scope
+                                                       ? std::string{component}
+                                                       : entity_namespace_plan->apply_namespace_path(component);
+                if (!transformed_path.empty())
+                    transformed_path += "::";
+                transformed_path += transformed_component;
+                if (separator == std::string_view::npos)
+                    break;
+                begin = separator + 2U;
+            }
+            return transformed_path;
+        };
         const auto source_declarable = [&](const legacy::PdbTypeRecord& type) {
             if (!valid_identifier(type.name) || !valid_namespace(type.namespace_name) || type.nested)
                 return false;
+            const auto effective_namespace = transform_namespace_path(type.namespace_name);
             // System-library records often describe types already owned by standard headers; redefining those names
-            // in a generated project header would make otherwise unrelated function patches fail to compile.
+            // in a generated project header would make otherwise unrelated function patches fail to compile. Keep
+            // the raw __crt check because normalization to crt::... must not broaden declaration eligibility.
             if (type.namespace_name == "std" || type.namespace_name.starts_with("std::") ||
-                type.namespace_name == "stdext" || type.namespace_name.starts_with("__crt"))
+                type.namespace_name == "stdext" || type.namespace_name.starts_with("__crt") ||
+                effective_namespace == "std" || effective_namespace.starts_with("std::") ||
+                effective_namespace == "stdext" || effective_namespace.starts_with("__crt"))
                 return false;
             // CodeView uses `::` for nested and function-local types too; those owner names cannot be defined as
             // namespaces, so retain their descriptors but keep them out of standalone generated headers.
@@ -2334,7 +2554,14 @@ public:
             type.name = record.name.empty() ? "PdbFunctionType_" + std::to_string(index)
                                             : synthetic_nested_name ? "PdbNestedType_" + std::to_string(index)
                                                                     : record.name;
-            type.namespace_name = record.name.empty() || synthetic_nested_name ? std::string{} : record.namespace_name;
+            type.namespace_name = record.name.empty() || synthetic_nested_name
+                                      ? std::string{}
+                                      : transform_namespace_path(record.namespace_name);
+            if (entity_namespace_plan != nullptr && !record.name.empty() && !synthetic_nested_name) {
+                const auto inferred = entity_namespace_plan->apply(type.name, type.namespace_name);
+                type.name = inferred.name;
+                type.namespace_name = inferred.namespace_name;
+            }
             type.kind = kind;
             type.size = kind == core::DataTypeKind::pointer ? pointer_size : record.size;
             type.alignment = 1U;

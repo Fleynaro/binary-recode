@@ -146,7 +146,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << multiline_named_function.stringify();
     const auto& multiline_named_markdown = multiline_named_function.at("reports").array().front().at("markdown").string();
     EXPECT_EQ(multiline_named_function.at("reports").array().front().at("name").string(),
-              "snapshot_eight_argument_caller")
+              "eight_argument_caller")
+        << multiline_named_markdown;
+    EXPECT_NE(multiline_named_markdown.find("- **Namespace:** `snapshot`"), std::string::npos)
         << multiline_named_markdown;
     const auto multiline_c_fence_start =
         multiline_named_markdown.find("```c", multiline_named_markdown.find("## Decompiled C"));
@@ -156,7 +158,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     ASSERT_NE(multiline_c_source_end, std::string::npos) << multiline_named_markdown;
     const auto multiline_named_c_source = std::string_view{multiline_named_markdown}.substr(
         multiline_c_source_start, multiline_c_source_end - multiline_c_source_start);
-    constexpr std::string_view multiline_function_name{"snapshot_eight_argument_caller"};
+    constexpr std::string_view multiline_function_name{"eight_argument_caller"};
     const auto multiline_function_name_offset = multiline_named_c_source.find(multiline_function_name);
     ASSERT_NE(multiline_function_name_offset, std::string_view::npos) << multiline_named_markdown;
     const auto parameter_list_offset = multiline_named_c_source.find_first_not_of(
@@ -293,7 +295,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> member_namespaces{{
-        {"0x140001070", "add", "demangle_fixture::Calculator"},
+        {"0x140001070", "add", "demangle::fixture::Calculator"},
         {"0x140001E90", "Asset", "engine::Asset"},
         {"0x140002090", "kind", "engine::Entity"},
     }};

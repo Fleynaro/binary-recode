@@ -1391,7 +1391,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
         const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
                                      std::istreambuf_iterator<char>());
         // Parameter names are analyzer-dependent; the stable ownership distinction is assignment versus return.
-        const auto add_assignment = add_source.find("engine_state =");
+        const auto add_assignment = add_source.find("engine::state =");
         const auto add_return = add_source.find("return ");
         ASSERT_NE(add_assignment, std::string::npos) << add_source;
         ASSERT_NE(add_return, std::string::npos) << add_source;

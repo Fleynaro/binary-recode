@@ -1,10 +1,10 @@
-# Type `bad_optional_access`
+# Type `array_new_length`
 
 ## Type information
 
-- **Identity:** `type.pdb.named.15d739f19f7e88cb5a99042eb5429f2c1ed33c660b3c08fc0dc4a499671fea12`
-- **Name:** `bad_optional_access`
-- **Namespace:** `std`
+- **Identity:** `type.pdb.named.d005ad9530e14c96ddebf52a295e71faa50a3a1fc5b871eeef59d6b4504b4ede`
+- **Name:** `array_new_length`
+- **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `24 bytes`
@@ -29,31 +29,35 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_exception_data;
 namespace std_ {
-struct bad_optional_access;
+namespace bad {
+struct array_new_length;
+} // namespace bad
 } // namespace std_
 
 
 #include "types/pdb/_global/_global.h"
 
 namespace std_ {
-// <recode-type id="type.pdb.named.15d739f19f7e88cb5a99042eb5429f2c1ed33c660b3c08fc0dc4a499671fea12">
-#ifndef RECODE_TYPE_DECL_504956f3af829e31
-#define RECODE_TYPE_DECL_504956f3af829e31
+namespace bad {
+// <recode-type id="type.pdb.named.d005ad9530e14c96ddebf52a295e71faa50a3a1fc5b871eeef59d6b4504b4ede">
+#ifndef RECODE_TYPE_DECL_8e4b2cd80524745a
+#define RECODE_TYPE_DECL_8e4b2cd80524745a
 #pragma pack(push, 1)
-struct alignas(1) bad_optional_access {
+struct alignas(1) array_new_length {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     __std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(bad_optional_access) == 24, "ReCode type size mismatch: bad_optional_access");
-static_assert(alignof(bad_optional_access) == 1, "ReCode type alignment mismatch: bad_optional_access");
-static_assert(offsetof(bad_optional_access, _Data) == 8, "ReCode field offset mismatch: _Data");
+static_assert(sizeof(array_new_length) == 24, "ReCode type size mismatch: array_new_length");
+static_assert(alignof(array_new_length) == 1, "ReCode type alignment mismatch: array_new_length");
+static_assert(offsetof(array_new_length, _Data) == 8, "ReCode field offset mismatch: _Data");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
-#endif // RECODE_TYPE_DECL_504956f3af829e31
+#endif // RECODE_TYPE_DECL_8e4b2cd80524745a
 
+} // namespace bad
 } // namespace std_
 
 ```

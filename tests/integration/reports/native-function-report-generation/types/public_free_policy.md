@@ -1,10 +1,10 @@
-# Type `__crt_public_free_policy`
+# Type `public_free_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f6938a97f78ff3b5f61dbbe8e6316d37354d763ccf95a7dd792b0881e1456676`
-- **Name:** `__crt_public_free_policy`
-- **Namespace:** `Global`
+- **Name:** `public_free_policy`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,24 +21,28 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_public_free_policy;
+namespace crt {
+struct public_free_policy;
+} // namespace crt
 
 
+namespace crt {
 // <recode-type id="type.pdb.named.f6938a97f78ff3b5f61dbbe8e6316d37354d763ccf95a7dd792b0881e1456676">
 #ifndef RECODE_TYPE_DECL_73c36d9c04f3e588
 #define RECODE_TYPE_DECL_73c36d9c04f3e588
 #pragma pack(push, 1)
-struct alignas(1) __crt_public_free_policy {
+struct alignas(1) public_free_policy {
     ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_public_free_policy) == 1, "ReCode type size mismatch: __crt_public_free_policy");
-static_assert(alignof(__crt_public_free_policy) == 1, "ReCode type alignment mismatch: __crt_public_free_policy");
+static_assert(sizeof(public_free_policy) == 1, "ReCode type size mismatch: public_free_policy");
+static_assert(alignof(public_free_policy) == 1, "ReCode type alignment mismatch: public_free_policy");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_73c36d9c04f3e588
 
+} // namespace crt
 
 ```

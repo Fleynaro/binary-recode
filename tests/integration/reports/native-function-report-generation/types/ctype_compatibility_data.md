@@ -1,10 +1,10 @@
-# Type `__crt_ctype_compatibility_data`
+# Type `ctype_compatibility_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b9197d78ad047a950d430444fb8f055da31ed79e59274179812781b08d419c09`
-- **Name:** `__crt_ctype_compatibility_data`
-- **Namespace:** `Global`
+- **Name:** `ctype_compatibility_data`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
@@ -28,29 +28,33 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_ctype_compatibility_data;
+namespace crt {
+struct ctype_compatibility_data;
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.b9197d78ad047a950d430444fb8f055da31ed79e59274179812781b08d419c09">
 #ifndef RECODE_TYPE_DECL_73f7cdc2eb543b5b
 #define RECODE_TYPE_DECL_73f7cdc2eb543b5b
 #pragma pack(push, 1)
-struct alignas(4) __crt_ctype_compatibility_data {
+struct alignas(4) ctype_compatibility_data {
     uint4 id; // offset 0 | No comment
     int4 is_clike; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_ctype_compatibility_data) == 8, "ReCode type size mismatch: __crt_ctype_compatibility_data");
-static_assert(alignof(__crt_ctype_compatibility_data) == 4, "ReCode type alignment mismatch: __crt_ctype_compatibility_data");
-static_assert(offsetof(__crt_ctype_compatibility_data, id) == 0, "ReCode field offset mismatch: id");
-static_assert(offsetof(__crt_ctype_compatibility_data, is_clike) == 4, "ReCode field offset mismatch: is_clike");
+static_assert(sizeof(ctype_compatibility_data) == 8, "ReCode type size mismatch: ctype_compatibility_data");
+static_assert(alignof(ctype_compatibility_data) == 4, "ReCode type alignment mismatch: ctype_compatibility_data");
+static_assert(offsetof(ctype_compatibility_data, id) == 0, "ReCode field offset mismatch: id");
+static_assert(offsetof(ctype_compatibility_data, is_clike) == 4, "ReCode field offset mismatch: is_clike");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_73f7cdc2eb543b5b
 
+} // namespace crt
 
 ```

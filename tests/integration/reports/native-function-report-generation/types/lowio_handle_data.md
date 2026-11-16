@@ -1,10 +1,10 @@
-# Type `__crt_lowio_handle_data`
+# Type `lowio_handle_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8ae9fc7f22326532e451858581ca3bd91a8ecb781281571a3e6ed4ef1e539013`
-- **Name:** `__crt_lowio_handle_data`
-- **Namespace:** `Global`
+- **Name:** `lowio_handle_data`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `72 bytes`
@@ -20,7 +20,7 @@
 | 1 | `0x28` | `osfhnd` | [`int8`](int8.md) | `8 bytes` |  |
 | 2 | `0x30` | `startpos` | [`int8`](int8.md) | `8 bytes` |  |
 | 3 | `0x38` | `osfile` | [`uint1`](uint1.md) | `1 bytes` |  |
-| 4 | `0x39` | `textmode` | [`__crt_lowio_text_mode`](__crt_lowio_text_mode.md) | `1 bytes` |  |
+| 4 | `0x39` | `textmode` | [`lowio_text_mode`](lowio_text_mode.md) | `1 bytes` |  |
 | 5 | `0x3A` | `_pipe_lookahead` | `PdbFunctionType_7541` | `3 bytes` |  |
 | 6 | `0x3D` | `dbcsBufferUsed` | [`uint1`](uint1.md) | `1 bytes, bits 2..2` |  |
 | 7 | `0x3D` | `unicode` | [`uint1`](uint1.md) | `1 bytes, bits 0..0` |  |
@@ -37,23 +37,27 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _RTL_CRITICAL_SECTION;
-struct __crt_lowio_handle_data;
-enum class __crt_lowio_text_mode : ::std::int8_t;
+namespace crt {
+struct lowio_handle_data;
+enum class lowio_text_mode : ::std::int8_t;
+} // namespace crt
 
 
 #include "types/builtins.h"
 #include "types/pdb/_global/_global.h"
+#include "types/pdb/crt/crt.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.8ae9fc7f22326532e451858581ca3bd91a8ecb781281571a3e6ed4ef1e539013">
 #ifndef RECODE_TYPE_DECL_34766916bcd7429c
 #define RECODE_TYPE_DECL_34766916bcd7429c
 #pragma pack(push, 1)
-struct alignas(8) __crt_lowio_handle_data {
+struct alignas(8) lowio_handle_data {
     _RTL_CRITICAL_SECTION lock; // offset 0 | No comment
     int8 osfhnd; // offset 40 | No comment
     int8 startpos; // offset 48 | No comment
     uint1 osfile; // offset 56 | No comment
-    __crt_lowio_text_mode textmode; // offset 57 | No comment
+    crt::lowio_text_mode textmode; // offset 57 | No comment
     int1 _pipe_lookahead[3]; // offset 58 | No comment
     ::std::uint8_t unicode : 1; // offset 61 | bit offset 0 | No comment
     ::std::uint8_t utf8translations : 1; // offset 61 | bit offset 1 | No comment
@@ -64,19 +68,20 @@ struct alignas(8) __crt_lowio_handle_data {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_lowio_handle_data) == 72, "ReCode type size mismatch: __crt_lowio_handle_data");
-static_assert(alignof(__crt_lowio_handle_data) == 8, "ReCode type alignment mismatch: __crt_lowio_handle_data");
-static_assert(offsetof(__crt_lowio_handle_data, lock) == 0, "ReCode field offset mismatch: lock");
-static_assert(offsetof(__crt_lowio_handle_data, osfhnd) == 40, "ReCode field offset mismatch: osfhnd");
-static_assert(offsetof(__crt_lowio_handle_data, startpos) == 48, "ReCode field offset mismatch: startpos");
-static_assert(offsetof(__crt_lowio_handle_data, osfile) == 56, "ReCode field offset mismatch: osfile");
-static_assert(offsetof(__crt_lowio_handle_data, textmode) == 57, "ReCode field offset mismatch: textmode");
-static_assert(offsetof(__crt_lowio_handle_data, _pipe_lookahead) == 58, "ReCode field offset mismatch: _pipe_lookahead");
-static_assert(offsetof(__crt_lowio_handle_data, mbBuffer) == 62, "ReCode field offset mismatch: mbBuffer");
+static_assert(sizeof(lowio_handle_data) == 72, "ReCode type size mismatch: lowio_handle_data");
+static_assert(alignof(lowio_handle_data) == 8, "ReCode type alignment mismatch: lowio_handle_data");
+static_assert(offsetof(lowio_handle_data, lock) == 0, "ReCode field offset mismatch: lock");
+static_assert(offsetof(lowio_handle_data, osfhnd) == 40, "ReCode field offset mismatch: osfhnd");
+static_assert(offsetof(lowio_handle_data, startpos) == 48, "ReCode field offset mismatch: startpos");
+static_assert(offsetof(lowio_handle_data, osfile) == 56, "ReCode field offset mismatch: osfile");
+static_assert(offsetof(lowio_handle_data, textmode) == 57, "ReCode field offset mismatch: textmode");
+static_assert(offsetof(lowio_handle_data, _pipe_lookahead) == 58, "ReCode field offset mismatch: _pipe_lookahead");
+static_assert(offsetof(lowio_handle_data, mbBuffer) == 62, "ReCode field offset mismatch: mbBuffer");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_34766916bcd7429c
 
+} // namespace crt
 
 ```

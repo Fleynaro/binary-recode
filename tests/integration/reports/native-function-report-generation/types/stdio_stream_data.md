@@ -1,10 +1,10 @@
-# Type `__crt_stdio_stream_data`
+# Type `stdio_stream_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.01efd95ec6a818c2da7460ef59c74b848390ef61b4ecace74aa22910d1568d96`
-- **Name:** `__crt_stdio_stream_data`
-- **Namespace:** `Global`
+- **Name:** `stdio_stream_data`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `88 bytes`
@@ -37,18 +37,21 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _RTL_CRITICAL_SECTION;
-struct __crt_stdio_stream_data;
 struct _iobuf;
+namespace crt {
+struct stdio_stream_data;
+} // namespace crt
 
 
 #include "types/builtins.h"
 #include "types/pdb/_global/_global.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.01efd95ec6a818c2da7460ef59c74b848390ef61b4ecace74aa22910d1568d96">
 #ifndef RECODE_TYPE_DECL_0fc83d9df4828735
 #define RECODE_TYPE_DECL_0fc83d9df4828735
 #pragma pack(push, 1)
-struct alignas(8) __crt_stdio_stream_data {
+struct alignas(8) stdio_stream_data {
     union {
         int1 *_ptr; // offset 0 | No comment
         _iobuf _public_file; // offset 0 | No comment
@@ -65,22 +68,23 @@ struct alignas(8) __crt_stdio_stream_data {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_stdio_stream_data) == 88, "ReCode type size mismatch: __crt_stdio_stream_data");
-static_assert(alignof(__crt_stdio_stream_data) == 8, "ReCode type alignment mismatch: __crt_stdio_stream_data");
-static_assert(offsetof(__crt_stdio_stream_data, _ptr) == 0, "ReCode field offset mismatch: _ptr");
-static_assert(offsetof(__crt_stdio_stream_data, _public_file) == 0, "ReCode field offset mismatch: _public_file");
-static_assert(offsetof(__crt_stdio_stream_data, _base) == 8, "ReCode field offset mismatch: _base");
-static_assert(offsetof(__crt_stdio_stream_data, _cnt) == 16, "ReCode field offset mismatch: _cnt");
-static_assert(offsetof(__crt_stdio_stream_data, _flags) == 20, "ReCode field offset mismatch: _flags");
-static_assert(offsetof(__crt_stdio_stream_data, _file) == 24, "ReCode field offset mismatch: _file");
-static_assert(offsetof(__crt_stdio_stream_data, _charbuf) == 28, "ReCode field offset mismatch: _charbuf");
-static_assert(offsetof(__crt_stdio_stream_data, _bufsiz) == 32, "ReCode field offset mismatch: _bufsiz");
-static_assert(offsetof(__crt_stdio_stream_data, _tmpfname) == 40, "ReCode field offset mismatch: _tmpfname");
-static_assert(offsetof(__crt_stdio_stream_data, _lock) == 48, "ReCode field offset mismatch: _lock");
+static_assert(sizeof(stdio_stream_data) == 88, "ReCode type size mismatch: stdio_stream_data");
+static_assert(alignof(stdio_stream_data) == 8, "ReCode type alignment mismatch: stdio_stream_data");
+static_assert(offsetof(stdio_stream_data, _ptr) == 0, "ReCode field offset mismatch: _ptr");
+static_assert(offsetof(stdio_stream_data, _public_file) == 0, "ReCode field offset mismatch: _public_file");
+static_assert(offsetof(stdio_stream_data, _base) == 8, "ReCode field offset mismatch: _base");
+static_assert(offsetof(stdio_stream_data, _cnt) == 16, "ReCode field offset mismatch: _cnt");
+static_assert(offsetof(stdio_stream_data, _flags) == 20, "ReCode field offset mismatch: _flags");
+static_assert(offsetof(stdio_stream_data, _file) == 24, "ReCode field offset mismatch: _file");
+static_assert(offsetof(stdio_stream_data, _charbuf) == 28, "ReCode field offset mismatch: _charbuf");
+static_assert(offsetof(stdio_stream_data, _bufsiz) == 32, "ReCode field offset mismatch: _bufsiz");
+static_assert(offsetof(stdio_stream_data, _tmpfname) == 40, "ReCode field offset mismatch: _tmpfname");
+static_assert(offsetof(stdio_stream_data, _lock) == 48, "ReCode field offset mismatch: _lock");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_0fc83d9df4828735
 
+} // namespace crt
 
 ```

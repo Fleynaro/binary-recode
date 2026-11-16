@@ -1,10 +1,10 @@
-# Type `__crt_qualified_locale_data`
+# Type `qualified_locale_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b0dd175ba13215744663863191d834ffa26067e847616e0ada9f384787abf3b6`
-- **Name:** `__crt_qualified_locale_data`
-- **Namespace:** `Global`
+- **Name:** `qualified_locale_data`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `776 bytes`
@@ -37,18 +37,21 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_ctype_compatibility_data;
-struct __crt_qualified_locale_data;
+namespace crt {
+struct ctype_compatibility_data;
+struct qualified_locale_data;
+} // namespace crt
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/crt/crt.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.b0dd175ba13215744663863191d834ffa26067e847616e0ada9f384787abf3b6">
 #ifndef RECODE_TYPE_DECL_7c8a3020c028c2a3
 #define RECODE_TYPE_DECL_7c8a3020c028c2a3
 #pragma pack(push, 1)
-struct alignas(4) __crt_qualified_locale_data {
+struct alignas(4) qualified_locale_data {
     wchar_t *pchLanguage; // offset 0 | No comment
     wchar_t *pchCountry; // offset 8 | No comment
     int4 iLocState; // offset 16 | No comment
@@ -58,29 +61,30 @@ struct alignas(4) __crt_qualified_locale_data {
     uint4 _cachecp; // offset 32 | No comment
     wchar_t _cachein[131]; // offset 36 | No comment
     wchar_t _cacheout[131]; // offset 298 | No comment
-    __crt_ctype_compatibility_data _Loc_c[5]; // offset 560 | No comment
+    crt::ctype_compatibility_data _Loc_c[5]; // offset 560 | No comment
     wchar_t _cacheLocaleName[85]; // offset 600 | No comment
     ::std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_qualified_locale_data) == 776, "ReCode type size mismatch: __crt_qualified_locale_data");
-static_assert(alignof(__crt_qualified_locale_data) == 4, "ReCode type alignment mismatch: __crt_qualified_locale_data");
-static_assert(offsetof(__crt_qualified_locale_data, pchLanguage) == 0, "ReCode field offset mismatch: pchLanguage");
-static_assert(offsetof(__crt_qualified_locale_data, pchCountry) == 8, "ReCode field offset mismatch: pchCountry");
-static_assert(offsetof(__crt_qualified_locale_data, iLocState) == 16, "ReCode field offset mismatch: iLocState");
-static_assert(offsetof(__crt_qualified_locale_data, iPrimaryLen) == 20, "ReCode field offset mismatch: iPrimaryLen");
-static_assert(offsetof(__crt_qualified_locale_data, bAbbrevLanguage) == 24, "ReCode field offset mismatch: bAbbrevLanguage");
-static_assert(offsetof(__crt_qualified_locale_data, bAbbrevCountry) == 28, "ReCode field offset mismatch: bAbbrevCountry");
-static_assert(offsetof(__crt_qualified_locale_data, _cachecp) == 32, "ReCode field offset mismatch: _cachecp");
-static_assert(offsetof(__crt_qualified_locale_data, _cachein) == 36, "ReCode field offset mismatch: _cachein");
-static_assert(offsetof(__crt_qualified_locale_data, _cacheout) == 298, "ReCode field offset mismatch: _cacheout");
-static_assert(offsetof(__crt_qualified_locale_data, _Loc_c) == 560, "ReCode field offset mismatch: _Loc_c");
-static_assert(offsetof(__crt_qualified_locale_data, _cacheLocaleName) == 600, "ReCode field offset mismatch: _cacheLocaleName");
+static_assert(sizeof(qualified_locale_data) == 776, "ReCode type size mismatch: qualified_locale_data");
+static_assert(alignof(qualified_locale_data) == 4, "ReCode type alignment mismatch: qualified_locale_data");
+static_assert(offsetof(qualified_locale_data, pchLanguage) == 0, "ReCode field offset mismatch: pchLanguage");
+static_assert(offsetof(qualified_locale_data, pchCountry) == 8, "ReCode field offset mismatch: pchCountry");
+static_assert(offsetof(qualified_locale_data, iLocState) == 16, "ReCode field offset mismatch: iLocState");
+static_assert(offsetof(qualified_locale_data, iPrimaryLen) == 20, "ReCode field offset mismatch: iPrimaryLen");
+static_assert(offsetof(qualified_locale_data, bAbbrevLanguage) == 24, "ReCode field offset mismatch: bAbbrevLanguage");
+static_assert(offsetof(qualified_locale_data, bAbbrevCountry) == 28, "ReCode field offset mismatch: bAbbrevCountry");
+static_assert(offsetof(qualified_locale_data, _cachecp) == 32, "ReCode field offset mismatch: _cachecp");
+static_assert(offsetof(qualified_locale_data, _cachein) == 36, "ReCode field offset mismatch: _cachein");
+static_assert(offsetof(qualified_locale_data, _cacheout) == 298, "ReCode field offset mismatch: _cacheout");
+static_assert(offsetof(qualified_locale_data, _Loc_c) == 560, "ReCode field offset mismatch: _Loc_c");
+static_assert(offsetof(qualified_locale_data, _cacheLocaleName) == 600, "ReCode field offset mismatch: _cacheLocaleName");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_7c8a3020c028c2a3
 
+} // namespace crt
 
 ```

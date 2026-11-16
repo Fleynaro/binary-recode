@@ -1,10 +1,10 @@
-# Type `__crt_hmodule_traits`
+# Type `hmodule_traits`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d266da20183f715c472ad3762f4f5588d71192a68dc530c70a4ab80b18d49c0d`
-- **Name:** `__crt_hmodule_traits`
-- **Namespace:** `Global`
+- **Name:** `hmodule_traits`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,24 +21,28 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_hmodule_traits;
+namespace crt {
+struct hmodule_traits;
+} // namespace crt
 
 
+namespace crt {
 // <recode-type id="type.pdb.named.d266da20183f715c472ad3762f4f5588d71192a68dc530c70a4ab80b18d49c0d">
 #ifndef RECODE_TYPE_DECL_a9b4508d859422d0
 #define RECODE_TYPE_DECL_a9b4508d859422d0
 #pragma pack(push, 1)
-struct alignas(1) __crt_hmodule_traits {
+struct alignas(1) hmodule_traits {
     ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_hmodule_traits) == 1, "ReCode type size mismatch: __crt_hmodule_traits");
-static_assert(alignof(__crt_hmodule_traits) == 1, "ReCode type alignment mismatch: __crt_hmodule_traits");
+static_assert(sizeof(hmodule_traits) == 1, "ReCode type size mismatch: hmodule_traits");
+static_assert(alignof(hmodule_traits) == 1, "ReCode type alignment mismatch: hmodule_traits");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_a9b4508d859422d0
 
+} // namespace crt
 
 ```

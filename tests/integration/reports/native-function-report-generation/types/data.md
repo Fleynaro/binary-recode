@@ -1,10 +1,10 @@
-# Type `__crt_locale_data`
+# Type `data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.75b23715e2cffa1a2c32fa11472c000410e15e79499b8405a26040a96cd9ecb0`
-- **Name:** `__crt_locale_data`
-- **Namespace:** `Global`
+- **Name:** `data`
+- **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `344 bytes`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `_public` | [`__crt_locale_data_public`](__crt_locale_data_public.md) | `16 bytes` |  |
+| 0 | `0x0` | `_public` | [`data_public`](data_public.md) | `16 bytes` |  |
 | 1 | `0x10` | `refcount` | [`int4`](int4.md) | `4 bytes` |  |
 | 2 | `0x14` | `lc_collate_cp` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 3 | `0x18` | `lc_time_cp` | [`uint4`](uint4.md) | `4 bytes` |  |
@@ -42,27 +42,33 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_lc_time_data;
-struct __crt_locale_data;
-struct __crt_locale_data_public_;
-struct __crt_locale_refcount;
+namespace crt {
+struct lc_time_data;
+namespace locale {
+struct data;
+struct data_public;
+struct refcount;
+} // namespace locale
+} // namespace crt
 struct lconv;
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/crt/locale/locale.h"
 
+namespace crt {
+namespace locale {
 // <recode-type id="type.pdb.named.75b23715e2cffa1a2c32fa11472c000410e15e79499b8405a26040a96cd9ecb0">
 #ifndef RECODE_TYPE_DECL_3d8c84b842deeb2d
 #define RECODE_TYPE_DECL_3d8c84b842deeb2d
 #pragma pack(push, 1)
-struct alignas(8) __crt_locale_data {
-    __crt_locale_data_public_ _public; // offset 0 | No comment
+struct alignas(8) data {
+    crt::locale::data_public _public; // offset 0 | No comment
     int4 refcount; // offset 16 | No comment
     uint4 lc_collate_cp; // offset 20 | No comment
     uint4 lc_time_cp; // offset 24 | No comment
     int4 lc_clike; // offset 28 | No comment
-    __crt_locale_refcount lc_category[6]; // offset 32 | No comment
+    crt::locale::refcount lc_category[6]; // offset 32 | No comment
     int4 *lconv_intl_refcount; // offset 224 | No comment
     int4 *lconv_num_refcount; // offset 232 | No comment
     int4 *lconv_mon_refcount; // offset 240 | No comment
@@ -71,33 +77,35 @@ struct alignas(8) __crt_locale_data {
     uint2 *ctype1; // offset 264 | No comment
     uint1 *pclmap; // offset 272 | No comment
     uint1 *pcumap; // offset 280 | No comment
-    __crt_lc_time_data *lc_time_curr; // offset 288 | No comment
+    crt::lc_time_data *lc_time_curr; // offset 288 | No comment
     wchar_t *locale_name[6]; // offset 296 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_data) == 344, "ReCode type size mismatch: __crt_locale_data");
-static_assert(alignof(__crt_locale_data) == 8, "ReCode type alignment mismatch: __crt_locale_data");
-static_assert(offsetof(__crt_locale_data, _public) == 0, "ReCode field offset mismatch: _public");
-static_assert(offsetof(__crt_locale_data, refcount) == 16, "ReCode field offset mismatch: refcount");
-static_assert(offsetof(__crt_locale_data, lc_collate_cp) == 20, "ReCode field offset mismatch: lc_collate_cp");
-static_assert(offsetof(__crt_locale_data, lc_time_cp) == 24, "ReCode field offset mismatch: lc_time_cp");
-static_assert(offsetof(__crt_locale_data, lc_clike) == 28, "ReCode field offset mismatch: lc_clike");
-static_assert(offsetof(__crt_locale_data, lc_category) == 32, "ReCode field offset mismatch: lc_category");
-static_assert(offsetof(__crt_locale_data, lconv_intl_refcount) == 224, "ReCode field offset mismatch: lconv_intl_refcount");
-static_assert(offsetof(__crt_locale_data, lconv_num_refcount) == 232, "ReCode field offset mismatch: lconv_num_refcount");
-static_assert(offsetof(__crt_locale_data, lconv_mon_refcount) == 240, "ReCode field offset mismatch: lconv_mon_refcount");
-static_assert(offsetof(__crt_locale_data, lconv) == 248, "ReCode field offset mismatch: lconv");
-static_assert(offsetof(__crt_locale_data, ctype1_refcount) == 256, "ReCode field offset mismatch: ctype1_refcount");
-static_assert(offsetof(__crt_locale_data, ctype1) == 264, "ReCode field offset mismatch: ctype1");
-static_assert(offsetof(__crt_locale_data, pclmap) == 272, "ReCode field offset mismatch: pclmap");
-static_assert(offsetof(__crt_locale_data, pcumap) == 280, "ReCode field offset mismatch: pcumap");
-static_assert(offsetof(__crt_locale_data, lc_time_curr) == 288, "ReCode field offset mismatch: lc_time_curr");
-static_assert(offsetof(__crt_locale_data, locale_name) == 296, "ReCode field offset mismatch: locale_name");
+static_assert(sizeof(data) == 344, "ReCode type size mismatch: data");
+static_assert(alignof(data) == 8, "ReCode type alignment mismatch: data");
+static_assert(offsetof(data, _public) == 0, "ReCode field offset mismatch: _public");
+static_assert(offsetof(data, refcount) == 16, "ReCode field offset mismatch: refcount");
+static_assert(offsetof(data, lc_collate_cp) == 20, "ReCode field offset mismatch: lc_collate_cp");
+static_assert(offsetof(data, lc_time_cp) == 24, "ReCode field offset mismatch: lc_time_cp");
+static_assert(offsetof(data, lc_clike) == 28, "ReCode field offset mismatch: lc_clike");
+static_assert(offsetof(data, lc_category) == 32, "ReCode field offset mismatch: lc_category");
+static_assert(offsetof(data, lconv_intl_refcount) == 224, "ReCode field offset mismatch: lconv_intl_refcount");
+static_assert(offsetof(data, lconv_num_refcount) == 232, "ReCode field offset mismatch: lconv_num_refcount");
+static_assert(offsetof(data, lconv_mon_refcount) == 240, "ReCode field offset mismatch: lconv_mon_refcount");
+static_assert(offsetof(data, lconv) == 248, "ReCode field offset mismatch: lconv");
+static_assert(offsetof(data, ctype1_refcount) == 256, "ReCode field offset mismatch: ctype1_refcount");
+static_assert(offsetof(data, ctype1) == 264, "ReCode field offset mismatch: ctype1");
+static_assert(offsetof(data, pclmap) == 272, "ReCode field offset mismatch: pclmap");
+static_assert(offsetof(data, pcumap) == 280, "ReCode field offset mismatch: pcumap");
+static_assert(offsetof(data, lc_time_curr) == 288, "ReCode field offset mismatch: lc_time_curr");
+static_assert(offsetof(data, locale_name) == 296, "ReCode field offset mismatch: locale_name");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_3d8c84b842deeb2d
 
+} // namespace locale
+} // namespace crt
 
 ```

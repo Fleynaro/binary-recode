@@ -2,22 +2,14 @@
 
 ## Type information
 
-- **Identity:** `type.pdb.named.978785368e1d56a6595455f6031b651c44ce3d85f44a99e9335ccc22cfcb1b40`
+- **Identity:** `type.pdb.signature.opaque.978785368e1d56a6595455f6031b651c44ce3d85f44a99e9335ccc22cfcb1b40`
 - **Name:** `__crt_locale_pointers`
 - **Namespace:** `Global`
 - **Kind:** `structure`
-- **Path:** `PDB`
-- **Size:** `16 bytes`
-- **Alignment:** `8 bytes`
+- **Path:** `<none>`
+- **Size:** `0 bytes`
+- **Alignment:** `1 bytes`
 - **Signed:** `false`
-- **Source archive:** `PDB Universal`
-
-## Fields
-
-| Ordinal | Offset | Field | Type | Storage | Comment |
-| ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `locinfo` | `PdbFunctionType_4221` | `8 bytes` |  |
-| 1 | `0x8` | `mbcinfo` | `PdbFunctionType_4227` | `8 bytes` |  |
 
 ## Generated C++
 
@@ -28,29 +20,22 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_locale_data;
 struct __crt_locale_pointers_;
-struct __crt_multibyte_data;
 
 
-// <recode-type id="type.pdb.named.978785368e1d56a6595455f6031b651c44ce3d85f44a99e9335ccc22cfcb1b40">
-#ifndef RECODE_TYPE_DECL_b4707ad97f663d3d
-#define RECODE_TYPE_DECL_b4707ad97f663d3d
+// <recode-type id="type.pdb.signature.opaque.978785368e1d56a6595455f6031b651c44ce3d85f44a99e9335ccc22cfcb1b40">
+#ifndef RECODE_TYPE_DECL_df21f8cb46de6a91
+#define RECODE_TYPE_DECL_df21f8cb46de6a91
 #pragma pack(push, 1)
-struct alignas(8) __crt_locale_pointers_ {
-    __crt_locale_data *locinfo; // offset 0 | No comment
-    __crt_multibyte_data *mbcinfo; // offset 8 | No comment
+struct alignas(1) __crt_locale_pointers_ {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_pointers_) == 16, "ReCode type size mismatch: __crt_locale_pointers_");
-static_assert(alignof(__crt_locale_pointers_) == 8, "ReCode type alignment mismatch: __crt_locale_pointers_");
-static_assert(offsetof(__crt_locale_pointers_, locinfo) == 0, "ReCode field offset mismatch: locinfo");
-static_assert(offsetof(__crt_locale_pointers_, mbcinfo) == 8, "ReCode field offset mismatch: mbcinfo");
+static_assert(alignof(__crt_locale_pointers_) == 1, "ReCode type alignment mismatch: __crt_locale_pointers_");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
-#endif // RECODE_TYPE_DECL_b4707ad97f663d3d
+#endif // RECODE_TYPE_DECL_df21f8cb46de6a91
 
 
 ```

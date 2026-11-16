@@ -13,6 +13,7 @@ import recode.core.address;
 import recode.core.bytes;
 import recode.core.contracts.migration;
 import recode.core.diagnostics;
+import recode.core.entity_namespace_inference;
 import recode.core.flow;
 import recode.core.generated_source;
 import recode.core.identifiers;
@@ -421,6 +422,12 @@ class GzfEntityExtractor final {
         std::unordered_set<std::uint64_t> function_signature_type_ids;
         /// One-hop pointer, array, and typedef relationships used to resolve aggregate callback fields.
         std::unordered_map<std::uint64_t, std::uint64_t> function_signature_wrapper_targets;
+        /// Shared prefix plan applied to datatype, function, symbol, and namespace payloads before emission.
+        core::EntityNamespaceInferencePlan entity_namespace_plan;
+        /// Number of candidate observations accumulated in the temporary frequency table.
+        std::uint64_t namespace_inference_candidate_observations{};
+        /// Number of unique source namespace path nodes considered as entities.
+        std::uint64_t namespace_inference_namespace_nodes{};
     };
 
     /// Builds typed common references in parallel while the caller retains bounded, ordered sink ownership.
@@ -1368,7 +1375,8 @@ public:
                     core::DiagnosticCode::resource_unavailable,
                     "The GZF datatype worker has no active source table"));
             return build_record_payload(*table, row, *address_decoder, worker_index, instruction_decoder,
-                                        builtin_type_widths, instruction_prototypes, &data_type_lookup);
+                                        builtin_type_widths, instruction_prototypes, &data_type_lookup, nullptr,
+                                        &generated_source_grouping_plan.entity_namespace_plan);
         };
         for (const auto* table_pointer : extraction_tables) {
             const auto& table = *table_pointer;
@@ -1421,7 +1429,8 @@ public:
                                                                  calling_convention_lookup,
                                                                  function_convention_lookup_hits,
                                                                  function_convention_lookup_catalog_misses,
-                                                                 function_convention_lookup_fallbacks);
+                                                                  function_convention_lookup_fallbacks,
+                                                                  generated_source_grouping_plan.entity_namespace_plan);
                                 }
                                 const auto symbol = worker_index.find_record("Symbols", function.key);
                                 if (!symbol)
@@ -1437,7 +1446,8 @@ public:
                                     function_field_dom_fallbacks,
                                     calling_convention_lookup, function_convention_lookup_hits,
                                     function_convention_lookup_catalog_misses,
-                                    function_convention_lookup_fallbacks);
+                                    function_convention_lookup_fallbacks,
+                                    generated_source_grouping_plan.entity_namespace_plan);
                             } catch (const std::exception& error) {
                                 return std::unexpected(record_error(
                                     "Unexpected function-row decoding error: " + std::string{error.what()},
@@ -1678,7 +1688,8 @@ public:
                                 function_field_dom_fallbacks,
                                 calling_convention_lookup,
                                 function_convention_lookup_hits, function_convention_lookup_catalog_misses,
-                                function_convention_lookup_fallbacks);
+                                function_convention_lookup_fallbacks,
+                                generated_source_grouping_plan.entity_namespace_plan);
                             if (!entity)
                                 return std::unexpected(entity.error());
                             const auto result = emit(std::move(*entity), accept, progress);
@@ -1700,7 +1711,8 @@ public:
                             function_field_dom_fallbacks,
                             calling_convention_lookup,
                             function_convention_lookup_hits, function_convention_lookup_catalog_misses,
-                            function_convention_lookup_fallbacks);
+                            function_convention_lookup_fallbacks,
+                            generated_source_grouping_plan.entity_namespace_plan);
                         if (!entity)
                             return std::unexpected(entity.error());
                         const auto result = emit(std::move(*entity), accept, progress);
@@ -2125,10 +2137,32 @@ public:
                                        ? core::Result<Json>{std::move(*normalized_payload)}
                                        : build_record_payload(
                                              table, row, *address_decoder, source_index, instruction_decoder,
-                                             builtin_type_widths, instruction_prototypes, &data_type_lookup);
+                                             builtin_type_widths, instruction_prototypes, &data_type_lookup, nullptr,
+                                             &generated_source_grouping_plan.entity_namespace_plan);
                     if (!payload)
                         return std::unexpected(payload.error());
                     auto record_payload = std::move(*payload);
+                    if (kind == "symbol") {
+                        const auto symbol_type = unsigned_value(field_value(row.fields_json, "Symbol Type"));
+                        if (symbol_type && *symbol_type != 6U && *symbol_type != 7U) {
+                            const auto name = record_payload.value("name", std::string{});
+                            const auto namespace_name = record_payload.value("namespace", std::string{});
+                            // Only SymbolType.NAMESPACE is a namespace entity; class and library symbols have their
+                            // own source meaning even though Ghidra also permits them to own child symbols.
+                            const bool namespace_entity = *symbol_type == ghidra_namespace_symbol_type;
+                            // Ghidra's default FUN_/DAT_ labels are placeholders, not useful prefix evidence.
+                            // Their containing namespace still contributes through the path-only candidate set.
+                            const bool infer_name = namespace_entity ||
+                                                    (record_payload.value("source", std::string{}) != "DEFAULT" &&
+                                                     !name.empty());
+                            const auto inferred = generated_source_grouping_plan.entity_namespace_plan.apply(
+                                infer_name ? std::string_view{name} : std::string_view{}, namespace_name,
+                                namespace_entity);
+                            if (infer_name)
+                                record_payload["name"] = inferred.name;
+                            record_payload["namespace"] = inferred.namespace_name;
+                        }
+                    }
                     const auto add_function_type_use = [&](std::string owner_id, const Json& reference,
                                                            std::vector<core::GeneratedTypeFunctionOwner>& destination) {
                         if (!function_signature_owner_tracking_complete || !reference.is_string())
@@ -2567,10 +2601,16 @@ public:
                 if (function_namespace->empty())
                     return {};
 
+                const auto symbol_flags = unsigned_value(field_value(symbol.fields_json, "Flags"));
+                const bool infer_import_name = !symbol_flags ||
+                                               ghidra_symbol_source_name(*symbol_flags) != "DEFAULT";
+                const auto inferred_import = generated_source_grouping_plan.entity_namespace_plan.apply(
+                    infer_import_name ? std::string_view{name} : std::string_view{}, *function_namespace);
+
                 Json payload{{"schema_version", 1},
-                             {"name", name},
+                             {"name", infer_import_name ? inferred_import.name : name},
                              {"entry", address_decoder->decode(iat_address)},
-                             {"namespace", *function_namespace},
+                             {"namespace", inferred_import.namespace_name},
                              {"body_ranges", Json::array()},
                              {"external", true},
                              {"no_return", false},
@@ -2809,6 +2849,8 @@ private:
     /// Values persisted by Ghidra SymbolType.java for function and parameter symbols in Symbols rows.
     static constexpr std::uint64_t ghidra_function_symbol_type{5U};
     static constexpr std::uint64_t ghidra_parameter_symbol_type{6U};
+    /// Ghidra's persisted SymbolType.NAMESPACE ID; class and library scopes must retain their entity kind.
+    static constexpr std::uint64_t ghidra_namespace_symbol_type{3U};
     /// Retains at most 131,072 datatype rows and 32 MiB of display-name bytes for concurrent Data normalization.
     static constexpr std::size_t maximum_data_type_lookup_entries{131'072U};
     static constexpr std::size_t maximum_data_type_name_bytes{32U * 1024U * 1024U};
@@ -3228,6 +3270,10 @@ private:
               write_transaction_open_(std::exchange(other.write_transaction_open_, false)),
               source_indexes_created_(std::exchange(other.source_indexes_created_, false)),
               source_row_insert_(std::exchange(other.source_row_insert_, nullptr)),
+              namespace_inference_candidate_insert_(std::exchange(other.namespace_inference_candidate_insert_, nullptr)),
+              namespace_inference_namespace_path_insert_(
+                  std::exchange(other.namespace_inference_namespace_path_insert_, nullptr)),
+              namespace_inference_candidates_scan_(std::exchange(other.namespace_inference_candidates_scan_, nullptr)),
               named_data_symbol_address_insert_(std::exchange(other.named_data_symbol_address_insert_, nullptr)),
               named_data_symbol_lookup_(std::exchange(other.named_data_symbol_lookup_, nullptr)),
               import_iat_slot_insert_(std::exchange(other.import_iat_slot_insert_, nullptr)),
@@ -3274,7 +3320,10 @@ private:
               receiver_type_cache_(std::move(other.receiver_type_cache_)),
               resolver_cache_stats_(other.resolver_cache_stats_),
               resolver_cache_entries_(std::exchange(other.resolver_cache_entries_, 0U)),
-              function_parameter_rows_staged_(std::exchange(other.function_parameter_rows_staged_, 0U)) {
+              function_parameter_rows_staged_(std::exchange(other.function_parameter_rows_staged_, 0U)),
+              namespace_inference_candidate_observations_(
+                  std::exchange(other.namespace_inference_candidate_observations_, 0U)),
+              namespace_inference_namespace_nodes_(std::exchange(other.namespace_inference_namespace_nodes_, 0U)) {
             other.directory_.clear();
         }
 
@@ -3764,6 +3813,103 @@ private:
         /// @return Number of successfully staged Symbols rows with Ghidra type code 6.
         [[nodiscard]] std::uint64_t function_parameter_rows_staged() const noexcept {
             return function_parameter_rows_staged_;
+        }
+
+        /// Starts the temporary disk-backed frequency index after source rows and their lookup indexes are committed.
+        /// @return Success when namespace candidate observations can be written.
+        [[nodiscard]] core::Result<void> begin_entity_namespace_inference_writes() {
+            if (write_transaction_open_ || !source_indexes_created_)
+                return std::unexpected(storage_error(
+                    "The GZF namespace-inference index requires a committed source-row index", database_));
+            const auto begun = execute("BEGIN IMMEDIATE;");
+            if (!begun)
+                return begun;
+            write_transaction_open_ = true;
+            namespace_inference_candidate_observations_ = 0U;
+            namespace_inference_namespace_nodes_ = 0U;
+            return {};
+        }
+
+        /// Adds one source-row type, function, global, or namespace observation to the temporary index.
+        /// @param name Original unqualified entity or namespace-component spelling.
+        /// @param namespace_name Existing source namespace path.
+        /// @param namespace_entity True when `name` itself is an existing namespace node.
+        /// @return Success after candidate and namespace-path rows are staged.
+        [[nodiscard]] core::Result<void> record_entity_namespace_inference_observation(
+            std::string_view name, std::string_view namespace_name, bool namespace_entity = false) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF namespace-inference index is not writable", database_));
+            if (namespace_entity) {
+                std::string full_path;
+                if (!namespace_name.empty()) {
+                    full_path.assign(namespace_name);
+                    full_path += "::";
+                }
+                full_path.append(name);
+                return record_entity_namespace_path(full_path);
+            }
+            const auto indexed_path = record_entity_namespace_path(namespace_name);
+            if (!indexed_path)
+                return indexed_path;
+            const auto candidates = core::EntityNamespaceInferencePlan::candidate_prefixes(
+                {name, namespace_name, namespace_entity});
+            for (std::size_t index{}; index < candidates.count; ++index) {
+                const auto inserted = increment_entity_namespace_candidate(candidates.values[index]);
+                if (!inserted)
+                    return inserted;
+            }
+            return {};
+        }
+
+        /// Finalizes the temporary frequency table and returns only prefixes meeting the shared support threshold.
+        /// @return Deterministic shared plan with qualifying prefixes, or a temporary-storage diagnostic.
+        [[nodiscard]] core::Result<core::EntityNamespaceInferencePlan> finish_entity_namespace_inference_writes() {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF namespace-inference index is not writable", database_));
+            const auto committed = execute("COMMIT;");
+            if (!committed)
+                return std::unexpected(committed.error());
+            write_transaction_open_ = false;
+            constexpr std::string_view sql{
+                "SELECT candidate FROM entity_namespace_inference_candidates "
+                "WHERE support_count>=? ORDER BY candidate;"};
+            if (!prepare_cached(namespace_inference_candidates_scan_, sql))
+                return std::unexpected(storage_error(
+                    "Unable to prepare the GZF namespace-inference frequency scan", database_));
+            reset_statement(namespace_inference_candidates_scan_);
+            const auto threshold_bound = sqlite3_bind_int64(
+                namespace_inference_candidates_scan_, 1,
+                static_cast<sqlite3_int64>(core::entity_namespace_inference_minimum_support));
+            if (threshold_bound != SQLITE_OK)
+                return std::unexpected(storage_error(
+                    "Unable to bind the GZF namespace-inference support threshold", database_));
+            std::vector<std::string> supported_prefixes;
+            while (true) {
+                const auto step = sqlite3_step(namespace_inference_candidates_scan_);
+                if (step == SQLITE_DONE)
+                    break;
+                if (step != SQLITE_ROW) {
+                    const auto error = storage_error(
+                        "Unable to read GZF namespace-inference prefix frequencies", database_);
+                    reset_statement(namespace_inference_candidates_scan_);
+                    return std::unexpected(error);
+                }
+                const auto candidate = column_text(namespace_inference_candidates_scan_, 0);
+                if (candidate)
+                    supported_prefixes.push_back(*candidate);
+            }
+            reset_statement(namespace_inference_candidates_scan_);
+            return core::EntityNamespaceInferencePlan::from_supported_prefixes(supported_prefixes);
+        }
+
+        /// Reports candidate observations accumulated in the extraction-scoped prefix-frequency table.
+        [[nodiscard]] std::uint64_t namespace_inference_candidate_observations() const noexcept {
+            return namespace_inference_candidate_observations_;
+        }
+
+        /// Reports distinct existing namespace path nodes counted as namespace entities.
+        [[nodiscard]] std::uint64_t namespace_inference_namespace_nodes() const noexcept {
+            return namespace_inference_namespace_nodes_;
         }
 
         /// Adds one decoded function body interval to the owner-keyed scratch index.
@@ -4580,6 +4726,82 @@ private:
         }
 
     private:
+        /// Increments one candidate's distinct-entity support count in the extraction-scoped table.
+        [[nodiscard]] core::Result<void> increment_entity_namespace_candidate(std::string_view candidate) {
+            constexpr std::string_view sql{
+                "INSERT INTO entity_namespace_inference_candidates(candidate,support_count) VALUES(?,1) "
+                "ON CONFLICT(candidate) DO UPDATE SET support_count=support_count+1;"};
+            if (!prepare_cached(namespace_inference_candidate_insert_, sql))
+                return std::unexpected(storage_error(
+                    "Unable to prepare a GZF namespace-inference candidate write", database_));
+            reset_statement(namespace_inference_candidate_insert_);
+            const auto bound = bind_text(namespace_inference_candidate_insert_, 1, candidate);
+            const auto step = bound ? sqlite3_step(namespace_inference_candidate_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error(
+                    "Unable to stage a GZF namespace-inference candidate", database_);
+                reset_statement(namespace_inference_candidate_insert_);
+                return std::unexpected(error);
+            }
+            ++namespace_inference_candidate_observations_;
+            reset_statement(namespace_inference_candidate_insert_);
+            return {};
+        }
+
+        /// Adds each unique namespace node once and counts it as an entity alongside its members.
+        /// @param namespace_path Full source path; empty global scope contributes no namespace entity.
+        /// @return Success after all unique path components and their candidates are staged.
+        [[nodiscard]] core::Result<void> record_entity_namespace_path(std::string_view namespace_path) {
+            if (namespace_path.empty())
+                return {};
+            std::string full_path;
+            std::string parent_path;
+            std::size_t begin{};
+            std::size_t component_count{};
+            while (begin < namespace_path.size() &&
+                   component_count < core::entity_namespace_inference_maximum_path_components) {
+                const auto separator = namespace_path.find("::", begin);
+                const auto end = separator == std::string_view::npos ? namespace_path.size() : separator;
+                const auto component = namespace_path.substr(begin, end - begin);
+                if (!component.empty()) {
+                    if (!full_path.empty())
+                        full_path += "::";
+                    full_path.append(component);
+                    constexpr std::string_view sql{
+                        "INSERT OR IGNORE INTO entity_namespace_inference_nodes(path) VALUES(?);"};
+                    if (!prepare_cached(namespace_inference_namespace_path_insert_, sql))
+                        return std::unexpected(storage_error(
+                            "Unable to prepare a GZF namespace-node write", database_));
+                    reset_statement(namespace_inference_namespace_path_insert_);
+                    const auto bound = bind_text(namespace_inference_namespace_path_insert_, 1, full_path);
+                    const auto step = bound ? sqlite3_step(namespace_inference_namespace_path_insert_) : SQLITE_TOOBIG;
+                    if (step != SQLITE_DONE) {
+                        const auto error = storage_error("Unable to stage a GZF namespace node", database_);
+                        reset_statement(namespace_inference_namespace_path_insert_);
+                        return std::unexpected(error);
+                    }
+                    const bool first_observation = sqlite3_changes(database_) == 1;
+                    reset_statement(namespace_inference_namespace_path_insert_);
+                    if (first_observation) {
+                        ++namespace_inference_namespace_nodes_;
+                        const auto candidates = core::EntityNamespaceInferencePlan::candidate_prefixes(
+                            {component, parent_path, true});
+                        for (std::size_t index{}; index < candidates.count; ++index) {
+                            const auto inserted = increment_entity_namespace_candidate(candidates.values[index]);
+                            if (!inserted)
+                                return inserted;
+                        }
+                    }
+                    parent_path = full_path;
+                }
+                ++component_count;
+                if (separator == std::string_view::npos)
+                    break;
+                begin = separator + 2U;
+            }
+            return {};
+        }
+
         /// Opens the bounded write transaction and creates the source row and function-range lookup tables.
         /// @return Success after schema creation, or a SQLite/disk-space diagnostic.
         [[nodiscard]] core::Result<void> initialize() {
@@ -4590,6 +4812,9 @@ private:
                 "PRAGMA mmap_size=0; PRAGMA temp_store=FILE; "
                 "CREATE TABLE source_rows(row_id INTEGER PRIMARY KEY,table_name TEXT NOT NULL,source_key TEXT NOT NULL,"
                 "fields_json TEXT NOT NULL,parent_id TEXT NOT NULL DEFAULT '',record_type INTEGER); "
+                "CREATE TABLE entity_namespace_inference_candidates(candidate TEXT PRIMARY KEY,support_count INTEGER "
+                "NOT NULL) WITHOUT ROWID; "
+                "CREATE TABLE entity_namespace_inference_nodes(path TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE named_data_symbol_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE import_iat_slots(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE external_iat_mappings(external_key TEXT PRIMARY KEY,iat_key TEXT NOT NULL) WITHOUT ROWID; "
@@ -4636,7 +4861,9 @@ private:
 
         /// Finalizes all prepared statements before the connection is closed.
         void finalize_statements() {
-                for (auto* statement : {source_row_insert_, named_data_symbol_address_insert_,
+                for (auto* statement : {source_row_insert_, namespace_inference_candidate_insert_,
+                                     namespace_inference_namespace_path_insert_, namespace_inference_candidates_scan_,
+                                     named_data_symbol_address_insert_,
                                      named_data_symbol_lookup_, named_symbol_data_type_insert_,
                                      import_iat_slot_insert_, external_iat_mapping_insert_, external_iat_mapping_lookup_,
                                      named_symbol_data_type_lookup_, function_range_insert_, source_scan_, nested_source_scan_,
@@ -4765,6 +4992,12 @@ private:
         bool source_indexes_created_{};
         /// Reused insert statement for staged source rows; avoids preparing once per entity.
         sqlite3_stmt* source_row_insert_{};
+        /// Reused frequency upsert for one normalized prefix.
+        sqlite3_stmt* namespace_inference_candidate_insert_{};
+        /// Reused insert that de-duplicates namespace nodes found through symbol and datatype scopes.
+        sqlite3_stmt* namespace_inference_namespace_path_insert_{};
+        /// Reused grouped read that returns only prefixes with sufficient support.
+        sqlite3_stmt* namespace_inference_candidates_scan_{};
         /// Reused insert statement for the bounded set of named labels and global variables with source addresses.
         sqlite3_stmt* named_data_symbol_address_insert_{};
         /// Reused address membership query while the streamed Data table is normalized.
@@ -4851,6 +5084,10 @@ private:
         std::size_t resolver_cache_entries_{};
         /// Number of saved PARAMETER rows represented by the bounded partial index.
         std::uint64_t function_parameter_rows_staged_{};
+        /// Candidate observations accumulated in the temporary disk-backed frequency table.
+        std::uint64_t namespace_inference_candidate_observations_{};
+        /// Unique existing namespace path nodes inserted into the temporary inference table.
+        std::uint64_t namespace_inference_namespace_nodes_{};
 
         /// Adopts a staging directory and SQLite connection with explicit cleanup and worker-cache ownership.
         /// @param directory Newly created extraction-owned temporary directory.
@@ -5442,11 +5679,15 @@ private:
             for (const auto& [kind, expected] : totals_) {
                 const auto found = families_.find(kind);
                 const auto actual = found == families_.end() ? 0U : found->second.completed;
-                if (actual != expected)
+                if (actual != expected) {
+                    const auto mismatch = "GZF entity family '" + kind + "' emitted " +
+                                          std::to_string(actual) + " rows; preflight expected " +
+                                          std::to_string(expected);
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
-                        "The GZF entity count disagrees with its saved manager table count",
-                        "Retry the import with a compatible Ghidra database version."));
+                        mismatch,
+                        "Check the source entity counts and derived preflight totals."));
+                }
             }
             return {};
         }
@@ -5682,6 +5923,10 @@ private:
     /// @return Stable shard counts and the exact number of generated headers.
     [[nodiscard]] static core::Result<SourceFileGroupingPlan> count_unique_generated_source_groups(
         const std::vector<GzfTableDescriptor>& catalog, SourceRecordIndex& source_index) {
+        const auto namespace_inference_started = std::chrono::steady_clock::now();
+        const auto inference_writes = source_index.begin_entity_namespace_inference_writes();
+        if (!inference_writes)
+            return std::unexpected(inference_writes.error());
         static constexpr std::size_t maximum_source_key_cache_entries{131'072U};
         telemetry::Span count_span{"migration.ghidra.gzf.count_type_headers", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "project"};
@@ -5728,6 +5973,14 @@ private:
                         if (!category_path)
                             return std::unexpected(category_path.error());
                         const auto group_root = GzfSourceFileGrouping::root_key(*category_path, table_name);
+                        const auto raw_name = field_value(row.fields_json, "Name");
+                        const auto type_name = raw_name.is_string()
+                                                   ? std::string_view{raw_name.get_ref<const std::string&>()}
+                                                   : std::string_view{};
+                        const auto recorded_type = source_index.record_entity_namespace_inference_observation(
+                            type_name, *category_path);
+                        if (!recorded_type)
+                            return recorded_type;
                         if (table_name == "Function Definitions" || table_name == "Pointers" ||
                             table_name == "Arrays" || table_name == "Typedefs") {
                             std::uint64_t source_type_id{};
@@ -5757,7 +6010,82 @@ private:
                 return std::unexpected(scanned.error());
             }
         }
+
+        std::uint64_t symbol_observations{};
+        const auto symbols_scanned = source_index.for_each_record(
+            "Symbols", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto raw_name = field_value(row.fields_json, "Name");
+                const auto name = raw_name.is_string() ? raw_name.get<std::string>() : std::string{};
+                const auto symbol_type = unsigned_value(field_value(row.fields_json, "Symbol Type"));
+                if (symbol_type && (*symbol_type == 6U || *symbol_type == 7U))
+                    return {};
+                const auto namespace_id = unsigned_value(field_value(row.fields_json, "Namespace")).value_or(0U);
+                const auto namespace_path = namespace_id == 0U
+                                                ? core::Result<std::string>{std::string{}}
+                                                : resolve_namespace_path(source_index, namespace_id);
+                if (!namespace_path)
+                    return std::unexpected(namespace_path.error());
+                const bool namespace_entity = symbol_type && !name.empty() &&
+                                              *symbol_type == ghidra_namespace_symbol_type;
+                const auto flags = unsigned_value(field_value(row.fields_json, "Flags"));
+                const bool name_is_semantic = !name.empty() &&
+                                              (namespace_entity || !flags ||
+                                               ghidra_symbol_source_name(*flags) != "DEFAULT");
+                const auto inference_name = name_is_semantic ? std::string_view{name} : std::string_view{};
+                const auto recorded = source_index.record_entity_namespace_inference_observation(
+                    inference_name, *namespace_path, namespace_entity);
+                if (!recorded)
+                    return recorded;
+                ++symbol_observations;
+                return {};
+            });
+        if (!symbols_scanned) {
+            count_span.fail(symbols_scanned.error(), "count_entity_namespace_prefixes");
+            return std::unexpected(symbols_scanned.error());
+        }
+        auto namespace_plan = source_index.finish_entity_namespace_inference_writes();
+        if (!namespace_plan) {
+            count_span.fail(namespace_plan.error(), "finalize_entity_namespace_prefixes");
+            return std::unexpected(namespace_plan.error());
+        }
+        // Prefixes can move a datatype itself into an inferred namespace, as well as split its existing category
+        // path. Count the final (name, namespace) pair exactly as build_data_type_model will emit it. This bounded
+        // scan reads the already-staged SQLite source rows; it does not re-open or re-parse the GZF archive.
+        std::unordered_map<std::string, std::uint64_t> transformed_namespace_type_counts;
+        transformed_namespace_type_counts.reserve(namespace_type_counts.size());
+        for (const auto& table : catalog) {
+            if (table.indexed_column != -1 || std::ranges::find(type_tables, table.name) == type_tables.end())
+                continue;
+            const auto table_name = std::string_view{table.name};
+            const auto regrouped = source_index.for_each_record(
+                table_name, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                    const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                                 .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
+                                                               .value_or(0U));
+                    const auto category_path = resolve_category_path(source_index, category_id);
+                    if (!category_path)
+                        return std::unexpected(category_path.error());
+                    const auto raw_name = field_value(row.fields_json, "Name");
+                    const auto type_name = raw_name.is_string()
+                                               ? std::string_view{raw_name.get_ref<const std::string&>()}
+                                               : std::string_view{};
+                    const auto inferred = namespace_plan->apply(type_name, *category_path);
+                    const auto group_root = GzfSourceFileGrouping::root_key(inferred.namespace_name, table_name);
+                    ++transformed_namespace_type_counts[group_root];
+                    return {};
+                });
+            if (!regrouped) {
+                count_span.fail(regrouped.error(), "count_transformed_type_headers");
+                return std::unexpected(regrouped.error());
+            }
+        }
+        namespace_type_counts = std::move(transformed_namespace_type_counts);
+
         SourceFileGroupingPlan plan;
+        plan.entity_namespace_plan = std::move(*namespace_plan);
+        plan.namespace_inference_candidate_observations =
+            source_index.namespace_inference_candidate_observations();
+        plan.namespace_inference_namespace_nodes = source_index.namespace_inference_namespace_nodes();
         plan.file_count = 0U;
         std::uint64_t sharded_group_count{};
         std::uint64_t occupied_shard_count{};
@@ -5780,6 +6108,25 @@ private:
         scan_progress.finish(source_rows_scanned, plan.file_count);
         count_span.attribute("recode.migration.type_header_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             plan.file_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.namespace_inference_candidate_observations",
+                             static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                 plan.namespace_inference_candidate_observations,
+                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.namespace_inference_namespace_nodes",
+                             static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                 plan.namespace_inference_namespace_nodes,
+                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.namespace_inference_supported_prefixes",
+                             static_cast<std::int64_t>(std::min<std::size_t>(
+                                 plan.entity_namespace_plan.supported_prefix_count(),
+                                 static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.namespace_inference_symbol_observations",
+                             static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                 symbol_observations,
+                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.namespace_inference_elapsed_ms",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - namespace_inference_started).count());
         count_span.attribute("recode.migration.type_header_source_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             namespace_type_counts.size(),
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
@@ -7175,7 +7522,8 @@ private:
     /// @return JSON representation of `core::DataTypeDescriptor`, or the first malformed-relationship diagnostic.
     [[nodiscard]] static core::Result<Json> build_data_type_model(
         std::string_view table_name, const GzfDatabaseRecord& row, SourceRecordIndex& source_index,
-        const GzfBuiltinTypeWidths& builtin_type_widths, const GzfDataTypeLookup* data_type_lookup) {
+        const GzfBuiltinTypeWidths& builtin_type_widths, const GzfDataTypeLookup* data_type_lookup,
+        const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr) {
         std::uint64_t source_type_id{};
         const auto [key_end, key_error] = std::from_chars(
             row.key.data(), row.key.data() + row.key.size(), source_type_id);
@@ -7402,6 +7750,16 @@ private:
             if (!parameters)
                 return std::unexpected(parameters.error());
             model["function_signature"] = std::move(signature);
+        }
+        if (entity_namespace_plan != nullptr) {
+            const auto source_name = field_value(row.fields_json, "Name");
+            const bool has_source_name = source_name.is_string() && !source_name.get<std::string>().empty();
+            const auto inferred = entity_namespace_plan->apply(
+                has_source_name ? std::string_view{model.value("name", std::string{})} : std::string_view{},
+                model.value("namespace_name", std::string{}));
+            if (has_source_name)
+                model["name"] = inferred.name;
+            model["namespace_name"] = inferred.namespace_name;
         }
         return model;
     }
@@ -8411,8 +8769,10 @@ private:
         const GzfCallingConventionLookup& calling_convention_lookup,
         std::atomic<std::uint64_t>& convention_lookup_hits,
         std::atomic<std::uint64_t>& convention_lookup_catalog_misses,
-        std::atomic<std::uint64_t>& convention_lookup_fallbacks) {
-        static constexpr std::array<std::string_view, 3U> symbol_field_names{"Name", "Address", "Namespace"};
+        std::atomic<std::uint64_t>& convention_lookup_fallbacks,
+        const core::EntityNamespaceInferencePlan& entity_namespace_plan) {
+        static constexpr std::array<std::string_view, 4U> symbol_field_names{
+            "Name", "Address", "Namespace", "Flags"};
         static constexpr std::array<std::string_view, 3U> function_field_names{
             "Flags", "Return DataType ID", "Calling Convention ID"};
         const auto selected_function_fields = selected_field_values(
@@ -8430,6 +8790,7 @@ private:
         const auto& name = selected_symbol_fields->values[0U];
         const auto& address_value = selected_symbol_fields->values[1U];
         const auto& namespace_value = selected_symbol_fields->values[2U];
+        const auto& symbol_flags_value = selected_symbol_fields->values[3U];
         const auto address = unsigned_value(address_value);
         if (!address)
             return std::unexpected(record_error(
@@ -8453,6 +8814,7 @@ private:
             }
         }
         auto function_name = name.is_string() ? name.get<std::string>() : std::string{};
+        const bool has_source_name = !function_name.empty();
         if (function_name.empty()) {
             // A few saved FUNCTION symbols have no serialized name but a valid entry address. Preserve them with
             // Ghidra's conventional analysis-name pattern rather than aborting an otherwise valid project import.
@@ -8464,6 +8826,13 @@ private:
                                             : core::Result<std::string>{std::string{}};
         if (!function_namespace)
             return std::unexpected(function_namespace.error());
+        const auto symbol_source_flags = unsigned_value(symbol_flags_value).value_or(0U);
+        const bool infer_function_name = has_source_name && ghidra_symbol_source_name(symbol_source_flags) != "DEFAULT";
+        const auto inferred_function = entity_namespace_plan.apply(
+            infer_function_name ? std::string_view{function_name} : std::string_view{}, *function_namespace);
+        if (infer_function_name)
+            function_name = inferred_function.name;
+        const auto function_namespace_name = inferred_function.namespace_name;
         const auto& function_flags_value = selected_function_fields->values[0U];
         const auto& return_type_value = selected_function_fields->values[1U];
         const auto& calling_convention_value = selected_function_fields->values[2U];
@@ -8708,7 +9077,7 @@ private:
         payload_json.append(",\"entry\":");
         append_json_string(payload_json, entry);
         payload_json.append(",\"namespace\":");
-        append_json_string(payload_json, *function_namespace);
+        append_json_string(payload_json, function_namespace_name);
         payload_json.append(",\"body_ranges\":");
         payload_json.append(range_values);
         payload_json.append(",\"external\":");
@@ -8905,7 +9274,8 @@ private:
         const GzfBuiltinTypeWidths& builtin_type_widths,
         const GzfInstructionPrototypeCache& instruction_prototypes,
         const GzfDataTypeLookup* data_type_lookup = nullptr,
-        const GzfInstructionBytes* prefetched_instruction_bytes = nullptr) {
+        const GzfInstructionBytes* prefetched_instruction_bytes = nullptr,
+        const core::EntityNamespaceInferencePlan* entity_namespace_plan = nullptr) {
         const auto fields = parsed_fields(row);
         if (!fields)
             return std::unexpected(fields.error());
@@ -9002,7 +9372,7 @@ private:
         }
         if (entity_kind(table.name) == "data_type") {
             const auto model = build_data_type_model(
-                table.name, row, source_index, builtin_type_widths, data_type_lookup);
+                table.name, row, source_index, builtin_type_widths, data_type_lookup, entity_namespace_plan);
             if (!model)
                 return std::unexpected(model.error());
             payload["model"] = *model;

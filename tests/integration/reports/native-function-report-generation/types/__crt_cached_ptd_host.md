@@ -1,28 +1,15 @@
-# Type `__crt_cached_ptd_host_`
+# Type `__crt_cached_ptd_host`
 
 ## Type information
 
-- **Identity:** `type.pdb.named.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354`
-- **Name:** `__crt_cached_ptd_host_`
+- **Identity:** `type.pdb.signature.opaque.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354`
+- **Name:** `__crt_cached_ptd_host`
 - **Namespace:** `Global`
 - **Kind:** `structure`
-- **Path:** `PDB`
-- **Size:** `64 bytes`
-- **Alignment:** `8 bytes`
+- **Path:** `<none>`
+- **Size:** `0 bytes`
+- **Alignment:** `1 bytes`
 - **Signed:** `false`
-- **Source archive:** `PDB Universal`
-
-## Fields
-
-| Ordinal | Offset | Field | Type | Storage | Comment |
-| ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `_ptd` | `PdbFunctionType_4508` | `8 bytes` |  |
-| 1 | `0x8` | `_current_global_state_index` | [`uint8`](uint8.md) | `8 bytes` |  |
-| 2 | `0x10` | `_current_global_state_index_valid` | [`bool`](bool.md) | `1 bytes` |  |
-| 3 | `0x18` | `_locale_pointers` | [`__crt_locale_pointers`](__crt_locale_pointers.md) | `16 bytes` |  |
-| 4 | `0x28` | `_locale_status` | [`locale_status`](locale_status.md) | `1 bytes` |  |
-| 5 | `0x2C` | `_current_errno` | [`PdbNestedType_4607`](pdbnestedtype_4607.md) | `8 bytes` |  |
-| 6 | `0x34` | `_current_doserrno` | [`PdbNestedType_4565`](pdbnestedtype_4565.md) | `8 bytes` |  |
 
 ## Generated C++
 
@@ -33,39 +20,22 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct PdbNestedType_4565;
-struct PdbNestedType_4607;
-struct __acrt_ptd;
-struct __crt_cached_ptd_host__;
-struct __crt_locale_pointers_;
-namespace crt_cached_ptd_host_ns {
-enum class locale_status : ::std::uint8_t;
-} // namespace crt_cached_ptd_host_ns
+struct __crt_cached_ptd_host_;
 
 
-#include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
-
-// <recode-type id="type.pdb.named.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354">
-#ifndef RECODE_TYPE_DECL_3743bb1ae55e803f
-#define RECODE_TYPE_DECL_3743bb1ae55e803f
+// <recode-type id="type.pdb.signature.opaque.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354">
+#ifndef RECODE_TYPE_DECL_f407627333dd56d3
+#define RECODE_TYPE_DECL_f407627333dd56d3
 #pragma pack(push, 1)
-struct alignas(8) __crt_cached_ptd_host__ {
-    __acrt_ptd *_ptd; // offset 0 | No comment
-    uint8 _current_global_state_index; // offset 8 | No comment
-    bool _current_global_state_index_valid; // offset 16 | No comment
-    ::std::uint8_t recode_padding_0[7]; // layout gap (synthetic)
-    __crt_locale_pointers_ _locale_pointers; // offset 24 | No comment
-    ::std::uint8_t _locale_status[1]; // offset 40 | No comment
-    ::std::uint8_t recode_padding_1[3]; // layout gap (synthetic)
-    PdbNestedType_4607 _current_errno; // offset 44 | No comment
-    PdbNestedType_4565 _current_doserrno; // offset 52 | No comment
-    ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+struct alignas(1) __crt_cached_ptd_host_ {
 };
 #pragma pack(pop)
+#ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
+static_assert(alignof(__crt_cached_ptd_host_) == 1, "ReCode type alignment mismatch: __crt_cached_ptd_host_");
+#endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
-#endif // RECODE_TYPE_DECL_3743bb1ae55e803f
+#endif // RECODE_TYPE_DECL_f407627333dd56d3
 
 
 ```

@@ -1,10 +1,10 @@
-# Type `__crt_fast_encoded_nullptr_t`
+# Type `fast_encoded_nullptr_t`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.15e7b348567973fc915d021d3714bca4a0ecbdd74b6e8e0d2eed5917120e50c3`
-- **Name:** `__crt_fast_encoded_nullptr_t`
-- **Namespace:** `Global`
+- **Name:** `fast_encoded_nullptr_t`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,24 +21,28 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_fast_encoded_nullptr_t;
+namespace crt {
+struct fast_encoded_nullptr_t;
+} // namespace crt
 
 
+namespace crt {
 // <recode-type id="type.pdb.named.15e7b348567973fc915d021d3714bca4a0ecbdd74b6e8e0d2eed5917120e50c3">
 #ifndef RECODE_TYPE_DECL_95cc71a50aa3f119
 #define RECODE_TYPE_DECL_95cc71a50aa3f119
 #pragma pack(push, 1)
-struct alignas(1) __crt_fast_encoded_nullptr_t {
+struct alignas(1) fast_encoded_nullptr_t {
     ::std::uint8_t recode_padding_0[1]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_fast_encoded_nullptr_t) == 1, "ReCode type size mismatch: __crt_fast_encoded_nullptr_t");
-static_assert(alignof(__crt_fast_encoded_nullptr_t) == 1, "ReCode type alignment mismatch: __crt_fast_encoded_nullptr_t");
+static_assert(sizeof(fast_encoded_nullptr_t) == 1, "ReCode type size mismatch: fast_encoded_nullptr_t");
+static_assert(alignof(fast_encoded_nullptr_t) == 1, "ReCode type alignment mismatch: fast_encoded_nullptr_t");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_95cc71a50aa3f119
 
+} // namespace crt
 
 ```

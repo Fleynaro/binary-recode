@@ -212,7 +212,7 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
     // The fixture's PE export supplies a semantic name, so the transformed global write must keep that name instead
     // of falling back to an address label or a synthetic data-reference expression.
-    EXPECT_NE(editable_source.find("engine_state = engine_state ^ (int4)*pcVar2;"), std::string::npos)
+    EXPECT_NE(editable_source.find("engine::state = engine::state ^ (int4)*pcVar2;"), std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("DAT_"), std::string::npos) << editable_source;
     std::ifstream editable_header_file{editable_header_path, std::ios::binary};

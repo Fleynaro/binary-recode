@@ -30,8 +30,10 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_qualified_locale_data;
 struct _expandlocale_locale_name_cache;
+namespace crt {
+struct qualified_locale_data;
+} // namespace crt
 
 
 #include "types/builtins.h"
@@ -43,7 +45,7 @@ struct _expandlocale_locale_name_cache;
 struct alignas(8) _expandlocale_locale_name_cache {
     wchar_t *_localeNameOutput; // offset 0 | No comment
     uint8 _localeNameSizeInChars; // offset 8 | No comment
-    __crt_qualified_locale_data *_psetloc_data; // offset 16 | No comment
+    crt::qualified_locale_data *_psetloc_data; // offset 16 | No comment
     bool _committed; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };

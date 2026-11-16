@@ -1,10 +1,10 @@
-# Type `__crt_stdio_stream`
+# Type `stdio_stream`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5342c7f16143f159d0ecd3dc87ca0125d6f1f7b5e8a1dc04493313c3bc08044a`
-- **Name:** `__crt_stdio_stream`
-- **Namespace:** `Global`
+- **Name:** `stdio_stream`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
@@ -27,26 +27,30 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_stdio_stream;
-struct __crt_stdio_stream_data;
+namespace crt {
+struct stdio_stream;
+struct stdio_stream_data;
+} // namespace crt
 
 
+namespace crt {
 // <recode-type id="type.pdb.named.5342c7f16143f159d0ecd3dc87ca0125d6f1f7b5e8a1dc04493313c3bc08044a">
 #ifndef RECODE_TYPE_DECL_782a56bf50e7a6e1
 #define RECODE_TYPE_DECL_782a56bf50e7a6e1
 #pragma pack(push, 1)
-struct alignas(8) __crt_stdio_stream {
-    __crt_stdio_stream_data *_stream; // offset 0 | No comment
+struct alignas(8) stdio_stream {
+    crt::stdio_stream_data *_stream; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_stdio_stream) == 8, "ReCode type size mismatch: __crt_stdio_stream");
-static_assert(alignof(__crt_stdio_stream) == 8, "ReCode type alignment mismatch: __crt_stdio_stream");
-static_assert(offsetof(__crt_stdio_stream, _stream) == 0, "ReCode field offset mismatch: _stream");
+static_assert(sizeof(stdio_stream) == 8, "ReCode type size mismatch: stdio_stream");
+static_assert(alignof(stdio_stream) == 8, "ReCode type alignment mismatch: stdio_stream");
+static_assert(offsetof(stdio_stream, _stream) == 0, "ReCode field offset mismatch: _stream");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_782a56bf50e7a6e1
 
+} // namespace crt
 
 ```

@@ -1,10 +1,10 @@
-# Type `__crt_multibyte_data`
+# Type `multibyte_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.469a18fe7223b89c0ced0c8425ca7da993f70b8861401a6e0803d832c2ae9c4c`
-- **Name:** `__crt_multibyte_data`
-- **Namespace:** `Global`
+- **Name:** `multibyte_data`
+- **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `552 bytes`
@@ -33,16 +33,19 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_multibyte_data;
+namespace crt {
+struct multibyte_data;
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
 // <recode-type id="type.pdb.named.469a18fe7223b89c0ced0c8425ca7da993f70b8861401a6e0803d832c2ae9c4c">
 #ifndef RECODE_TYPE_DECL_26fb36f3e076715c
 #define RECODE_TYPE_DECL_26fb36f3e076715c
 #pragma pack(push, 1)
-struct alignas(4) __crt_multibyte_data {
+struct alignas(4) multibyte_data {
     int4 refcount; // offset 0 | No comment
     int4 mbcodepage; // offset 4 | No comment
     int4 ismbcodepage; // offset 8 | No comment
@@ -54,19 +57,20 @@ struct alignas(4) __crt_multibyte_data {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_multibyte_data) == 552, "ReCode type size mismatch: __crt_multibyte_data");
-static_assert(alignof(__crt_multibyte_data) == 4, "ReCode type alignment mismatch: __crt_multibyte_data");
-static_assert(offsetof(__crt_multibyte_data, refcount) == 0, "ReCode field offset mismatch: refcount");
-static_assert(offsetof(__crt_multibyte_data, mbcodepage) == 4, "ReCode field offset mismatch: mbcodepage");
-static_assert(offsetof(__crt_multibyte_data, ismbcodepage) == 8, "ReCode field offset mismatch: ismbcodepage");
-static_assert(offsetof(__crt_multibyte_data, mbulinfo) == 12, "ReCode field offset mismatch: mbulinfo");
-static_assert(offsetof(__crt_multibyte_data, mbctype) == 24, "ReCode field offset mismatch: mbctype");
-static_assert(offsetof(__crt_multibyte_data, mbcasemap) == 281, "ReCode field offset mismatch: mbcasemap");
-static_assert(offsetof(__crt_multibyte_data, mblocalename) == 544, "ReCode field offset mismatch: mblocalename");
+static_assert(sizeof(multibyte_data) == 552, "ReCode type size mismatch: multibyte_data");
+static_assert(alignof(multibyte_data) == 4, "ReCode type alignment mismatch: multibyte_data");
+static_assert(offsetof(multibyte_data, refcount) == 0, "ReCode field offset mismatch: refcount");
+static_assert(offsetof(multibyte_data, mbcodepage) == 4, "ReCode field offset mismatch: mbcodepage");
+static_assert(offsetof(multibyte_data, ismbcodepage) == 8, "ReCode field offset mismatch: ismbcodepage");
+static_assert(offsetof(multibyte_data, mbulinfo) == 12, "ReCode field offset mismatch: mbulinfo");
+static_assert(offsetof(multibyte_data, mbctype) == 24, "ReCode field offset mismatch: mbctype");
+static_assert(offsetof(multibyte_data, mbcasemap) == 281, "ReCode field offset mismatch: mbcasemap");
+static_assert(offsetof(multibyte_data, mblocalename) == 544, "ReCode field offset mismatch: mblocalename");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_26fb36f3e076715c
 
+} // namespace crt
 
 ```

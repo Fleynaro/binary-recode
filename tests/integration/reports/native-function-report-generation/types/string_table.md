@@ -1,10 +1,10 @@
-# Type `__crt_locale_string_table`
+# Type `string_table`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.78149251fe7b08af48a86d6b6cc6d87c5e8276aeb07a30f9a251ab6f815b9374`
-- **Name:** `__crt_locale_string_table`
-- **Namespace:** `Global`
+- **Name:** `string_table`
+- **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `16 bytes`
@@ -28,27 +28,35 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_locale_string_table;
+namespace crt {
+namespace locale {
+struct string_table;
+} // namespace locale
+} // namespace crt
 
 
+namespace crt {
+namespace locale {
 // <recode-type id="type.pdb.named.78149251fe7b08af48a86d6b6cc6d87c5e8276aeb07a30f9a251ab6f815b9374">
 #ifndef RECODE_TYPE_DECL_e6e33f08643d525d
 #define RECODE_TYPE_DECL_e6e33f08643d525d
 #pragma pack(push, 1)
-struct alignas(8) __crt_locale_string_table {
+struct alignas(8) string_table {
     wchar_t *szName; // offset 0 | No comment
     wchar_t chAbbrev[4]; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_string_table) == 16, "ReCode type size mismatch: __crt_locale_string_table");
-static_assert(alignof(__crt_locale_string_table) == 8, "ReCode type alignment mismatch: __crt_locale_string_table");
-static_assert(offsetof(__crt_locale_string_table, szName) == 0, "ReCode field offset mismatch: szName");
-static_assert(offsetof(__crt_locale_string_table, chAbbrev) == 8, "ReCode field offset mismatch: chAbbrev");
+static_assert(sizeof(string_table) == 16, "ReCode type size mismatch: string_table");
+static_assert(alignof(string_table) == 8, "ReCode type alignment mismatch: string_table");
+static_assert(offsetof(string_table, szName) == 0, "ReCode field offset mismatch: szName");
+static_assert(offsetof(string_table, chAbbrev) == 8, "ReCode field offset mismatch: chAbbrev");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_e6e33f08643d525d
 
+} // namespace locale
+} // namespace crt
 
 ```

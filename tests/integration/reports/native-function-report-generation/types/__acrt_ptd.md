@@ -36,7 +36,7 @@
 | 17 | `0x80` | `_wcserror_buffer` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 18 | `0x88` | `_multibyte_info` | `PdbFunctionType_4227` | `8 bytes` |  |
 | 19 | `0x90` | `_locale_info` | `PdbFunctionType_4221` | `8 bytes` |  |
-| 20 | `0x98` | `_setloc_data` | [`__crt_qualified_locale_data`](__crt_qualified_locale_data.md) | `776 bytes` |  |
+| 20 | `0x98` | `_setloc_data` | [`qualified_locale_data`](qualified_locale_data.md) | `776 bytes` |  |
 | 21 | `0x3A0` | `_setloc_downlevel_data` | `PdbFunctionType_4446` | `8 bytes` |  |
 | 22 | `0x3A8` | `_own_locale` | [`int4`](int4.md) | `4 bytes` |  |
 | 23 | `0x3AC` | `_putch_buffer` | `PdbFunctionType_4447` | `5 bytes` |  |
@@ -56,16 +56,20 @@
 struct _EXCEPTION_POINTERS;
 struct __acrt_ptd;
 struct __acrt_thread_parameter;
-struct __crt_locale_data;
-struct __crt_multibyte_data;
-struct __crt_qualified_locale_data;
-struct __crt_qualified_locale_data_downlevel;
-struct __crt_signal_action_t;
+namespace crt {
+namespace locale {
+struct data;
+} // namespace locale
+struct multibyte_data;
+struct qualified_locale_data;
+struct qualified_locale_data_downlevel;
+struct signal_action_t;
+} // namespace crt
 struct tm;
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/crt/crt.h"
 
 // <recode-type id="type.pdb.named.1c8d8a3322ceb96d4692ce1c33da7e12ae74bcf8d326ef45e1587ecb185ae098">
 #ifndef RECODE_TYPE_DECL_a426faeeb96f1805
@@ -77,7 +81,7 @@ using recode___acrt_ptd_prototype_2 = ::std::uint8_t(*) (::std::uint8_t param_1,
 
 #pragma pack(push, 1)
 struct alignas(8) __acrt_ptd {
-    __crt_signal_action_t *_pxcptacttab; // offset 0 | No comment
+    crt::signal_action_t *_pxcptacttab; // offset 0 | No comment
     _EXCEPTION_POINTERS *_tpxcptinfoptrs; // offset 8 | No comment
     int4 _tfpecode; // offset 16 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
@@ -98,10 +102,10 @@ struct alignas(8) __acrt_ptd {
     int1 *_cvtbuf; // offset 112 | No comment
     int1 *_strerror_buffer; // offset 120 | No comment
     wchar_t *_wcserror_buffer; // offset 128 | No comment
-    __crt_multibyte_data *_multibyte_info; // offset 136 | No comment
-    __crt_locale_data *_locale_info; // offset 144 | No comment
-    __crt_qualified_locale_data _setloc_data; // offset 152 | No comment
-    __crt_qualified_locale_data_downlevel *_setloc_downlevel_data; // offset 928 | No comment
+    crt::multibyte_data *_multibyte_info; // offset 136 | No comment
+    crt::locale::data *_locale_info; // offset 144 | No comment
+    crt::qualified_locale_data _setloc_data; // offset 152 | No comment
+    crt::qualified_locale_data_downlevel *_setloc_downlevel_data; // offset 928 | No comment
     int4 _own_locale; // offset 936 | No comment
     uint1 _putch_buffer[5]; // offset 940 | No comment
     ::std::uint8_t recode_padding_2[1]; // layout gap (synthetic)

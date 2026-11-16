@@ -1,10 +1,10 @@
-# Type `__crt_locale_refcount`
+# Type `refcount`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ff4c7f66e2d4b557a0cd77c79b3a605655b23e72f13e7858e9e94c5b51cd89cc`
-- **Name:** `__crt_locale_refcount`
-- **Namespace:** `Global`
+- **Name:** `refcount`
+- **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `32 bytes`
@@ -30,16 +30,22 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_locale_refcount;
+namespace crt {
+namespace locale {
+struct refcount;
+} // namespace locale
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
+namespace locale {
 // <recode-type id="type.pdb.named.ff4c7f66e2d4b557a0cd77c79b3a605655b23e72f13e7858e9e94c5b51cd89cc">
 #ifndef RECODE_TYPE_DECL_37f79cd7864bde20
 #define RECODE_TYPE_DECL_37f79cd7864bde20
 #pragma pack(push, 1)
-struct alignas(8) __crt_locale_refcount {
+struct alignas(8) refcount {
     int1 *locale; // offset 0 | No comment
     wchar_t *wlocale; // offset 8 | No comment
     int4 *refcount; // offset 16 | No comment
@@ -47,16 +53,18 @@ struct alignas(8) __crt_locale_refcount {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_refcount) == 32, "ReCode type size mismatch: __crt_locale_refcount");
-static_assert(alignof(__crt_locale_refcount) == 8, "ReCode type alignment mismatch: __crt_locale_refcount");
-static_assert(offsetof(__crt_locale_refcount, locale) == 0, "ReCode field offset mismatch: locale");
-static_assert(offsetof(__crt_locale_refcount, wlocale) == 8, "ReCode field offset mismatch: wlocale");
-static_assert(offsetof(__crt_locale_refcount, refcount) == 16, "ReCode field offset mismatch: refcount");
-static_assert(offsetof(__crt_locale_refcount, wrefcount) == 24, "ReCode field offset mismatch: wrefcount");
+static_assert(sizeof(refcount) == 32, "ReCode type size mismatch: refcount");
+static_assert(alignof(refcount) == 8, "ReCode type alignment mismatch: refcount");
+static_assert(offsetof(refcount, locale) == 0, "ReCode field offset mismatch: locale");
+static_assert(offsetof(refcount, wlocale) == 8, "ReCode field offset mismatch: wlocale");
+static_assert(offsetof(refcount, refcount) == 16, "ReCode field offset mismatch: refcount");
+static_assert(offsetof(refcount, wrefcount) == 24, "ReCode field offset mismatch: wrefcount");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_37f79cd7864bde20
 
+} // namespace locale
+} // namespace crt
 
 ```

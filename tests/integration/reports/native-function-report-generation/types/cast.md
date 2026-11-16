@@ -1,10 +1,10 @@
-# Type `bad_exception_`
+# Type `cast`
 
 ## Type information
 
-- **Identity:** `type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c`
-- **Name:** `bad_exception_`
-- **Namespace:** `std`
+- **Identity:** `type.pdb.named.e4acfe6c30dbbc4b5498cef6ddb40c1d584bfd1b0af6bd86ff727a6d964ded9d`
+- **Name:** `cast`
+- **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `24 bytes`
@@ -29,31 +29,35 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct __std_exception_data;
 namespace std_ {
-struct bad_exception_;
+namespace bad {
+struct cast;
+} // namespace bad
 } // namespace std_
 
 
 #include "types/pdb/_global/_global.h"
 
 namespace std_ {
-// <recode-type id="type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c">
-#ifndef RECODE_TYPE_DECL_264639bdc11c30b7
-#define RECODE_TYPE_DECL_264639bdc11c30b7
+namespace bad {
+// <recode-type id="type.pdb.named.e4acfe6c30dbbc4b5498cef6ddb40c1d584bfd1b0af6bd86ff727a6d964ded9d">
+#ifndef RECODE_TYPE_DECL_15509e9e904d1244
+#define RECODE_TYPE_DECL_15509e9e904d1244
 #pragma pack(push, 1)
-struct alignas(1) bad_exception_ {
+struct alignas(1) cast {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
     __std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(bad_exception_) == 24, "ReCode type size mismatch: bad_exception_");
-static_assert(alignof(bad_exception_) == 1, "ReCode type alignment mismatch: bad_exception_");
-static_assert(offsetof(bad_exception_, _Data) == 8, "ReCode field offset mismatch: _Data");
+static_assert(sizeof(cast) == 24, "ReCode type size mismatch: cast");
+static_assert(alignof(cast) == 1, "ReCode type alignment mismatch: cast");
+static_assert(offsetof(cast, _Data) == 8, "ReCode field offset mismatch: _Data");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
-#endif // RECODE_TYPE_DECL_264639bdc11c30b7
+#endif // RECODE_TYPE_DECL_15509e9e904d1244
 
+} // namespace bad
 } // namespace std_
 
 ```

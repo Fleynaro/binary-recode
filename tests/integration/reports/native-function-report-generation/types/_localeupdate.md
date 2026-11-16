@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_ptd` | `PdbFunctionType_4508` | `8 bytes` |  |
-| 1 | `0x8` | `_locale_pointers` | [`__crt_locale_pointers`](__crt_locale_pointers.md) | `16 bytes` |  |
+| 1 | `0x8` | `_locale_pointers` | [`pointers`](pointers.md) | `16 bytes` |  |
 | 2 | `0x18` | `_updated` | [`bool`](bool.md) | `1 bytes` |  |
 
 ## Generated C++
@@ -31,10 +31,14 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _LocaleUpdate__;
 struct __acrt_ptd;
-struct __crt_locale_pointers_;
+namespace crt {
+namespace locale {
+struct pointers;
+} // namespace locale
+} // namespace crt
 
 
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/crt/locale/locale.h"
 
 // <recode-type id="type.pdb.named.7192084118c84b72b98cf2872c6bbe68df7ccbdccff757f8acab49b31ad18a0e">
 #ifndef RECODE_TYPE_DECL_c044bba3526418b2
@@ -42,7 +46,7 @@ struct __crt_locale_pointers_;
 #pragma pack(push, 1)
 struct alignas(8) _LocaleUpdate__ {
     __acrt_ptd *_ptd; // offset 0 | No comment
-    __crt_locale_pointers_ _locale_pointers; // offset 8 | No comment
+    crt::locale::pointers _locale_pointers; // offset 8 | No comment
     bool _updated; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };

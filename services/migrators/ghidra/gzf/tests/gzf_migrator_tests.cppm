@@ -1200,10 +1200,15 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(payload.at("source").is_string()) << entity.source_id;
             EXPECT_TRUE(payload.at("name_status") == "source_name" ||
                         payload.at("name_status") == "source_name_missing") << entity.source_id;
-            if (payload.value("name", std::string{}) == "engine_state")
-                named_global_payload = payload.dump();
-            named_global_symbol_found |= payload.value("name", std::string{}) == "engine_state" &&
-                                         payload.value("address", std::string{}) == "0x140017ab4";
+            const bool named_global_address = payload.value("address", std::string{}) == "0x140017ab4";
+            if (named_global_address) {
+                const auto& name = payload.at("name").get_ref<const std::string&>();
+                const auto& namespace_name = payload.at("namespace").get_ref<const std::string&>();
+                if (name == "state" && namespace_name == "engine") {
+                    named_global_payload = payload.dump();
+                    named_global_symbol_found = true;
+                }
+            }
         } else if (entity.kind == "data_type") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1408,6 +1413,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(named_global_symbol_found) << named_global_payload;
     ASSERT_FALSE(named_global_payload.empty());
     const auto named_global = parse_json_with_context(named_global_payload, "named global symbol payload");
+    EXPECT_EQ(named_global.at("name"), "state");
+    EXPECT_EQ(named_global.at("namespace"), "engine");
     ASSERT_TRUE(named_global.contains("data_type_id")) << named_global_payload;
     EXPECT_EQ(named_global.at("data_type_id"), "type.uint4") << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);

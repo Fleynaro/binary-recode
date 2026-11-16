@@ -118,7 +118,7 @@
 | 21 | `exception_` | [`exception.md`](types/exception.md) |
 | 22 | `_crt_app_type` | [`_crt_app_type.md`](types/_crt_app_type.md) |
 | 23 | `_cpinfo` | [`_cpinfo.md`](types/_cpinfo.md) |
-| 24 | `__crt_stdio_stream_data` | [`__crt_stdio_stream_data.md`](types/__crt_stdio_stream_data.md) |
+| 24 | `stdio_stream_data` | [`stdio_stream_data.md`](types/stdio_stream_data.md) |
 | 25 | `_KCONTINUE_TYPE` | [`_kcontinue_type.md`](types/_kcontinue_type.md) |
 | 26 | `DName` | [`dname.md`](types/dname.md) |
 | 27 | `_CURDIR` | [`_curdir.md`](types/_curdir.md) |
@@ -144,7 +144,7 @@
 | 47 | `PdbNestedType_7025` | [`pdbnestedtype_7025.md`](types/pdbnestedtype_7025.md) |
 | 48 | `tagCAUL` | [`tagcaul.md`](types/tagcaul.md) |
 | 49 | `__scrt_no_environment_policy` | [`__scrt_no_environment_policy.md`](types/__scrt_no_environment_policy.md) |
-| 50 | `__crt_signal_action_t` | [`__crt_signal_action_t.md`](types/__crt_signal_action_t.md) |
+| 50 | `signal_action_t` | [`signal_action_t.md`](types/signal_action_t.md) |
 | 51 | `length_modifier` | [`length_modifier.md`](types/length_modifier.md) |
 | 52 | `_Not_quite_object` | [`_not_quite_object.md`](types/_not_quite_object.md) |
 | 53 | `StringLiteral` | [`stringliteral.md`](types/stringliteral.md) |
@@ -162,9 +162,9 @@
 | 65 | `_SYSTEM_PROCESS_CLASSIFICATION` | [`_system_process_classification.md`](types/_system_process_classification.md) |
 | 66 | `FuncInfoHeader` | [`funcinfoheader.md`](types/funcinfoheader.md) |
 | 67 | `_IMAGE_DATA_DIRECTORY` | [`_image_data_directory.md`](types/_image_data_directory.md) |
-| 68 | `bad_optional_access` | [`bad_optional_access.md`](types/bad_optional_access.md) |
+| 68 | `optional_access` | [`optional_access.md`](types/optional_access.md) |
 | 69 | `tagCAPROPVARIANT` | [`tagcapropvariant.md`](types/tagcapropvariant.md) |
-| 70 | `__crt_fast_encoded_nullptr_t` | [`__crt_fast_encoded_nullptr_t.md`](types/__crt_fast_encoded_nullptr_t.md) |
+| 70 | `fast_encoded_nullptr_t` | [`fast_encoded_nullptr_t.md`](types/fast_encoded_nullptr_t.md) |
 | 71 | `_TP_CALLBACK_ENVIRON_V3` | [`_tp_callback_environ_v3.md`](types/_tp_callback_environ_v3.md) |
 | 72 | `_Itraits_pointer_strategy` | [`_itraits_pointer_strategy.md`](types/_itraits_pointer_strategy.md) |
 | 73 | `_Iterator_base12` | [`_iterator_base12.md`](types/_iterator_base12.md) |
@@ -183,7 +183,7 @@
 | 86 | `IDispatch` | [`idispatch.md`](types/idispatch.md) |
 | 87 | `tagFUNCDESC` | [`tagfuncdesc.md`](types/tagfuncdesc.md) |
 | 88 | `_Mbstatet` | [`_mbstatet.md`](types/_mbstatet.md) |
-| 89 | `__crt_scoped_get_last_error_reset` | [`__crt_scoped_get_last_error_reset.md`](types/__crt_scoped_get_last_error_reset.md) |
+| 89 | `scoped_get_last_error_reset` | [`scoped_get_last_error_reset.md`](types/scoped_get_last_error_reset.md) |
 | 90 | `tagCACLIPDATA` | [`tagcaclipdata.md`](types/tagcaclipdata.md) |
 | 91 | `partial_ordering` | [`partial_ordering.md`](types/partial_ordering.md) |
 | 92 | `_PS_STD_HANDLE_STATE` | [`_ps_std_handle_state.md`](types/_ps_std_handle_state.md) |
@@ -236,10 +236,10 @@
 | 139 | `Player_` | [`player.md`](types/player.md) |
 | 140 | `tagTYPEATTR` | [`tagtypeattr.md`](types/tagtypeattr.md) |
 | 141 | `PMD` | [`pmd.md`](types/pmd.md) |
-| 142 | `bad_typeid` | [`bad_typeid.md`](types/bad_typeid.md) |
+| 142 | `typeid_` | [`typeid.md`](types/typeid.md) |
 | 143 | `PIDMSI_STATUS_VALUE` | [`pidmsi_status_value.md`](types/pidmsi_status_value.md) |
 | 144 | `IptoStateMapEntry` | [`iptostatemapentry.md`](types/iptostatemapentry.md) |
-| 145 | `__crt_multibyte_data` | [`__crt_multibyte_data.md`](types/__crt_multibyte_data.md) |
+| 145 | `multibyte_data` | [`multibyte_data.md`](types/multibyte_data.md) |
 | 146 | `_FPIEEE_FORMAT` | [`_fpieee_format.md`](types/_fpieee_format.md) |
 | 147 | `_s_FuncInfo` | [`_s_funcinfo.md`](types/_s_funcinfo.md) |
 | 148 | `_UNWIND_HISTORY_TABLE` | [`_unwind_history_table.md`](types/_unwind_history_table.md) |
@@ -252,7 +252,7 @@
 | 155 | `_ldiv_t` | [`_ldiv_t.md`](types/_ldiv_t.md) |
 | 156 | `_FP_OPERATION_CODE` | [`_fp_operation_code.md`](types/_fp_operation_code.md) |
 | 157 | `tagEXCEPINFO` | [`tagexcepinfo.md`](types/tagexcepinfo.md) |
-| 158 | `__crt_stdio_stream` | [`__crt_stdio_stream.md`](types/__crt_stdio_stream.md) |
+| 158 | `stdio_stream` | [`stdio_stream.md`](types/stdio_stream.md) |
 | 159 | `_Nontrivial_dummy_type` | [`_nontrivial_dummy_type.md`](types/_nontrivial_dummy_type.md) |
 | 160 | `tagGLOBALOPT_EH_VALUES` | [`tagglobalopt_eh_values.md`](types/tagglobalopt_eh_values.md) |
 | 161 | `_xDISPATCHER_CONTEXT` | [`_xdispatcher_context.md`](types/_xdispatcher_context.md) |
@@ -282,7 +282,7 @@
 | 185 | `__FrameHandler3_` | [`__framehandler3.md`](types/__framehandler3.md) |
 | 186 | `_JOBOBJECT_IO_PRIORITY_LIMIT_FLAGS` | [`_jobobject_io_priority_limit_flags.md`](types/_jobobject_io_priority_limit_flags.md) |
 | 187 | `_EXCEPTION_REGISTRATION_RECORD` | [`_exception_registration_record.md`](types/_exception_registration_record.md) |
-| 188 | `__crt_locale_strings` | [`__crt_locale_strings.md`](types/__crt_locale_strings.md) |
+| 188 | `strings` | [`strings.md`](types/strings.md) |
 | 189 | `Vehicle_` | [`vehicle.md`](types/vehicle.md) |
 | 190 | `state_transition_pair` | [`state_transition_pair.md`](types/state_transition_pair.md) |
 | 191 | `_GROUP_AFFINITY` | [`_group_affinity.md`](types/_group_affinity.md) |
@@ -301,15 +301,15 @@
 | 204 | `tagCABOOL` | [`tagcabool.md`](types/tagcabool.md) |
 | 205 | `tagSTATSTG` | [`tagstatstg.md`](types/tagstatstg.md) |
 | 206 | `tagTYPEDESC` | [`tagtypedesc.md`](types/tagtypedesc.md) |
-| 207 | `bad_exception_` | [`bad_exception.md`](types/bad_exception.md) |
+| 207 | `exception` | [`exception.md`](types/exception.md) |
 | 208 | `_s_ThrowInfo` | [`_s_throwinfo.md`](types/_s_throwinfo.md) |
 | 209 | `_Leave_proxy_unbound` | [`_leave_proxy_unbound.md`](types/_leave_proxy_unbound.md) |
 | 210 | `_IMAGE_LOAD_CONFIG_CODE_INTEGRITY` | [`_image_load_config_code_integrity.md`](types/_image_load_config_code_integrity.md) |
-| 211 | `__crt_locale_data` | [`__crt_locale_data.md`](types/__crt_locale_data.md) |
+| 211 | `data` | [`data.md`](types/data.md) |
 | 212 | `_iobuf` | [`_iobuf.md`](types/_iobuf.md) |
 | 213 | `tagCAUB` | [`tagcaub.md`](types/tagcaub.md) |
 | 214 | `SnapshotHeapNode` | [`snapshotheapnode.md`](types/snapshotheapnode.md) |
-| 215 | `__crt_locale_string_table` | [`__crt_locale_string_table.md`](types/__crt_locale_string_table.md) |
+| 215 | `string_table` | [`string_table.md`](types/string_table.md) |
 | 216 | `process_end_policy_properties` | [`process_end_policy_properties.md`](types/process_end_policy_properties.md) |
 | 217 | `tagBINDPTR` | [`tagbindptr.md`](types/tagbindptr.md) |
 | 218 | `_Search_fn` | [`_search_fn.md`](types/_search_fn.md) |
@@ -344,7 +344,7 @@
 | 247 | `_PEB` | [`_peb.md`](types/_peb.md) |
 | 248 | `tagSYSKIND` | [`tagsyskind.md`](types/tagsyskind.md) |
 | 249 | `_PS_ATTRIBUTE_NUM` | [`_ps_attribute_num.md`](types/_ps_attribute_num.md) |
-| 250 | `__crt_lowio_handle_data` | [`__crt_lowio_handle_data.md`](types/__crt_lowio_handle_data.md) |
+| 250 | `lowio_handle_data` | [`lowio_handle_data.md`](types/lowio_handle_data.md) |
 | 251 | `UnDecorator_` | [`undecorator.md`](types/undecorator.md) |
 | 252 | `SE_WS_APPX_SIGNATURE_ORIGIN` | [`se_ws_appx_signature_origin.md`](types/se_ws_appx_signature_origin.md) |
 | 253 | `tagCY` | [`tagcy.md`](types/tagcy.md) |
@@ -354,7 +354,7 @@
 | 257 | `tagVARDESC` | [`tagvardesc.md`](types/tagvardesc.md) |
 | 258 | `_Fill_n_fn` | [`_fill_n_fn.md`](types/_fill_n_fn.md) |
 | 259 | `_OVERLAPPED` | [`_overlapped.md`](types/_overlapped.md) |
-| 260 | `type_info_` | [`type_info.md`](types/type_info.md) |
+| 260 | `info` | [`info.md`](types/info.md) |
 | 261 | `fenv_t` | [`fenv_t.md`](types/fenv_t.md) |
 | 262 | `tagCAFILETIME` | [`tagcafiletime.md`](types/tagcafiletime.md) |
 | 263 | `Type` | [`type.md`](types/type.md) |
@@ -364,12 +364,12 @@
 | 267 | `_tagPSUACTION` | [`_tagpsuaction.md`](types/_tagpsuaction.md) |
 | 268 | `__MIDL_IGetBindHandle_0001` | [`__midl_igetbindhandle_0001.md`](types/__midl_igetbindhandle_0001.md) |
 | 269 | `StringLife` | [`stringlife.md`](types/stringlife.md) |
-| 270 | `__crt_cached_ptd_host_` | [`__crt_cached_ptd_host.md`](types/__crt_cached_ptd_host.md) |
+| 270 | `cached_ptd_host_` | [`cached_ptd_host.md`](types/cached_ptd_host.md) |
 | 271 | `_Find_fn` | [`_find_fn.md`](types/_find_fn.md) |
-| 272 | `__crt_locale_pointers` | [`__crt_locale_pointers.md`](types/__crt_locale_pointers.md) |
+| 272 | `pointers` | [`pointers.md`](types/pointers.md) |
 | 273 | `tagPARAMDESC` | [`tagparamdesc.md`](types/tagparamdesc.md) |
 | 274 | `tagCALLCONV` | [`tagcallconv.md`](types/tagcallconv.md) |
-| 275 | `__crt_lc_time_data` | [`__crt_lc_time_data.md`](types/__crt_lc_time_data.md) |
+| 275 | `lc_time_data` | [`lc_time_data.md`](types/lc_time_data.md) |
 | 276 | `DNameStatus` | [`dnamestatus.md`](types/dnamestatus.md) |
 | 277 | `_CLIENT_ID` | [`_client_id.md`](types/_client_id.md) |
 | 278 | `_GUID` | [`_guid.md`](types/_guid.md) |
@@ -389,8 +389,8 @@
 | 292 | `tagDOMNodeType` | [`tagdomnodetype.md`](types/tagdomnodetype.md) |
 | 293 | `_ACTIVATION_CONTEXT_STACK` | [`_activation_context_stack.md`](types/_activation_context_stack.md) |
 | 294 | `subrange_kind` | [`subrange_kind.md`](types/subrange_kind.md) |
-| 295 | `__crt_locale_data_public` | [`__crt_locale_data_public.md`](types/__crt_locale_data_public.md) |
-| 296 | `__crt_qualified_locale_data_downlevel` | [`__crt_qualified_locale_data_downlevel.md`](types/__crt_qualified_locale_data_downlevel.md) |
+| 295 | `data_public` | [`data_public.md`](types/data_public.md) |
+| 296 | `qualified_locale_data_downlevel` | [`qualified_locale_data_downlevel.md`](types/qualified_locale_data_downlevel.md) |
 | 297 | `float_round_style` | [`float_round_style.md`](types/float_round_style.md) |
 | 298 | `_s__RTTIBaseClassArray` | [`_s__rttibaseclassarray.md`](types/_s__rttibaseclassarray.md) |
 | 299 | `_GS_HANDLER_DATA` | [`_gs_handler_data.md`](types/_gs_handler_data.md) |
@@ -404,8 +404,8 @@
 | 307 | `CastGuardVftables` | [`castguardvftables.md`](types/castguardvftables.md) |
 | 308 | `VARENUM` | [`varenum.md`](types/varenum.md) |
 | 309 | `SepIPtoStateMap4` | [`sepiptostatemap4.md`](types/sepiptostatemap4.md) |
-| 310 | `__crt_qualified_locale_data` | [`__crt_qualified_locale_data.md`](types/__crt_qualified_locale_data.md) |
-| 311 | `bad_alloc` | [`bad_alloc.md`](types/bad_alloc.md) |
+| 310 | `qualified_locale_data` | [`qualified_locale_data.md`](types/qualified_locale_data.md) |
+| 311 | `alloc` | [`alloc.md`](types/alloc.md) |
 | 312 | `_s_TryBlockMapEntry` | [`_s_tryblockmapentry.md`](types/_s_tryblockmapentry.md) |
 | 313 | `weak_ordering` | [`weak_ordering.md`](types/weak_ordering.md) |
 | 314 | `tagCLIPDATA` | [`tagclipdata.md`](types/tagclipdata.md) |
@@ -417,10 +417,10 @@
 | 320 | `__acrt_fp_class` | [`__acrt_fp_class.md`](types/__acrt_fp_class.md) |
 | 321 | `TPI_t` | [`tpi_t.md`](types/tpi_t.md) |
 | 322 | `tagCABSTR` | [`tagcabstr.md`](types/tagcabstr.md) |
-| 323 | `bad_variant_access` | [`bad_variant_access.md`](types/bad_variant_access.md) |
+| 323 | `variant_access` | [`variant_access.md`](types/variant_access.md) |
 | 324 | `IPtoStateMap4` | [`iptostatemap4.md`](types/iptostatemap4.md) |
 | 325 | `tagVersionedStream` | [`tagversionedstream.md`](types/tagversionedstream.md) |
-| 326 | `__crt_ctype_compatibility_data` | [`__crt_ctype_compatibility_data.md`](types/__crt_ctype_compatibility_data.md) |
+| 326 | `ctype_compatibility_data` | [`ctype_compatibility_data.md`](types/ctype_compatibility_data.md) |
 | 327 | `IEnumSTATSTG` | [`ienumstatstg.md`](types/ienumstatstg.md) |
 | 328 | `developer_information_policy_properties` | [`developer_information_policy_properties.md`](types/developer_information_policy_properties.md) |
 | 329 | `__MIDL_ICodeInstall_0001` | [`__midl_icodeinstall_0001.md`](types/__midl_icodeinstall_0001.md) |
@@ -444,7 +444,7 @@
 | 347 | `ISA_AVAILABILITY` | [`isa_availability.md`](types/isa_availability.md) |
 | 348 | `__MIDL_IUri_0001` | [`__midl_iuri_0001.md`](types/__midl_iuri_0001.md) |
 | 349 | `_s_CatchableType` | [`_s_catchabletype.md`](types/_s_catchabletype.md) |
-| 350 | `__crt_lowio_text_mode` | [`__crt_lowio_text_mode.md`](types/__crt_lowio_text_mode.md) |
+| 350 | `lowio_text_mode` | [`lowio_text_mode.md`](types/lowio_text_mode.md) |
 | 351 | `tagVARIANT` | [`tagvariant.md`](types/tagvariant.md) |
 | 352 | `HandlerMap4` | [`handlermap4.md`](types/handlermap4.md) |
 | 353 | `_M128A` | [`_m128a.md`](types/_m128a.md) |
@@ -457,16 +457,16 @@
 | 360 | `RVAoffsets` | [`rvaoffsets.md`](types/rvaoffsets.md) |
 | 361 | `nullopt_t` | [`nullopt_t.md`](types/nullopt_t.md) |
 | 362 | `_tagQUERYOPTION` | [`_tagqueryoption.md`](types/_tagqueryoption.md) |
-| 363 | `bad_array_new_length` | [`bad_array_new_length.md`](types/bad_array_new_length.md) |
+| 363 | `array_new_length` | [`array_new_length.md`](types/array_new_length.md) |
 | 364 | `IPtoStateMapEntry4` | [`iptostatemapentry4.md`](types/iptostatemapentry4.md) |
 | 365 | `_IMAGE_RUNTIME_FUNCTION_ENTRY` | [`_image_runtime_function_entry.md`](types/_image_runtime_function_entry.md) |
 | 366 | `_JOBOBJECTINFOCLASS` | [`_jobobjectinfoclass.md`](types/_jobobjectinfoclass.md) |
 | 367 | `_s_CatchableTypeArray` | [`_s_catchabletypearray.md`](types/_s_catchabletypearray.md) |
-| 368 | `__crt_internal_free_policy` | [`__crt_internal_free_policy.md`](types/__crt_internal_free_policy.md) |
+| 368 | `internal_free_policy` | [`internal_free_policy.md`](types/internal_free_policy.md) |
 | 369 | `__acrt_fenv_abstract_status` | [`__acrt_fenv_abstract_status.md`](types/__acrt_fenv_abstract_status.md) |
 | 370 | `global_state_index` | [`global_state_index.md`](types/global_state_index.md) |
 | 371 | `_RTL_CRITICAL_SECTION` | [`_rtl_critical_section.md`](types/_rtl_critical_section.md) |
-| 372 | `__crt_hmodule_traits` | [`__crt_hmodule_traits.md`](types/__crt_hmodule_traits.md) |
+| 372 | `hmodule_traits` | [`hmodule_traits.md`](types/hmodule_traits.md) |
 | 373 | `developer_information_policy` | [`developer_information_policy.md`](types/developer_information_policy.md) |
 | 374 | `_U64` | [`_u64.md`](types/_u64.md) |
 | 375 | `_expandlocale_locale_name_cache` | [`_expandlocale_locale_name_cache.md`](types/_expandlocale_locale_name_cache.md) |
@@ -508,7 +508,7 @@
 | 411 | `__type_info_node` | [`__type_info_node.md`](types/__type_info_node.md) |
 | 412 | `tagCOINITBASE` | [`tagcoinitbase.md`](types/tagcoinitbase.md) |
 | 413 | `_Distance_unknown` | [`_distance_unknown.md`](types/_distance_unknown.md) |
-| 414 | `bad_cast` | [`bad_cast.md`](types/bad_cast.md) |
+| 414 | `cast` | [`cast.md`](types/cast.md) |
 | 415 | `nested_exception` | [`nested_exception.md`](types/nested_exception.md) |
 | 416 | `_FPIEEE_EXCEPTION_FLAGS` | [`_fpieee_exception_flags.md`](types/_fpieee_exception_flags.md) |
 | 417 | `FuncInfo4` | [`funcinfo4.md`](types/funcinfo4.md) |
@@ -540,7 +540,7 @@
 | 443 | `tagELEMDESC` | [`tagelemdesc.md`](types/tagelemdesc.md) |
 | 444 | `_s__CatchableType` | [`_s__catchabletype.md`](types/_s__catchabletype.md) |
 | 445 | `_Compare_ncmp` | [`_compare_ncmp.md`](types/_compare_ncmp.md) |
-| 446 | `__crt_public_free_policy` | [`__crt_public_free_policy.md`](types/__crt_public_free_policy.md) |
+| 446 | `public_free_policy` | [`public_free_policy.md`](types/public_free_policy.md) |
 | 447 | `_crt_exit_return_mode` | [`_crt_exit_return_mode.md`](types/_crt_exit_return_mode.md) |
 | 448 | `windowing_model_policy_properties` | [`windowing_model_policy_properties.md`](types/windowing_model_policy_properties.md) |
 | 449 | `_s_HandlerType` | [`_s_handlertype.md`](types/_s_handlertype.md) |
@@ -554,7 +554,7 @@
 | 457 | `unpack_index` | [`unpack_index.md`](types/unpack_index.md) |
 | 458 | `__vcrt_ptd` | [`__vcrt_ptd.md`](types/__vcrt_ptd.md) |
 | 459 | `FrameInfo` | [`frameinfo.md`](types/frameinfo.md) |
-| 460 | `__crt_locale_refcount` | [`__crt_locale_refcount.md`](types/__crt_locale_refcount.md) |
+| 460 | `refcount` | [`refcount.md`](types/refcount.md) |
 | 461 | `_Compare_ord` | [`_compare_ord.md`](types/_compare_ord.md) |
 | 462 | `tagTYPEKIND` | [`tagtypekind.md`](types/tagtypekind.md) |
 | 463 | `PdbFunctionType_12777` | [`pdbfunctiontype_12777.md`](types/pdbfunctiontype_12777.md) |
@@ -574,26 +574,31 @@
 | 477 | `PdbFunctionType_7588` | [`pdbfunctiontype_7588.md`](types/pdbfunctiontype_7588.md) |
 | 478 | `PdbFunctionType_8198` | [`pdbfunctiontype_8198.md`](types/pdbfunctiontype_8198.md) |
 | 479 | `PdbFunctionType_9444` | [`pdbfunctiontype_9444.md`](types/pdbfunctiontype_9444.md) |
-| 480 | `wchar_t` | [`wchar_t.md`](types/wchar_t.md) |
-| 481 | `Player` | [`player.md`](types/player.md) |
-| 482 | `PlayerCallback` | [`playercallback.md`](types/playercallback.md) |
-| 483 | `PlayerId` | [`playerid.md`](types/playerid.md) |
-| 484 | `PlayerKind` | [`playerkind.md`](types/playerkind.md) |
-| 485 | `uint1` | [`uint1.md`](types/uint1.md) |
-| 486 | `uint2` | [`uint2.md`](types/uint2.md) |
-| 487 | `uint32_t` | [`uint32_t.md`](types/uint32_t.md) |
-| 488 | `uint4` | [`uint4.md`](types/uint4.md) |
-| 489 | `uint64_t` | [`uint64_t.md`](types/uint64_t.md) |
-| 490 | `uint8` | [`uint8.md`](types/uint8.md) |
-| 491 | `undefined` | [`undefined.md`](types/undefined.md) |
-| 492 | `undefined1` | [`undefined1.md`](types/undefined1.md) |
-| 493 | `undefined2` | [`undefined2.md`](types/undefined2.md) |
-| 494 | `undefined4` | [`undefined4.md`](types/undefined4.md) |
-| 495 | `undefined8` | [`undefined8.md`](types/undefined8.md) |
-| 496 | `void_t` | [`void_t.md`](types/void_t.md) |
+| 480 | `std_bad_exception` | [`std_bad_exception.md`](types/std_bad_exception.md) |
+| 481 | `type_info_` | [`type_info.md`](types/type_info.md) |
+| 482 | `__crt_cached_ptd_host` | [`__crt_cached_ptd_host.md`](types/__crt_cached_ptd_host.md) |
+| 483 | `__crt_locale_pointers` | [`__crt_locale_pointers.md`](types/__crt_locale_pointers.md) |
+| 484 | `demangle_fixture_Calculator` | [`demangle_fixture_calculator.md`](types/demangle_fixture_calculator.md) |
+| 485 | `wchar_t` | [`wchar_t.md`](types/wchar_t.md) |
+| 486 | `Player` | [`player.md`](types/player.md) |
+| 487 | `PlayerCallback` | [`playercallback.md`](types/playercallback.md) |
+| 488 | `PlayerId` | [`playerid.md`](types/playerid.md) |
+| 489 | `PlayerKind` | [`playerkind.md`](types/playerkind.md) |
+| 490 | `uint1` | [`uint1.md`](types/uint1.md) |
+| 491 | `uint2` | [`uint2.md`](types/uint2.md) |
+| 492 | `uint32_t` | [`uint32_t.md`](types/uint32_t.md) |
+| 493 | `uint4` | [`uint4.md`](types/uint4.md) |
+| 494 | `uint64_t` | [`uint64_t.md`](types/uint64_t.md) |
+| 495 | `uint8` | [`uint8.md`](types/uint8.md) |
+| 496 | `undefined` | [`undefined.md`](types/undefined.md) |
+| 497 | `undefined1` | [`undefined1.md`](types/undefined1.md) |
+| 498 | `undefined2` | [`undefined2.md`](types/undefined2.md) |
+| 499 | `undefined4` | [`undefined4.md`](types/undefined4.md) |
+| 500 | `undefined8` | [`undefined8.md`](types/undefined8.md) |
+| 501 | `void_t` | [`void_t.md`](types/void_t.md) |
 
-- Current types reported: `496`
-- Type report files: `486`
+- Current types reported: `501`
+- Type report files: `490`
 - Pointer and array wrapper types are omitted.
 - Type order: stable type ID ascending; same-name types share one report file.
 
@@ -622,30 +627,30 @@
 | 19 | `invoke_callback` | `0x140001290` | 6 | 20 | [`FUN_140001290.md`](FUN_140001290.md) |
 | 20 | `update_entity` | `0x1400012B0` | 19 | 71 | [`FUN_1400012B0.md`](FUN_1400012B0.md) |
 | 21 | `update_entity_pointer` | `0x140001300` | 6 | 27 | [`FUN_140001300.md`](FUN_140001300.md) |
-| 22 | `snapshot_damage` | `0x140001320` | 8 | 35 | [`FUN_140001320.md`](FUN_140001320.md) |
-| 23 | `engine_abort` | `0x140001340` | 5 | 14 | [`FUN_140001340.md`](FUN_140001340.md) |
+| 22 | `damage` | `0x140001320` | 8 | 35 | [`FUN_140001320.md`](FUN_140001320.md) |
+| 23 | `abort` | `0x140001340` | 5 | 14 | [`FUN_140001340.md`](FUN_140001340.md) |
 | 24 | `abort_path_one` | `0x140001360` | 10 | 49 | [`FUN_140001360.md`](FUN_140001360.md) |
 | 25 | `abort_path_two` | `0x140001390` | 10 | 50 | [`FUN_140001390.md`](FUN_140001390.md) |
 | 26 | `abort_path_three` | `0x1400013C0` | 10 | 50 | [`FUN_1400013C0.md`](FUN_1400013C0.md) |
 | 27 | `resource_lookup` | `0x1400013F0` | 27 | 104 | [`FUN_1400013F0.md`](FUN_1400013F0.md) |
 | 28 | `system_calls` | `0x140001470` | 10 | 43 | [`FUN_140001470.md`](FUN_140001470.md) |
-| 29 | `snapshot_kernel_api` | `0x1400014B0` | 9 | 54 | [`FUN_1400014B0.md`](FUN_1400014B0.md) |
-| 30 | `snapshot_kernel_filetime` | `0x1400014D0` | 15 | 85 | [`FUN_1400014D0.md`](FUN_1400014D0.md) |
-| 31 | `snapshot_kernel_heap_publish` | `0x140001500` | 16 | 74 | [`FUN_140001500.md`](FUN_140001500.md) |
-| 32 | `snapshot_kernel_heap_graph_publish` | `0x140001550` | 27 | 116 | [`FUN_140001550.md`](FUN_140001550.md) |
-| 33 | `snapshot_kernel_api_tail` | `0x1400015C0` | 1 | 1 | [`FUN_1400015C0.md`](FUN_1400015C0.md) |
-| 34 | `snapshot_global_write_helper` | `0x1400015D0` | 6 | 35 | [`FUN_1400015D0.md`](FUN_1400015D0.md) |
-| 35 | `snapshot_global_write_caller` | `0x1400015F0` | 5 | 34 | [`FUN_1400015F0.md`](FUN_1400015F0.md) |
-| 36 | `snapshot_compare_ints` | `0x140001610` | 9 | 47 | [`FUN_140001610.md`](FUN_140001610.md) |
-| 37 | `snapshot_static_qsort` | `0x140001630` | 49 | 227 | [`FUN_140001630.md`](FUN_140001630.md) |
-| 38 | `snapshot_nested_leaf` | `0x1400016D0` | 27 | 157 | [`FUN_1400016D0.md`](FUN_1400016D0.md) |
-| 39 | `snapshot_nested_control_flow` | `0x140001720` | 91 | 448 | [`FUN_140001720.md`](FUN_140001720.md) |
-| 40 | `snapshot_pointer_retarget` | `0x140001840` | 17 | 77 | [`FUN_140001840.md`](FUN_140001840.md) |
+| 29 | `kernel_api` | `0x1400014B0` | 9 | 54 | [`FUN_1400014B0.md`](FUN_1400014B0.md) |
+| 30 | `kernel_filetime` | `0x1400014D0` | 15 | 85 | [`FUN_1400014D0.md`](FUN_1400014D0.md) |
+| 31 | `kernel_heap_publish` | `0x140001500` | 16 | 74 | [`FUN_140001500.md`](FUN_140001500.md) |
+| 32 | `kernel_heap_graph_publish` | `0x140001550` | 27 | 116 | [`FUN_140001550.md`](FUN_140001550.md) |
+| 33 | `kernel_api_tail` | `0x1400015C0` | 1 | 1 | [`FUN_1400015C0.md`](FUN_1400015C0.md) |
+| 34 | `global_write_helper` | `0x1400015D0` | 6 | 35 | [`FUN_1400015D0.md`](FUN_1400015D0.md) |
+| 35 | `global_write_caller` | `0x1400015F0` | 5 | 34 | [`FUN_1400015F0.md`](FUN_1400015F0.md) |
+| 36 | `compare_ints` | `0x140001610` | 9 | 47 | [`FUN_140001610.md`](FUN_140001610.md) |
+| 37 | `static_qsort` | `0x140001630` | 49 | 227 | [`FUN_140001630.md`](FUN_140001630.md) |
+| 38 | `nested_leaf` | `0x1400016D0` | 27 | 157 | [`FUN_1400016D0.md`](FUN_1400016D0.md) |
+| 39 | `nested_control_flow` | `0x140001720` | 91 | 448 | [`FUN_140001720.md`](FUN_140001720.md) |
+| 40 | `pointer_retarget` | `0x140001840` | 17 | 77 | [`FUN_140001840.md`](FUN_140001840.md) |
 | 41 | `shutdown_engine` | `0x140001890` | 3 | 15 | [`FUN_140001890.md`](FUN_140001890.md) |
-| 42 | `engine_tick` | `0x1400018B0` | 148 | 528 | [`FUN_1400018B0.md`](FUN_1400018B0.md) |
+| 42 | `tick` | `0x1400018B0` | 148 | 528 | [`FUN_1400018B0.md`](FUN_1400018B0.md) |
 | 43 | `update_packet_control_flags` | `0x140001B40` | 49 | 502 | [`FUN_140001B40.md`](FUN_140001B40.md) |
-| 44 | `snapshot_eight_argument_callee` | `0x140001BD0` | 8 | 83 | [`FUN_140001BD0.md`](FUN_140001BD0.md) |
-| 45 | `snapshot_eight_argument_caller` | `0x140001BF0` | 13 | 61 | [`FUN_140001BF0.md`](FUN_140001BF0.md) |
+| 44 | `eight_argument_callee` | `0x140001BD0` | 8 | 83 | [`FUN_140001BD0.md`](FUN_140001BD0.md) |
+| 45 | `eight_argument_caller` | `0x140001BF0` | 13 | 61 | [`FUN_140001BF0.md`](FUN_140001BF0.md) |
 | 46 | `fixture_entry` | `0x140001C30` | 120 | 413 | [`FUN_140001C30.md`](FUN_140001C30.md) |
 | 47 | `Asset` | `0x140001E90` | 5 | 10 | [`FUN_140001E90.md`](FUN_140001E90.md) |
 | 48 | `Entity` | `0x140001EB0` | 6 | 13 | [`FUN_140001EB0.md`](FUN_140001EB0.md) |
@@ -705,7 +710,7 @@
 | 102 | `__acrt_uninitialize_locale` | `0x140002FDC` | 12 | 40 | [`FUN_140002FDC.md`](FUN_140002FDC.md) |
 | 103 | `operator_lambda_d80eeec6fff315bfe5c115232f3240e3_lambda_6e4b09c48022b2350581041d5f6b0c4c___lambda_2358e3775559c9db80273638284d5e45___` | `0x14000300C` | 18 | 55 | [`FUN_14000300C.md`](FUN_14000300C.md) |
 | 104 | `operator__` | `0x140003044` | 48 | 218 | [`FUN_140003044.md`](FUN_140003044.md) |
-| 105 | `common_exit` | `0x140003104` | 64 | 273 | [`FUN_140003104.md`](FUN_140003104.md) |
+| 105 | `exit` | `0x140003104` | 64 | 273 | [`FUN_140003104.md`](FUN_140003104.md) |
 | 106 | `exit_or_terminate_process` | `0x1400031E8` | 13 | 46 | [`FUN_1400031E8.md`](FUN_1400031E8.md) |
 | 107 | `try_cor_exit_process` | `0x140003218` | 26 | 115 | [`FUN_140003218.md`](FUN_140003218.md) |
 | 108 | `_exit` | `0x14000327C` | 3 | 14 | [`FUN_14000327C.md`](FUN_14000327C.md) |
@@ -835,8 +840,8 @@
 | 232 | `TypeMatchHelper___FrameHandler3` | `0x140007DE0` | 99 | 430 | [`FUN_140007DE0.md`](FUN_140007DE0.md) |
 | 233 | `__InternalCxxFrameHandler___FrameHandler3` | `0x140007F20` | 143 | 632 | [`FUN_140007F20.md`](FUN_140007F20.md) |
 | 234 | `__InternalCxxFrameHandlerWrapper___FrameHandler3` | `0x140008158` | 1 | 1 | [`FUN_140008158.md`](FUN_140008158.md) |
-| 235 | `bad_exception` | `0x140008160` | 17 | 50 | [`FUN_140008160.md`](FUN_140008160.md) |
-| 236 | `bad_exception_` | `0x14000819C` | 7 | 26 | [`FUN_14000819C.md`](FUN_14000819C.md) |
+| 235 | `exception` | `0x140008160` | 17 | 50 | [`FUN_140008160.md`](FUN_140008160.md) |
+| 236 | `exception_` | `0x14000819C` | 7 | 26 | [`FUN_14000819C.md`](FUN_14000819C.md) |
 | 237 | `exception` | `0x1400081BC` | 15 | 47 | [`FUN_1400081BC.md`](FUN_1400081BC.md) |
 | 238 | `_bad_exception` | `0x1400081F0` | 4 | 13 | [`FUN_1400081F0.md`](FUN_1400081F0.md) |
 | 239 | `scalar_deleting_destructor` | `0x140008204` | 19 | 68 | [`FUN_140008204.md`](FUN_140008204.md) |
@@ -864,7 +869,7 @@
 | 261 | `__report_gsfailure` | `0x140008D50` | 61 | 200 | [`FUN_140008D50.md`](FUN_140008D50.md) |
 | 262 | `__GSHandlerCheck` | `0x140008EC4` | 8 | 30 | [`FUN_140008EC4.md`](FUN_140008EC4.md) |
 | 263 | `__GSHandlerCheckCommon` | `0x140008EE4` | 28 | 135 | [`FUN_140008EE4.md`](FUN_140008EE4.md) |
-| 264 | `__crt_debugger_hook` | `0x140008F40` | 2 | 12 | [`FUN_140008F40.md`](FUN_140008F40.md) |
+| 264 | `debugger_hook` | `0x140008F40` | 2 | 12 | [`FUN_140008F40.md`](FUN_140008F40.md) |
 | 265 | `__chkstk` | `0x140008F60` | 19 | 95 | [`FUN_140008F60.md`](FUN_140008F60.md) |
 | 266 | `scalar_deleting_destructor` | `0x140008FB0` | 13 | 47 | [`FUN_140008FB0.md`](FUN_140008FB0.md) |
 | 267 | `_FindPESection` | `0x140008FE0` | 23 | 141 | [`FUN_140008FE0.md`](FUN_140008FE0.md) |
@@ -891,7 +896,7 @@
 | 288 | `_fcloseall` | `0x1400098B8` | 46 | 237 | [`FUN_1400098B8.md`](FUN_1400098B8.md) |
 | 289 | `operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_lambda_c5860995281e5c4ce005b3de8f5874ee___lambda_d90129c13df834fdcbf8d2b88dafcf2d___` | `0x14000996C` | 56 | 275 | [`FUN_14000996C.md`](FUN_14000996C.md) |
 | 290 | `operator_lambda_886d6c58226a84441f68b9f2b8217b83_lambda_ab61a845afdef5b7c387490eaf3616ee___lambda_f7f22ab5edc0698d5f6905b0d3f44752___` | `0x140009A08` | 64 | 264 | [`FUN_140009A08.md`](FUN_140009A08.md) |
-| 291 | `common_flush_all` | `0x140009AEC` | 26 | 119 | [`FUN_140009AEC.md`](FUN_140009AEC.md) |
+| 291 | `flush_all` | `0x140009AEC` | 26 | 119 | [`FUN_140009AEC.md`](FUN_140009AEC.md) |
 | 292 | `__acrt_stdio_flush_nolock` | `0x140009B4C` | 47 | 268 | [`FUN_140009B4C.md`](FUN_140009B4C.md) |
 | 293 | `_fflush_nolock` | `0x140009BD8` | 62 | 315 | [`FUN_140009BD8.md`](FUN_140009BD8.md) |
 | 294 | `_flushall` | `0x140009CAC` | 2 | 2 | [`FUN_140009CAC.md`](FUN_140009CAC.md) |
@@ -912,7 +917,7 @@
 | 309 | `write_text_utf8_nolock` | `0x14000A874` | 100 | 511 | [`FUN_14000A874.md`](FUN_14000A874.md) |
 | 310 | `_write_internal` | `0x14000A9E8` | 79 | 404 | [`FUN_14000A9E8.md`](FUN_14000A9E8.md) |
 | 311 | `_write_nolock` | `0x14000AB08` | 229 | 1121 | [`FUN_14000AB08.md`](FUN_14000AB08.md) |
-| 312 | `common_lseek_nolock___int64` | `0x14000AE38` | 47 | 222 | [`FUN_14000AE38.md`](FUN_14000AE38.md) |
+| 312 | `lseek_nolock___int64` | `0x14000AE38` | 47 | 222 | [`FUN_14000AE38.md`](FUN_14000AE38.md) |
 | 313 | `_lseeki64_nolock_internal` | `0x14000AEE8` | 1 | 1 | [`FUN_14000AEE8.md`](FUN_14000AEE8.md) |
 | 314 | `_query_app_type` | `0x14000AEF0` | 2 | 5 | [`FUN_14000AEF0.md`](FUN_14000AEF0.md) |
 | 315 | `__acrt_initialize_fma3` | `0x14000AF00` | 50 | 522 | [`FUN_14000AF00.md`](FUN_14000AF00.md) |

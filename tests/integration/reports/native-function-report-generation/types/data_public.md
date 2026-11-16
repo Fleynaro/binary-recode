@@ -1,10 +1,10 @@
-# Type `__crt_locale_data_public`
+# Type `data_public`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a68ba1a331d36f3c428ebeb96140ca80dedc93034aac39a0a830c74bb2a4fec3`
-- **Name:** `__crt_locale_data_public`
-- **Namespace:** `Global`
+- **Name:** `data_public`
+- **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `16 bytes`
@@ -29,31 +29,39 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_locale_data_public_;
+namespace crt {
+namespace locale {
+struct data_public;
+} // namespace locale
+} // namespace crt
 
 
 #include "types/builtins.h"
 
+namespace crt {
+namespace locale {
 // <recode-type id="type.pdb.named.a68ba1a331d36f3c428ebeb96140ca80dedc93034aac39a0a830c74bb2a4fec3">
 #ifndef RECODE_TYPE_DECL_1f67b9d16f5726b9
 #define RECODE_TYPE_DECL_1f67b9d16f5726b9
 #pragma pack(push, 1)
-struct alignas(4) __crt_locale_data_public_ {
+struct alignas(4) data_public {
     uint2 *_locale_pctype; // offset 0 | No comment
     int4 _locale_mb_cur_max; // offset 8 | No comment
     uint4 _locale_lc_codepage; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(__crt_locale_data_public_) == 16, "ReCode type size mismatch: __crt_locale_data_public_");
-static_assert(alignof(__crt_locale_data_public_) == 4, "ReCode type alignment mismatch: __crt_locale_data_public_");
-static_assert(offsetof(__crt_locale_data_public_, _locale_pctype) == 0, "ReCode field offset mismatch: _locale_pctype");
-static_assert(offsetof(__crt_locale_data_public_, _locale_mb_cur_max) == 8, "ReCode field offset mismatch: _locale_mb_cur_max");
-static_assert(offsetof(__crt_locale_data_public_, _locale_lc_codepage) == 12, "ReCode field offset mismatch: _locale_lc_codepage");
+static_assert(sizeof(data_public) == 16, "ReCode type size mismatch: data_public");
+static_assert(alignof(data_public) == 4, "ReCode type alignment mismatch: data_public");
+static_assert(offsetof(data_public, _locale_pctype) == 0, "ReCode field offset mismatch: _locale_pctype");
+static_assert(offsetof(data_public, _locale_mb_cur_max) == 8, "ReCode field offset mismatch: _locale_mb_cur_max");
+static_assert(offsetof(data_public, _locale_lc_codepage) == 12, "ReCode field offset mismatch: _locale_lc_codepage");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_1f67b9d16f5726b9
 
+} // namespace locale
+} // namespace crt
 
 ```
