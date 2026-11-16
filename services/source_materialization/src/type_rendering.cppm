@@ -367,7 +367,7 @@ public:
 
     /// Returns the C++ name of a declaration with its namespace path attached.
     /// @param type Canonical type descriptor whose namespace and identifier form one source name.
-    /// @return Namespace-qualified source name suitable for generated C++.
+    /// @return Globally rooted namespace-qualified source name suitable for generated C++.
     [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type,
                                                     const SourceNamespaceNameRenderer& render_namespace = {},
                                                     const SourceTypeNameRenderer& render_type_name = {}) {
@@ -381,7 +381,25 @@ public:
             return name;
         const auto name_space =
             render_namespace ? render_namespace(type.namespace_name) : source_namespace_name(type.namespace_name);
-        return name_space.empty() ? name : name_space + "::" + name;
+        if (name_space.empty()) {
+            // A global type may share its name with a namespace enclosing the generated declaration. Root named
+            // types so that, for example, the global enum `begin_thread_init_policy` is not parsed as the nested
+            // namespace of that name. Fundamental C++ type keywords cannot be globally qualified.
+            if (name == "bool" || name == "char" || name == "char8_t" || name == "char16_t" ||
+                name == "char32_t" || name == "wchar_t" || name == "short" || name == "int" ||
+                name == "long" || name == "signed" || name == "unsigned" || name == "float" ||
+                name == "double" || name == "void" || name == "void_t" || name == "int1" ||
+                name == "uint1" || name == "int2" || name == "uint2" || name == "int4" ||
+                name == "uint4" || name == "int8" || name == "uint8" || name == "float4" ||
+                name == "float8" || name == "int8_t" || name == "uint8_t" || name == "int16_t" ||
+                name == "uint16_t" || name == "int32_t" || name == "uint32_t" || name == "int64_t" ||
+                name == "uint64_t")
+                return name;
+            return "::" + name;
+        }
+        // A relative qualifier can bind to a child namespace of the declaration's current scope. Root imported
+        // names so, for example, `IMAGE::RESOURCE::T` inside `PE::IMAGE::RESOURCE` refers to global `IMAGE`.
+        return name_space.starts_with("::") ? name_space + "::" + name : "::" + name_space + "::" + name;
     }
 
     /// Identifies GZF function descriptors whose archive supplies only a generic placeholder instead of a name.

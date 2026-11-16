@@ -173,7 +173,7 @@ TEST(SourceMaterializationTypeRendering, RendersResolvedAndRecursiveTypeGraphs) 
               "uint32_t (*pointer)[4]");
     EXPECT_EQ(source::TypeRendering::source_declaration("array_of_pointer", "pointers", resolve),
               "uint32_t *pointers[4]");
-    EXPECT_EQ(source::TypeRendering::display_name("recursive", resolve), "RecursiveNode*");
+    EXPECT_EQ(source::TypeRendering::display_name("recursive", resolve), "::RecursiveNode*");
     EXPECT_EQ(source::TypeRendering::display_name("missing", resolve), "missing");
     EXPECT_EQ(source::TypeRendering::wire_kind(core::DataTypeKind::structure), "struct");
     EXPECT_EQ(source::TypeRendering::parse_wire_kind("structure"), core::DataTypeKind::structure);
@@ -204,9 +204,56 @@ TEST(SourceMaterializationTypeRendering, UsesForwardDeclaredAggregateForPointers
         return type == types.end() ? std::nullopt : std::optional{type->second};
     };
 
-    EXPECT_EQ(source::TypeRendering::source_spelling("variant_pointer", resolve), "oaidl_h::tagVARIANT*");
+    EXPECT_EQ(source::TypeRendering::source_spelling("variant_pointer", resolve), "::oaidl_h::tagVARIANT*");
     EXPECT_EQ(source::TypeRendering::source_declaration("variant_pointer", "pvarVal", resolve),
-              "oaidl_h::tagVARIANT *pvarVal");
+              "::oaidl_h::tagVARIANT *pvarVal");
+}
+
+/// Verifies imported type paths are rooted so nested namespaces cannot capture a same-named prefix.
+TEST(SourceMaterializationTypeRendering, RootsQualifiedNamesAgainstEnclosingNamespaceLookup) {
+    const core::DataTypeDescriptor directory_union{
+        .id = "ghidra.type.directory.entry.union",
+        .name = "DIRECTORY_ENTRY_DirectoryUnion",
+        .namespace_name = "IMAGE::RESOURCE",
+        .kind = core::DataTypeKind::structure,
+        .source_archive = "ghidra.gzf",
+    };
+    const auto resolve = [&directory_union](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        return id == directory_union.id ? std::optional{directory_union} : std::nullopt;
+    };
+
+    EXPECT_EQ(source::TypeRendering::qualified_name(directory_union),
+              "::IMAGE::RESOURCE::DIRECTORY_ENTRY_DirectoryUnion");
+    EXPECT_EQ(source::TypeRendering::source_spelling(directory_union.id, resolve),
+              "::IMAGE::RESOURCE::DIRECTORY_ENTRY_DirectoryUnion");
+}
+
+/// Verifies global named types are rooted when their names can be captured by an enclosing namespace.
+TEST(SourceMaterializationTypeRendering, RootsGlobalTypeNamesAgainstEnclosingNamespaceLookup) {
+    const core::DataTypeDescriptor global_enum{
+        .id = "ghidra.type.global.begin_thread_init_policy",
+        .name = "begin_thread_init_policy",
+        .kind = core::DataTypeKind::enumeration,
+        .source_archive = "ghidra.gzf",
+    };
+    const core::DataTypeDescriptor float_type{
+        .id = "ghidra.type.global.float",
+        .name = "float",
+        .kind = core::DataTypeKind::floating_point,
+        .source_archive = "ghidra.gzf",
+    };
+    const auto resolve = [&global_enum, &float_type](std::string_view id)
+        -> std::optional<core::DataTypeDescriptor> {
+        if (id == global_enum.id)
+            return global_enum;
+        if (id == float_type.id)
+            return float_type;
+        return std::nullopt;
+    };
+
+    EXPECT_EQ(source::TypeRendering::qualified_name(global_enum), "::begin_thread_init_policy");
+    EXPECT_EQ(source::TypeRendering::source_spelling(global_enum.id, resolve), "::begin_thread_init_policy");
+    EXPECT_EQ(source::TypeRendering::qualified_name(float_type), "float");
 }
 
 /// Verifies imported function-pointer returns keep the target's complete sanitized namespace path.
@@ -278,10 +325,11 @@ TEST(SourceMaterializationTypeRendering, PreservesNestedGzfNamespaceForPointerRe
     };
 
     EXPECT_EQ(source::TypeRendering::source_spelling(target_pointer.id, resolve, render_namespace, render_type_name),
-              std::string{target_namespace} + "::" + target.name + "*");
+              "::" + std::string{target_namespace} + "::" + target.name + "*");
     EXPECT_EQ(source::TypeRendering::source_declaration(function.id, "*", resolve, render_namespace,
                                                         render_type_name),
-              std::string{target_namespace} + "::" + target.name + "* (__thiscall *)(void_t *this_)");
+              "::" + std::string{target_namespace} + "::" + target.name +
+                  "* (__thiscall *)(void_t *this_)");
 
     const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = types.find(id);
@@ -296,7 +344,8 @@ TEST(SourceMaterializationTypeRendering, PreservesNestedGzfNamespaceForPointerRe
                                                          render_type_name);
     };
     EXPECT_EQ(source_type_declaration(function.id, "*"),
-              std::string{target_namespace} + "::" + target.name + "* (__thiscall *)(void_t *this_)");
+              "::" + std::string{target_namespace} + "::" + target.name +
+                  "* (__thiscall *)(void_t *this_)");
     const source::GeneratedSourceTextContext context{
         .source_namespace_name = render_namespace,
         .source_type_name = render_type_name,
@@ -311,7 +360,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNestedGzfNamespaceForPointerRe
     }
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         declarations, "types/ghidra/nested_fixture.h", context);
-    EXPECT_NE(header.find("using vfunction7 = " + std::string{target_namespace} + "::" + target.name +
+    EXPECT_NE(header.find("using vfunction7 = ::" + std::string{target_namespace} + "::" + target.name +
                           "* (__thiscall *)(void_t *this_);"),
               std::string::npos)
         << header;
@@ -362,7 +411,7 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
     const auto outer_pointer = source::TypeRendering::source_declaration(outer_function.id, "*", resolve);
     const auto inner_name = source::TypeRendering::source_name(inner_function);
     EXPECT_EQ(inner, "int4 __cdecl (int4)");
-    EXPECT_EQ(outer, inner_name + "* __cdecl (int4 (__cdecl *)(int4))");
+    EXPECT_EQ(outer, "::" + inner_name + "* __cdecl (int4 (__cdecl *)(int4))");
     EXPECT_EQ(outer_pointer, "int4 (__cdecl *(__cdecl *)( int4 (__cdecl *outer_parameter)(int4)))(int4)");
     EXPECT_EQ(outer_pointer.find(inner_name), std::string::npos) << outer_pointer;
     EXPECT_EQ(outer.find("inner_parameter"), std::string::npos);
@@ -677,7 +726,7 @@ TEST(SourceMaterializationTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlo
     EXPECT_NE(header.find("namespace winnt {"), std::string::npos) << header;
     EXPECT_NE(header.find("struct LibraryRecord"), std::string::npos) << header;
     EXPECT_NE(global_header.find("namespace winnt {"), std::string::npos) << global_header;
-    EXPECT_NE(global_header.find("inline winnt::LibraryRecord library_state{};"), std::string::npos) << global_header;
+    EXPECT_NE(global_header.find("inline ::winnt::LibraryRecord library_state{};"), std::string::npos) << global_header;
     EXPECT_EQ(header.find("recode_function_namespace_"), std::string::npos) << header;
     EXPECT_EQ(global_header.find("recode_function_namespace_"), std::string::npos) << global_header;
     EXPECT_EQ(source::TypeRendering::source_namespace_name(""), "");
@@ -936,7 +985,7 @@ TEST(SourceMaterializationTypeRendering, RendersImportedTypeAndGlobalNamesDirect
 
     EXPECT_NE(type_header.find("struct alignas(1) _Mbstatt {"), std::string::npos) << type_header;
     EXPECT_EQ(type_header.find("_Mbstatt_recode_type_"), std::string::npos) << type_header;
-    EXPECT_NE(global_header.find("inline _Mbstatt internal_state{};"), std::string::npos) << global_header;
+    EXPECT_NE(global_header.find("inline ::_Mbstatt internal_state{};"), std::string::npos) << global_header;
     EXPECT_EQ(global_header.find("recode_global_internal_state_"), std::string::npos) << global_header;
 }
 
@@ -951,7 +1000,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNamedGzfFunctionTypeNamesAndNa
     };
 
     EXPECT_EQ(source::TypeRendering::source_name(callback), "callback_t");
-    EXPECT_EQ(source::TypeRendering::qualified_name(callback), "engine::callbacks::callback_t");
+    EXPECT_EQ(source::TypeRendering::qualified_name(callback), "::engine::callbacks::callback_t");
 }
 
 /// Verifies Ghidra's reserved -1 datatype sentinel renders as void rather than an unsigned pseudo-type identity.
@@ -1212,10 +1261,10 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
                           " = int4 (__cdecl *)(void_t *left, void_t *right)"),
               std::string::npos)
         << header;
-    EXPECT_NE(header.find("using CallbackAlias = " + source::TypeRendering::source_name(callback) + ";"),
+    EXPECT_NE(header.find("using CallbackAlias = ::" + source::TypeRendering::source_name(callback) + ";"),
               std::string::npos)
         << header;
-    EXPECT_NE(header.find("using CallbackPointerAlias = " + source::TypeRendering::source_name(callback) + ";"),
+    EXPECT_NE(header.find("using CallbackPointerAlias = ::" + source::TypeRendering::source_name(callback) + ";"),
               std::string::npos)
         << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
@@ -1578,7 +1627,7 @@ TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirE
 
     const auto header = source::GeneratedSourceTextBuilder::render_function_header(function, body, signature, context);
     EXPECT_NE(header.find("namespace demangle_fixture {\nnamespace Calculator {"), std::string::npos) << header;
-    EXPECT_NE(header.find("int4 __thiscall add(demangle_fixture::Calculator_* this_, int4 value);"),
+    EXPECT_NE(header.find("int4 __thiscall add(::demangle_fixture::Calculator_* this_, int4 value);"),
               std::string::npos)
         << header;
     EXPECT_EQ(header.find("Calculator_1::add"), std::string::npos) << header;
