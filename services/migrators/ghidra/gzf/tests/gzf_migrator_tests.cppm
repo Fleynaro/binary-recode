@@ -1576,7 +1576,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto& callback_signature =
         data_type_models_by_id.at(callback_pointer.at("element_type").get<std::string>());
     EXPECT_EQ(callback_signature.at("kind"), "function_definition");
-    EXPECT_EQ(callback_signature.at("namespace_name"), "");
+    EXPECT_EQ(callback_signature.at("namespace_name"), "func")
+        << "Frequent `__func_*` / `func_*` source families are normalized by the generic prefix rule";
     ASSERT_TRUE(callback_signature.at("function_signature").is_object());
     EXPECT_EQ(callback_signature.at("function_signature").at("return_type"), "type.int4");
     EXPECT_EQ(callback_signature.at("function_signature").at("calling_convention"), "__cdecl");

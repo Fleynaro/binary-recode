@@ -583,22 +583,23 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeHeadersFollowNamespacesAndLocalizePrivat
     EXPECT_EQ(generated_file.members[1].entity_id, owner_type->first);
 }
 
-/// Verifies PDB type materialization consumes a plan shared across entity kinds and preserves its source identity.
+/// Verifies PDB type materialization normalizes an arbitrary frequent prefix without changing its source identity.
 TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChangingItsIdentity) {
     const std::array observations{
-        core::EntityNamespaceInferenceObservation{"physics_actor", {}, false},
-        core::EntityNamespaceInferenceObservation{"physics_step", {}, false},
-        core::EntityNamespaceInferenceObservation{"physics_state", {}, false},
-        core::EntityNamespaceInferenceObservation{"physics_shape", {}, false},
-        core::EntityNamespaceInferenceObservation{"physics_world", {}, false},
-        core::EntityNamespaceInferenceObservation{"physics", {}, true},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_actor", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_step", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_state", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_shape", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_world", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get", {}, true},
     };
     const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
-    EXPECT_TRUE(namespace_plan.supports("physics"));
+    EXPECT_TRUE(namespace_plan.supports("acrt"));
+    EXPECT_TRUE(namespace_plan.supports("acrt_get"));
 
     recode::analyzer::PdbTypeRecord material;
     material.type_index = 0x1700U;
-    material.name = "physics_material";
+    material.name = "__acrt_get_material";
     material.kind = "struct";
     material.size = 8U;
     const std::array records{material};
@@ -606,13 +607,13 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChan
         records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
         std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
 
-    const auto type_id = "type.pdb.named." + core::sha256_digest_hex("physics_material");
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex("__acrt_get_material");
     const auto descriptor = imported.descriptors.find(type_id);
     ASSERT_NE(descriptor, imported.descriptors.end());
     EXPECT_EQ(descriptor->second.name, "material");
-    EXPECT_EQ(descriptor->second.namespace_name, "physics");
+    EXPECT_EQ(descriptor->second.namespace_name, "acrt::get");
     ASSERT_EQ(imported.generated_source_files.size(), 1U);
-    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/physics/"), std::string::npos);
+    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/acrt/get/"), std::string::npos);
 }
 
 /// Verifies repeated members cannot turn a PDB class scope into a C++ namespace during path inference.

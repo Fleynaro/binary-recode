@@ -67,6 +67,71 @@ TEST(CoreDomainTest, EntityNamespaceInferencePoolsPrefixSupportAndCapsNestedDept
     EXPECT_EQ(seh.name, "guarded_call_void");
 }
 
+/// Verifies arbitrary frequent prefixes are normalized after any leading underscore run, including namespace nodes.
+TEST(CoreDomainTest, EntityNamespaceInferenceNormalizesArbitraryFrequentPrefixesAndNamespaceNodes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_one", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_two", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_three", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_four", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_five", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_six", {}, false},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_node_one", {}, true},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_node_two", {}, true},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_node_three", {}, true},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_type_one", {}, false},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_type_two", {}, false},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_type_three", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_one", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_two", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_three", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_four", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_five", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_six", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_alloc", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_free", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_realloc", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_memcpy", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_memset", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_strlen", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_TRUE(plan.supports("vendor"));
+    EXPECT_TRUE(plan.supports("vendor_codec"));
+    EXPECT_TRUE(plan.supports("acrt"));
+    EXPECT_TRUE(plan.supports("acrt_get"));
+    EXPECT_TRUE(plan.supports("project"));
+    EXPECT_TRUE(plan.supports("project_plugin"));
+    EXPECT_TRUE(plan.supports("imp"));
+
+    EXPECT_EQ(plan.apply("_vendor_codec_entity_one", {}),
+              (InferredEntityNamespace{"entity_one", "vendor::codec"}));
+    EXPECT_EQ(plan.apply("__acrt_get_policy_type_one", {}),
+              (InferredEntityNamespace{"policy_type_one", "acrt::get"}));
+    EXPECT_EQ(plan.apply("___project_plugin_api_entity_one", {}),
+              (InferredEntityNamespace{"api_entity_one", "project::plugin"}));
+    EXPECT_EQ(plan.apply("__imp_alloc", {}), (InferredEntityNamespace{"alloc", "imp"}));
+
+    const auto namespace_node = plan.apply("__acrt_get_policy_node_one", {}, true);
+    EXPECT_EQ(namespace_node.name, "policy_node_one");
+    EXPECT_EQ(namespace_node.namespace_name, "acrt::get");
+    EXPECT_EQ(plan.apply("Member", "__acrt_get_process_end_policy").namespace_name,
+              "acrt::get::process_end_policy");
+
+    std::array repeated_namespace_observations{
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_one", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_two", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_three", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_four", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_five", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_six", true},
+    };
+    const auto repeated_namespace_plan = EntityNamespaceInferencePlan::build(repeated_namespace_observations);
+    EXPECT_EQ(repeated_namespace_plan.apply("Member", "__acrt_get_process_end_policy").namespace_name,
+              "acrt::get::process_end_policy");
+}
+
 /// Verifies existing namespace segments and namespace records contribute to one shared support count.
 TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSegments) {
     const std::array observations{
@@ -147,24 +212,12 @@ TEST(CoreDomainTest, EntityNamespaceInferencePreservesUnmatchedAndInvalidPrefixe
         EntityNamespaceInferenceObservation{"concept_record", {}, false},
         EntityNamespaceInferenceObservation{"concept_symbol", {}, false},
         EntityNamespaceInferenceObservation{"concept_value", {}, false},
-        EntityNamespaceInferenceObservation{"_internal_one", {}, false},
-        EntityNamespaceInferenceObservation{"_internal_two", {}, false},
-        EntityNamespaceInferenceObservation{"_internal_three", {}, false},
-        EntityNamespaceInferenceObservation{"_internal_four", {}, false},
-        EntityNamespaceInferenceObservation{"_internal_five", {}, false},
-        EntityNamespaceInferenceObservation{"_internal_six", {}, false},
         EntityNamespaceInferenceObservation{"std_type", {}, false},
         EntityNamespaceInferenceObservation{"std_object", {}, false},
         EntityNamespaceInferenceObservation{"std_layout", {}, false},
         EntityNamespaceInferenceObservation{"std_record", {}, false},
         EntityNamespaceInferenceObservation{"std_symbol", {}, false},
         EntityNamespaceInferenceObservation{"std_value", {}, false},
-        EntityNamespaceInferenceObservation{"__imp_alloc", {}, false},
-        EntityNamespaceInferenceObservation{"__imp_free", {}, false},
-        EntityNamespaceInferenceObservation{"__imp_realloc", {}, false},
-        EntityNamespaceInferenceObservation{"__imp_memcpy", {}, false},
-        EntityNamespaceInferenceObservation{"__imp_memset", {}, false},
-        EntityNamespaceInferenceObservation{"__imp_strlen", {}, false},
     };
     const auto plan = EntityNamespaceInferencePlan::build(observations);
     EXPECT_EQ(plan.apply("bad-prefix_one", "unchanged_scope"),
@@ -173,12 +226,8 @@ TEST(CoreDomainTest, EntityNamespaceInferencePreservesUnmatchedAndInvalidPrefixe
     EXPECT_EQ(plan.apply("class_type", {}).name, "class_type");
     EXPECT_FALSE(plan.supports("concept"));
     EXPECT_EQ(plan.apply("concept_type", {}).name, "concept_type");
-    EXPECT_FALSE(plan.supports("_internal"));
-    EXPECT_EQ(plan.apply("_internal_one", {}).name, "_internal_one");
     EXPECT_FALSE(plan.supports("std"));
     EXPECT_EQ(plan.apply("std_type", {}).name, "std_type");
-    EXPECT_FALSE(plan.supports("imp"));
-    EXPECT_EQ(plan.apply("__imp_alloc", {}).name, "__imp_alloc");
     EXPECT_EQ(plan.apply("Physics_actor", {}).name, "Physics_actor");
 }
 
