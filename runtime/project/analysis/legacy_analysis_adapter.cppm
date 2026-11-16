@@ -741,9 +741,7 @@ public:
             std::set<std::pair<legacy::Address, std::string_view>>{}.swap(seen_global_symbols);
             std::set<legacy::Address>{}.swap(seen_function_entries);
             const auto transform_pdb_scope_path = [&](std::string_view source_path) {
-                std::string transformed_path;
                 std::size_t begin{};
-                bool inside_composite_scope{};
                 while (begin < source_path.size()) {
                     const auto separator = source_path.find("::", begin);
                     const auto end = separator == std::string_view::npos ? source_path.size() : separator;
@@ -751,18 +749,19 @@ public:
                     const auto parent_path = begin < 2U ? std::string_view{} : source_path.substr(0U, begin - 2U);
                     const bool composite_scope = composite_scope_components.contains(
                         std::pair<std::string_view, std::string_view>{parent_path, component});
-                    inside_composite_scope = inside_composite_scope || composite_scope;
-                    const auto transformed_component = inside_composite_scope
-                                                           ? std::string{component}
-                                                           : entity_namespace_plan.apply_namespace_path(component);
-                    if (!transformed_path.empty())
-                        transformed_path += "::";
-                    transformed_path += transformed_component;
+                    if (composite_scope) {
+                        const auto namespace_prefix = source_path.substr(0U, begin == 0U ? 0U : begin - 2U);
+                        auto transformed_path = entity_namespace_plan.apply_namespace_path(namespace_prefix);
+                        if (!transformed_path.empty())
+                            transformed_path += "::";
+                        transformed_path.append(source_path.substr(begin));
+                        return transformed_path;
+                    }
                     if (separator == std::string_view::npos)
                         break;
                     begin = separator + 2U;
                 }
-                return transformed_path;
+                return entity_namespace_plan.apply_namespace_path(source_path);
             };
             auto pdb_type_graph = import_pdb_type_graph(
                 legacy_context.pdb_types(), signature_types,
@@ -2199,10 +2198,8 @@ public:
         const auto transform_namespace_path = [&](std::string_view source_path) {
             if (entity_namespace_plan == nullptr)
                 return std::string{source_path};
-            std::string transformed_path;
             std::string original_prefix;
             std::size_t begin{};
-            bool inside_composite_scope{};
             while (begin < source_path.size()) {
                 const auto separator = source_path.find("::", begin);
                 const auto end = separator == std::string_view::npos ? source_path.size() : separator;
@@ -2211,18 +2208,19 @@ public:
                     original_prefix += "::";
                 original_prefix.append(component);
                 const bool composite_scope = composite_scope_names.contains(original_prefix);
-                inside_composite_scope = inside_composite_scope || composite_scope;
-                const auto transformed_component = inside_composite_scope
-                                                       ? std::string{component}
-                                                       : entity_namespace_plan->apply_namespace_path(component);
-                if (!transformed_path.empty())
-                    transformed_path += "::";
-                transformed_path += transformed_component;
+                if (composite_scope) {
+                    const auto namespace_prefix = source_path.substr(0U, begin == 0U ? 0U : begin - 2U);
+                    auto transformed_path = entity_namespace_plan->apply_namespace_path(namespace_prefix);
+                    if (!transformed_path.empty())
+                        transformed_path += "::";
+                    transformed_path.append(source_path.substr(begin));
+                    return transformed_path;
+                }
                 if (separator == std::string_view::npos)
                     break;
                 begin = separator + 2U;
             }
-            return transformed_path;
+            return entity_namespace_plan->apply_namespace_path(source_path);
         };
         const auto source_declarable = [&](const legacy::PdbTypeRecord& type) {
             if (!valid_identifier(type.name) || !valid_namespace(type.namespace_name) || type.nested)

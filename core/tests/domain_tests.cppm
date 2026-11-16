@@ -132,6 +132,42 @@ TEST(CoreDomainTest, EntityNamespaceInferenceNormalizesArbitraryFrequentPrefixes
               "acrt::get::process_end_policy");
 }
 
+/// Verifies inferred namespace prefixes do not reintroduce components already present on the same qualified path.
+TEST(CoreDomainTest, EntityNamespaceInferenceDoesNotRepeatInferredPathComponents) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_one", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_two", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_three", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_four", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_five", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_six", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_one", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_two", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_three", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_four", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_five", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_six", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_one", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_two", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_three", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_four", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_five", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_six", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_EQ(plan.apply_namespace_path(
+                  "__crt_stdio_output::output::processor_char___crt_stdio_output::stream_output::"
+                  "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+                  "stream_output::adapter_char____::func"),
+              "crt::stdio::output::processor_char___crt_stdio_output::stream::"
+              "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+              "adapter_char____::func");
+    EXPECT_EQ(plan.apply_namespace_path("explicit::explicit"), "explicit::explicit");
+    EXPECT_EQ(plan.apply("output_processor", "crt::stdio::output"),
+              (InferredEntityNamespace{"processor", "crt::stdio::output"}));
+}
+
 /// Verifies existing namespace segments and namespace records contribute to one shared support count.
 TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSegments) {
     const std::array observations{

@@ -47,6 +47,48 @@ struct InferredEntityNamespace final {
 
 /// Counts common name prefixes once before streaming import, then applies the same decisions to every entity.
 class EntityNamespaceInferencePlan final {
+private:
+    /// Tracks output-component provenance without per-path heap allocations during large imports.
+    struct NamespacePathComponent final {
+        std::size_t begin;
+        std::size_t length;
+        bool inferred;
+    };
+
+    /// Appends namespace components while suppressing repeats introduced by inference, not repeated source scopes.
+    /// The common path stays in a fixed stack buffer; unusually deep paths spill provenance to the heap.
+    struct NamespacePathBuilder final {
+        static constexpr std::size_t tracked_component_capacity{64U};
+
+        std::string value;
+        std::array<NamespacePathComponent, tracked_component_capacity> components;
+        std::vector<NamespacePathComponent> overflow_components;
+        std::size_t component_count{};
+
+        void append(std::string_view component, bool inferred) {
+            if (component.empty())
+                return;
+            const auto current_path = std::string_view{value};
+            for (std::size_t index{}; index < component_count; ++index) {
+                const auto& existing = index < components.size()
+                                           ? components[index]
+                                           : overflow_components[index - components.size()];
+                if ((inferred || existing.inferred) &&
+                    current_path.substr(existing.begin, existing.length) == component)
+                    return;
+            }
+            if (!value.empty())
+                value += "::";
+            const auto begin = value.size();
+            value.append(component);
+            if (component_count < components.size())
+                components[component_count] = {begin, component.size(), inferred};
+            else
+                overflow_components.push_back({begin, component.size(), inferred});
+            ++component_count;
+        }
+    };
+
 public:
     /// Builds an immutable plan from a bounded view of already-deduplicated logical entities.
     /// @param observations Types, functions, globals, and existing namespace nodes to consider together.
@@ -120,22 +162,23 @@ public:
     /// @return Rewritten name and namespace; unsupported names are returned unchanged.
     [[nodiscard]] InferredEntityNamespace apply(
         std::string_view name, std::string_view namespace_name, bool namespace_entity = false) const {
-        auto transformed_namespace = apply_namespace_path(namespace_name);
+        auto transformed_namespace = build_namespace_path(namespace_name);
         if (namespace_entity) {
             const auto transformed_component = apply_namespace_component(name);
             const auto separator = transformed_component.rfind("::");
             if (separator == std::string::npos)
-                return {std::move(transformed_component), std::move(transformed_namespace)};
-            append_namespace(transformed_namespace, std::string_view{transformed_component}.substr(0U, separator));
-            return {transformed_component.substr(separator + 2U), std::move(transformed_namespace)};
+                return {std::move(transformed_component), std::move(transformed_namespace.value)};
+            append_namespace_path_components(
+                transformed_namespace, std::string_view{transformed_component}.substr(0U, separator), true);
+            return {transformed_component.substr(separator + 2U), std::move(transformed_namespace.value)};
         }
         // GZF records PE exports as `Ordinal_*` labels; downstream category detection relies on that spelling.
         if (is_ghidra_ordinal_marker(name))
-            return {std::string{name}, std::move(transformed_namespace)};
+            return {std::string{name}, std::move(transformed_namespace.value)};
 
         const auto selected = selected_name_prefix(name);
         if (selected.empty())
-            return {std::string{name}, std::move(transformed_namespace)};
+            return {std::string{name}, std::move(transformed_namespace.value)};
 
         const auto normalized_start = leading_underscore_count(name);
         const auto separator = name.find('_', normalized_start);
@@ -148,30 +191,18 @@ public:
         const auto remaining_begin = selected_two_components ? second_separator + 1U : separator + 1U;
         const auto first_separator = selected.find('_');
         const auto first = selected.substr(0U, first_separator);
-        append_namespace(transformed_namespace, first);
+        transformed_namespace.append(first, true);
         if (selected_two_components)
-            append_namespace(transformed_namespace, selected.substr(first_separator + 1U));
-        return {std::string{name.substr(remaining_begin)}, std::move(transformed_namespace)};
+            transformed_namespace.append(selected.substr(first_separator + 1U), true);
+        return {std::string{name.substr(remaining_begin)}, std::move(transformed_namespace.value)};
     }
 
     /// Normalizes supported underscore-delimited components of an existing namespace path.
     /// @param namespace_name Existing `::`-separated path.
     /// @return Rewritten path with each supported component split into at most two components.
     [[nodiscard]] std::string apply_namespace_path(std::string_view namespace_name) const {
-        std::string result;
-        std::size_t begin{};
-        while (begin < namespace_name.size()) {
-            const auto separator = namespace_name.find("::", begin);
-            const auto end = separator == std::string_view::npos ? namespace_name.size() : separator;
-            const auto component = namespace_name.substr(begin, end - begin);
-            if (!result.empty())
-                result += "::";
-            result += apply_namespace_component(component);
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
-        }
-        return result;
+        auto transformed = build_namespace_path(namespace_name);
+        return std::move(transformed.value);
     }
 
     /// Checks whether a normalized prefix was supported by enough distinct entities.
@@ -187,6 +218,38 @@ public:
     }
 
 private:
+    /// Appends each component of an already transformed path with the same inference provenance.
+    static void append_namespace_path_components(
+        NamespacePathBuilder& destination, std::string_view namespace_path, bool inferred) {
+        std::size_t begin{};
+        while (begin < namespace_path.size()) {
+            const auto separator = namespace_path.find("::", begin);
+            const auto end = separator == std::string_view::npos ? namespace_path.size() : separator;
+            destination.append(namespace_path.substr(begin, end - begin), inferred);
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+    }
+
+    /// Transforms an existing path and removes a repeated component only when inference created at least one copy.
+    [[nodiscard]] NamespacePathBuilder build_namespace_path(std::string_view namespace_name) const {
+        NamespacePathBuilder result;
+        std::size_t begin{};
+        while (begin < namespace_name.size()) {
+            const auto separator = namespace_name.find("::", begin);
+            const auto end = separator == std::string_view::npos ? namespace_name.size() : separator;
+            const auto component = namespace_name.substr(begin, end - begin);
+            const auto transformed_component = apply_namespace_component(component);
+            append_namespace_path_components(
+                result, transformed_component, transformed_component != component);
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return result;
+    }
+
     /// Keeps Ghidra PE export metadata labels recognizable by the export classifier.
     [[nodiscard]] static bool is_ghidra_ordinal_marker(std::string_view name) noexcept {
         return name.starts_with("Ordinal_") && name.size() > std::string_view{"Ordinal_"}.size();
@@ -358,15 +421,6 @@ private:
             return result;
         }
         return std::string{component};
-    }
-
-    /// Appends a namespace component or multi-component inferred candidate.
-    static void append_namespace(std::string& destination, std::string_view component) {
-        if (component.empty())
-            return;
-        if (!destination.empty())
-            destination += "::";
-        destination += component;
     }
 
     std::set<std::string, std::less<>> supported_prefixes_;

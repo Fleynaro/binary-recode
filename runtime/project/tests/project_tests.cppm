@@ -616,6 +616,45 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChan
     EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/acrt/get/"), std::string::npos);
 }
 
+/// Verifies PDB namespace components are normalized as one path so inference cannot duplicate scopes across segments.
+TEST(ProjectRuntimeTest, ImportedPdbNamespaceInferenceDoesNotRepeatComponentsAcrossQualifiedPath) {
+    std::vector<core::EntityNamespaceInferenceObservation> observations;
+    std::vector<std::string> observation_names;
+    observations.reserve(12U);
+    observation_names.reserve(12U);
+    for (std::size_t index{}; index < 6U; ++index) {
+        observation_names.push_back("__crt_stdio_output_entity_" + std::to_string(index));
+        observations.push_back({observation_names.back(), "__crt_stdio_output", false});
+        observation_names.push_back("stream_output_entity_" + std::to_string(index));
+        observations.push_back({observation_names.back(), "stream_output", false});
+    }
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("crt_stdio"));
+
+    recode::analyzer::PdbTypeRecord nested_type;
+    nested_type.type_index = 0x1820U;
+    nested_type.name = "FunctionSignature";
+    nested_type.namespace_name =
+        "__crt_stdio_output::output::processor_char___crt_stdio_output::stream_output::"
+        "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+        "stream_output::adapter_char____";
+    nested_type.kind = "struct";
+    nested_type.size = 1U;
+    const std::array records{nested_type};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex(
+        nested_type.namespace_name + "::" + nested_type.name);
+    const auto descriptor = imported.descriptors.find(type_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.namespace_name,
+              "crt::stdio::output::processor_char___crt_stdio_output::stream::"
+              "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+              "adapter_char____");
+}
+
 /// Verifies repeated members cannot turn a PDB class scope into a C++ namespace during path inference.
 TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesClassScopes) {
     const std::array observations{
