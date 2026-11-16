@@ -42,6 +42,83 @@ TEST(CoreDomainTest, EntityNamespaceInferenceUsesSixEntityThreshold) {
     EXPECT_EQ(below_threshold.apply("physics_actor", {}), (InferredEntityNamespace{"physics_actor", {}}));
 }
 
+/// Verifies recurring prefixes are inferred at case boundaries for types and namespace entities.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsUnseparatedCasePrefixes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"tagBSTRBLOB", {}, false},
+        EntityNamespaceInferenceObservation{"tagRECT", {}, false},
+        EntityNamespaceInferenceObservation{"tagPOINT", {}, false},
+        EntityNamespaceInferenceObservation{"tagWNDCLASS", {}, false},
+        EntityNamespaceInferenceObservation{"tagEvent", {}, true},
+        EntityNamespaceInferenceObservation{"tagMessage", {}, true},
+        EntityNamespaceInferenceObservation{"Member", "tagBSTRBLOB", false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_TRUE(plan.supports("tag"));
+    EXPECT_EQ(plan.apply("tagBSTRBLOB", {}), (InferredEntityNamespace{"BSTRBLOB", "tag"}));
+    EXPECT_EQ(plan.apply("tagEvent", {}, true), (InferredEntityNamespace{"Event", "tag"}));
+    EXPECT_EQ(plan.apply("Member", "tagBSTRBLOB").namespace_name, "tag::BSTRBLOB");
+
+    const auto acronym_observations = std::array{
+        EntityNamespaceInferenceObservation{"URLDownload", {}, false},
+        EntityNamespaceInferenceObservation{"URLProtocol", {}, false},
+        EntityNamespaceInferenceObservation{"URLMoniker", {}, false},
+        EntityNamespaceInferenceObservation{"URLRequest", {}, false},
+        EntityNamespaceInferenceObservation{"URLStream", {}, false},
+        EntityNamespaceInferenceObservation{"URLSession", {}, false},
+        EntityNamespaceInferenceObservation{"D3DDevice", {}, false},
+        EntityNamespaceInferenceObservation{"D3DResource", {}, false},
+        EntityNamespaceInferenceObservation{"D3DSurface", {}, false},
+        EntityNamespaceInferenceObservation{"D3DTexture", {}, false},
+        EntityNamespaceInferenceObservation{"D3DBuffer", {}, false},
+        EntityNamespaceInferenceObservation{"D3DContext", {}, false},
+    };
+    const auto acronym_plan = EntityNamespaceInferencePlan::build(acronym_observations);
+    EXPECT_EQ(acronym_plan.apply("URLDownload", {}), (InferredEntityNamespace{"Download", "URL"}));
+    EXPECT_EQ(acronym_plan.apply("D3DDevice", {}), (InferredEntityNamespace{"Device", "D3D"}));
+}
+
+/// Verifies one-character name prefixes never become inferred namespace components.
+TEST(CoreDomainTest, EntityNamespaceInferenceRequiresTwoCharacterComponents) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"xThing", {}, false},
+        EntityNamespaceInferenceObservation{"xWidget", {}, false},
+        EntityNamespaceInferenceObservation{"xObject", {}, false},
+        EntityNamespaceInferenceObservation{"xTarget", {}, false},
+        EntityNamespaceInferenceObservation{"xResult", {}, false},
+        EntityNamespaceInferenceObservation{"xEntry", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_one", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_two", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_three", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_four", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_five", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_six", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("x"));
+    EXPECT_FALSE(plan.supports("x_type"));
+    EXPECT_EQ(plan.apply("xThing", {}), (InferredEntityNamespace{"xThing", {}}));
+    EXPECT_EQ(plan.apply("x_type_one", {}), (InferredEntityNamespace{"x_type_one", {}}));
+}
+
+/// Verifies ordinary PascalCase word boundaries do not turn repeated type-name words into namespace prefixes.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesPascalCaseEntityNames) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"ChildType0", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType1", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType2", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType3", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType4", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType5", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("Child"));
+    EXPECT_EQ(plan.apply("ChildType0", {}), (InferredEntityNamespace{"ChildType0", {}}));
+}
+
 /// Verifies shared leading prefixes, nested CRT namespaces, and the two-component depth limit.
 TEST(CoreDomainTest, EntityNamespaceInferencePoolsPrefixSupportAndCapsNestedDepth) {
     const std::array observations{

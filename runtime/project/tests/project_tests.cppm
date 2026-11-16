@@ -616,6 +616,38 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChan
     EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/acrt/get/"), std::string::npos);
 }
 
+/// Verifies PDB type promotion moves a frequent case-delimited prefix into both the type scope and header path.
+TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedPlanForUnseparatedCasePrefixes) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"tagBSTRBLOB", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagRECT", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagPOINT", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagWNDCLASS", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagEvent", {}, true},
+        core::EntityNamespaceInferenceObservation{"tagMessage", {}, true},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("tag"));
+
+    recode::analyzer::PdbTypeRecord material;
+    material.type_index = 0x1710U;
+    material.name = "tagBSTRBLOB";
+    material.kind = "struct";
+    material.size = 16U;
+    const std::array records{material};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex("tagBSTRBLOB");
+    const auto descriptor = imported.descriptors.find(type_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.name, "BSTRBLOB");
+    EXPECT_EQ(descriptor->second.namespace_name, "tag");
+    ASSERT_EQ(imported.generated_source_files.size(), 1U);
+    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/tag/"), std::string::npos);
+}
+
 /// Verifies PDB namespace components are normalized as one path so inference cannot duplicate scopes across segments.
 TEST(ProjectRuntimeTest, ImportedPdbNamespaceInferenceDoesNotRepeatComponentsAcrossQualifiedPath) {
     std::vector<core::EntityNamespaceInferenceObservation> observations;

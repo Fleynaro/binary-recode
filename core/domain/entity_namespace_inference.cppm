@@ -11,6 +11,9 @@ export namespace recode::core {
 /// The minimum distinct-entity support for accepting one inferred prefix or namespace-component split.
 inline constexpr std::size_t entity_namespace_inference_minimum_support{6U};
 
+/// The minimum length of every inferred namespace component.
+inline constexpr std::size_t entity_namespace_inference_minimum_prefix_length{2U};
+
 /// The maximum number of leading name components that may be moved into namespaces.
 inline constexpr std::size_t entity_namespace_inference_maximum_name_components{2U};
 
@@ -29,9 +32,9 @@ struct EntityNamespaceInferenceObservation final {
 
 /// Small allocation-free candidate list for one entity observation.
 struct EntityNamespaceInferenceCandidates final {
-    /// At most two leading name prefixes, eight scope components, and one whole namespace-entity name.
-    std::array<std::string_view, entity_namespace_inference_maximum_path_components +
-                                     entity_namespace_inference_maximum_name_components + 1U> values{};
+    /// At most three name prefixes, two candidates per scope component, and one whole namespace-entity name.
+    std::array<std::string_view, entity_namespace_inference_maximum_path_components * 2U +
+                                     entity_namespace_inference_maximum_name_components + 2U> values{};
     /// Number of populated candidate entries.
     std::size_t count{};
 };
@@ -131,7 +134,7 @@ public:
         return plan;
     }
 
-    /// Enumerates up to two supported name prefixes and underscore-containing existing scope components.
+    /// Enumerates up to three leading name prefixes and supported existing scope-component prefixes.
     /// @param observation One logical entity; returned views point into its source name and namespace strings.
     /// @return Allocation-free candidates, with duplicate keys removed for this entity.
     [[nodiscard]] static EntityNamespaceInferenceCandidates candidate_prefixes(
@@ -180,24 +183,12 @@ public:
         if (selected.empty())
             return {std::string{name}, std::move(transformed_namespace.value)};
 
-        const auto normalized_start = leading_underscore_count(name);
-        const auto separator = name.find('_', normalized_start);
-        const auto second_separator = separator == std::string_view::npos
-                                          ? std::string_view::npos
-                                          : name.find('_', separator + 1U);
-        const bool selected_two_components = second_separator != std::string_view::npos &&
-                                             selected == name.substr(normalized_start,
-                                                                     second_separator - normalized_start);
-        const auto remaining_begin = selected_two_components ? second_separator + 1U : separator + 1U;
-        const auto first_separator = selected.find('_');
-        const auto first = selected.substr(0U, first_separator);
-        transformed_namespace.append(first, true);
-        if (selected_two_components)
-            transformed_namespace.append(selected.substr(first_separator + 1U), true);
+        const auto remaining_begin = selected_name_prefix_end(name, selected);
+        append_selected_prefix_components(transformed_namespace, selected);
         return {std::string{name.substr(remaining_begin)}, std::move(transformed_namespace.value)};
     }
 
-    /// Normalizes supported underscore-delimited components of an existing namespace path.
+    /// Normalizes supported underscore- or case-delimited components of an existing namespace path.
     /// @param namespace_name Existing `::`-separated path.
     /// @return Rewritten path with each supported component split into at most two components.
     [[nodiscard]] std::string apply_namespace_path(std::string_view namespace_name) const {
@@ -263,7 +254,7 @@ private:
         return count;
     }
 
-    /// Accepts conservative ASCII C++ identifier spellings while avoiding reserved runtime namespaces.
+    /// Accepts conservative ASCII C++ identifier spellings while avoiding short or reserved components.
     [[nodiscard]] static bool valid_identifier(std::string_view value) noexcept {
         // A leading underscore or embedded double underscore is reserved to the implementation in generated source.
         if (value.empty() || value.front() == '_' || value.find("__") != std::string_view::npos)
@@ -311,7 +302,8 @@ private:
         while (begin < value.size()) {
             const auto separator = value.find('_', begin);
             const auto end = separator == std::string_view::npos ? value.size() : separator;
-            if (!valid_identifier(value.substr(begin, end - begin)))
+            if (end - begin < entity_namespace_inference_minimum_prefix_length ||
+                !valid_identifier(value.substr(begin, end - begin)))
                 return false;
             if (separator == std::string_view::npos)
                 return true;
@@ -325,22 +317,25 @@ private:
         return component.substr(leading_underscore_count(component));
     }
 
-    /// Emits at most the first one- and two-token prefixes that leave a non-empty local name.
+    /// Emits at most two underscore-delimited prefixes and one case-transition prefix.
     template <class Visitor>
     static void append_name_prefixes(std::string_view name, Visitor&& visitor) {
         const auto start = leading_underscore_count(name);
         if (start >= name.size())
             return;
         const auto first_separator = name.find('_', start);
-        if (first_separator == std::string_view::npos || first_separator + 1U >= name.size())
-            return;
-        visitor(name.substr(start, first_separator - start));
-        const auto second_separator = name.find('_', first_separator + 1U);
-        if (second_separator != std::string_view::npos && second_separator + 1U < name.size())
-            visitor(name.substr(start, second_separator - start));
+        if (first_separator != std::string_view::npos && first_separator + 1U < name.size()) {
+            visitor(name.substr(start, first_separator - start));
+            const auto second_separator = name.find('_', first_separator + 1U);
+            if (second_separator != std::string_view::npos && second_separator + 1U < name.size())
+                visitor(name.substr(start, second_separator - start));
+        }
+        const auto camel_case_prefix = leading_camel_case_prefix(name);
+        if (!camel_case_prefix.empty())
+            visitor(camel_case_prefix);
     }
 
-    /// Emits whole underscore-containing namespace components as exact candidates.
+    /// Emits supported complete underscore components and their case-transition prefixes.
     template <class Visitor>
     static void append_namespace_component_candidates(std::string_view namespace_name, Visitor&& visitor) {
         std::size_t begin{};
@@ -352,6 +347,9 @@ private:
             const auto candidate = whole_component_candidate(component);
             if (candidate.find('_') != std::string_view::npos)
                 visitor(candidate);
+            const auto camel_case_prefix = leading_camel_case_prefix(component);
+            if (!camel_case_prefix.empty())
+                visitor(camel_case_prefix);
             ++component_count;
             if (separator == std::string_view::npos)
                 break;
@@ -359,11 +357,14 @@ private:
         }
     }
 
-    /// Selects the longest supported name prefix while preserving original spelling unless it qualifies.
+    /// Prefers a supported case-boundary prefix, then the longest supported underscore-delimited prefix.
     [[nodiscard]] std::string_view selected_name_prefix(std::string_view name) const {
         const auto start = leading_underscore_count(name);
         if (start >= name.size())
             return {};
+        const auto camel_case_prefix = leading_camel_case_prefix(name);
+        if (!camel_case_prefix.empty() && supports(camel_case_prefix))
+            return camel_case_prefix;
         const auto first_separator = name.find('_', start);
         if (first_separator == std::string_view::npos || first_separator + 1U >= name.size())
             return {};
@@ -377,32 +378,79 @@ private:
         return supports(first) ? first : std::string_view{};
     }
 
+    /// Finds a frequent prefix boundary inside a camel-cased token, including acronym-to-word transitions.
+    /// Examples: `tagBSTRBLOB` -> `tag`, `URLDownload` -> `URL`, and `D3DDevice` -> `D3D`.
+    [[nodiscard]] static std::string_view leading_camel_case_prefix(std::string_view name) noexcept {
+        const auto start = leading_underscore_count(name);
+        const auto token_end = name.find('_', start);
+        const auto end = token_end == std::string_view::npos ? name.size() : token_end;
+        if (start >= end)
+            return {};
+
+        const auto is_lower = [](unsigned char character) { return character >= 'a' && character <= 'z'; };
+        const auto is_upper = [](unsigned char character) { return character >= 'A' && character <= 'Z'; };
+        const auto is_digit = [](unsigned char character) { return character >= '0' && character <= '9'; };
+        bool uppercase_or_digit_prefix =
+            is_upper(static_cast<unsigned char>(name[start])) || is_digit(static_cast<unsigned char>(name[start]));
+        const bool lowercase_leading_prefix = is_lower(static_cast<unsigned char>(name[start]));
+        for (auto boundary = start + 1U; boundary < end; ++boundary) {
+            const auto previous = static_cast<unsigned char>(name[boundary - 1U]);
+            const auto current = static_cast<unsigned char>(name[boundary]);
+            const auto next = boundary + 1U < end ? static_cast<unsigned char>(name[boundary + 1U]) : 0U;
+            const bool lower_or_digit_to_upper =
+                lowercase_leading_prefix &&
+                (is_lower(previous) || (is_digit(previous) && !uppercase_or_digit_prefix)) && is_upper(current);
+            const bool acronym_to_word = is_upper(previous) && is_upper(current) && is_lower(next);
+            uppercase_or_digit_prefix =
+                uppercase_or_digit_prefix && (is_upper(current) || is_digit(current));
+            if (lower_or_digit_to_upper || acronym_to_word) {
+                const auto prefix = name.substr(start, boundary - start);
+                return valid_candidate(prefix) ? prefix : std::string_view{};
+            }
+        }
+        return {};
+    }
+
+    /// Returns the first byte after a selected prefix and its separating underscore, when present.
+    [[nodiscard]] static std::size_t selected_name_prefix_end(
+        std::string_view name, std::string_view selected) noexcept {
+        const auto end = leading_underscore_count(name) + selected.size();
+        return end < name.size() && name[end] == '_' ? end + 1U : end;
+    }
+
+    /// Appends selected underscore-separated prefix tokens as inferred namespace components.
+    static void append_selected_prefix_components(NamespacePathBuilder& destination, std::string_view selected) {
+        std::size_t begin{};
+        while (begin < selected.size()) {
+            const auto separator = selected.find('_', begin);
+            const auto end = separator == std::string_view::npos ? selected.size() : separator;
+            destination.append(selected.substr(begin, end - begin), true);
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 1U;
+        }
+    }
+
     /// Splits a supported existing component, including a supported leading prefix of a longer flattened scope.
     [[nodiscard]] std::string apply_namespace_component(std::string_view component) const {
-        // Prefer a supported one- or two-token prefix even if the complete component is also frequent. Namespace
-        // records can repeat one long component under different parents; the whole-component candidate must not
-        // hide a longer inferred prefix such as `__acrt_get_process_end_policy` -> `acrt::get`.
+        // Prefer a supported leading name prefix even if the complete component is also frequent. Namespace records
+        // can repeat one long component under different parents; the whole-component candidate must not hide a more
+        // specific inferred prefix such as `__acrt_get_process_end_policy` -> `acrt::get`.
         const auto selected = selected_name_prefix(component);
         if (!selected.empty()) {
-            const auto normalized_start = leading_underscore_count(component);
-            const auto first_separator = component.find('_', normalized_start);
-            const auto second_separator = first_separator == std::string_view::npos
-                                              ? std::string_view::npos
-                                              : component.find('_', first_separator + 1U);
-            const bool selected_two_components = second_separator != std::string_view::npos &&
-                                                 second_separator + 1U < component.size() &&
-                                                 selected == component.substr(normalized_start,
-                                                                              second_separator - normalized_start);
-            const auto remaining_begin = selected_two_components ? second_separator + 1U : first_separator + 1U;
-            const auto prefix_separator = selected.find('_');
             std::string result;
-            if (prefix_separator == std::string_view::npos) {
-                result.assign(selected);
-            } else {
-                result.assign(selected.substr(0U, prefix_separator));
-                result += "::";
-                result += selected.substr(prefix_separator + 1U);
+            std::size_t prefix_begin{};
+            while (prefix_begin < selected.size()) {
+                const auto separator = selected.find('_', prefix_begin);
+                const auto end = separator == std::string_view::npos ? selected.size() : separator;
+                if (!result.empty())
+                    result += "::";
+                result += selected.substr(prefix_begin, end - prefix_begin);
+                if (separator == std::string_view::npos)
+                    break;
+                prefix_begin = separator + 1U;
             }
+            const auto remaining_begin = selected_name_prefix_end(component, selected);
             if (remaining_begin < component.size()) {
                 result += "::";
                 result += component.substr(remaining_begin);
