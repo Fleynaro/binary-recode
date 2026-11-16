@@ -1252,7 +1252,10 @@ public:
         span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
         if (!connection_ || !event_store_ || request.query.size() > 4096U || request.limit == 0U ||
             request.limit > contracts::maximum_project_model_enumeration_page_size ||
-            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty())) {
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+            (request.category_filter != "" && request.category_filter != "all" &&
+             request.category_filter != "internal" && request.category_filter != "import" &&
+             request.category_filter != "export")) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Indexed function text search is outside its supported bounds");
             span.fail(error, "validate_function_text_search");
@@ -1284,7 +1287,21 @@ public:
         const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(function_name_query);
         const bool query_all = request.query.empty();
         const bool use_trigram_index = !query_all && fts_match.has_value();
-        const std::string external_predicate = request.exclude_external ? " AND n.external=0" : "";
+        // PE export identity is carried by the export-table symbol ID. Ordinary function labels at the same entry
+        // address do not make a function exported; using them here would classify nearly every analyzed function as
+        // an export and leave Internal empty.
+        const std::string export_predicate =
+            "EXISTS (SELECT 1 FROM functions exported_snapshot WHERE exported_snapshot.entity_id=n.entity_id AND "
+            "EXISTS (SELECT 1 FROM symbols exported_symbol WHERE exported_symbol.space=exported_snapshot.space AND "
+            "exported_symbol.address=exported_snapshot.entry_address AND exported_symbol.entity_id LIKE 'export-%' "
+            "AND exported_symbol.kind='function'))";
+        std::string external_predicate = request.exclude_external ? " AND n.external=0" : "";
+        if (request.category_filter == "internal")
+            external_predicate += " AND n.external=0 AND NOT " + export_predicate;
+        else if (request.category_filter == "import")
+            external_predicate += " AND n.external=1";
+        else if (request.category_filter == "export")
+            external_predicate += " AND n.external=0 AND " + export_predicate;
         const std::string qualified_direct_predicate = !qualified_query
             ? std::string{}
             : !qualified_name_fragment

@@ -420,27 +420,37 @@ public:
             return navigation;
         };
         if (query_view && (filter == "all" || filter == "functions")) {
-            core::contracts::ProjectModelFunctionTextSearchRequest request;
-            request.query = indexed_query;
-            request.limit = static_cast<std::size_t>(page_size);
-            // Imports are surfaced by the symbol category below, where matching rows are canonicalized to their
-            // FunctionSnapshot identity; keeping them out of this stream prevents a second result tile.
-            request.exclude_external = true;
-            const auto function_bucket = filter == "functions" ? std::string_view{"internal"}
-                                                                 : std::string_view{"functions"};
-            // The RPC cursor is scoped to one result group; pass it to SQLite only when that group is internal code.
-            if (cursor_timestamp && page_category == function_bucket) {
-                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
-                request.cursor_entity_id = cursor_id;
-            }
-            auto selected = query_view->project_model_function_text_search_page(request);
-            if (selected) {
-                const auto total = static_cast<std::int64_t>(selected->total_count);
-                // Function names, qualified names, and IDs are represented by the SQLite history FTS projection.
-                // Keep empty-result searches on that index too; walking the retained catalog made a miss O(functions).
+            // The dedicated Functions filter is a view of FunctionSnapshots only. Query each snapshot category
+            // separately so non-function symbol aliases can never become results or inflate category totals.
+            const std::array<std::string_view, 3> function_categories{"internal", "import", "export"};
+            const auto categories_to_query = filter == "functions" ? function_categories.size() : 1U;
+            for (std::size_t category_index{}; category_index < categories_to_query; ++category_index) {
+                const auto function_category = filter == "functions" ? function_categories[category_index]
+                                                                       : std::string_view{"all"};
+                core::contracts::ProjectModelFunctionTextSearchRequest request;
+                request.query = indexed_query;
+                request.category_filter = std::string{function_category};
+                request.limit = static_cast<std::size_t>(page_size);
+                if (filter == "all") {
+                    // The combined search keeps its existing symbol stream for imports and exports.
+                    request.exclude_external = true;
+                } else if ((category_filter != "all" && category_filter != function_category) ||
+                           (!page_category.empty() && page_category != function_category)) {
+                    // Counts remain complete for all category tabs, but only the requested bucket needs a page.
+                    request.limit = 1U;
+                }
+                const auto function_page_group = filter == "functions" ? function_category : std::string_view{"functions"};
+                if (cursor_timestamp && page_category == function_page_group) {
+                    request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                    request.cursor_entity_id = cursor_id;
+                }
+                const auto selected = query_view->project_model_function_text_search_page(request);
+                if (!selected)
+                    throw RpcError{-32001, "Global function search failed: " + selected.error().message};
+                const auto function_bucket = filter == "functions" ? function_category : std::string_view{"functions"};
+                category_counts[std::string{function_bucket}] += static_cast<std::int64_t>(selected->total_count);
                 span.attribute("recode.search.function_catalog_scan_count", std::int64_t{0});
                 span.attribute("recode.search.function_search_source", "sqlite_projection");
-                category_counts[std::string{function_bucket}] += total;
                 std::vector<core::NamespaceId> namespace_ids;
                 namespace_ids.reserve(selected->rows.size());
                 for (const auto& match : selected->rows)
@@ -452,29 +462,32 @@ public:
                                                  ? core::make_function_identifier(function.key.entry.offset)
                                                  : function.name;
                     const auto name = display_qualified_name(function.namespace_id, function.namespace_name, simple_name);
-                    // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
+                    // SQL applies category, literal name, stable ordering, and the continuation cursor before hydration.
                     const auto address_text = context_.address_string(function.key.entry);
                     auto result = object(
                                    {{"id", function.key.entity.value()},
                                     {"kind", "functions"},
                                     {"entityKind", "functions"},
-                                    {"category", "internal"},
+                                    {"category", filter == "functions" ? std::string{function_category}
+                                                                          : "internal"},
                                     {"name", name},
-                         {"detail", "native function at " + address_text},
+                                    {"detail", function_category == "import"
+                                                    ? "imported function at " + address_text
+                                                    : function_category == "export" ? "exported function at " + address_text
+                                                                                     : "native function at " + address_text},
                                     {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
-                         {"navigation",
-                          object({{"kind", "listing"}, {"imageId", context_.image_id}, {"address", address_text}})}});
+                                    {"navigation", object({{"kind", "listing"}, {"imageId", context_.image_id},
+                                                           {"address", address_text}})}});
                     if (function.signature && !function.signature->comment.empty())
                         result.object()["comment"] = function.signature->comment;
-                    add_result(std::move(result), {}, {}, false);
+                    add_result(std::move(result), {}, {}, false,
+                               cursor_timestamp.has_value() && page_category == function_page_group);
                 }
-            } else {
-                throw RpcError{-32001, "Global function search failed: " + selected.error().message};
             }
         } else if (filter == "all" || filter == "functions") {
             throw RpcError{-32001, "Global function search requires a pinned SQLite project query"};
         }
-        if (query_view && (filter == "all" || filter == "functions" || filter == "globals")) {
+        if (query_view && (filter == "all" || filter == "globals")) {
             core::contracts::ProjectModelSymbolTextSearchRequest request;
             request.query = indexed_query;
             request.filter = std::string{filter};
@@ -601,7 +614,7 @@ public:
                     result.object()["comment"] = match.comment;
                 add_result(std::move(result), {}, {}, false);
             }
-        } else if (filter == "all" || filter == "functions" || filter == "globals") {
+        } else if (filter == "all" || filter == "globals") {
             throw RpcError{-32001, "Global symbol search requires a pinned SQLite project query"};
         }
         if ((filter == "all" || filter == "globals") && (page_category.empty() || page_category == "globals") &&

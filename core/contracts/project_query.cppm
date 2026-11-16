@@ -746,8 +746,10 @@ struct ProjectModelFunctionTextSearchRequest final {
     std::string cursor_entity_id;
     /// Maximum number of matching functions to return, capped by the shared page size.
     std::size_t limit{};
-    /// Excludes external/imported snapshots when the caller renders imports through the symbol category.
+    /// Excludes external/imported snapshots when the caller renders imports through a separate combined-search stream.
     bool exclude_external{};
+    /// Restricts results to a snapshot category; empty or `all` includes every current function snapshot.
+    std::string category_filter;
 };
 
 /// Pairs one matching current function with the timestamp used to rank and continue its search page.
@@ -1164,7 +1166,10 @@ inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{25
     const ProjectModelFunctionTextSearchRequest& request, const ProjectModelFunctionTextSearchPage& page) {
     if (request.query.size() > 4096U || request.limit == 0U ||
         request.limit > maximum_project_model_enumeration_page_size ||
-        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+        (request.category_filter != "" && request.category_filter != "all" &&
+         request.category_filter != "internal" && request.category_filter != "import" &&
+         request.category_filter != "export"))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Project-model function text search is outside its supported bounds"));
     if (page.rows.size() > request.limit || page.rows.size() > page.total_count)

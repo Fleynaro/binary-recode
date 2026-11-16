@@ -65,12 +65,12 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
     const auto function_search_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
         return belongs_to_search(span) && span.name == "storage.sqlite_entity_query.function_text_search";
     });
-    EXPECT_EQ(function_search_count, 1U);
-    // Imports and exports share the function result group, but SQLite still selects them without enumerating symbols.
+    EXPECT_EQ(function_search_count, 3U);
+    // All function categories are selected from snapshots; symbols remain a separate combined/global-search source.
     const auto symbol_search_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
         return belongs_to_search(span) && span.name == "storage.sqlite_entity_query.symbol_text_search";
     });
-    EXPECT_EQ(symbol_search_count, 1U);
+    EXPECT_EQ(symbol_search_count, 0U);
     const auto function_search = std::ranges::find(captured_spans.spans(),
                                                    "storage.sqlite_entity_query.function_text_search",
                                                    &telemetry::CapturedSpanRecord::name);
@@ -257,23 +257,32 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_TRUE(std::ranges::all_of(analyzer_bookmark_search.at("results").array(), [](const auto& result) {
         return result.at("kind").string() == "bookmarks" && result.at("id").string().starts_with("bookmark.analysis.");
     }));
-    // The demangler emits a SymbolRecord independently of its FunctionSnapshot; both identities must be searchable.
+    // Function search returns the materialized snapshot once and excludes the separately persisted symbol alias.
+    const auto demangled_function_id = function_id_for_pdb_name("demangle_fixture::Calculator::add");
     const auto analyzer_symbol_search =
         service().handle("search/global", object({{"query", "add"},
                                                   {"filter", "functions"},
                                                   {"requestId", "rpc-analysis-symbol-search"},
                                                   {"limit", std::int64_t{30}}}));
-    EXPECT_TRUE(std::ranges::any_of(analyzer_symbol_search.at("results").array(), [](const auto& result) {
-        return result.at("id").string().starts_with("symbol.legacy-analysis.") &&
+    EXPECT_TRUE(std::ranges::any_of(analyzer_symbol_search.at("results").array(), [&](const auto& result) {
+        return result.at("id").string() == demangled_function_id &&
                result.at("name").string() == "demangle_fixture::Calculator::add";
+    })) << analyzer_symbol_search.stringify();
+    EXPECT_FALSE(std::ranges::any_of(analyzer_symbol_search.at("results").array(), [](const auto& result) {
+        return result.at("id").string().starts_with("symbol.");
     })) << analyzer_symbol_search.stringify();
     const auto qualified_symbol_namespace_search = service().handle(
         "search/global", object({{"query", "demangle_fixture::Calculator"}, {"filter", "functions"},
                                   {"requestId", "rpc-qualified-symbol-namespace-search"},
                                   {"limit", std::int64_t{30}}}));
-    EXPECT_TRUE(std::ranges::any_of(qualified_symbol_namespace_search.at("results").array(), [](const auto& result) {
-        return result.at("id").string().starts_with("symbol.legacy-analysis.") &&
+    EXPECT_TRUE(std::ranges::any_of(qualified_symbol_namespace_search.at("results").array(),
+                                    [&](const auto& result) {
+        return result.at("id").string() == demangled_function_id &&
                result.at("name").string() == "demangle_fixture::Calculator::add";
+    })) << qualified_symbol_namespace_search.stringify();
+    EXPECT_FALSE(std::ranges::any_of(qualified_symbol_namespace_search.at("results").array(),
+                                     [](const auto& result) {
+        return result.at("id").string().starts_with("symbol.");
     })) << qualified_symbol_namespace_search.stringify();
 
     const auto listing_entry = first_instruction_entry();

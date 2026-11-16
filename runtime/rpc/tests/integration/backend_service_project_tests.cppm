@@ -1743,13 +1743,33 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << local_alloc_listing.stringify();
     EXPECT_EQ(local_alloc_root.at("byteLength").integer(), 11) << local_alloc_listing.stringify();
 
-    // Functions use the same event-backed search index and paging contract as analyzer-created projects.
+    // The Functions filter must report only snapshots and partition every snapshot into one category.
     const auto searchable_functions = checked_migration_rpc(
         "empty function search", "search/global",
         object({{"query", ""}, {"filter", "functions"}, {"categoryFilter", "all"},
                 {"limit", std::int64_t{5}}, {"requestId", "migration-function-search"}}));
-    ASSERT_GE(searchable_functions.at("totalCount").integer(), counts.at("function").integer());
+    ASSERT_EQ(searchable_functions.at("totalCount").integer(), counts.at("function").integer())
+        << searchable_functions.stringify();
+    const auto& function_categories = searchable_functions.at("categoryCounts");
+    EXPECT_GT(function_categories.at("internal").integer(), 0) << searchable_functions.stringify();
+    EXPECT_EQ(function_categories.at("internal").integer() + function_categories.at("import").integer() +
+                  function_categories.at("export").integer(),
+              counts.at("function").integer())
+        << "Function category counts must partition FunctionSnapshots exactly once";
     ASSERT_FALSE(searchable_functions.at("results").array().empty()) << searchable_functions.stringify();
+    for (const auto& result : searchable_functions.at("results").array()) {
+        EXPECT_EQ(result.at("kind").string(), "functions") << result.stringify();
+        EXPECT_EQ(result.at("entityKind").string(), "functions") << result.stringify();
+    }
+    // PE import-name symbols without a materialized external FunctionSnapshot must not appear as functions.
+    const auto import_name_symbol_search = checked_migration_rpc(
+        "non-function import symbol exclusion", "search/global",
+        object({{"query", "nNumberOfBytesToWrite"}, {"filter", "functions"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{10}}, {"requestId", "migration-non-function-import-exclusion"}}));
+    EXPECT_EQ(import_name_symbol_search.at("totalCount").integer(), 0)
+        << import_name_symbol_search.stringify();
+    EXPECT_TRUE(import_name_symbol_search.at("results").array().empty())
+        << import_name_symbol_search.stringify();
     const auto decompilable_function_search = checked_migration_rpc(
         "decompilable function search", "search/global",
         object({{"query", "filler_engine_a"}, {"filter", "functions"}, {"categoryFilter", "all"},
@@ -1766,6 +1786,21 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         });
     ASSERT_NE(first_function_result, decompilable_function_search.at("results").array().end())
         << decompilable_function_search.stringify();
+    const auto snapshot_category = (*database)->query_text_rows(
+        "SELECT n.external,CASE WHEN EXISTS (SELECT 1 FROM symbols s WHERE s.space=f.space AND "
+        "s.address=f.entry_address AND s.entity_id LIKE 'export-%' AND s.kind='function') THEN 'export' "
+        "ELSE 'internal' END FROM functions f JOIN function_current_by_name n ON n.entity_id=f.entity_id "
+        "WHERE n.project_id=? AND f.entity_id=?;",
+        std::array<std::string, 2U>{project_id.front(), workspace_function->at("id").string()});
+    ASSERT_TRUE(snapshot_category.has_value())
+        << (snapshot_category ? "" : snapshot_category.error().message);
+    ASSERT_EQ(snapshot_category->size(), 1U);
+    ASSERT_EQ(snapshot_category->front().size(), 2U);
+    const auto expected_function_category = snapshot_category->front()[0] == "1"
+                                                ? "import"
+                                                : snapshot_category->front()[1];
+    EXPECT_EQ(first_function_result->at("category").string(), expected_function_category)
+        << first_function_result->stringify();
     const auto matching_function = checked_migration_rpc("function name search",
         "search/global", object({{"query", first_function_result->at("name").string()}, {"filter", "functions"},
                                  {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
