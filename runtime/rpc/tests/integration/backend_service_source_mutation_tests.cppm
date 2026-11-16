@@ -635,6 +635,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
                                        std::istreambuf_iterator<char>{}};
     EXPECT_NE(published_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << published_source;
+    EXPECT_EQ(published_source.find("#include \"types/rpc-local-array.h\""), std::string::npos)
+        << "Pointer and array descriptors are emitted as C++ declarators and do not require standalone type headers:\n"
+        << published_source;
     const auto final_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&

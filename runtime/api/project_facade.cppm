@@ -429,6 +429,11 @@ public:
         return session_->register_name(space_name, offset, size);
     }
 
+    /// Returns user-defined p-code operations declared by the active project's compiled SLEIGH language.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const {
+        return session_->user_operation_names();
+    }
+
     /// Resolves one named processor register to its exact address-space storage through the project decoder.
     /// @param name Processor register name declared by the active Sleigh specification.
     /// @return Exact register bank and byte range, or no value when the register is unknown.

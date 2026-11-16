@@ -2,6 +2,7 @@ module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
 
+namespace recode::runtime::rpc::service {
 namespace {
 
 /// Extracts exact IAT identifiers used by one decompiled source buffer without scanning unrelated project symbols.
@@ -77,9 +78,72 @@ namespace {
     return {names.begin(), names.end()};
 }
 
-} // namespace
+/// Finds exact data-type name candidates in one bounded set of native HighSymbol type spellings.
+/// The SLEIGH/decompiler-facing type text carries names, not stable ReCode identities; the caller resolves these
+/// candidates through the indexed SQLite type-name owner query before loading any descriptors.
+[[nodiscard]] std::vector<core::contracts::ProjectModelDataTypeNameOwnerCandidate>
+native_local_type_name_candidates(std::span<const std::string> spellings) {
+    constexpr std::size_t maximum_candidates{8192U};
+    static constexpr std::array ignored_keywords{
+        std::string_view{"auto"},      std::string_view{"bool"},      std::string_view{"char"},
+        std::string_view{"class"},     std::string_view{"const"},     std::string_view{"double"},
+        std::string_view{"enum"},      std::string_view{"float"},     std::string_view{"int"},
+        std::string_view{"long"},      std::string_view{"short"},     std::string_view{"signed"},
+        std::string_view{"struct"},    std::string_view{"union"},     std::string_view{"unsigned"},
+        std::string_view{"volatile"},  std::string_view{"void"},      std::string_view{"wchar_t"},
+    };
+    const auto is_identifier_character = [](unsigned char character) {
+        return std::isalnum(character) != 0 || character == '_';
+    };
+    std::vector<core::contracts::ProjectModelDataTypeNameOwnerCandidate> result;
+    std::set<std::pair<std::string, std::string>> seen;
+    const auto add = [&](std::string name, std::string name_space) {
+        if (name.empty() || std::ranges::find(ignored_keywords, name) != ignored_keywords.end() ||
+            !seen.emplace(name_space, name).second)
+            return;
+        if (result.size() >= maximum_candidates)
+            throw RpcError{-32001, "Native local type-name candidates exceed the 8,192-name source budget."};
+        result.push_back({std::move(name), std::move(name_space)});
+    };
 
-namespace recode::runtime::rpc::service {
+    for (const auto& spelling : spellings) {
+        std::vector<std::string> qualified_parts;
+        for (std::size_t cursor{}; cursor < spelling.size();) {
+            const auto character = static_cast<unsigned char>(spelling[cursor]);
+            if (!is_identifier_character(character) || std::isdigit(character) != 0) {
+                ++cursor;
+                continue;
+            }
+            const auto begin = cursor++;
+            while (cursor < spelling.size() &&
+                   is_identifier_character(static_cast<unsigned char>(spelling[cursor])))
+                ++cursor;
+            qualified_parts.emplace_back(spelling.substr(begin, cursor - begin));
+
+            auto separator = cursor;
+            while (separator < spelling.size() && std::isspace(static_cast<unsigned char>(spelling[separator])) != 0)
+                ++separator;
+            if (separator + 1U < spelling.size() && spelling[separator] == ':' && spelling[separator + 1U] == ':') {
+                cursor = separator + 2U;
+                continue;
+            }
+
+            auto name_space = std::string{};
+            for (std::size_t index{}; index + 1U < qualified_parts.size(); ++index) {
+                if (!name_space.empty())
+                    name_space += "::";
+                name_space += qualified_parts[index];
+            }
+            add(qualified_parts.back(), {});
+            if (!name_space.empty())
+                add(qualified_parts.back(), std::move(name_space));
+            qualified_parts.clear();
+        }
+    }
+    return result;
+}
+
+} // namespace
 
 [[nodiscard]] JsonValue BackendSourceRpcService::source_range(std::uint32_t start_line, std::uint32_t start_character, std::uint32_t end_line, std::uint32_t end_character) {
     return object({{"startLine", static_cast<std::int64_t>(start_line)},
@@ -460,6 +524,12 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                 artifact.signature = std::move(signature);
                                 artifact.callee_dependencies = *stored_dependencies;
                                 artifact.high_pcode_complete = false;
+                                if (const auto* local_variables = presentation->find("highPcodeLocalVariables");
+                                    local_variables != nullptr && local_variables->is_array())
+                                    artifact.high_pcode_local_variables = local_variables->array();
+                                if (const auto* source_local_types = presentation->find("sourceLocalTypes");
+                                    source_local_types != nullptr && source_local_types->is_array())
+                                    artifact.source_local_types = source_local_types->array();
                                 artifact_span.attribute("recode.source.function.artifact_path",
                                                         "durable_source_text_fast_path");
                                 artifact_span.attribute("recode.source.function.artifact_source_bytes",
@@ -1518,11 +1588,50 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     for (const auto& function : input.functions)
         functions_by_id.emplace(function.key.entity.value(), std::addressof(function));
     input.function_artifacts.reserve(file.members.size());
+    constexpr std::size_t maximum_implementation_type_roots{8192U};
+    std::vector<std::string> native_local_type_ids;
+    std::vector<std::string> native_local_type_spellings;
+    native_local_type_ids.reserve(std::min(file.members.size(), maximum_implementation_type_roots));
+    native_local_type_spellings.reserve(std::min(file.members.size(), maximum_implementation_type_roots));
+    std::unordered_set<std::string> native_local_type_ids_seen;
+    std::unordered_set<std::string> native_local_type_spellings_seen;
+    const auto collect_local_type_roots = [&](const JsonValue::Array& local_types) {
+        for (const auto& local : local_types) {
+            if (!local.is_object())
+                continue;
+            const auto* type_id = local.find("typeId");
+            if (type_id != nullptr && type_id->is_string() && !type_id->string().empty() &&
+                native_local_type_ids_seen.emplace(type_id->string()).second) {
+                if (native_local_type_ids.size() >= maximum_implementation_type_roots)
+                    throw RpcError{-32001, "Native local types exceed the 8,192-type source budget."};
+                native_local_type_ids.push_back(type_id->string());
+            }
+            const auto* display_type = local.find("displayType");
+            if (display_type == nullptr || !display_type->is_string() || display_type->string().empty())
+                display_type = type_id;
+            if (display_type == nullptr || !display_type->is_string() || display_type->string().empty() ||
+                !native_local_type_spellings_seen.emplace(display_type->string()).second)
+                continue;
+            if (native_local_type_spellings.size() >= maximum_implementation_type_roots)
+                throw RpcError{-32001, "Native local type names exceed the 8,192-name source budget."};
+            native_local_type_spellings.push_back(display_type->string());
+        }
+    };
+    const auto collect_native_local_types = [&](const source::GeneratedFunctionArtifact& artifact) {
+        collect_local_type_roots(artifact.source_local_types);
+        // Older durable presentations retain the expanded debugger-local list but predate compact source roots.
+        collect_local_type_roots(artifact.high_pcode_local_variables);
+    };
     // When a structure and its methods move to one shared header, an immutable native artifact may still
     // contain a call include for a callee's former header. The current declaration owner is already in this
     // implementation's paired header, so suppress those intra-file includes while retaining external callees.
-    const auto omit_intra_file_callee_includes = [&](std::string_view source_text, const auto& callees) {
+    const auto omit_intra_file_callee_includes = [&](std::string_view source_text, const auto& callees,
+                                                     const core::FunctionSnapshot& function) {
         std::unordered_set<std::string> omitted_paths;
+        // A moved function's immutable artifact still names the standalone header that owned its declaration
+        // before grouping. The shared implementation already includes its paired group header, so keeping this
+        // self-header can pull in another obsolete declaration owner through that stale file.
+        const auto own_header_name = GeneratedSourceRepository::function_source_name(function) + ".h";
         if (superseded_function_header_paths != nullptr)
             omitted_paths.insert(superseded_function_header_paths->begin(),
                                  superseded_function_header_paths->end());
@@ -1549,7 +1658,9 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                 if (quote_begin != std::string_view::npos && quote_end != std::string_view::npos) {
                     const auto include_path = std::filesystem::path{
                         directive.substr(quote_begin + 1U, quote_end - quote_begin - 1U)}.generic_string();
-                    omit_line = omitted_paths.contains(include_path);
+                    omit_line = omitted_paths.contains(include_path) ||
+                                (include_path.starts_with("functions/") &&
+                                 std::filesystem::path{include_path}.filename() == own_header_name);
                 }
             }
             if (!omit_line) {
@@ -1577,9 +1688,11 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                     throw RpcError{-32001,
                                    "A prepared function artifact is unavailable for implementation output."};
                 const auto& artifact = *prepared->second;
+                collect_native_local_types(artifact);
                 input.function_artifacts.push_back(
                     {member.entity_id,
-                     omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies),
+                     omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies,
+                                                     *function->second),
                      artifact.signature,
                      {},
                      {},
@@ -1599,9 +1712,11 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                                           source::GeneratedFunctionArtifactBuildMode::source_text);
         if (!artifact || artifact->source.empty())
             throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
+        collect_native_local_types(*artifact);
         input.function_artifacts.push_back(
             {member.entity_id,
-             omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies), artifact->signature,
+             omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies, *function->second),
+             artifact->signature,
              {}, {},
              resolved_function_namespace(*function->second)});
         function_artifact_source_bytes += artifact->source.size();
@@ -1631,6 +1746,134 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                      static_cast<std::int64_t>(function_artifact_source_bytes));
     function_artifact_span.result("source_text_artifacts_loaded");
     function_artifact_span.end();
+
+    // Implementation artifacts can introduce local-variable types that do not appear in a function prototype.
+    // Load those direct roots and their bounded type closure so the renderer can normalize native type spellings
+    // and include the owning generated headers. This remains file-local and uses indexed identity lookups.
+    std::vector<std::string> pending_type_ids;
+    std::unordered_set<std::string> owner_type_ids;
+    std::size_t local_type_override_count{};
+    const auto enqueue_type = [&](std::string_view type_id) {
+        if (type_id.empty() || !owner_type_ids.emplace(type_id).second)
+            return;
+        if (owner_type_ids.size() > maximum_implementation_type_roots)
+            throw RpcError{-32001, "Implementation type roots exceed the 8,192-type source budget."};
+        pending_type_ids.emplace_back(type_id);
+    };
+    for (const auto& function : input.functions) {
+        if (function.signature) {
+            enqueue_type(function.signature->return_type.value());
+            for (const auto& parameter : function.signature->parameters)
+                enqueue_type(parameter.type.value());
+        }
+        for (const auto& variable : function.variables)
+            enqueue_type(variable.type.value());
+    }
+    {
+        std::shared_lock local_type_lock{context_.source_state.symbol_names_mutex};
+        for (const auto& function : input.functions) {
+            const auto local_prefix = function.key.entity.value() + ".local.";
+            auto override = context_.source_state.local_type_overrides.lower_bound(local_prefix);
+            while (override != context_.source_state.local_type_overrides.end() &&
+                   override->first.starts_with(local_prefix)) {
+                enqueue_type(override->second);
+                ++local_type_override_count;
+                ++override;
+            }
+            auto binding = context_.source_state.local_variable_type_bindings.lower_bound(local_prefix);
+            while (binding != context_.source_state.local_variable_type_bindings.end() &&
+                   binding->first.starts_with(local_prefix)) {
+                enqueue_type(binding->second.type.value());
+                ++binding;
+            }
+        }
+    }
+    for (const auto& artifact : input.function_artifacts) {
+        if (!artifact.signature)
+            continue;
+        enqueue_type(artifact.signature->return_type.value());
+        for (const auto& parameter : artifact.signature->parameters)
+            enqueue_type(parameter.type.value());
+    }
+    for (const auto& type_id : native_local_type_ids)
+        enqueue_type(type_id);
+    const auto local_type_name_candidates = native_local_type_name_candidates(native_local_type_spellings);
+    if (!local_type_name_candidates.empty()) {
+        const auto local_type_owners = query->data_type_name_owners_checked(local_type_name_candidates);
+        if (!local_type_owners)
+            throw RpcError{-32001, "Unable to resolve implementation High-Pcode local types: " +
+                                       local_type_owners.error().message};
+        for (const auto& owner : *local_type_owners)
+            enqueue_type(owner.type_id);
+    }
+    if (!pending_type_ids.empty()) {
+        telemetry::Span type_dependency_span{"source.function.implementation.type_dependency_prefetch",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                             "source"};
+        std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
+        type_cache.reserve(std::min<std::size_t>(50'000U, pending_type_ids.size() * 2U));
+        std::size_t batch_count{};
+        std::size_t requested_count{};
+        std::size_t result_count{};
+        std::size_t fallback_lookup_count{};
+        prefetch_type_descriptor_closure(query, owner_type_ids, std::move(pending_type_ids), type_cache,
+                                         type_dependency_span, batch_count, requested_count, result_count,
+                                         fallback_lookup_count);
+        input.types.reserve(type_cache.size());
+        std::vector<std::string> emitted_type_ids;
+        emitted_type_ids.reserve(type_cache.size());
+        for (const auto& [type_id, descriptor] : type_cache) {
+            static_cast<void>(type_id);
+            if (!descriptor)
+                continue;
+            input.types.push_back(*descriptor);
+            if (descriptor->kind != core::DataTypeKind::pointer && descriptor->kind != core::DataTypeKind::array)
+                emitted_type_ids.push_back(descriptor->id);
+        }
+        std::ranges::sort(input.types, {}, &core::DataTypeDescriptor::id);
+        std::ranges::sort(emitted_type_ids);
+        emitted_type_ids.erase(std::unique(emitted_type_ids.begin(), emitted_type_ids.end()), emitted_type_ids.end());
+        auto type_files = source_files_for_type_dependencies(query, emitted_type_ids);
+        if (!type_files)
+            throw RpcError{-32001, "Unable to resolve implementation type headers: " + type_files.error().message};
+        input.generated_source_files = std::move(*type_files);
+        for (const auto& type_file : input.generated_source_files) {
+            if (type_file.kind != core::GeneratedSourceFileKind::header)
+                throw RpcError{-32001, "An implementation type dependency resolved to a non-header file."};
+            const auto path = std::filesystem::path{type_file.relative_path}.generic_string();
+            if (path.empty() || !dependency_header_paths.emplace(path).second)
+                continue;
+            input.dependency_files.push_back(type_file);
+        }
+        const auto primitive = query->generated_source_file("generated-source:types/builtins.h");
+        if (!primitive)
+            throw RpcError{-32001, "Unable to resolve the implementation primitive header: " +
+                                       primitive.error().message};
+        if (primitive->has_value() && std::ranges::none_of(input.generated_source_files, [&](const auto& current) {
+                return current.id == primitive->value().id;
+            }))
+            input.generated_source_files.push_back(std::move(**primitive));
+        type_dependency_span.attribute("recode.source.type_dependency.root_count",
+                                       static_cast<std::int64_t>(owner_type_ids.size()));
+        type_dependency_span.attribute("recode.source.type_dependency.local_type_override_count",
+                                       static_cast<std::int64_t>(local_type_override_count));
+        type_dependency_span.attribute("recode.source.type_dependency.native_local_type_name_count",
+                                       static_cast<std::int64_t>(local_type_name_candidates.size()));
+        type_dependency_span.attribute("recode.source.type_dependency.descriptor_count",
+                                       static_cast<std::int64_t>(input.types.size()));
+        type_dependency_span.attribute("recode.source.type_dependency.file_count",
+                                       static_cast<std::int64_t>(input.generated_source_files.size()));
+        type_dependency_span.attribute("recode.source.type_dependency.batch_count",
+                                       static_cast<std::int64_t>(batch_count));
+        type_dependency_span.attribute("recode.source.type_dependency.requested_count",
+                                       static_cast<std::int64_t>(requested_count));
+        type_dependency_span.attribute("recode.source.type_dependency.result_count",
+                                       static_cast<std::int64_t>(result_count));
+        type_dependency_span.attribute("recode.source.type_dependency.fallback_lookup_count",
+                                       static_cast<std::int64_t>(fallback_lookup_count));
+        type_dependency_span.result("bounded_implementation_type_closure_loaded");
+        type_dependency_span.end();
+    }
 
     std::set<std::string, std::less<>> referenced_function_headers;
     for (const auto& artifact : input.function_artifacts) {

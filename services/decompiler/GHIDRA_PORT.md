@@ -266,3 +266,22 @@ All rule/action declarations now reside in [`src/interface_actions.cppm`](src/in
 Constant-pool member bodies and their eight XML identifier definitions are now co-located with the CPool contracts in [`src/interface_datatypes.cppm`](src/interface_datatypes.cppm); the former `src/cpool.cppm` implementation unit was removed. [`tests/native_type_tests.cppm`](tests/native_type_tests.cppm) adds a real XML round-trip check for references, metadata, type identity, and duplicate rejection. `CPoolRecord` now initializes its tag, flags, value, owned-buffer pointer, and buffer length deterministically instead of leaving default-initialized fields indeterminate; this is a defined-state safety correction, and the new test verifies the default flags/value through the round trip.
 
 All 65 converted responsibility groups have been moved out of the monolith and the module/import graph is validated. The remaining cross-file definitions are documented exceptions where importing the required higher layer would create a reverse dependency cycle; cycle-free implementation units have been co-located, and CPool serialization now has direct round-trip regression coverage. Existing semantics are guarded by [`tests/decompiler_integration_tests.cppm`](tests/decompiler_integration_tests.cppm), [`tests/native_marshal_tests.cppm`](tests/native_marshal_tests.cppm), [`tests/native_circlerange_tests.cppm`](tests/native_circlerange_tests.cppm), [`tests/native_type_tests.cppm`](tests/native_type_tests.cppm), and the module build graph in [`CMakeLists.txt`](CMakeLists.txt). The living status, exceptions, and per-batch verification are recorded in [`DECOMPILER_MODULE_REFACTOR.md`](DECOMPILER_MODULE_REFACTOR.md).
+
+## Bodyless Imported-Function Source
+
+**Status: intentionally different, compile-only fallback; not behavior-preserving decompilation.** The integration oracles
+[`FUN_14000B400.md`](../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_14000B400.md) and
+[`FUN_14000B420.md`](../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/FUN_14000B420.md) report zero
+original instructions and zero P-Code operations while Ghidra prints an unrecovered indirect-jump placeholder. The
+Ghidra Java callback boundary is [`DecompileCallback.java`](../../Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileCallback.java),
+which supplies instruction P-Code to the native decompiler; it cannot recover semantics when the imported body contains
+no instructions. ReCode's [`decompiler_service.cppm`](decompiler_service.cppm) emits an empty function body when the
+decompile request has no body ranges, labels it compile-only, and attaches an `unsupported` diagnostic. The project
+runtime also converts an imported one-byte range to an empty *request snapshot* only when a bounded x86 decode proves
+that its first instruction exceeds the range and no adjacent function range can safely contain it; the canonical
+project body remains unchanged. This covers the two oracle cases above without claiming the unrecovered jump is
+understood. The source is persisted so generated declarations and implementations remain buildable, but it does not
+reproduce Ghidra's jump placeholder or preserve runtime behavior. Coverage includes
+[`BodylessFunctionProducesCompileOnlySourceFallback`](tests/decompiler_service_provider_tests.cppm) and the migrated
+archive publication case in [`backend_service_project_tests.cppm`](../../runtime/rpc/tests/integration/backend_service_project_tests.cppm),
+with the user-facing limitation summarized in [`README.md`](README.md).

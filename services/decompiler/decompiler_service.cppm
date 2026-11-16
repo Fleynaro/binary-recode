@@ -7335,6 +7335,27 @@ public:
         };
 
         try {
+            if (request.function.body.ranges().empty()) {
+                // Imported declarations without code do not need native analysis providers. Returning this early
+                // keeps bodyless functions materializable even when the project has no memory image.
+                core::Decompilation result;
+                result.function = request.function.key;
+                result.read_revision = request.read_revision;
+                result.status = core::DecompilationStatus::complete;
+                const auto name = request.function.name.empty()
+                                      ? core::make_function_identifier(request.function.key.entry.offset)
+                                      : request.function.name;
+                result.c_source = "/* Compile-only fallback: no imported function body is available. */\nvoid " + name +
+                                  "(void) {\n}\n";
+                result.diagnostics.push_back(core::Diagnostic{
+                    core::Severity::warning, core::DiagnosticCode::unsupported,
+                    "The function has no imported body range; generated a compile-only empty function body.",
+                    std::nullopt, "Import or recover the missing function body to obtain behavior-preserving source."});
+                span.attribute("recode.decompiler.output_status", "compile_only");
+                span.attribute("recode.decompiler.compile_only_empty_body", true);
+                span.result("compile_only_empty_body_fallback");
+                return result;
+            }
             exception_stage = "provider_memory_setup";
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
             if (!provider_memory) {

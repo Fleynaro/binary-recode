@@ -409,7 +409,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, NormalizesArchivedNamespaceWrappersAga
 
     const auto artifact = build_named_function_artifact(function, decompilation);
 
-    EXPECT_NE(artifact.source.find("crt_seh_guarded_call_void_::guarded_call_fixture(void)"), std::string::npos)
+    EXPECT_NE(artifact.source.find("crt_seh_guarded_call_void_::guarded_call_fixture(void_t* this_)"),
+              std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("namespace crt_seh_guarded_call_void_ {"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("namespace __crt_seh_guarded_call_void {"), std::string::npos)
@@ -502,6 +503,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextModeOmitsDebuggerGraphWithou
     EXPECT_TRUE(source_only.high_pcode_operations.empty());
     EXPECT_TRUE(source_only.high_pcode_values.empty());
     EXPECT_TRUE(source_only.high_pcode_local_variables.empty());
+    ASSERT_EQ(source_only.source_local_types.size(), 1U);
+    EXPECT_EQ(source_only.source_local_types.front().at("typeId").string(), "type.int4");
     EXPECT_TRUE(source_only.high_pcode_instructions.empty());
     EXPECT_TRUE(source_only.high_control_flow_blocks.empty());
     EXPECT_TRUE(source_only.high_control_flow_edges.empty());
@@ -967,6 +970,12 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     EXPECT_EQ(serialize_array(restored.high_pcode_values), serialize_array(artifact.high_pcode_values));
     EXPECT_EQ(serialize_array(restored.high_pcode_local_variables),
               serialize_array(artifact.high_pcode_local_variables));
+    artifact.source_local_types.push_back(object({{"typeId", "type.int4"}, {"displayType", "int4"}}));
+    const auto serialized_with_local_types = artifact.to_json().stringify();
+    const auto restored_with_local_types = source::GeneratedFunctionArtifact::from_json(
+        JsonValue::parse(serialized_with_local_types), signature);
+    EXPECT_EQ(serialize_array(restored_with_local_types.source_local_types),
+              serialize_array(artifact.source_local_types));
     EXPECT_EQ(serialize_array(restored.high_pcode_instructions), serialize_array(artifact.high_pcode_instructions));
     EXPECT_EQ(serialize_array(restored.high_control_flow_blocks), serialize_array(artifact.high_control_flow_blocks));
     EXPECT_EQ(serialize_array(restored.high_control_flow_edges), serialize_array(artifact.high_control_flow_edges));

@@ -463,6 +463,8 @@ struct SourceMaterializationInput final {
     /// Target compiler's native wchar_t width, used for imported built-in spelling mismatches.
     /// Zero leaves wchar_t width unknown and preserves conservative byte overlays.
     std::uint32_t target_wchar_size{};
+    /// User-defined p-code operation names from the active project's compiled SLEIGH specification.
+    std::vector<std::string> builtin_user_operation_names;
     /// Monotonic output generation assigned by the publisher for this physical file.
     std::uint64_t file_generation{};
     /// File layout and membership selected for this composition.

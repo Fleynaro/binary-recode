@@ -1027,6 +1027,7 @@ public:
         }
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
+        std::unordered_set<std::string> source_local_type_ids;
         for (const auto& variable : result->recovered_variables) {
             if (variable.name.empty() || variable.id.value().empty())
                 continue;
@@ -1075,6 +1076,12 @@ public:
             else if (const auto direct_type_override = context.local_type_overrides.find(symbol_id);
                      direct_type_override != context.local_type_overrides.end())
                 type_id = direct_type_override->second;
+            if (!type_id.empty() && source_local_type_ids.emplace(type_id).second) {
+                if (artifact.source_local_types.size() >= 8192U)
+                    throw std::runtime_error("Function source local types exceed the 8,192-type artifact budget");
+                artifact.source_local_types.push_back(object({{"typeId", type_id},
+                                                              {"displayType", context.type_name(type_id)}}));
+            }
             if (include_high_pcode_graph) {
                 JsonValue::Array storage_pieces;
                 for (const auto& location : variable.storage.pieces) {

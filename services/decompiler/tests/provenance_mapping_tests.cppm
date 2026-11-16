@@ -177,6 +177,13 @@ static const recode::core::DecompilationDebugInstructionMapping* find_debug_mapp
     return nullptr;
 }
 
+/// Identifies native statement roots, including control-flow operators that have no `<statement>` wrapper.
+static bool is_source_anchor(const ClangMarkupNodeProvenance& node) {
+    return node.element == "statement" ||
+           (node.element == "op" && (node.content == "if" || node.content == "for" || node.content == "while" ||
+                                     node.content == "do" || node.content == "switch"));
+}
+
 /// Verifies one structured markup node's complete Clang-to-Pcode-to-ASM path.
 static void expect_node_chain(const DecompilationResult& result, const ClangMarkupNodeProvenance& node) {
     ASSERT_TRUE(node.selectable) << "node is not selectable: " << node.element;
@@ -315,7 +322,7 @@ static void expect_debug_mapping_integrity(const DecompilationResult& result) {
         EXPECT_EQ(mapping.length, instruction->length);
         const auto source_anchor = std::ranges::find_if(result.clang_nodes, [&mapping](const auto& candidate) {
             return candidate.id == mapping.source_anchor_id &&
-                   (candidate.element == "statement" ||
+                   (is_source_anchor(candidate) ||
                     (mapping.kind == recode::core::DecompilationDebugMappingKind::coverage &&
                      candidate.element == "function"));
         });
@@ -732,7 +739,7 @@ TEST(DecompilerProvenance, MinimalVoidFunctionHasDebugInstructionSourceAnchor) {
     EXPECT_EQ(mapping.address, entry);
     const auto source_anchor = std::ranges::find_if(result.clang_nodes, [&mapping](const auto& candidate) {
         return candidate.id == mapping.source_anchor_id &&
-               (candidate.element == "statement" ||
+               (is_source_anchor(candidate) ||
                 (mapping.kind == recode::core::DecompilationDebugMappingKind::coverage &&
                  candidate.element == "function"));
     });
@@ -772,6 +779,18 @@ TEST(DecompilerProvenance, IntegratedControlFlowFixture) {
          {if_nodes.front(), loop_nodes.front(), outer_fields.front(), inner_fields.front(), calls.front()}) {
         expect_node_chain(result, *node);
     }
+    ASSERT_TRUE(if_nodes.front()->statement_id.has_value());
+    const auto conditional_branch = std::ranges::find_if(if_nodes.front()->operation_refs, [&](std::uint64_t sequence) {
+        const auto* operation = find_operation(result, sequence);
+        return operation != nullptr &&
+               operation->opcode_value == std::to_underlying(recode::core::PcodeOpcode::cbranch);
+    });
+    ASSERT_NE(conditional_branch, if_nodes.front()->operation_refs.end());
+    const auto* branch_operation = find_operation(result, *conditional_branch);
+    ASSERT_NE(branch_operation, nullptr);
+    const auto* branch_mapping = find_debug_mapping(result, branch_operation->address);
+    ASSERT_NE(branch_mapping, nullptr);
+    EXPECT_EQ(branch_mapping->source_anchor_id, if_nodes.front()->id);
     for (const ClangMarkupNodeProvenance* node : locals) {
         if (!node->operation_refs.empty()) {
             expect_node_chain(result, *node);

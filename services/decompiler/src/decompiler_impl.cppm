@@ -2354,6 +2354,27 @@ static bool is_selectable_markup_element(std::string_view element) {
            element == "label" || element == "comment" || element == "return_type";
 }
 
+/// Treat native control-flow operator roots as source anchors when their markup has no enclosing statement element.
+static bool is_markup_statement_anchor(std::string_view element, std::string_view content) {
+    if (element == "statement") {
+        return true;
+    }
+    if (element != "op") {
+        return false;
+    }
+    return content == "if" || content == "for" || content == "while" || content == "do" || content == "switch";
+}
+
+/// Detects a native markup anchor regardless of whether its token text is stored as an attribute or text node.
+static bool is_markup_statement_anchor(const pugi::xml_node& node) {
+    const auto element = std::string_view{node.name()};
+    const char* content = node.attribute("content").as_string();
+    if (*content == '\0') {
+        content = node.text().as_string();
+    }
+    return is_markup_statement_anchor(element, content);
+}
+
 /// Recursively snapshots the native markup tree and returns all operation
 /// references below the current element. The returned set lets the caller
 /// associate every token in a statement with all of that statement's PcodeOps.
@@ -2362,7 +2383,7 @@ collect_markup_tree(const pugi::xml_node& xml_node, std::optional<std::uint64_t>
                     std::optional<std::uint64_t> inherited_statement_id, std::vector<ClangMarkupNodeProvenance>& nodes,
                     std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>& statement_operations) {
     const std::uint64_t node_id = nodes.size();
-    const bool statement = std::string_view(xml_node.name()) == "statement";
+    const bool statement = is_markup_statement_anchor(xml_node);
     const std::optional<std::uint64_t> statement_id = statement ? std::optional{node_id} : inherited_statement_id;
     ClangMarkupNodeProvenance node;
     node.id = node_id;
@@ -2391,12 +2412,11 @@ collect_markup_tree(const pugi::xml_node& xml_node, std::optional<std::uint64_t>
         }
         const std::vector<std::uint64_t> child_operations =
             collect_markup_tree(child, node_id, statement_id, nodes, statement_operations);
-        // A nested statement owns its own source range. Do not fold its
-        // operations into the parent's range, otherwise selecting an outer
-        // condition also selects every instruction in its body. Non-statement
-        // markup remains part of the current statement and keeps multi-op
-        // expressions mapped to all of their originating instructions.
-        if (std::string_view(child.name()) != "statement") {
+        // A nested statement or control-flow root owns its own source range. Do not fold its operations into the
+        // parent's range, otherwise selecting an outer condition also selects every instruction in its body.
+        // Non-anchor markup remains part of the current statement and keeps multi-op expressions mapped to all of
+        // their originating instructions.
+        if (!is_markup_statement_anchor(child)) {
             for (const std::uint64_t operation : child_operations) {
                 append_unique(subtree_operations, operation);
             }
@@ -2537,7 +2557,7 @@ static void capture_debug_instruction_mappings(DecompilationResult& result) {
         if (node.element == "function") {
             function_source_anchor_id = node.id;
         }
-        if (node.element != "statement" || !node.statement_id.has_value()) {
+        if (!is_markup_statement_anchor(node.element, node.content) || !node.statement_id.has_value()) {
             continue;
         }
         statement_ids.push_back(*node.statement_id);

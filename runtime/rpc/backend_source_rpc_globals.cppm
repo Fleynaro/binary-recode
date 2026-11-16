@@ -649,6 +649,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         input.project_revision = source_version();
         input.target_pointer_size = target_pointer_size();
         input.target_wchar_size = target_wchar_size();
+        if (file.relative_path == "types/builtins.h" && context_.project_state.facade)
+            input.builtin_user_operation_names = context_.project_state.facade->user_operation_names();
         input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
         input.file = file;
         input.source_identity = {file.id};

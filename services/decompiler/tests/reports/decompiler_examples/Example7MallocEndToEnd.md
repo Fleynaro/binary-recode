@@ -1981,13 +1981,13 @@ These debugger-oriented mappings associate each instruction with one source-line
 | `0x000000014170f4f3` | 4 bytes | 167 | coverage |
 | `0x000000014170f4f7` | 3 bytes | 98 | data flow |
 | `0x000000014170f4fa` | 4 bytes | 98 | data flow |
-| `0x000000014170f4fe` | 2 bytes | 74 | coverage |
+| `0x000000014170f4fe` | 2 bytes | 58 | semantic |
 | `0x000000014170f500` | 5 bytes | 74 | semantic |
 | `0x000000014170f505` | 3 bytes | 98 | data flow |
 | `0x000000014170f508` | 4 bytes | 74 | semantic |
 | `0x000000014170f50c` | 7 bytes | 98 | data flow |
 | `0x000000014170f513` | 3 bytes | 98 | data flow |
-| `0x000000014170f516` | 2 bytes | 167 | data flow |
+| `0x000000014170f516` | 2 bytes | 118 | semantic |
 | `0x000000014170f518` | 5 bytes | 133 | semantic |
 | `0x000000014170f51d` | 5 bytes | 98 | data flow |
 | `0x000000014170f522` | 5 bytes | 142 | semantic |
@@ -1999,14 +1999,14 @@ These debugger-oriented mappings associate each instruction with one source-line
 | `0x000000014170f53d` | 6 bytes | 167 | semantic |
 | `0x000000014170f543` | 3 bytes | 167 | data flow |
 | `0x000000014170f546` | 3 bytes | 167 | data flow |
-| `0x000000014170f549` | 2 bytes | 208 | semantic |
+| `0x000000014170f549` | 2 bytes | 196 | semantic |
 | `0x000000014170f54b` | 6 bytes | 273 | data flow |
-| `0x000000014170f551` | 2 bytes | 273 | coverage |
+| `0x000000014170f551` | 2 bytes | 216 | semantic |
 | `0x000000014170f553` | 3 bytes | 273 | data flow |
 | `0x000000014170f556` | 5 bytes | 273 | semantic |
 | `0x000000014170f55b` | 2 bytes | 273 | data flow |
-| `0x000000014170f55d` | 2 bytes | 273 | data flow |
-| `0x000000014170f55f` | 2 bytes | 273 | coverage |
+| `0x000000014170f55d` | 2 bytes | 290 | semantic |
+| `0x000000014170f55f` | 2 bytes | 290 | coverage |
 | `0x000000014170f561` | 5 bytes | 231 | semantic |
 | `0x000000014170f566` | 6 bytes | 244 | semantic |
 | `0x000000014170f56c` | 5 bytes | 305 | semantic |
@@ -2085,7 +2085,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 55 | 54 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 56 | 55 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 57 | 55 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 58 | 55 | _none_ | op | if | yes | 31 | 31 | _none_ |  | `0x000000014170f4fe` |
+| 58 | 55 | 58 | op | if | yes | 31 | 31 | _none_ |  | `0x000000014170f4fe` |
 | 59 | 55 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 60 | 55 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 61 | 55 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -2110,7 +2110,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 80 | 72 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 81 | 72 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
 | 82 | 72 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 83 | 72 | _none_ | op | if | yes | 45 | 45 | _none_ |  | `0x000000014170f508` |
+| 83 | 72 | 83 | op | if | yes | 45 | 45 | _none_ |  | `0x000000014170f508` |
 | 84 | 72 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 85 | 72 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 86 | 72 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -2145,7 +2145,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 115 | 114 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 116 | 115 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 117 | 116 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 118 | 116 | _none_ | op | if | yes | 58 | 58 | _none_ |  | `0x000000014170f516` |
+| 118 | 116 | 118 | op | if | yes | 58 | 58 | _none_ |  | `0x000000014170f516` |
 | 119 | 116 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 120 | 116 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 121 | 116 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -2223,7 +2223,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 193 | 165 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 194 | 165 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
 | 195 | 115 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 196 | 115 | _none_ | op | if | yes | 93 | 93 | _none_ |  | `0x000000014170f549` |
+| 196 | 115 | 196 | op | if | yes | 93 | 93 | _none_ |  | `0x000000014170f549` |
 | 197 | 115 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 198 | 115 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 199 | 115 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -2243,7 +2243,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 213 | 208 | 208 | syntax | ; | yes | _none_ | 93 | _none_ |  | `0x000000014170f549` |
 | 214 | 114 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 215 | 114 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 216 | 114 | _none_ | op | if | yes | 104 | 104 | _none_ |  | `0x000000014170f551` |
+| 216 | 114 | 216 | op | if | yes | 104 | 104 | _none_ |  | `0x000000014170f551` |
 | 217 | 114 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 218 | 114 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 219 | 114 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -2317,7 +2317,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 287 | 108 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
 | 288 | 108 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
 | 289 | 108 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 290 | 108 | _none_ | op | while | yes | 117 | 117 | _none_ |  | `0x000000014170f55d` |
+| 290 | 108 | 290 | op | while | yes | 117 | 117 | _none_ |  | `0x000000014170f55d` |
 | 291 | 108 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 292 | 108 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 293 | 108 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |

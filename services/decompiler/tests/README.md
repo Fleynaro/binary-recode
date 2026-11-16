@@ -156,3 +156,5 @@ fall-through flag while tolerating terminators omitted from the alive PcodeOp st
 The decompiler integration tests also capture the returned indirect-branch recovery mode and recovered case count from a synthetic switch. This keeps the branch-level telemetry contract covered with a real native recovery path. The no-return call fixture also checks a bounded DEBUG flow-decision event with its stable category.
 
 Focused stage-span coverage avoids timing thresholds and checks straight-line complexity, switch recovery, an irreducible three-entry state machine, a hidden-return/type-heavy call graph, and a real ARM32 function decoded through `ARM8_le.sla`. Each shape asserts stage presence or count consistency so regressions remain deterministic across machines.
+
+[`BodylessFunctionProducesCompileOnlySourceFallback`](decompiler_service_provider_tests.cppm) verifies that a local imported function with no body ranges returns an explicitly labeled empty source body plus an `unsupported` diagnostic. The fallback exists for complete source publication and is not semantic decompilation.

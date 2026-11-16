@@ -97,6 +97,10 @@ separate key, and a persisted source-only presentation is rebuilt from retained
 native input before a graph request can use it. Durable source-only reads copy
 the source and signature directly rather than reconstructing graph DTO arrays
 they do not consume.
+Source-only presentations also retain a deduplicated list of the function's local type IDs and native spellings,
+bounded to 8,192 roots per function. Grouped implementation publication uses those roots to load the owning headers and
+type closure without reconstructing debugger locals or losing types that appear only in local declarations. Older
+presentations can fall back to their retained High-Pcode local-variable list.
 The builder resolves namespaced globals from the current function's bounded
 varnode provenance as well as selectable markup nodes. When native C has a
 global token without a markup node, it rewrites that token only if the name

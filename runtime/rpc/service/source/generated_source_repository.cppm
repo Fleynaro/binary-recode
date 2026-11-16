@@ -146,6 +146,7 @@ using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
     add_json_array(artifact.high_pcode_operations);
     add_json_array(artifact.high_pcode_values);
     add_json_array(artifact.high_pcode_local_variables);
+    add_json_array(artifact.source_local_types);
     add_json_array(artifact.high_pcode_instructions);
     add_json_array(artifact.high_control_flow_blocks);
     add_json_array(artifact.high_control_flow_edges);

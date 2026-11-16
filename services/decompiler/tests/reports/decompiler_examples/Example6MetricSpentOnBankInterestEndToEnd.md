@@ -1432,7 +1432,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | Machine address | Instruction length | C markup anchor | Mapping kind |
 | --- | ---: | ---: | --- |
 | `0x0000000140a6d118` | 2 bytes | 98 | data flow |
-| `0x0000000140a6d11a` | 6 bytes | 98 | coverage |
+| `0x0000000140a6d11a` | 6 bytes | 83 | semantic |
 | `0x0000000140a6d120` | 5 bytes | 98 | data flow |
 | `0x0000000140a6d125` | 5 bytes | 115 | data flow |
 | `0x0000000140a6d12a` | 1 bytes | 115 | data flow |
@@ -1561,7 +1561,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 80 | 79 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 81 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 82 | 80 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 83 | 80 | _none_ | op | if | yes | 9 | 9 | _none_ |  | `0x0000000140a6d11a` |
+| 83 | 80 | 83 | op | if | yes | 9 | 9 | _none_ |  | `0x0000000140a6d11a` |
 | 84 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 85 | 80 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 86 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |

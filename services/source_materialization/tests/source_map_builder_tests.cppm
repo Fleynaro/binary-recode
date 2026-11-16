@@ -914,6 +914,68 @@ TEST(SourceMaterializationSourceMap, MapsQualifiedParameterTypesInFunctionDefini
     }
 }
 
+/// Verifies the emitted `this_` token keeps the Ghidra receiver's stable parameter and type mapping.
+TEST(SourceMaterializationSourceMap, MapsReservedThisParameterAfterHeaderIdentifierRewrite) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"FUN_140002080"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140002080U}};
+    function.name = "damage";
+    function.namespace_name = "engine::Ped";
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.this_call = true;
+    signature.parameters = {
+        core::FunctionParameter{.name = "this", .type = core::DataTypeId{"type.ped_ptr"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U},
+    };
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.name = "Ped_";
+    ped.namespace_name = "engine";
+    ped.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.ped_ptr";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.element_type = ped.id;
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    const std::vector<core::DataTypeDescriptor> types{ped, ped_pointer, int4};
+    constexpr std::string_view source_text =
+        "void_t __thiscall engine::Ped::damage(engine::Ped_* this_, int4 param_1) {\n"
+        "    return;\n"
+        "}\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "function.damage.header",
+        .relative_path = "functions/FUN_140002080/FUN_140002080.h",
+        .file_generation = 1U,
+    };
+
+    const auto mapped =
+        source::SourceMapBuilder::map_function_declaration(source_text, function, signature, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto receiver = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "FUN_140002080.parameter.0" &&
+               entry.entity_kind == core::SourceMaterializationEntityKind::function_parameter;
+    });
+    ASSERT_NE(receiver, mapped->end());
+    EXPECT_EQ(source_line_at(source_text, receiver->start_line)
+                  .substr(receiver->start_column, receiver->end_column - receiver->start_column),
+              "this_");
+    const auto receiver_type = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "type.ped_ptr" &&
+               entry.related_entity_id == "FUN_140002080.parameter.0" && entry.edit_target == "type";
+    });
+    ASSERT_NE(receiver_type, mapped->end());
+    EXPECT_EQ(source_line_at(source_text, receiver_type->start_line)
+                  .substr(receiver_type->start_column, receiver_type->end_column - receiver_type->start_column),
+              "engine::Ped_");
+}
+
 /// Verifies structure field type ranges include every namespace component of a qualified emitted type.
 TEST(SourceMaterializationSourceMap, MapsQualifiedFieldTypesAcrossNestedNamespaces) {
     core::DataTypeDescriptor holder;
@@ -1345,7 +1407,7 @@ TEST(SourceMaterializationSourceMap, MapsConditionalBranchFromPcodeWithoutDecode
         core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[0],
                                                  .pcode_operations = {20U}},
         core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[1],
-                                                 .pcode_operations = {21U}},
+                                                 .pcode_operations = {21U, 22U}},
         core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[2],
                                                  .pcode_operations = {30U}},
     };
@@ -1368,6 +1430,13 @@ TEST(SourceMaterializationSourceMap, MapsConditionalBranchFromPcodeWithoutDecode
                                                     .address_space = "ram",
                                                     .address = addresses[1],
                                                     .input_varnodes = {4U, 1U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 22U,
+                                                    .opcode = "INT_ADD",
+                                                    .opcode_value = static_cast<std::uint32_t>(core::PcodeOpcode::int_add),
+                                                    .address_space = "ram",
+                                                    .address = addresses[1],
+                                                    .output_varnode = 5U,
+                                                    .input_varnodes = {2U, 3U}},
         core::DecompilationPcodeOperationProvenance{.sequence = 30U,
                                                     .opcode = "STORE",
                                                     .opcode_value = static_cast<std::uint32_t>(core::PcodeOpcode::store),

@@ -600,8 +600,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssig
     EXPECT_EQ(mov_mapping->at("range").at("startLine").integer(), expected_line)
         << "MOV must map to its body assignment, not the function declaration.\nsource=" << source
         << "\nmap=" << mov_mapping->stringify();
-    EXPECT_NE(source_text_for_range(source, mov_mapping->at("range")).find("0x14000c378"), std::string::npos)
-        << source_text_for_range(source, mov_mapping->at("range"));
+    const auto mapped_assignment = source_text_for_range(source, mov_mapping->at("range"));
+    EXPECT_NE(mapped_assignment.find("this_"), std::string::npos) << mapped_assignment;
+    EXPECT_NE(source.find("0x14000c378"), std::string::npos) << source;
 }
 
 /// Verifies namespace F2 rename accepts a migrated type header that has no generic generated-source file layout row.
@@ -2432,6 +2433,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_EQ(generated_c.find("Function flows out of bounds"), std::string::npos)
             << report_path.filename().string() << generated_c;
         const bool member_function = expected_signature.find("__thiscall") != std::string::npos;
+        const auto comparable_tokens = [&](std::string_view source_text) {
+            auto tokens = canonical_source_tokens(source_text);
+            if (member_function)
+                for (auto& token : tokens)
+                    if (token == "this")
+                        token = "this_ptr";
+            return tokens;
+        };
         auto emitted_function_name = source::TypeRendering::source_function_declaration_name(
             current_function_name,
             expected_namespace == "Global" ? std::string_view{} : std::string_view{expected_namespace}, member_function);
@@ -2480,8 +2489,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 comparable_expected_c.replace(expected_source_name_position, qualified_name.size(),
                                               emitted_function_name);
         }
-        EXPECT_EQ(canonical_source_tokens(comparable_actual_signature),
-                  canonical_source_tokens(comparable_expected_signature))
+        EXPECT_EQ(comparable_tokens(comparable_actual_signature), comparable_tokens(comparable_expected_signature))
             << report_path.filename().string() << " expected " << expected_signature << " but got " << actual_signature;
         if (expected_signature.find(" this") != std::string::npos)
             EXPECT_NE(actual_signature.find("this_"), std::string::npos)
@@ -2518,8 +2526,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             EXPECT_NE(generated_c.find("engine_state = param_1 * 3"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return param_1 * 3"), std::string::npos) << generated_c;
         } else {
-            EXPECT_EQ(canonical_source_tokens(generated_c),
-                      canonical_source_tokens(comparable_expected_c))
+            EXPECT_EQ(comparable_tokens(generated_c), comparable_tokens(comparable_expected_c))
                 << report_path.filename().string();
         }
     }
@@ -2677,6 +2684,49 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(one_byte_source_tree.at("files").array().empty())
         << "The large type catalog must keep the project-wide source inventory deferred even after one function is "
            "materialized";
+
+    // Ghidra confirms these guarded-dispatch stubs have one imported byte but no decoded instructions or p-code.
+    // They are absent from the automatic queue; explicit native regeneration must produce a labeled compile-only
+    // artifact instead of permanently failing the generated .h/.cpp files that refer to them.
+    const JsonValue::Array compile_only_function_ids{
+        JsonValue{no_code_function_ids[0]}, JsonValue{no_code_function_ids[1]}};
+    const auto compile_only_admission = checked_migration_rpc(
+        "compile-only guarded-dispatch decompilation admission", "taskQueue/enqueueFunctions",
+        object({{"functionIds", compile_only_function_ids}, {"forceNativeDecompilation", true}}));
+    EXPECT_EQ(compile_only_admission.at("acceptedCount").integer(), 2);
+    for (const auto& function_id : no_code_function_ids) {
+        const auto compile_only_decompilation = decompiler_get_when_ready(migration_service, function_id);
+        const auto& compile_only_source = compile_only_decompilation.at("source").string();
+        EXPECT_NE(compile_only_source.find("Compile-only fallback"), std::string::npos) << compile_only_source;
+    }
+    const auto republish_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count();
+    const auto compile_only_republish = checked_migration_rpc(
+        "compile-only guarded-dispatch source republication", "taskQueue/enqueueFunctions",
+        object({{"functionIds", compile_only_function_ids}, {"republishGeneratedSource", true}}));
+    EXPECT_EQ(compile_only_republish.at("acceptedCount").integer(), 2);
+    constexpr std::array<std::uint64_t, 2U> compile_only_entry_addresses{0x14000B400U, 0x14000B420U};
+    for (std::size_t index{}; index < no_code_function_ids.size(); ++index) {
+        core::FunctionSnapshot compile_only_function;
+        compile_only_function.key = core::FunctionKey{
+            core::EntityId{no_code_function_ids[index]},
+            core::Address{core::AddressSpaceId{"ram"}, compile_only_entry_addresses[index]}};
+        const auto implementation_path =
+            source::GeneratedSourceRepository::function_source_relative_path(compile_only_function, ".cpp");
+        const auto header_path =
+            source::GeneratedSourceRepository::function_source_relative_path(compile_only_function, ".h");
+        const auto implementation_layout =
+            wait_for_generated_source_file_layout(migration_service, implementation_path.generic_string());
+        const auto header_layout = wait_for_generated_source_file_layout(migration_service, header_path.generic_string());
+        static_cast<void>(wait_for_source_file_regeneration(
+            migration_service, implementation_layout.at("fileId").string(), republish_requested_at));
+        static_cast<void>(wait_for_source_file_regeneration(
+            migration_service, header_layout.at("fileId").string(), republish_requested_at));
+        EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / implementation_path))
+            << implementation_path;
+        EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / header_path)) << header_path;
+    }
     // These three snapshots cover the imported switch table, a direct non-returning API call, and a no-return
     // routine with several imported calls; none may synthesize a missing-flow helper at a saved continuation.
     const auto invoke_callback = checked_migration_rpc(

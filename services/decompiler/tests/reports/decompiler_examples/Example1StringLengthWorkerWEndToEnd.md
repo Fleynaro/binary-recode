@@ -979,21 +979,21 @@ These debugger-oriented mappings associate each instruction with one source-line
 | `0x000000000000102c` | 5 bytes | 126 | data flow |
 | `0x0000000000001031` | 3 bytes | 111 | semantic |
 | `0x0000000000001034` | 2 bytes | 111 | semantic |
-| `0x0000000000001036` | 2 bytes | 111 | semantic |
+| `0x0000000000001036` | 2 bytes | 85 | semantic |
 | `0x0000000000001038` | 5 bytes | 126 | data flow |
 | `0x000000000000103d` | 4 bytes | 126 | semantic |
 | `0x0000000000001041` | 5 bytes | 126 | data flow |
 | `0x0000000000001046` | 5 bytes | 142 | data flow |
 | `0x000000000000104b` | 4 bytes | 142 | semantic |
 | `0x000000000000104f` | 5 bytes | 142 | data flow |
-| `0x0000000000001054` | 2 bytes | 75 | coverage |
-| `0x0000000000001056` | 6 bytes | 75 | data flow |
-| `0x000000000000105c` | 2 bytes | 75 | data flow |
+| `0x0000000000001054` | 2 bytes | 158 | coverage |
+| `0x0000000000001056` | 6 bytes | 158 | data flow |
+| `0x000000000000105c` | 2 bytes | 158 | semantic |
 | `0x000000000000105e` | 8 bytes | 173 | semantic |
 | `0x0000000000001066` | 6 bytes | 66 | data flow |
-| `0x000000000000106c` | 2 bytes | 66 | coverage |
-| `0x000000000000106e` | 5 bytes | 66 | data flow |
-| `0x0000000000001073` | 2 bytes | 66 | data flow |
+| `0x000000000000106c` | 2 bytes | 185 | semantic |
+| `0x000000000000106e` | 5 bytes | 208 | data flow |
+| `0x0000000000001073` | 2 bytes | 208 | semantic |
 | `0x0000000000001075` | 5 bytes | 142 | data flow |
 | `0x000000000000107a` | 4 bytes | 89 | data flow |
 | `0x000000000000107e` | 3 bytes | 241 | semantic |
@@ -1095,7 +1095,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 82 | 63 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
 | 83 | 62 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 84 | 83 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 85 | 83 | _none_ | op | for | yes | 54 | 54 | _none_ |  | `0x0000000000001036` |
+| 85 | 83 | 85 | op | for | yes | 54 | 54 | _none_ |  | `0x0000000000001036` |
 | 86 | 83 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 87 | 83 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 88 | 83 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -1168,7 +1168,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 155 | 83 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
 | 156 | 62 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 157 | 156 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 158 | 156 | _none_ | op | if | yes | 99 | 99 | _none_ |  | `0x000000000000105c` |
+| 158 | 156 | 158 | op | if | yes | 99 | 99 | _none_ |  | `0x000000000000105c` |
 | 159 | 156 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 160 | 156 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 161 | 156 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -1195,7 +1195,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 182 | 156 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
 | 183 | 62 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 184 | 62 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 185 | 62 | _none_ | op | if | yes | 115 | 115 | _none_ |  | `0x000000000000106c` |
+| 185 | 62 | 185 | op | if | yes | 115 | 115 | _none_ |  | `0x000000000000106c` |
 | 186 | 62 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 187 | 62 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 188 | 62 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -1218,7 +1218,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 205 | 62 | _none_ | syntax | { | yes | _none_ |  | _none_ |  | _none_ |
 | 206 | 62 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 207 | 206 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 208 | 206 | _none_ | op | if | yes | 129 | 129 | _none_ |  | `0x0000000000001073` |
+| 208 | 206 | 208 | op | if | yes | 129 | 129 | _none_ |  | `0x0000000000001073` |
 | 209 | 206 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 210 | 206 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 211 | 206 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |

@@ -193,13 +193,13 @@ public:
                     operation_flags_by_address[operation.address] |= has_conditional_move_operation;
                 } else if (instruction != request.instruction_provenance.end() &&
                            instruction_key_for(*instruction) == instruction_key) {
-                    // A normalized High-Pcode CBRANCH can share one machine address with later COPYs (for example,
-                    // x86 CMOV lowering). The decoded CMOV path above preserves its data operations separately.
-                    if (instruction->pcode_operations.size() != 1U ||
-                        instruction->pcode_operations.front() != operation.sequence) {
-                        if (!has_coverage)
-                            continue;
-                    }
+                    // A native instruction may own multiple P-code operations (for example, the comparison and
+                    // CBRANCH at one address). The exact instruction-to-operation reference is sufficient evidence
+                    // for the branch; CMOV groups were already classified separately above.
+                    if (std::ranges::find(instruction->pcode_operations, operation.sequence) ==
+                            instruction->pcode_operations.end() &&
+                        !has_coverage)
+                        continue;
                 } else {
                     const bool decoded_native_branch =
                         decoded_exact && (decoded->mnemonic.starts_with("J") || decoded->mnemonic.starts_with("B"));
@@ -888,8 +888,11 @@ public:
             }
         }
         std::map<std::uint64_t, std::vector<std::uint64_t>> branches_by_comparison;
+        std::set<std::uint64_t> conditional_move_comparison_addresses;
         for (const auto& [branch_address, comparison_address] : result.branch_condition_addresses)
-            if (!is_conditional_move_address(branch_address))
+            if (is_conditional_move_address(branch_address))
+                conditional_move_comparison_addresses.emplace(comparison_address);
+            else
                 branches_by_comparison[comparison_address].emplace_back(branch_address);
 
         std::set<std::uint64_t> mapped_addresses;
@@ -903,6 +906,26 @@ public:
             if (token == result.address_locations.end() && exact_operation == exact_operation_ranges.end() &&
                 debug_statement == debug_statement_ranges.end())
                 continue;
+
+            // A comparison feeding a machine conditional-move branch is debug coverage for the source condition.
+            // The conditional move itself owns the assignment expression; exposing the CMP as a second semantic
+            // command would let breakpoint resolution jump from the assignment to an unrelated exact operator token.
+            if (conditional_move_comparison_addresses.contains(address)) {
+                auto range = token != result.address_locations.end()
+                                 ? token->second
+                                 : exact_operation != exact_operation_ranges.end()
+                                       ? exact_operation->second.range
+                                       : debug_statement->second;
+                if (const auto condition = fallthrough_condition_ranges.find(address);
+                    condition != fallthrough_condition_ranges.end())
+                    range = condition->second;
+                if (!admit_navigation_entry())
+                    return output_limit();
+                mapped_source_addresses.emplace(address);
+                result.instruction_coverage_mappings.push_back(
+                    core::SourceMaterializationFunctionCoverageMapping{.range = range, .address = address});
+                continue;
+            }
             if (!admit_navigation_entry())
                 return output_limit();
             core::SourceMaterializationFunctionInstructionMapping mapping;

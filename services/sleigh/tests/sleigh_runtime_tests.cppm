@@ -66,6 +66,15 @@ TEST(SleighRuntime, ExposesIndexedX86LockOperationNames) {
     EXPECT_EQ(names[0x12], "UNLOCK");
 }
 
+/// Verifies user-op discovery also reads the active non-x86 SLEIGH specification.
+TEST(SleighRuntime, ExposesIndexedArmUserOperationNames) {
+    sleigh_runtime::Decoder decoder("ARM8_le.sla");
+    const auto names = decoder.user_operation_names();
+
+    ASSERT_FALSE(names.empty());
+    EXPECT_TRUE(std::ranges::any_of(names, [](const std::string& name) { return !name.empty(); }));
+}
+
 /// Verifies a register move all the way from SLA matching through p-code emission.
 TEST(SleighRuntime, DecodesRegisterMove) {
     auto decoder = make_decoder();

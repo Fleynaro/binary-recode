@@ -1220,7 +1220,12 @@ public:
                     break;
             }
             const auto segment = source.substr(segment_start, segment_end - segment_start);
-            const auto parameter_name = TypeRendering::source_identifier(parameter.name);
+            // Function header rendering maps receiver aliases to the valid identifier `this_`; keep the
+            // declaration and its type range attached to the original stable parameter ID.
+            const auto is_receiver = parameter.name == "this" || parameter.name == "this_ptr" ||
+                                     parameter.name == "this_";
+            const auto parameter_name = is_receiver ? std::string{"this_"}
+                                                     : TypeRendering::source_identifier(parameter.name);
             const auto name_position = TypeRendering::find_identifier(segment, parameter_name);
             const auto parameter_id = function_id + ".parameter." + std::to_string(index);
             if (name_position &&

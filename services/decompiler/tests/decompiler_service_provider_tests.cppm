@@ -1321,6 +1321,29 @@ TEST(DecompilerServiceProvider, RootDecodeSkipsLargeGapsBetweenBodyRanges) {
     EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1002U), decoder->requested_addresses.end());
 }
 
+/// Publishes a clearly labeled compile-only source body when an imported local function has no body ranges.
+TEST(DecompilerServiceProvider, BodylessFunctionProducesCompileOnlySourceFallback) {
+    core::contracts::DecompileRequest request;
+    request.function.key.entity = core::EntityId{"bodyless-function"};
+    request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x8000U};
+    request.function.name = "bodyless_function";
+    request.read_revision = core::Revision{7U};
+
+    DecompilerService service({}, nullptr, nullptr);
+    const auto result = service.decompile_now(request);
+
+    ASSERT_TRUE(result.has_value())
+        << (result.has_value() || result.error().message.empty() ? "decompilation failed" : result.error().message);
+    EXPECT_EQ(result->status, core::DecompilationStatus::complete);
+    EXPECT_EQ(result->function.entity, request.function.key.entity);
+    EXPECT_EQ(result->read_revision, request.read_revision);
+    EXPECT_TRUE(result->raw_instructions.empty());
+    EXPECT_NE(result->c_source.find("Compile-only fallback"), std::string::npos) << result->c_source;
+    EXPECT_NE(result->c_source.find("void bodyless_function(void)"), std::string::npos) << result->c_source;
+    ASSERT_EQ(result->diagnostics.size(), 1U);
+    EXPECT_EQ(result->diagnostics.front().code, core::DiagnosticCode::unsupported);
+}
+
 /// Keeps readonly vector constants eligible for stack-array recovery without folding unrelated dispatch tables.
 TEST(DecompilerServiceMemoryProvider, SelectsReadonlyVectorCopiedIntoStackStorage) {
     auto architecture = recode::decompiler::make_x86_64_architecture();
@@ -2919,14 +2942,14 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     request.providers.project = query;
     DecompilerService service({}, query, request.providers.memory);
 
-    // Empty body exits after the symbol and type providers run, avoiding unrelated native decode setup.
+    // Empty body exits after required provider checks and project/architecture setup, before native code analysis.
     const auto result = service.decompile_now(request);
 
-    ASSERT_FALSE(result.has_value())
-        << (result.has_value() && !result->diagnostics.empty() ? result->diagnostics.front().message
-                                                                : result.has_value() ? "fallback without diagnostic"
-                                                                                     : result.error().message);
-    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    ASSERT_TRUE(result.has_value()) << (result ? "" : result.error().message);
+    EXPECT_EQ(result->status, core::DecompilationStatus::complete);
+    ASSERT_FALSE(result->diagnostics.empty());
+    EXPECT_EQ(result->diagnostics.front().message,
+              "The function has no imported body range; generated a compile-only empty function body.");
 
     // A function publication advances the global projection revision but leaves the type-family watermark intact.
     // The shared type cache should survive it, while the pinned SQLite reader from the first request is released.
@@ -2942,8 +2965,8 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
 
     const auto repeated_result = service.decompile_now(request);
-    ASSERT_FALSE(repeated_result.has_value());
-    EXPECT_EQ(repeated_result.error().code, core::DiagnosticCode::invalid_argument);
+    ASSERT_TRUE(repeated_result.has_value()) << (repeated_result ? "" : repeated_result.error().message);
+    EXPECT_EQ(repeated_result->status, core::DecompilationStatus::complete);
 
     const auto projection_snapshot_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
         return span.name == "projection.query_snapshot";
@@ -3807,6 +3830,28 @@ TEST(DecompilerServicePrototypeProvider, SynthesizesMissingNamespacedThisPointer
     EXPECT_TRUE(projected->parameters[0].this_pointer);
     EXPECT_EQ(projected->parameters[1].name, "value");
     EXPECT_FALSE(projected->parameters[1].this_pointer);
+}
+
+/// Recovers the implicit receiver from `__thiscall` metadata when a global-class archive has no receiver type row.
+TEST(DecompilerServicePrototypeProvider, SynthesizesGlobalThisPointerWhenOnlyCallingConventionIsAvailable) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"global-class-this-prototype"}, core::Address{code_space, 0x1000U}};
+    root.name = "get_raw_ptd";
+    root.namespace_name = "__crt_cached_ptd_host";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.__acrt_ptd"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    root.signature = signature;
+
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 1U);
+    EXPECT_EQ(projected->parameters.front().name, "this");
+    EXPECT_EQ(projected->parameters.front().type_name, "__crt_cached_ptd_host *");
+    EXPECT_TRUE(projected->parameters.front().this_pointer);
 }
 
 /// Uses the stored ClassDataTypes qualified name when a projected method namespace maps to a Ghidra class datatype.

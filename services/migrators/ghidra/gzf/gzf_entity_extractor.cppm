@@ -7538,13 +7538,18 @@ private:
     [[nodiscard]] static core::Result<std::optional<std::string>> member_receiver_pointer_type(
         SourceRecordIndex& source_index, std::string_view function_namespace) {
         const auto separator = function_namespace.rfind("::");
-        if (separator == std::string_view::npos || separator + 2U >= function_namespace.size())
+        if (function_namespace.empty() ||
+            (separator != std::string_view::npos && separator + 2U >= function_namespace.size()))
             return std::optional<std::string>{};
         std::optional<std::string> cached_receiver;
         if (source_index.cached_receiver_type(function_namespace, cached_receiver))
             return cached_receiver;
-        const auto class_namespace = function_namespace.substr(0U, separator);
-        const auto class_name = function_namespace.substr(separator + 2U);
+        const auto class_namespace = separator == std::string_view::npos
+                                         ? std::string_view{}
+                                         : function_namespace.substr(0U, separator);
+        const auto class_name = separator == std::string_view::npos
+                                    ? function_namespace
+                                    : function_namespace.substr(separator + 2U);
         const auto class_type = source_index.receiver_class_type(class_namespace, class_name);
         if (!class_type)
             return std::unexpected(class_type.error());

@@ -169,8 +169,9 @@ struct GeneratedFunctionArtifact final {
     // Version 7 stores function declaration maps; version 9 records direct callee source dependencies; version 10
     // fixes namespace-wrapped declaration extraction and adapts mismatched direct-call arities; version 11 removes
     // native free-function qualifications that conflict with collision-resolved source namespaces; version 12
-    // removes function-local fallback global declarations because globals now live in inline headers.
-    static constexpr std::int64_t presentation_schema_version{18};
+    // removes function-local fallback global declarations because globals now live in inline headers; version 19
+    // preserves compact local type roots in source-only presentations for implementation include closure.
+    static constexpr std::int64_t presentation_schema_version{19};
 
     /// Complete generated C source for this function.
     std::string source;
@@ -188,6 +189,8 @@ struct GeneratedFunctionArtifact final {
     JsonValue::Array high_pcode_values;
     /// Recovered HighSymbol locals with source types and each mapped stack or register storage piece.
     JsonValue::Array high_pcode_local_variables;
+    /// Unique local types needed to resolve declarations while publishing source without retaining the High-Pcode graph.
+    JsonValue::Array source_local_types;
     /// Stable local IDs paired with native mapped storage for names lacking selectable High-Pcode markup.
     std::map<std::string, recode::core::VariableDescription> local_symbol_bindings;
     /// The high p-code instructions associated with this generated function artifact.
@@ -233,7 +236,8 @@ struct GeneratedFunctionArtifact final {
             {"schemaVersion", presentation_schema_version}, {"source", source},
             {"highPcodeComplete", high_pcode_complete}, {"highPcode", high_pcode},
             {"highPcodeOperations", high_pcode_operations}, {"highPcodeValues", high_pcode_values},
-            {"highPcodeLocalVariables", high_pcode_local_variables}, {"localSymbolBindings", std::move(serialized_locals)},
+            {"highPcodeLocalVariables", high_pcode_local_variables}, {"sourceLocalTypes", source_local_types},
+            {"localSymbolBindings", std::move(serialized_locals)},
             {"highPcodeInstructions", high_pcode_instructions}, {"highControlFlowBlocks", high_control_flow_blocks},
             {"highControlFlowEdges", high_control_flow_edges}, {"highPcodeSourceNodes", high_pcode_source_nodes},
             {"globals", std::move(serialized_globals)},
@@ -265,6 +269,11 @@ struct GeneratedFunctionArtifact final {
         artifact.high_pcode_operations = value.at("highPcodeOperations").array();
         artifact.high_pcode_values = value.at("highPcodeValues").array();
         artifact.high_pcode_local_variables = value.at("highPcodeLocalVariables").array();
+        if (const auto* source_local_types = value.find("sourceLocalTypes"); source_local_types != nullptr) {
+            if (!source_local_types->is_array())
+                throw std::runtime_error("Generated artifact source local types must be an array");
+            artifact.source_local_types = source_local_types->array();
+        }
         for (const auto& [identity, variable] : value.at("localSymbolBindings").object())
             artifact.local_symbol_bindings.emplace(
                 identity, generated_function_artifact_detail::parse_variable(variable));

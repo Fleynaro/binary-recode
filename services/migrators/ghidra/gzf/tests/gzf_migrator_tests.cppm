@@ -1066,6 +1066,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::string named_global_payload;
     bool normalized_void_type_found{};
     bool function_signature_link_found{};
+    bool global_namespace_thiscall_receiver_found{};
     bool imported_write_file_library_preserved{};
     std::string imported_write_file_entry;
     bool one_byte_ret_body_range_found{};
@@ -1162,6 +1163,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             }
             named_function_count += !name.empty() ? 1U : 0U;
             function_names.insert(name);
+            if (name == "get_raw_ptd") {
+                EXPECT_EQ(payload.value("calling_convention", std::string{}), "__thiscall") << payload.dump();
+                ASSERT_TRUE(payload.contains("parameters")) << payload.dump();
+                ASSERT_TRUE(payload.at("parameters").is_array()) << payload.dump();
+                EXPECT_TRUE(payload.at("parameters").empty()) << payload.dump();
+                global_namespace_thiscall_receiver_found = true;
+            }
             if (name == "filler_engine_a")
                 function_signature_link_found = payload.value("return_type_id", std::string{}) == "type.void";
             if (name == "update_entity_pointer") {
@@ -1413,6 +1421,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(normalized_void_type_found);
     EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
+    EXPECT_TRUE(global_namespace_thiscall_receiver_found);
     EXPECT_TRUE(imported_write_file_library_preserved)
         << "The GZF External Manager library namespace must survive function normalization";
     EXPECT_EQ(imported_write_file_entry, "0x14000c1a0")

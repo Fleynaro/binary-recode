@@ -1356,23 +1356,23 @@ These debugger-oriented mappings associate each instruction with one source-line
 | --- | ---: | ---: | --- |
 | `0x0000000141500c44` | 4 bytes | 131 | data flow |
 | `0x0000000141500c48` | 3 bytes | 131 | data flow |
-| `0x0000000141500c4b` | 2 bytes | 95 | coverage |
+| `0x0000000141500c4b` | 2 bytes | 60 | semantic |
 | `0x0000000141500c4d` | 7 bytes | 95 | semantic |
 | `0x0000000141500c54` | 3 bytes | 122 | semantic |
 | `0x0000000141500c57` | 2 bytes | 131 | semantic |
 | `0x0000000141500c59` | 3 bytes | 95 | data flow |
 | `0x0000000141500c5c` | 2 bytes | 95 | data flow |
-| `0x0000000141500c5e` | 2 bytes | 364 | data flow |
+| `0x0000000141500c5e` | 2 bytes | 140 | semantic |
 | `0x0000000141500c60` | 7 bytes | 164 | semantic |
 | `0x0000000141500c67` | 4 bytes | 201 | data flow |
 | `0x0000000141500c6b` | 2 bytes | 164 | data flow |
 | `0x0000000141500c6d` | 3 bytes | 201 | semantic |
-| `0x0000000141500c70` | 2 bytes | 201 | semantic |
+| `0x0000000141500c70` | 2 bytes | 181 | semantic |
 | `0x0000000141500c72` | 3 bytes | 364 | semantic |
 | `0x0000000141500c75` | 3 bytes | 377 | semantic |
 | `0x0000000141500c78` | 4 bytes | 410 | semantic |
 | `0x0000000141500c7c` | 3 bytes | 229 | data flow |
-| `0x0000000141500c7f` | 2 bytes | 364 | data flow |
+| `0x0000000141500c7f` | 2 bytes | 425 | semantic |
 | `0x0000000141500c81` | 2 bytes | 468 | semantic |
 | `0x0000000141500c83` | 1 bytes | 468 | semantic |
 | `0x0000000141500c84` | 4 bytes | 229 | semantic |
@@ -1449,7 +1449,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 57 | 56 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 58 | 57 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 59 | 57 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 60 | 57 | _none_ | op | if | yes | 14 | 14 | _none_ |  | `0x0000000141500c4b` |
+| 60 | 57 | 60 | op | if | yes | 14 | 14 | _none_ |  | `0x0000000141500c4b` |
 | 61 | 57 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 62 | 57 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 63 | 57 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -1529,7 +1529,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 137 | 93 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 138 | 93 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
 | 139 | 93 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 140 | 93 | _none_ | op | if | yes | 50 | 50 | _none_ |  | `0x0000000141500c5e` |
+| 140 | 93 | 140 | op | if | yes | 50 | 50 | _none_ |  | `0x0000000141500c5e` |
 | 141 | 93 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 142 | 93 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 143 | 93 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -1570,7 +1570,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 178 | 177 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 179 | 178 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 180 | 178 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 181 | 178 | _none_ | op | if | yes | 77 | 77 | _none_ |  | `0x0000000141500c70` |
+| 181 | 178 | 181 | op | if | yes | 77 | 77 | _none_ |  | `0x0000000141500c70` |
 | 182 | 178 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 183 | 178 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 184 | 178 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
@@ -1814,7 +1814,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 422 | 172 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
 | 423 | 172 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
 | 424 | 172 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 425 | 172 | _none_ | op | while | yes | 115 | 115 | _none_ |  | `0x0000000141500c7f` |
+| 425 | 172 | 425 | op | while | yes | 115 | 115 | _none_ |  | `0x0000000141500c7f` |
 | 426 | 172 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 427 | 172 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 428 | 172 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |

@@ -272,9 +272,12 @@ public:
                 return work_limit_error();
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 source, request.imported_function_calls));
-            if (source.size() > request.maximum_output_bytes)
-                return output_limit_error();
         }
+        if (!add_work(3U))
+            return work_limit_error();
+        static_cast<void>(SourceTextRewriter::rewrite_indirect_unknown_calls(source, request.maximum_output_bytes));
+        if (source.size() > request.maximum_output_bytes)
+            return output_limit_error();
         return core::SourceMaterializationFunctionTextRewrite{std::move(source), has_scoped_msvc_global_names};
     }
 
@@ -308,6 +311,8 @@ public:
         if (!request.imported_function_calls.empty())
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls));
+        static_cast<void>(SourceTextRewriter::rewrite_indirect_unknown_calls(
+            request.source, request.maximum_output_bytes));
         if (request.signature != nullptr && request.signature->parameters.size() > maximum_signature_parameters)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function signature exceeds the source-comment parameter budget",
@@ -675,6 +680,10 @@ public:
             return invalid("Project, file generation, and renderer version are required");
         if (input.maximum_input_bytes == 0U || input.maximum_output_bytes == 0U || input.maximum_map_entries == 0U)
             return invalid("Materialization byte and map budgets must be positive");
+        if (input.builtin_user_operation_names.size() > 4096U ||
+            std::ranges::any_of(input.builtin_user_operation_names,
+                                [](const std::string& operation) { return operation.size() > 4096U; }))
+            return invalid("SLEIGH user-op names exceed the built-in declaration budget");
         if (const auto problem = core::validate_generated_source_file(input.file))
             return invalid(*problem);
         const auto output_identity = source_file_identity(input);
@@ -787,6 +796,7 @@ public:
             .generated_source_files = generated_source_files,
             .target_pointer_size = input.target_pointer_size,
             .target_wchar_size = input.target_wchar_size,
+            .builtin_user_operation_names = input.builtin_user_operation_names,
             .type_source_paths_by_id = type_source_paths,
             .omitted_header_dependencies = std::move(omitted_header_dependencies),
             .source_namespace_name = render_namespace,
@@ -980,6 +990,133 @@ private:
         std::vector<std::string> diagnostics;
     };
 
+    struct NativeTypeSpellings final {
+        std::vector<std::pair<std::string, std::string>> values;
+        std::vector<std::pair<std::string, std::string>> enum_values;
+        core::NamespacePathMappingIndex namespace_paths;
+        bool truncated{};
+    };
+
+    /// Builds aliases only for native type names changed by C++ source-name normalization.
+    /// The selected per-file type closure and 8,192-name cap bound the scan and retained memory.
+    [[nodiscard]] static NativeTypeSpellings native_type_spellings(
+        std::span<const core::DataTypeDescriptor> types, const GeneratedSourceTextContext& context) {
+        constexpr std::size_t maximum_spellings = 8192U;
+        std::unordered_map<std::string, std::string> spellings_by_native_name;
+        std::unordered_set<std::string> ambiguous_names;
+        std::unordered_map<std::string, std::string> namespaces_by_native_path;
+        std::unordered_set<std::string> ambiguous_namespaces;
+        struct EnumValueSpelling final {
+            std::string source_name;
+            bool global_namespace{};
+            bool ambiguous{};
+        };
+        std::unordered_map<std::string, EnumValueSpelling> enum_spellings_by_name;
+        std::unordered_set<std::string> ambiguous_enum_names;
+        spellings_by_native_name.reserve(std::min(maximum_spellings, types.size()));
+        namespaces_by_native_path.reserve(std::min(maximum_spellings, types.size()));
+        const auto add = [&](std::string_view native_name, std::string_view source_name) {
+            if (native_name.empty() || source_name.empty() || native_name == source_name ||
+                native_name.find("::") != std::string_view::npos ||
+                (std::isalpha(static_cast<unsigned char>(native_name.front())) == 0 && native_name.front() != '_'))
+                return;
+            for (const auto character : native_name)
+                if (std::isalnum(static_cast<unsigned char>(character)) == 0 && character != '_')
+                    return;
+            if (ambiguous_names.contains(std::string{native_name}))
+                return;
+            const auto [position, inserted] =
+                spellings_by_native_name.emplace(std::string{native_name}, std::string{source_name});
+            if (!inserted && position->second != source_name) {
+                spellings_by_native_name.erase(position);
+                ambiguous_names.emplace(native_name);
+            }
+        };
+
+        NativeTypeSpellings result;
+        for (const auto& type : types) {
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)
+                continue;
+            const auto emitted_name = GeneratedSourceTextBuilder::source_type_name(context, type);
+            if (emitted_name.empty())
+                continue;
+            const auto emitted_namespace = context.source_namespace_name
+                                               ? context.source_namespace_name(type.namespace_name)
+                                               : TypeRendering::source_namespace_name(type.namespace_name);
+            if (!type.namespace_name.empty() && emitted_namespace != type.namespace_name &&
+                !ambiguous_namespaces.contains(type.namespace_name)) {
+                const auto [position, inserted] =
+                    namespaces_by_native_path.emplace(type.namespace_name, emitted_namespace);
+                if (!inserted && position->second != emitted_namespace) {
+                    namespaces_by_native_path.erase(position);
+                    ambiguous_namespaces.emplace(type.namespace_name);
+                }
+            }
+            const auto qualified_name = emitted_namespace.empty()
+                                            ? emitted_name
+                                            : "::" + emitted_namespace + "::" + emitted_name;
+            if (type.kind == core::DataTypeKind::enumeration) {
+                const auto enum_name = emitted_namespace.empty()
+                                           ? "::" + emitted_name
+                                           : "::" + emitted_namespace + "::" + emitted_name;
+                for (const auto& value : type.enum_values) {
+                    if (value.name.empty() || ambiguous_enum_names.contains(value.name))
+                        continue;
+                    const auto qualified_value = enum_name + "::" + TypeRendering::source_identifier(value.name);
+                    const bool global_namespace = type.namespace_name.empty();
+                    const auto [position, inserted] = enum_spellings_by_name.emplace(
+                        value.name, EnumValueSpelling{qualified_value, global_namespace, false});
+                    if (inserted || position->second.source_name == qualified_value)
+                        continue;
+                    if (global_namespace && !position->second.global_namespace) {
+                        position->second = EnumValueSpelling{qualified_value, true, false};
+                    } else if (!position->second.global_namespace && !global_namespace) {
+                        position->second.ambiguous = true;
+                    } else if (position->second.global_namespace) {
+                        position->second.ambiguous = true;
+                    }
+                }
+            }
+            const auto add_name_family = [&](std::string_view name) {
+                if (name.empty() || !name.starts_with("__"))
+                    return;
+                add(name, qualified_name);
+                auto shortened = std::string{name};
+                for (std::size_t removed{}; removed < 2U && shortened.ends_with('_'); ++removed) {
+                    shortened.pop_back();
+                    add(shortened, qualified_name);
+                }
+                if (emitted_name.starts_with(name) && emitted_name.size() > name.size()) {
+                    const auto suffix = std::string_view{emitted_name}.substr(name.size());
+                    if (std::ranges::all_of(suffix, [](char character) { return character == '_'; }))
+                        for (std::size_t length = name.size() + 1U; length < emitted_name.size(); ++length)
+                            add(std::string_view{emitted_name}.substr(0U, length), qualified_name);
+                }
+            };
+            add_name_family(type.name);
+            if (!type.source_name.empty() && type.source_name != type.name)
+                add_name_family(type.source_name);
+            if (spellings_by_native_name.size() >= maximum_spellings ||
+                namespaces_by_native_path.size() >= maximum_spellings ||
+                enum_spellings_by_name.size() >= maximum_spellings) {
+                result.truncated = true;
+                break;
+            }
+        }
+
+        result.values.reserve(spellings_by_native_name.size());
+        for (auto& [native_name, source_name] : spellings_by_native_name)
+            result.values.emplace_back(std::move(native_name), std::move(source_name));
+        result.namespace_paths.current_by_original = std::move(namespaces_by_native_path);
+        result.enum_values.reserve(enum_spellings_by_name.size());
+        for (auto& [native_name, spelling] : enum_spellings_by_name)
+            if (!spelling.ambiguous)
+                result.enum_values.emplace_back(std::move(native_name), std::move(spelling.source_name));
+        std::ranges::sort(result.values, {}, &std::pair<std::string, std::string>::first);
+        std::ranges::sort(result.enum_values, {}, &std::pair<std::string, std::string>::first);
+        return result;
+    }
+
     /// Holds one deduplicated semantic dependency set and its extraction certainty.
     struct SourceDependencyCollection final {
         /// Stable semantic edges contributed by structured declarations and native function snapshots.
@@ -1006,6 +1143,8 @@ private:
         };
         add(sizeof(input));
         add(input.project_id.size());
+        for (const auto& operation : input.builtin_user_operation_names)
+            add(operation.size());
         add(input.file.id.size());
         add(input.file.relative_path.size());
         for (const auto& member : input.file.members) {
@@ -2271,6 +2410,36 @@ private:
             std::size_t manual_order{};
         };
         FunctionRenderResult result;
+        const auto native_spellings = native_type_spellings(input.types, render_context);
+        if (native_spellings.truncated)
+            result.diagnostics.push_back(
+                "Native C type spelling adaptation reached the 8,192-name per-file budget");
+        // Raw-offset spellings are a Ghidra fallback for members missing from the selected type closure. Preserve
+        // any field already declared by a structure in this bounded closure so edited/imported types stay usable.
+        std::vector<std::string_view> declared_member_names;
+        constexpr std::size_t maximum_declared_member_names{131072U};
+        bool declared_member_names_truncated{};
+        for (const auto& type : input.types) {
+            if (type.kind != core::DataTypeKind::structure)
+                continue;
+            for (const auto& field : type.fields) {
+                if (!field.name.empty()) {
+                    if (declared_member_names.size() >= maximum_declared_member_names) {
+                        declared_member_names_truncated = true;
+                        break;
+                    }
+                    declared_member_names.push_back(field.name);
+                }
+            }
+            if (declared_member_names_truncated)
+                break;
+        }
+        if (declared_member_names_truncated)
+            result.diagnostics.push_back(
+                "Declared member-name preservation reached the 131,072-name per-file budget");
+        std::ranges::sort(declared_member_names);
+        declared_member_names.erase(std::unique(declared_member_names.begin(), declared_member_names.end()),
+                                    declared_member_names.end());
         std::vector<RenderedDefinition> definitions;
         definitions.reserve(input.file.members.size());
         std::vector<core::FunctionSnapshot> map_functions;
@@ -2330,13 +2499,57 @@ private:
             definition = remove_source_includes(definition);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             constexpr std::size_t maximum_definition_bytes = 72U * 1024U * 1024U;
+            if (!native_spellings.namespace_paths.current_by_original.empty()) {
+                const auto render_source_namespace = [&](std::string_view name_space) {
+                    return render_context.source_namespace_name
+                               ? render_context.source_namespace_name(name_space)
+                               : TypeRendering::source_namespace_name(name_space);
+                };
+                auto rewritten = SourceTextRewriter::rewrite_namespace_qualified_names_bounded(
+                    std::move(definition), native_spellings.namespace_paths, render_source_namespace,
+                    maximum_definition_bytes);
+                if (rewritten)
+                    definition = std::move(*rewritten);
+                else
+                    result.diagnostics.push_back(
+                        "Native type namespace adaptation exceeded the 72 MiB definition budget for " +
+                        member.entity_id);
+            }
+            static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
+                definition, native_spellings.values, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
+                definition, native_spellings.enum_values, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_known_msvc_enum_values(
+                definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_byte_subpiece_accesses(
                 definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_raw_subpiece_accesses(
+                definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_raw_offset_members(
+                definition, maximum_definition_bytes, declared_member_names));
+            static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
+                definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_c_assignment_conversions(
+                definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_ghidra_float_constants(
+                definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_unqualified_sqrt_calls(
+                definition, maximum_definition_bytes));
+            if (signature && (signature->this_call || signature->calling_convention.name == "__thiscall" ||
+                              signature->calling_convention.name == "thiscall")) {
+                // Receiver aliases all share the same valid emitted identifier. Imported parameter names can
+                // contain invalid prefix bytes and must not be copied into generated C++.
+                constexpr std::string_view emitted_receiver_name{"this_"};
+                static_cast<void>(SourceTextRewriter::rewrite_implicit_this_identifier(
+                    definition, emitted_receiver_name));
+            }
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 definition, artifact != artifacts_by_id.end()
                                 ? std::span<const core::SourceMaterializationImportedFunctionCall>{
                                       artifact->second->imported_function_calls}
                                 : std::span<const core::SourceMaterializationImportedFunctionCall>{}));
+            static_cast<void>(SourceTextRewriter::rewrite_indirect_unknown_calls(
+                definition, maximum_definition_bytes));
             bool adapted_c_string_returns{};
             if (signature && render_context.find_type && render_context.source_type_spelling) {
                 const auto* return_type = render_context.find_type(signature->return_type.value());

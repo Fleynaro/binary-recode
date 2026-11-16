@@ -530,8 +530,46 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
 
     EXPECT_NE(header.find("using float4 = float;"), std::string::npos) << header;
     EXPECT_NE(header.find("using float8 = double;"), std::string::npos) << header;
+    EXPECT_NE(header.find("class recode_materialized_subpiece_reference"), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace recode_materialized_assignment_detail"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::is_pointer_v<Target> && ::std::is_pointer_v<SourceValue>"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("operator=(Result value) noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("recode_materialized_subpiece(const Value& value) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, ::std::uint8_t low)"),
               std::string::npos)
+        << header;
+    EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT71(High high, Low low) noexcept"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT44(Value value) noexcept"), std::string::npos) << header;
+}
+
+/// Emits compile-only stubs from the active SLA names and keeps semantic square root support architecture-neutral.
+TEST(SourceMaterializationTypeRendering, EmitsDynamicSleighUserOperationStubsAndSquareRoot) {
+    const std::array<core::DataTypeDescriptor, 0> types{};
+    const source::GeneratedSourceTextContext context{
+        .builtin_user_operation_names = {"LOCK", "UNLOCK", "vmovntdq_avx", "LOCK", "invalid-op"},
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(types, "types/builtins.h", context);
+
+    EXPECT_NE(header.find("inline auto recode_materialized_sqrt(Value value) noexcept"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("operator=(const Element (&source)[SourceExtent]) noexcept"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("constexpr operator Pointer() noexcept { return reinterpret_cast<Pointer>(values); }"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("explicit constexpr operator Value() const noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline auto LOCK(Arguments&&... arguments) noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline auto UNLOCK(Arguments&&... arguments) noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline auto vmovntdq_avx(Arguments&&... arguments) noexcept"), std::string::npos)
+        << header;
+    EXPECT_EQ(header.find("inline void LOCK()"), std::string::npos) << header;
+    EXPECT_EQ(header.find("invalid-op"), std::string::npos) << header;
+    EXPECT_EQ(header.find("inline auto LOCK(Arguments&&... arguments) noexcept"),
+              header.rfind("inline auto LOCK(Arguments&&... arguments) noexcept"))
         << header;
 }
 
@@ -1168,6 +1206,22 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
         qsort, "void_t __cdecl qsort(void) { }", qsort.signature, context);
     EXPECT_EQ(qsort_declaration, "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
                                  "int4 (__cdecl *param_4)(void_t *, void_t *))");
+
+    core::FunctionSnapshot recovered_method;
+    recovered_method.name = "get_raw_ptd";
+    core::FunctionSignature method_signature;
+    method_signature.return_type = core::DataTypeId{void_type.id};
+    method_signature.calling_convention = {"__thiscall", "windows"};
+    method_signature.this_call = true;
+    const auto method_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        recovered_method, "void_t __thiscall get_raw_ptd(void) { }", method_signature, context);
+    EXPECT_EQ(method_declaration, "void_t __thiscall get_raw_ptd(void_t* this_)");
+
+    auto convention_only_signature = method_signature;
+    convention_only_signature.this_call = false;
+    const auto convention_only_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        recovered_method, "void_t __thiscall get_raw_ptd(void) { }", convention_only_signature, context);
+    EXPECT_EQ(convention_only_declaration, "void_t __thiscall get_raw_ptd(void_t* this_)");
 
     core::FunctionSnapshot recovered_abort;
     recovered_abort.name = "abort";

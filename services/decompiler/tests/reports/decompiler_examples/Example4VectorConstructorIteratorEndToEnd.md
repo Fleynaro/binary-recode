@@ -673,8 +673,8 @@ These debugger-oriented mappings associate each instruction with one source-line
 | `0x0000000140001525` | 2 bytes | 153 | semantic |
 | `0x0000000140001527` | 3 bytes | 170 | semantic |
 | `0x000000014000152a` | 2 bytes | 95 | semantic |
-| `0x000000014000152c` | 2 bytes | 133 | semantic |
-| `0x000000014000152e` | 5 bytes | 133 | data flow |
+| `0x000000014000152c` | 2 bytes | 91 | semantic |
+| `0x000000014000152e` | 5 bytes | 95 | data flow |
 | `0x0000000140001533` | 5 bytes | 170 | data flow |
 | `0x0000000140001538` | 5 bytes | 153 | data flow |
 | `0x000000014000153d` | 4 bytes | 170 | coverage |
@@ -776,7 +776,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 88 | 62 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
 | 89 | 61 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
 | 90 | 89 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 91 | 89 | _none_ | op | while | yes | 37 | 37 | _none_ |  | `0x000000014000152c` |
+| 91 | 89 | 91 | op | while | yes | 37 | 37 | _none_ |  | `0x000000014000152c` |
 | 92 | 89 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 93 | 89 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
 | 94 | 89 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |

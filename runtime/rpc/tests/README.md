@@ -29,3 +29,9 @@ The RPC integration fixture uses checked-in PE/PDB data from [`../../../services
 From the repository root, `build.bat rpc` compiles the RPC production targets and `recode_runtime_rpc_tests` without running tests. `build.bat rpc --test` additionally runs the registered RPC test executable and its patch SDK companion tests. Use the compile-only form when validating source organization or compilation without exercising test behavior.
 
 The RPC suite is split into four CTest shards. [`run_gtest_test.cmake`](run_gtest_test.cmake) combines each shard's dedicated debugger-test exclusion with the caller's `GTEST_FILTER`, preserving both GoogleTest positive and negative patterns. The standalone debugger test uses the same launcher and runs only when the active filter selects it. A focused run such as `build.bat rpc --test --gtest_filter=RuntimeRpcJson.ParsesUnicodeAndRejectsDuplicateKeys` therefore reaches the requested cases without disabling sharding for unfiltered RPC runs.
+
+The source-mutation integration suite also verifies that a generated implementation includes the header owning a selected local-variable type, covering bounded implementation type-closure loading.
+
+[`integration/backend_service_project_tests.cppm`](integration/backend_service_project_tests.cppm) also checks the
+GZF guarded-dispatch functions with one-byte imported ranges: they are not queued automatically, but an explicit
+native regeneration must publish a labeled compile-only artifact and rebuild both generated source files.

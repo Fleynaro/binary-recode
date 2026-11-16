@@ -6399,21 +6399,12 @@ private:
             }
         }
         if (first_instruction_exceeds_body) {
-            const auto current_fingerprint =
-                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
-            const auto completed = dependency_index_->complete_no_code_task(
-                static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
-                task.function_identity, task.input_fingerprint, current_fingerprint,
-                static_cast<std::uint64_t>(query_snapshot->current_revision().value), task.lease_owner,
-                "no_code:instruction_exceeds_function_body");
-            if (!completed)
-                return std::unexpected(completed.error());
-            const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
-                                     ? std::string_view{"no_code"}
-                                     : std::string_view{"superseded"};
-            span.attribute("recode.task.decompilation_outcome", outcome);
-            span.result(outcome);
-            return task_queue::TaskHandlerResult{std::string(outcome), true};
+            // The imported range has no complete instruction at its entry and could not be safely extended into an
+            // adjacent function. Keep the canonical range untouched, but let the decompiler's explicit compile-only
+            // fallback publish a valid function artifact instead of recording a permanent no-code result.
+            request.function.body = core::AddressRangeSet{};
+            span.attribute("recode.decompiler.compile_only_empty_body_fallback", true);
+            span.attribute("recode.decompiler.compile_only_reason", "instruction_exceeds_imported_function_body");
         }
         span.attribute("recode.task.input_prepare_elapsed_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(
@@ -6566,6 +6557,13 @@ public:
         if (!decoder)
             return {};
         return decoder->register_name(space_name, offset, size);
+    }
+
+    /// Returns the active language's SLEIGH user-op names for generated built-in declarations.
+    /// @return User-op names indexed by CALLOTHER selector, or an empty list when decoding is unavailable.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const {
+        const auto decoder = decoder_for_read();
+        return decoder ? decoder->user_operation_names() : std::vector<std::string>{};
     }
 
     /// Resolves one named processor register to its exact address-space storage.

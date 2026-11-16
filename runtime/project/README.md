@@ -35,3 +35,11 @@ GZF import skips the PE loader and normalizes archive facts immediately into the
 PDB analysis groups source-declarable types into bounded, manual namespace headers under `recode/types/pdb/<namespace>/<namespace>.h`; namespaces over 512 declarations receive `part_###.h` siblings. A function-definition type referenced by one aggregate is assigned to that aggregate's header immediately before the aggregate declaration. The shared generated-source path policy preserves ordinary namespace directories and caps the complete relative type-header path, including the filename, at 220 bytes; exceptional depth uses a stable `_nested_<hash>` directory while retaining the C++ namespace. Development projects created before this layout change should be recreated or have their generated type source files regenerated.
 
 The parent runtime and build workflow are documented in [`../README.md`](../README.md) and [`../../build.bat`](../../build.bat). Markdown contract reports use the shared policy in [`../../tests/README.md`](../../tests/README.md).
+
+When a migrated x86 function has a one-byte imported body whose first decoded instruction does not fit and whose
+adjacent range cannot safely be claimed, the decompilation task preserves the canonical function range but sends an
+empty body in its request snapshot. The decompiler then records an explicitly labeled compile-only fallback with an
+`unsupported` diagnostic, allowing generated source files to compile without presenting the missing behavior as
+recovered. See [`project_session.cppm`](project_session.cppm), the paired Ghidra reports in
+[`../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/`](../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/),
+and the migration integration coverage in [`../rpc/tests/integration/backend_service_project_tests.cppm`](../rpc/tests/integration/backend_service_project_tests.cppm).

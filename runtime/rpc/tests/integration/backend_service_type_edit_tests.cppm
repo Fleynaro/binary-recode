@@ -551,8 +551,10 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(typed_source.find("uint32_t param_2"), std::string::npos) << typed_source;
     const std::string type_include = "#include \"types/rpc-damage-ped.h\"";
     const std::string primitives_include = "#include \"types/builtins.h\"";
-    EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
-    EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
+    // The implementation is self-contained for body-only operations; its paired declaration header also carries
+    // these dependencies for standalone signature navigation and compilation.
+    EXPECT_NE(typed_source.find(type_include), std::string::npos) << typed_source;
+    EXPECT_NE(typed_source.find(primitives_include), std::string::npos) << typed_source;
     auto function_header_path = source_relative_path;
     function_header_path.replace_extension(".h");
     const auto function_header_include = std::format("#include \"{}\"", function_header_path.generic_string());

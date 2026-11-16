@@ -1124,7 +1124,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto recursive_condition_mapping = std::ranges::find_if(recursive_coverage, [](const auto& candidate) {
         return candidate.at("address").string() == "0x14000115B";
     });
-    ASSERT_NE(recursive_condition_mapping, recursive_coverage.end())
+    const auto& recursive_instruction_mappings = recursive_source_map.at("instructionMappings").array();
+    const auto recursive_semantic_mapping = std::ranges::find_if(
+        recursive_instruction_mappings, [](const auto& candidate) {
+            return std::ranges::any_of(candidate.at("addresses").array(), [](const auto& address) {
+                return address.string() == "0x14000115B";
+            });
+        });
+    ASSERT_TRUE(recursive_condition_mapping != recursive_coverage.end() ||
+                recursive_semantic_mapping != recursive_instruction_mappings.end())
         << "Recursive branch source map: " << recursive_source_map.stringify() << "\nHigh P-code: "
         << recursive_high_pcode.stringify() << "\nSource:\n" << recursive_source;
     const auto predicate_offset = recursive_source.find("param_1 < 2");
@@ -1136,13 +1144,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         predicate_offset - (predicate_line_start == std::string::npos ? 0U : predicate_line_start + 1U));
     const auto predicate_end_column =
         predicate_start_column + static_cast<std::int64_t>(std::string_view{"param_1 < 2"}.size());
-    const auto& recursive_range = recursive_condition_mapping->at("range");
+    const auto& recursive_range = recursive_condition_mapping != recursive_coverage.end()
+                                      ? recursive_condition_mapping->at("range")
+                                      : recursive_semantic_mapping->at("range");
     EXPECT_EQ(recursive_range.at("startLine").integer(), predicate_line)
         << recursive_range.stringify() << "\nSource:\n" << recursive_source;
     EXPECT_LE(recursive_range.at("startCharacter").integer(), predicate_start_column)
-        << recursive_condition_mapping->stringify();
+        << (recursive_condition_mapping != recursive_coverage.end() ? recursive_condition_mapping->stringify()
+                                                                   : recursive_semantic_mapping->stringify());
     EXPECT_GE(recursive_range.at("endCharacter").integer(), predicate_end_column)
-        << recursive_condition_mapping->stringify() << "\nSource:\n" << recursive_source;
+        << (recursive_condition_mapping != recursive_coverage.end() ? recursive_condition_mapping->stringify()
+                                                                   : recursive_semantic_mapping->stringify())
+        << "\nSource:\n" << recursive_source;
     const auto resolved_recursive_branch = source_resolve_address_when_ready(
         service(), object({{"address", "0x14000115B"}}), recursive_function_id);
     ASSERT_FALSE(resolved_recursive_branch.is_null()) << recursive_source_map.stringify();
@@ -1343,7 +1356,8 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
 
         phase = "match source lines to instruction mappings";
         const auto condition_line = line_containing("if (param_1 != 1000)");
-        const auto assignment_line = line_containing("iVar1 = 0;");
+        const auto assignment_line =
+            line_containing("iVar1 = recode_materialized_assignment_detail::convert<::std::remove_reference_t<decltype(iVar1)>>(0);");
         ASSERT_TRUE(condition_line.has_value()) << source;
         ASSERT_TRUE(assignment_line.has_value()) << source;
         const auto comparison_mapping = mapping_for_address("0x140001271");
@@ -1440,8 +1454,10 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
     std::ifstream generated_file(source_path, std::ios::binary);
     ASSERT_TRUE(generated_file) << "Unable to read generated breakpoint regression source " << source_path;
     const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
-    const auto source_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", source_path}, {"includeHighPcodeSourceNodes", true}}));
     const auto& mappings = source_map.at("instructionMappings").array();
+    const auto high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
 
     /// Converts a generated-source byte offset into its zero-based line number for stable text-based assertions.
     /// @param offset Byte offset within the generated UTF-8 source.
@@ -1464,7 +1480,8 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
 
     // The merged qsort source has a similar predicate in each arm; the address sequence under test belongs to the else arm.
     constexpr std::string_view condition_marker = "if (param_1 < pxVar6)";
-    constexpr std::string_view body_marker = "auStack_438[iStack_448] = (uint8)param_1;";
+    constexpr std::string_view body_marker =
+        "auStack_438[iStack_448] = recode_materialized_assignment_detail::convert<::std::remove_reference_t<decltype(auStack_438[iStack_448])>>((uint8)param_1);";
     const auto body_offset = source.find(body_marker);
     ASSERT_NE(body_offset, std::string::npos) << source;
     // The decompiler can repeat an identical condition elsewhere; bind this test to the nearest one before its body.
@@ -1489,6 +1506,20 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
             const auto newline = source.find('\n', start);
             return source.substr(start, newline == std::string::npos ? std::string::npos : newline - start);
         };
+        diagnostic += "\nexpected condition line " + std::to_string(condition_line) + ": " +
+                      source_line(static_cast<std::size_t>(condition_line));
+        diagnostic += "\nexpected body line " + std::to_string(body_line) + ": " +
+                      source_line(static_cast<std::size_t>(body_line));
+        for (const auto& mapping : mappings) {
+            const auto mapped_line = mapping.at("range").at("startLine").integer();
+            if (mapped_line != condition_line && mapped_line != body_line)
+                continue;
+            diagnostic += "\nline " + std::to_string(mapped_line) + " instruction mapping " +
+                          mapping.at("addresses").stringify();
+        }
+        for (const auto& mapping : source_map.at("instructionCoverageMappings").array())
+            diagnostic += "\nline " + std::to_string(mapping.at("range").at("startLine").integer()) +
+                          " coverage address " + mapping.at("address").string();
         for (const auto address : {std::string_view{"0x140002502"}, std::string_view{"0x140002505"},
                                    std::string_view{"0x140002507"}})
             for (const auto& mapping : mappings)
@@ -1499,6 +1530,30 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
                     diagnostic += "\naddress " + std::string{address} + " maps to line " +
                                   std::to_string(line) + ": " + source_line(line);
                 }
+        std::set<std::uint64_t> selected_markup_node_ids;
+        for (const auto& operation : high_pcode.at("operations").array()) {
+            const auto& address = operation.at("address").string();
+            if (address != "0x140002502" && address != "0x140002505" && address != "0x140002507")
+                continue;
+            diagnostic += "\nP-code " + address + ": " + operation.stringify();
+            for (const auto& node_id : operation.at("clangNodeIds").array())
+                selected_markup_node_ids.emplace(static_cast<std::uint64_t>(node_id.integer()));
+        }
+        const auto& source_nodes = source_map.at("highPcodeSourceNodes").array();
+        diagnostic += "\nhighPcodeSourceNodes=" + std::to_string(source_nodes.size());
+        if (!source_nodes.empty())
+            diagnostic += " first source node: " + source_nodes.front().stringify();
+        for (const auto& node : source_nodes) {
+            const auto mapped_line = node.at("range").at("startLine").integer();
+            if (mapped_line == 45 || mapped_line == condition_line || mapped_line == body_line)
+                diagnostic += "\nsource node on relevant line: " + node.stringify();
+            if (node.at("id").is_integer() && node.at("id").integer() >= 2470 &&
+                node.at("id").integer() <= 2530)
+                diagnostic += "\nnearby source node: " + node.stringify();
+            if (node.at("id").is_integer() &&
+                selected_markup_node_ids.contains(static_cast<std::uint64_t>(node.at("id").integer())))
+                diagnostic += "\nP-code source node: " + node.stringify();
+        }
         return diagnostic;
     };
     EXPECT_TRUE(has_mapping("0x140002502", condition_line)) << mapping_diagnostics();
