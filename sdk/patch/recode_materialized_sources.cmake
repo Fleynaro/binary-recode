@@ -143,8 +143,11 @@ function(recode_materialized_make_header_translation_unit header category output
     # Each selected header is compiled in an isolated TU so dependencies cannot be accidentally supplied by PCH.
     file(RELATIVE_PATH header_relative_path "${RECODE_MATERIALIZED_ROOT}" "${header}")
     file(TO_CMAKE_PATH "${header_relative_path}" header_relative_path)
+    # Preserve a deterministic, unique translation unit name without mirroring deeply nested generated paths.
+    # Mirroring them can push the temporary .cpp path past MSVC's MAX_PATH limit even when the .h itself is valid.
+    string(SHA256 header_path_hash "${header_relative_path}")
     set(header_source
-        "${CMAKE_CURRENT_BINARY_DIR}/materialized-${category}-headers/${header_relative_path}.cpp")
+        "${CMAKE_CURRENT_BINARY_DIR}/materialized-${category}-headers/${header_path_hash}.cpp")
     get_filename_component(header_source_directory "${header_source}" DIRECTORY)
     file(MAKE_DIRECTORY "${header_source_directory}")
     file(WRITE "${header_source}"
