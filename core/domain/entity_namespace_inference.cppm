@@ -91,6 +91,21 @@ private:
                 overflow_components.push_back({begin, component.size(), inferred});
             ++component_count;
         }
+
+        [[nodiscard]] bool remove_last_component(std::string_view expected) {
+            if (component_count == 0U)
+                return false;
+            const auto& last = component_count <= components.size()
+                                   ? components[component_count - 1U]
+                                   : overflow_components[component_count - components.size() - 1U];
+            if (std::string_view{value}.substr(last.begin, last.length) != expected)
+                return false;
+            value.resize(last.begin >= 2U ? last.begin - 2U : 0U);
+            if (component_count > components.size())
+                overflow_components.pop_back();
+            --component_count;
+            return true;
+        }
     };
 
 public:
@@ -167,8 +182,8 @@ public:
     /// @return Rewritten name and namespace; unsupported names are returned unchanged.
     [[nodiscard]] InferredEntityNamespace apply(
         std::string_view name, std::string_view namespace_name, bool namespace_entity = false) const {
-        auto transformed_namespace = build_namespace_path(namespace_name);
         if (namespace_entity) {
+            auto transformed_namespace = build_namespace_path(namespace_name);
             const auto transformed_component = apply_namespace_component(name);
             const auto separator = transformed_component.rfind("::");
             if (separator == std::string::npos)
@@ -178,16 +193,35 @@ public:
             return {transformed_component.substr(separator + 2U), std::move(transformed_namespace.value)};
         }
         // GZF records PE exports as `Ordinal_*` labels; downstream category detection relies on that spelling.
-        if (is_ghidra_ordinal_marker(name))
+        if (is_ghidra_ordinal_marker(name)) {
+            auto transformed_namespace = build_namespace_path(namespace_name);
             return {std::string{name}, std::move(transformed_namespace.value)};
+        }
 
-        const auto selected = selected_name_prefix(name);
-        if (selected.empty())
-            return {std::string{name}, std::move(transformed_namespace.value)};
+        // GZF may flatten a type's full source name (`tagVARIANT_u_0_s_0_u_8`) and infer the leading `tagVARIANT`
+        // only after this namespace has been read. Defer checking generated ordinal categories until inferred name
+        // prefixes have been consumed so the matching `u_0` is visible in the remaining leaf.
+        auto remaining = name;
+        auto transformed_namespace = build_namespace_path(namespace_name);
 
-        const auto remaining_begin = selected_name_prefix_end(name, selected);
-        append_selected_prefix_components(transformed_namespace, selected);
-        return {std::string{name.substr(remaining_begin)}, std::move(transformed_namespace.value)};
+        while (!remaining.empty()) {
+            const auto selected = selected_name_prefix(remaining);
+            if (selected.empty())
+                break;
+            const auto remaining_begin = selected_name_prefix_end(remaining, selected);
+            if (remaining_begin >= remaining.size())
+                break;
+            append_selected_prefix_components(transformed_namespace, selected);
+            remaining.remove_prefix(remaining_begin);
+        }
+        const auto parent_separator = transformed_namespace.value.rfind("::");
+        const auto parent_component = std::string_view{transformed_namespace.value}.substr(
+            parent_separator == std::string::npos ? 0U : parent_separator + 2U);
+        if (is_ghidra_ordinal_component(parent_component) && remaining.size() > parent_component.size() + 1U &&
+            remaining.starts_with(parent_component) && remaining[parent_component.size()] == '_' &&
+            transformed_namespace.remove_last_component(parent_component))
+            remaining.remove_prefix(parent_component.size() + 1U);
+        return {std::string{remaining}, std::move(transformed_namespace.value)};
     }
 
     /// Normalizes supported underscore- or case-delimited components of an existing namespace path.
@@ -248,6 +282,16 @@ private:
         return name.starts_with("Ordinal_") && name.size() > std::string_view{"Ordinal_"}.size();
     }
 
+    /// Recognizes generated Ghidra composite categories such as union `u_0` or structure `s_1`.
+    [[nodiscard]] static bool is_ghidra_ordinal_component(std::string_view component) noexcept {
+        if (component.size() < 3U || component[1U] != '_' ||
+            (component.front() != 'u' && component.front() != 's' && component.front() != 'e'))
+            return false;
+        return std::ranges::all_of(component.substr(2U), [](unsigned char character) {
+            return character >= '0' && character <= '9';
+        });
+    }
+
     /// Counts the complete leading underscore run so frequent prefixes can be normalized without a family allow-list.
     [[nodiscard]] static std::size_t leading_underscore_count(std::string_view value) noexcept {
         std::size_t count{};
@@ -277,7 +321,21 @@ private:
             return valid_continuation(character);
         }))
             return false;
-        return !is_cpp_keyword(value);
+        return !is_cpp_keyword(value) && !is_operation_word(value);
+    }
+
+    /// Rejects common operation verbs so case-boundary names such as `getTime` remain entity names, not `get::time`.
+    /// This list is intentionally limited to standalone namespace components; domain nouns remain eligible.
+    [[nodiscard]] static bool is_operation_word(std::string_view value) noexcept {
+        static constexpr auto words = std::to_array<std::string_view>({
+            "acquire", "add", "attach", "begin", "bind", "build", "calculate", "can", "check", "clear",
+            "close", "compare", "compute", "connect", "construct", "convert", "count", "create", "delete",
+            "detach", "disable", "disconnect", "enable", "end", "erase", "execute", "fetch", "find", "get",
+            "handle", "has", "init", "initialize", "insert", "is", "load", "lock", "lookup", "make", "open", "parse",
+            "peek", "pop", "process", "put", "push", "query", "read", "receive", "register", "release", "remove",
+            "request", "reset", "run", "save", "search", "send", "set", "should", "start", "stop", "take", "try", "unbind",
+            "unlock", "unregister", "update", "validate", "will", "write"});
+        return std::ranges::binary_search(words, value);
     }
 
     /// Rejects reserved C++ words because a lexical identifier can still be invalid as an emitted namespace name.
@@ -326,15 +384,30 @@ private:
         if (start >= name.size())
             return;
         const auto first_separator = name.find('_', start);
-        if (first_separator != std::string_view::npos && first_separator + 1U < name.size()) {
+        if (first_separator != std::string_view::npos) {
+            // A source entity named with a prefix and Ghidra's trailing-underscore convention (for example `DEC_`)
+            // supports that prefix even though the entity itself has no suffix to move into the namespace.
             visitor(name.substr(start, first_separator - start));
-            const auto second_separator = name.find('_', first_separator + 1U);
-            if (second_separator != std::string_view::npos && second_separator + 1U < name.size())
-                visitor(name.substr(start, second_separator - start));
+            if (first_separator + 1U < name.size()) {
+                const auto second_separator = name.find('_', first_separator + 1U);
+                if (second_separator != std::string_view::npos && second_separator + 1U < name.size())
+                    visitor(name.substr(start, second_separator - start));
+            }
         }
         const auto camel_case_prefix = leading_camel_case_prefix(name);
-        if (!camel_case_prefix.empty())
+        if (!camel_case_prefix.empty()) {
             visitor(camel_case_prefix);
+            // A flattened name can encode multiple namespace levels before its underscore-delimited leaf, for
+            // example `tagDEC_u_2`. Count the next component (`DEC`) as evidence too, so the final plan can emit
+            // `tag::DEC::u_2` instead of stopping after the first case boundary.
+            const auto prefix_end = start + camel_case_prefix.size();
+            if (prefix_end < name.size()) {
+                const auto suffix = name.substr(prefix_end);
+                if (valid_candidate(suffix))
+                    visitor(suffix);
+                append_name_prefixes(suffix, visitor);
+            }
+        }
     }
 
     /// Prefers a supported case-boundary prefix, then the longest supported underscore-delimited prefix.
@@ -415,10 +488,16 @@ private:
     [[nodiscard]] std::string apply_namespace_component(std::string_view component) const {
         // Prefer a supported leading name prefix even if the complete component is also frequent. Namespace records
         // can repeat one long component under different parents; the whole-component candidate must not hide a more
-        // specific inferred prefix such as `__acrt_get_process_end_policy` -> `acrt::get`.
-        const auto selected = selected_name_prefix(component);
-        if (!selected.empty()) {
-            std::string result;
+        // specific inferred prefix such as `__acrt_get_process_end_policy` -> `acrt`, leaving `get` in the name.
+        std::string result;
+        auto remaining = component;
+        while (!remaining.empty()) {
+            const auto selected = selected_name_prefix(remaining);
+            if (selected.empty())
+                break;
+            const auto remaining_begin = selected_name_prefix_end(remaining, selected);
+            if (remaining_begin >= remaining.size())
+                break;
             std::size_t prefix_begin{};
             while (prefix_begin < selected.size()) {
                 const auto separator = selected.find('_', prefix_begin);
@@ -430,13 +509,11 @@ private:
                     break;
                 prefix_begin = separator + 1U;
             }
-            const auto remaining_begin = selected_name_prefix_end(component, selected);
-            if (remaining_begin < component.size()) {
-                result += "::";
-                result += component.substr(remaining_begin);
-            }
-            return result;
+            result += "::";
+            remaining.remove_prefix(remaining_begin);
         }
+        if (!result.empty())
+            return result + std::string{remaining};
 
         // A scope observed only as a component of another entity's path may support the complete component without
         // separately supporting its leading name prefixes. In that case, conservatively split it once.

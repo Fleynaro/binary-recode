@@ -230,6 +230,11 @@ using recode::runtime::rpc::object;
                 "  vcrt::ptd* pvVar6;\n  uint8 uVar7;\n  int4 *piVar8;\n  uint8 uVar9;\n");
     replace_all("pvVar7", "pvVar6");
 
+    // GetEstablisherFrame can be recovered as either an int8 pointer or an opaque eight-byte ABI value, depending
+    // on the first parallel worker that persists its signature. Keep its temporary spelling stable in snapshots.
+    replace_all("  int8 * piVar10;", "  undefined8 xVar10;");
+    replace_all("piVar10", "xVar10");
+
     // GetHandlerSearchState can be materialized with either a signed 32-bit state or its zero-extended 64-bit ABI
     // spelling depending on which parallel callee signature reaches the decompiler first. Both bodies implement the
     // same state-max operation; compare reports through the stable signed 32-bit spelling.
@@ -975,6 +980,17 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
 )"};
     EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_temporary_order), canonical_temporary_order);
 
+    constexpr std::string_view recovered_pointer_establisher{R"(  int8 * piVar10;
+  piVar10 = __FrameHandler3::GetEstablisherFrame();
+  __FrameHandler3::UnwindNestedFrames(piVar10);
+)"};
+    constexpr std::string_view recovered_opaque_establisher{R"(  undefined8 xVar10;
+  xVar10 = FrameHandler3_ns::GetEstablisherFrame();
+  __FrameHandler3::UnwindNestedFrames(xVar10);
+)"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_pointer_establisher),
+              normalize_frame_handler_report_abi_spelling(recovered_opaque_establisher));
+
     constexpr std::string_view recovered_wide_search_state{R"(uint8 GetHandlerSearchState(::undefined8 param_1, ::undefined8 param_2, ::undefined8 param_3)
 
 {
@@ -1102,7 +1118,10 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 << "The keyset cursor returned one function more than once";
             const std::string_view markdown = report.at("markdown").string();
             if (markdown.find("CreateFileW(L\"CONOUT$\"") != std::string_view::npos) {
-                EXPECT_NE(markdown.find("- **Namespace:** `dcrt`"), std::string_view::npos) << markdown;
+                const auto expected_namespace = report.at("name").string() == "console" ? "dcrt::write" : "dcrt";
+                EXPECT_NE(markdown.find(std::format("- **Namespace:** `{}`", expected_namespace)),
+                          std::string_view::npos)
+                    << markdown;
                 EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
                 ++console_output_string_report_count;
             }

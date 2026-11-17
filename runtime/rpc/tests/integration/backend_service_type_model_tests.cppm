@@ -340,7 +340,10 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                   core::contracts::maximum_entity_last_modified_batch_size);
     EXPECT_EQ(type_snapshot_count, 1U);
     EXPECT_EQ(individual_type_event_read_count, 0U);
-    EXPECT_EQ(find_type_summary(types, "type.rpc.struct").at("name").string(), "RpcStructRenamed");
+    const auto selected_struct =
+        service().handle("types/get", object({{"typeIds", strings({"type.rpc.struct"})}}));
+    ASSERT_EQ(selected_struct.array().size(), 1U);
+    EXPECT_EQ(find_type_summary(selected_struct, "type.rpc.struct").at("name").string(), "RpcStructRenamed");
     expect_rpc_error([&] { return service().handle("type/delete", object({{"typeId", "type.rpc.struct"}})); }, -32602,
                      "dependents");
     const auto orphan = service().handle("type/create", object({{"type", object({{"id", "type.rpc.orphan"},

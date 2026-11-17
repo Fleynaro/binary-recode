@@ -631,7 +631,8 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChan
     };
     const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
     EXPECT_TRUE(namespace_plan.supports("acrt"));
-    EXPECT_TRUE(namespace_plan.supports("acrt_get"));
+    EXPECT_FALSE(namespace_plan.supports("get"));
+    EXPECT_FALSE(namespace_plan.supports("acrt_get"));
 
     recode::analyzer::PdbTypeRecord material;
     material.type_index = 0x1700U;
@@ -646,10 +647,10 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChan
     const auto type_id = "type.pdb.named." + core::sha256_digest_hex("__acrt_get_material");
     const auto descriptor = imported.descriptors.find(type_id);
     ASSERT_NE(descriptor, imported.descriptors.end());
-    EXPECT_EQ(descriptor->second.name, "material");
-    EXPECT_EQ(descriptor->second.namespace_name, "acrt::get");
+    EXPECT_EQ(descriptor->second.name, "get_material");
+    EXPECT_EQ(descriptor->second.namespace_name, "acrt");
     ASSERT_EQ(imported.generated_source_files.size(), 1U);
-    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/acrt/get/"), std::string::npos);
+    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/acrt/"), std::string::npos);
 }
 
 /// Verifies PDB type promotion moves a frequent case-delimited prefix into both the type scope and header path.
@@ -682,6 +683,39 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedPlanForUnseparatedCasePrefixes
     EXPECT_EQ(descriptor->second.namespace_name, "tag");
     ASSERT_EQ(imported.generated_source_files.size(), 1U);
     EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/tag/"), std::string::npos);
+}
+
+/// Verifies PDB import collapses a generated ordinal scope after leading entity prefixes are inferred.
+TEST(ProjectRuntimeTest, ImportedPdbTypeCollapsesRepeatedOrdinalScopePrefix) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_0_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_1_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_2_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_3_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_4_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_5_u_8", "tag::VARIANT::u_0", false},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("tag"));
+    ASSERT_TRUE(namespace_plan.supports("VARIANT"));
+
+    recode::analyzer::PdbTypeRecord material;
+    material.type_index = 0x1720U;
+    material.name = "tagVARIANT_u_0_s_0_u_8";
+    material.namespace_name = "tag::VARIANT::u_0";
+    material.kind = "union";
+    material.size = 16U;
+    const std::array records{material};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto descriptor = std::ranges::find_if(imported.descriptors, [](const auto& entry) {
+        return entry.second.name == "s_0_u_8" && entry.second.namespace_name == "tag::VARIANT";
+    });
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.name, "s_0_u_8");
+    EXPECT_EQ(descriptor->second.namespace_name, "tag::VARIANT");
 }
 
 /// Verifies PDB namespace components are normalized as one path so inference cannot duplicate scopes across segments.

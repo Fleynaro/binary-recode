@@ -309,7 +309,7 @@
 | 212 | `_iobuf` | [`_iobuf.md`](types/_iobuf.md) |
 | 213 | `CAUB` | [`caub.md`](types/caub.md) |
 | 214 | `SnapshotHeapNode` | [`snapshotheapnode.md`](types/snapshotheapnode.md) |
-| 215 | `string_table` | [`string_table.md`](types/string_table.md) |
+| 215 | `table` | [`table.md`](types/table.md) |
 | 216 | `process_end_policy_properties` | [`process_end_policy_properties.md`](types/process_end_policy_properties.md) |
 | 217 | `BINDPTR` | [`bindptr.md`](types/bindptr.md) |
 | 218 | `_Search_fn` | [`_search_fn.md`](types/_search_fn.md) |
@@ -677,8 +677,8 @@
 | 74 | `update` | `0x140002190` | 14 | 71 | [`FUN_140002190.md`](FUN_140002190.md) |
 | 75 | `update` | `0x1400021C0` | 14 | 92 | [`FUN_1400021C0.md`](FUN_1400021C0.md) |
 | 76 | `qsort` | `0x140002200` | 263 | 1109 | [`FUN_140002200.md`](FUN_140002200.md) |
-| 77 | `raw_ptd` | `0x140002598` | 29 | 132 | [`FUN_140002598.md`](FUN_140002598.md) |
-| 78 | `raw_ptd_noexit` | `0x140002600` | 30 | 113 | [`FUN_140002600.md`](FUN_140002600.md) |
+| 77 | `get_raw_ptd` | `0x140002598` | 29 | 132 | [`FUN_140002598.md`](FUN_140002598.md) |
+| 78 | `get_raw_ptd_noexit` | `0x140002600` | 30 | 113 | [`FUN_140002600.md`](FUN_140002600.md) |
 | 79 | `value` | `0x14000266C` | 22 | 89 | [`FUN_14000266C.md`](FUN_14000266C.md) |
 | 80 | `call_reportfault` | `0x1400026B8` | 86 | 366 | [`FUN_1400026B8.md`](FUN_1400026B8.md) |
 | 81 | `_invalid_parameter` | `0x140002828` | 39 | 181 | [`FUN_140002828.md`](FUN_140002828.md) |
@@ -710,7 +710,7 @@
 | 107 | `try_cor_exit_process` | `0x140003218` | 26 | 115 | [`FUN_140003218.md`](FUN_140003218.md) |
 | 108 | `_exit` | `0x14000327C` | 3 | 14 | [`FUN_14000327C.md`](FUN_14000327C.md) |
 | 109 | `operator_lambda_450d765d439847d4c735a33c368b5fc0_lambda_44731a7d0e6d81c3e6aa82d741081786___lambda_601a2a7da3b7a96e9554ac7215c4b07c__` | `0x140003288` | 21 | 97 | [`FUN_140003288.md`](FUN_140003288.md) |
-| 110 | `sigabrt_handler` | `0x1400032D0` | 12 | 40 | [`FUN_1400032D0.md`](FUN_1400032D0.md) |
+| 110 | `get_sigabrt_handler` | `0x1400032D0` | 12 | 40 | [`FUN_1400032D0.md`](FUN_1400032D0.md) |
 | 111 | `raise` | `0x140003300` | 173 | 886 | [`FUN_140003300.md`](FUN_140003300.md) |
 | 112 | `_calloc_base` | `0x140003560` | 36 | 155 | [`FUN_140003560.md`](FUN_140003560.md) |
 | 113 | `_free_base` | `0x1400035E0` | 19 | 81 | [`FUN_1400035E0.md`](FUN_1400035E0.md) |
@@ -721,7 +721,7 @@
 | 118 | `free_lc_time_if_unreferenced` | `0x140003864` | 18 | 73 | [`FUN_140003864.md`](FUN_140003864.md) |
 | 119 | `release_lc_time_reference` | `0x14000389C` | 11 | 67 | [`FUN_14000389C.md`](FUN_14000389C.md) |
 | 120 | `release_locale_ref` | `0x1400038C4` | 43 | 301 | [`FUN_1400038C4.md`](FUN_1400038C4.md) |
-| 121 | `thread_locale_data` | `0x14000396C` | 29 | 96 | [`FUN_14000396C.md`](FUN_14000396C.md) |
+| 121 | `update_thread_locale_data` | `0x14000396C` | 29 | 96 | [`FUN_14000396C.md`](FUN_14000396C.md) |
 | 122 | `_updatetlocinfoEx_nolock` | `0x1400039DC` | 33 | 132 | [`FUN_1400039DC.md`](FUN_1400039DC.md) |
 | 123 | `lock` | `0x140003A44` | 5 | 9 | [`FUN_140003A44.md`](FUN_140003A44.md) |
 | 124 | `unlock` | `0x140003A60` | 5 | 9 | [`FUN_140003A60.md`](FUN_140003A60.md) |
@@ -735,13 +735,13 @@
 | 132 | `LocaleNameToLCID` | `0x140003DA4` | 27 | 90 | [`FUN_140003DA4.md`](FUN_140003DA4.md) |
 | 133 | `operator_lambda_efdfa57d1f175319df784efa44bb7b81_lambda_5f0a4c1567f8adc6734073e5d1e1b35c___lambda_2e8a7d3640ea6ccb4c2413664c2db6fd__` | `0x140003E08` | 122 | 518 | [`FUN_140003E08.md`](FUN_140003E08.md) |
 | 134 | `_LocaleUpdate` | `0x140003FD8` | 41 | 145 | [`FUN_140003FD8.md`](FUN_140003FD8.md) |
-| 135 | `SystemCP` | `0x140004074` | 31 | 145 | [`FUN_140004074.md`](FUN_140004074.md) |
-| 136 | `SBCS` | `0x1400040F4` | 38 | 178 | [`FUN_1400040F4.md`](FUN_1400040F4.md) |
-| 137 | `SBUpLow` | `0x14000418C` | 132 | 635 | [`FUN_14000418C.md`](FUN_14000418C.md) |
+| 135 | `getSystemCP` | `0x140004074` | 31 | 145 | [`FUN_140004074.md`](FUN_140004074.md) |
+| 136 | `setSBCS` | `0x1400040F4` | 38 | 178 | [`FUN_1400040F4.md`](FUN_1400040F4.md) |
+| 137 | `setSBUpLow` | `0x14000418C` | 132 | 635 | [`FUN_14000418C.md`](FUN_14000418C.md) |
 | 138 | `setmbcp_internal` | `0x140004384` | 157 | 636 | [`FUN_140004384.md`](FUN_140004384.md) |
 | 139 | `update_thread_multibyte_data_internal_` | `0x1400045F4` | 47 | 208 | [`FUN_1400045F4.md`](FUN_1400045F4.md) |
 | 140 | `initialize_multibyte` | `0x1400046AC` | 19 | 51 | [`FUN_1400046AC.md`](FUN_1400046AC.md) |
-| 141 | `thread_multibyte_data` | `0x14000470C` | 6 | 24 | [`FUN_14000470C.md`](FUN_14000470C.md) |
+| 141 | `update_thread_multibyte_data` | `0x14000470C` | 6 | 24 | [`FUN_14000470C.md`](FUN_14000470C.md) |
 | 142 | `_setmbcp_nolock` | `0x140004728` | 197 | 918 | [`FUN_140004728.md`](FUN_140004728.md) |
 | 143 | `free_monetary` | `0x1400049F0` | 60 | 260 | [`FUN_1400049F0.md`](FUN_1400049F0.md) |
 | 144 | `free_numeric` | `0x140004AFC` | 28 | 123 | [`FUN_140004AFC.md`](FUN_140004AFC.md) |
@@ -751,10 +751,10 @@
 | 148 | `wcsncmp` | `0x140004D10` | 20 | 108 | [`FUN_140004D10.md`](FUN_140004D10.md) |
 | 149 | `GetStringTypeA` | `0x140004D44` | 114 | 526 | [`FUN_140004D44.md`](FUN_140004D44.md) |
 | 150 | `MultiByteToWideChar` | `0x140004ED4` | 51 | 258 | [`FUN_140004ED4.md`](FUN_140004ED4.md) |
-| 151 | `locale_info` | `0x140004F64` | 14 | 62 | [`FUN_140004F64.md`](FUN_140004F64.md) |
-| 152 | `locale_info_explicit` | `0x140004F98` | 15 | 66 | [`FUN_140004F98.md`](FUN_140004F98.md) |
-| 153 | `multibyte_info` | `0x140004FD0` | 14 | 62 | [`FUN_140004FD0.md`](FUN_140004FD0.md) |
-| 154 | `multibyte_info_explicit` | `0x140005004` | 15 | 66 | [`FUN_140005004.md`](FUN_140005004.md) |
+| 151 | `update_locale_info` | `0x140004F64` | 14 | 62 | [`FUN_140004F64.md`](FUN_140004F64.md) |
+| 152 | `update_locale_info_explicit` | `0x140004F98` | 15 | 66 | [`FUN_140004F98.md`](FUN_140004F98.md) |
+| 153 | `update_multibyte_info` | `0x140004FD0` | 14 | 62 | [`FUN_140004FD0.md`](FUN_140004FD0.md) |
+| 154 | `update_multibyte_info_explicit` | `0x140005004` | 15 | 66 | [`FUN_140005004.md`](FUN_140005004.md) |
 | 155 | `check_icall_nop` | `0x140005040` | 1 | 4 | [`FUN_140005040.md`](FUN_140005040.md) |
 | 156 | `_initterm` | `0x140005050` | 18 | 83 | [`FUN_140005050.md`](FUN_140005050.md) |
 | 157 | `operator_lambda_7777bce6b2f8c936911f934f8298dc43_lambda_f03950bc5685219e0bcd2087efbe011e___lambda_3883c3dff614d5e0c5f61bb1ac94921c__` | `0x140005088` | 19 | 59 | [`FUN_140005088.md`](FUN_140005088.md) |
@@ -763,15 +763,15 @@
 | 160 | `terminate` | `0x140005220` | 8 | 32 | [`FUN_140005220.md`](FUN_140005220.md) |
 | 161 | `app_verifier_enabled` | `0x140005240` | 6 | 64 | [`FUN_140005240.md`](FUN_140005240.md) |
 | 162 | `is_secure_process` | `0x14000525C` | 6 | 58 | [`FUN_14000525C.md`](FUN_14000525C.md) |
-| 163 | `process_end_policy_` | `0x140005274` | 15 | 76 | [`FUN_140005274.md`](FUN_140005274.md) |
+| 163 | `get_process_end_policy_` | `0x140005274` | 15 | 76 | [`FUN_140005274.md`](FUN_140005274.md) |
 | 164 | `_callnewh` | `0x1400052B0` | 17 | 75 | [`FUN_1400052B0.md`](FUN_1400052B0.md) |
 | 165 | `initialize_new_handler` | `0x1400052F0` | 2 | 4 | [`FUN_1400052F0.md`](FUN_1400052F0.md) |
 | 166 | `_query_new_handler` | `0x140005300` | 17 | 101 | [`FUN_140005300.md`](FUN_140005300.md) |
-| 167 | `new_handler` | `0x140005340` | 26 | 154 | [`FUN_140005340.md`](FUN_140005340.md) |
-| 168 | `new_handler_` | `0x1400053A0` | 2 | 2 | [`FUN_1400053A0.md`](FUN_1400053A0.md) |
+| 167 | `_set_new_handler` | `0x140005340` | 26 | 154 | [`FUN_140005340.md`](FUN_140005340.md) |
+| 168 | `_set_new_handler_` | `0x1400053A0` | 2 | 2 | [`FUN_1400053A0.md`](FUN_1400053A0.md) |
 | 169 | `_query_new_mode` | `0x1400053B0` | 3 | 5 | [`FUN_1400053B0.md`](FUN_1400053B0.md) |
-| 170 | `new_mode` | `0x1400053C0` | 12 | 59 | [`FUN_1400053C0.md`](FUN_1400053C0.md) |
-| 171 | `heap_handle` | `0x1400053F0` | 2 | 4 | [`FUN_1400053F0.md`](FUN_1400053F0.md) |
+| 170 | `_set_new_mode` | `0x1400053C0` | 12 | 59 | [`FUN_1400053C0.md`](FUN_1400053C0.md) |
+| 171 | `_get_heap_handle` | `0x1400053F0` | 2 | 4 | [`FUN_1400053F0.md`](FUN_1400053F0.md) |
 | 172 | `initialize_heap` | `0x140005400` | 7 | 37 | [`FUN_140005400.md`](FUN_140005400.md) |
 | 173 | `uninitialize_heap` | `0x140005430` | 3 | 13 | [`FUN_140005430.md`](FUN_140005430.md) |
 | 174 | `getheap` | `0x140005450` | 2 | 4 | [`FUN_140005450.md`](FUN_140005450.md) |
@@ -900,18 +900,18 @@
 | 297 | `lowio_lock_fh` | `0x140009D58` | 9 | 64 | [`FUN_140009D58.md`](FUN_140009D58.md) |
 | 298 | `lowio_unlock_fh` | `0x140009D80` | 9 | 64 | [`FUN_140009D80.md`](FUN_140009D80.md) |
 | 299 | `_free_osfhnd` | `0x140009DA8` | 52 | 290 | [`FUN_140009DA8.md`](FUN_140009DA8.md) |
-| 300 | `osfhandle` | `0x140009E64` | 31 | 193 | [`FUN_140009E64.md`](FUN_140009E64.md) |
+| 300 | `_get_osfhandle` | `0x140009E64` | 31 | 193 | [`FUN_140009E64.md`](FUN_140009E64.md) |
 | 301 | `_fclose_internal_` | `0x140009EE0` | 39 | 195 | [`FUN_140009EE0.md`](FUN_140009EE0.md) |
 | 302 | `_fclose_nolock_internal` | `0x140009F5C` | 51 | 266 | [`FUN_140009F5C.md`](FUN_140009F5C.md) |
 | 303 | `fclose` | `0x14000A004` | 40 | 182 | [`FUN_14000A004.md`](FUN_14000A004.md) |
 | 304 | `operator_lambda_a37b2b86f63e897a80ea819b0eb08c01_lambda_38ce7e780aa69e748d6df282ebc68efe___lambda_99fb1378e971ab6e7edea83e3a7a83a2__` | `0x14000A09C` | 40 | 186 | [`FUN_14000A09C.md`](FUN_14000A09C.md) |
 | 305 | `_commit` | `0x14000A128` | 37 | 180 | [`FUN_14000A128.md`](FUN_14000A128.md) |
-| 306 | `double_translated_ansi_nolock` | `0x14000A1BC` | 304 | 1400 | [`FUN_14000A1BC.md`](FUN_14000A1BC.md) |
-| 307 | `text_ansi_nolock` | `0x14000A650` | 75 | 382 | [`FUN_14000A650.md`](FUN_14000A650.md) |
-| 308 | `text_utf16le_nolock` | `0x14000A758` | 77 | 408 | [`FUN_14000A758.md`](FUN_14000A758.md) |
-| 309 | `text_utf8_nolock` | `0x14000A874` | 100 | 511 | [`FUN_14000A874.md`](FUN_14000A874.md) |
-| 310 | `internal` | `0x14000A9E8` | 79 | 404 | [`FUN_14000A9E8.md`](FUN_14000A9E8.md) |
-| 311 | `nolock` | `0x14000AB08` | 229 | 1121 | [`FUN_14000AB08.md`](FUN_14000AB08.md) |
+| 306 | `write_double_translated_ansi_nolock` | `0x14000A1BC` | 304 | 1400 | [`FUN_14000A1BC.md`](FUN_14000A1BC.md) |
+| 307 | `write_text_ansi_nolock` | `0x14000A650` | 75 | 382 | [`FUN_14000A650.md`](FUN_14000A650.md) |
+| 308 | `write_text_utf16le_nolock` | `0x14000A758` | 77 | 408 | [`FUN_14000A758.md`](FUN_14000A758.md) |
+| 309 | `write_text_utf8_nolock` | `0x14000A874` | 100 | 511 | [`FUN_14000A874.md`](FUN_14000A874.md) |
+| 310 | `_write_internal` | `0x14000A9E8` | 79 | 404 | [`FUN_14000A9E8.md`](FUN_14000A9E8.md) |
+| 311 | `_write_nolock` | `0x14000AB08` | 229 | 1121 | [`FUN_14000AB08.md`](FUN_14000AB08.md) |
 | 312 | `lseek_nolock___int64` | `0x14000AE38` | 47 | 222 | [`FUN_14000AE38.md`](FUN_14000AE38.md) |
 | 313 | `_lseeki64_nolock_internal` | `0x14000AEE8` | 1 | 1 | [`FUN_14000AEE8.md`](FUN_14000AEE8.md) |
 | 314 | `_query_app_type` | `0x14000AEF0` | 2 | 5 | [`FUN_14000AEF0.md`](FUN_14000AEF0.md) |
@@ -937,12 +937,12 @@
 | 334 | `filt0` | `0x14000B558` | 15 | 68 | [`FUN_14000B558.md`](FUN_14000B558.md) |
 | 335 | `fin0` | `0x14000B585` | 8 | 33 | [`FUN_14000B585.md`](FUN_14000B585.md) |
 | 336 | `raisefin0` | `0x14000B59F` | 11 | 46 | [`FUN_14000B59F.md`](FUN_14000B59F.md) |
-| 337 | `thread_locale_datafin0` | `0x14000B5C0` | 7 | 28 | [`FUN_14000B5C0.md`](FUN_14000B5C0.md) |
+| 337 | `update_thread_locale_datafin0` | `0x14000B5C0` | 7 | 28 | [`FUN_14000B5C0.md`](FUN_14000B5C0.md) |
 | 338 | `fin0` | `0x14000B5D9` | 8 | 33 | [`FUN_14000B5D9.md`](FUN_14000B5D9.md) |
 | 339 | `fin0` | `0x14000B5F3` | 7 | 28 | [`FUN_14000B5F3.md`](FUN_14000B5F3.md) |
 | 340 | `fin0` | `0x14000B60C` | 8 | 33 | [`FUN_14000B60C.md`](FUN_14000B60C.md) |
 | 341 | `_query_new_handlerfin0` | `0x14000B630` | 7 | 37 | [`FUN_14000B630.md`](FUN_14000B630.md) |
-| 342 | `new_handlerfin0` | `0x14000B646` | 7 | 37 | [`FUN_14000B646.md`](FUN_14000B646.md) |
+| 342 | `_set_new_handlerfin0` | `0x14000B646` | 7 | 37 | [`FUN_14000B646.md`](FUN_14000B646.md) |
 | 343 | `__DestructExceptionObjectfilt0` | `0x14000B65C` | 40 | 176 | [`FUN_14000B65C.md`](FUN_14000B65C.md) |
 | 344 | `filt0` | `0x14000B6F2` | 39 | 160 | [`FUN_14000B6F2.md`](FUN_14000B6F2.md) |
 | 345 | `filt0` | `0x14000B795` | 11 | 40 | [`FUN_14000B795.md`](FUN_14000B795.md) |
@@ -955,7 +955,7 @@
 | 352 | `fin0` | `0x14000B8D4` | 8 | 33 | [`FUN_14000B8D4.md`](FUN_14000B8D4.md) |
 | 353 | `fin0` | `0x14000B8F1` | 7 | 30 | [`FUN_14000B8F1.md`](FUN_14000B8F1.md) |
 | 354 | `fin0` | `0x14000B909` | 8 | 33 | [`FUN_14000B909.md`](FUN_14000B909.md) |
-| 355 | `internalfin0` | `0x14000B923` | 7 | 31 | [`FUN_14000B923.md`](FUN_14000B923.md) |
+| 355 | `_write_internalfin0` | `0x14000B923` | 7 | 31 | [`FUN_14000B923.md`](FUN_14000B923.md) |
 | 356 | `fin0` | `0x14000B93A` | 8 | 33 | [`FUN_14000B93A.md`](FUN_14000B93A.md) |
 
 - Original instructions across these reports: `11129`

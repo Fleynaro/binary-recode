@@ -87,7 +87,10 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
         return entry.at("entityType").string() == "type";
     });
     ASSERT_NE(type_definition, entries.end()) << mapped.stringify();
-    EXPECT_EQ(global_name->at("name").string(), result->at("name").string());
+    const auto& qualified_search_name = result->at("name").string();
+    const auto qualified_separator = qualified_search_name.rfind("::");
+    EXPECT_EQ(global_name->at("name").string(),
+              qualified_search_name.substr(qualified_separator == std::string::npos ? 0U : qualified_separator + 2U));
     ASSERT_FALSE(global_type->at("typeId").string().empty()) << mapped.stringify();
     EXPECT_EQ(type_definition->at("typeId").string(), global_type->at("typeId").string());
     EXPECT_EQ(type_definition->at("definitionTypePath").string(), "types/builtins.h");

@@ -1095,6 +1095,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::size_t generated_source_file_members{};
     bool inferred_crt_unique_namespace_type_found{};
     bool inferred_crt_unique_namespace_header_found{};
+    bool singleton_generated_category_collapsed{};
     bool update_entity_pointer_parameters_found{};
     bool qsort_parameters_found{};
     bool direct_tail_target_found{};
@@ -1239,6 +1240,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(model.at("kind").is_string()) << entity.source_id;
             inferred_crt_unique_namespace_type_found |=
                 model.value("namespace_name", std::string{}).starts_with("crt::unique::");
+            singleton_generated_category_collapsed |=
+                model.value("name", std::string{}) == "s_0_u_8" &&
+                model.value("namespace_name", std::string{}) == "tag::PROPVARIANT";
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
@@ -1456,6 +1460,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << "Long GZF namespace components sharing `__crt_unique` must be moved under `crt::unique`";
     EXPECT_TRUE(inferred_crt_unique_namespace_header_found)
         << "Generated GZF headers must use the inferred nested CRT namespace directory";
+    EXPECT_TRUE(singleton_generated_category_collapsed)
+        << "A generated `u_0` scope should collapse when the inferred type name repeats that component";
     EXPECT_LT(generated_source_file_members, data_type_ids.size());
     EXPECT_LE(generated_source_file_ids.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_file_ids_by_type_id.size(), generated_source_file_members);
@@ -1503,6 +1509,26 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(typedesc_union_path->second.starts_with("types/ghidra/tag/"));
     EXPECT_EQ(typedesc_union_path->second.find("/TYPEDESC/"), std::string::npos)
         << "The generated member type's Ghidra category must not become a source directory";
+    // This fixture also contains a repeated DEC family. Validate the complete GZF prepass and type-model path,
+    // not only the shared prefix planner: the namespace, sibling structures, and anonymous nested helpers must
+    // all agree on the consumed DEC prefix.
+    std::set<std::string, std::less<>> dec_namespace_type_names;
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        static_cast<void>(type_id);
+        if (model.value("namespace_name", std::string{}) == "tag::DEC")
+            dec_namespace_type_names.emplace(model.value("name", std::string{}));
+    }
+    std::string dec_namespace_diagnostic;
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        const auto name = model.value("name", std::string{});
+        const auto namespace_name = model.value("namespace_name", std::string{});
+        if (name.find("DEC") != std::string::npos || namespace_name.find("DEC") != std::string::npos)
+            dec_namespace_diagnostic += type_id + ": " + namespace_name + "::" + name + "\n";
+    }
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_2")) << dec_namespace_diagnostic;
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_8")) << dec_namespace_diagnostic;
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_2_s_0")) << dec_namespace_diagnostic;
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_8_s_0")) << dec_namespace_diagnostic;
     EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
         const auto file = generated_source_file_ids_by_type_id.find(type_id);
         if (type_id.starts_with("type."))

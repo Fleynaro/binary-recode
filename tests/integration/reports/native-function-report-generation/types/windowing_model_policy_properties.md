@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.f75a46e88bfdc392966978949d2b66366b6f758cfc0fde18b1fa98ed5e32ee28`
 - **Name:** `windowing_model_policy_properties`
-- **Namespace:** `acrt::get::windowing_model_policy::__l2`
+- **Namespace:** `acrt::get_windowing_model_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -22,19 +22,16 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace acrt {
-namespace get {
-namespace windowing_model_policy {
+namespace get_windowing_model_policy {
 namespace __l2 {
 struct windowing_model_policy_properties;
 } // namespace __l2
-} // namespace windowing_model_policy
-} // namespace get
+} // namespace get_windowing_model_policy
 } // namespace acrt
 
 
 namespace acrt {
-namespace get {
-namespace windowing_model_policy {
+namespace get_windowing_model_policy {
 namespace __l2 {
 // <recode-type id="type.pdb.named.f75a46e88bfdc392966978949d2b66366b6f758cfc0fde18b1fa98ed5e32ee28">
 #ifndef RECODE_TYPE_DECL_c2c9eeaa376abd6e
@@ -53,8 +50,7 @@ static_assert(alignof(windowing_model_policy_properties) == 1, "ReCode type alig
 #endif // RECODE_TYPE_DECL_c2c9eeaa376abd6e
 
 } // namespace __l2
-} // namespace windowing_model_policy
-} // namespace get
+} // namespace get_windowing_model_policy
 } // namespace acrt
 
 ```

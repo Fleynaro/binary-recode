@@ -4,7 +4,7 @@
 
 - **Identity:** `type.pdb.named.bab3691bfda8d381282f3a228a786368f984ba65df688d1851095493b0b98fcc`
 - **Name:** `developer_information_policy_properties`
-- **Namespace:** `acrt::get::developer_information_policy::__l2`
+- **Namespace:** `acrt::get_developer_information_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -22,19 +22,16 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace acrt {
-namespace get {
-namespace developer_information_policy {
+namespace get_developer_information_policy {
 namespace __l2 {
 struct developer_information_policy_properties;
 } // namespace __l2
-} // namespace developer_information_policy
-} // namespace get
+} // namespace get_developer_information_policy
 } // namespace acrt
 
 
 namespace acrt {
-namespace get {
-namespace developer_information_policy {
+namespace get_developer_information_policy {
 namespace __l2 {
 // <recode-type id="type.pdb.named.bab3691bfda8d381282f3a228a786368f984ba65df688d1851095493b0b98fcc">
 #ifndef RECODE_TYPE_DECL_e0784106dedb27e5
@@ -53,8 +50,7 @@ static_assert(alignof(developer_information_policy_properties) == 1, "ReCode typ
 #endif // RECODE_TYPE_DECL_e0784106dedb27e5
 
 } // namespace __l2
-} // namespace developer_information_policy
-} // namespace get
+} // namespace get_developer_information_policy
 } // namespace acrt
 
 ```
