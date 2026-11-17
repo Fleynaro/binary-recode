@@ -1,9 +1,9 @@
-# Type `_Prev_fn`
+# Type `std::ranges::_Prev_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.12e4a15cc709465f9543b67b6d5e28773b54492566f9ed93a51d515a446b83c5`
-- **Name:** `_Prev_fn`
+- **Name:** `std::ranges::_Prev_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

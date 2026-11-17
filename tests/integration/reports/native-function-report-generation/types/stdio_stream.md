@@ -1,9 +1,9 @@
-# Type `stdio_stream`
+# Type `crt::stdio_stream`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5342c7f16143f159d0ecd3dc87ca0125d6f1f7b5e8a1dc04493313c3bc08044a`
-- **Name:** `stdio_stream`
+- **Name:** `crt::stdio_stream`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

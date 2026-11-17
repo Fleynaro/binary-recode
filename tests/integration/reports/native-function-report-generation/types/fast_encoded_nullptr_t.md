@@ -1,9 +1,9 @@
-# Type `fast_encoded_nullptr_t`
+# Type `crt::fast_encoded_nullptr_t`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.15e7b348567973fc915d021d3714bca4a0ecbdd74b6e8e0d2eed5917120e50c3`
-- **Name:** `fast_encoded_nullptr_t`
+- **Name:** `crt::fast_encoded_nullptr_t`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

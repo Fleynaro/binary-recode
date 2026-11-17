@@ -67,12 +67,12 @@ static_assert(offsetof(Vehicle, fuel) == 24, "ReCode field offset mismatch: fuel
 
 ---
 
-# Type `Vehicle_`
+# Type `engine::Vehicle_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.682b9fe7ef699af3494e5797072600c6ac355870d7e2da65c0f48b6aebc8665a`
-- **Name:** `Vehicle_`
+- **Name:** `engine::Vehicle_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

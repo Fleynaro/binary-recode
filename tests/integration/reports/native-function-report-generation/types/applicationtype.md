@@ -1,9 +1,9 @@
-# Type `ApplicationType`
+# Type `tag::ApplicationType`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.6e3e2a8279e61a5e70bf5c95f3ca3bafe8cb316ebfa5b07e7f7f3717a4959807`
-- **Name:** `ApplicationType`
+- **Name:** `tag::ApplicationType`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `internal_free_policy`
+# Type `crt::internal_free_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d167806b46f6c397a2e7f08b6819a45c9d16f7a97f6e61891daa0025d5b5a02d`
-- **Name:** `internal_free_policy`
+- **Name:** `crt::internal_free_policy`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

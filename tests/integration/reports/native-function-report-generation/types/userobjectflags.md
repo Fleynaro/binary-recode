@@ -1,9 +1,9 @@
-# Type `USEROBJECTFLAGS`
+# Type `tag::USEROBJECTFLAGS`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.808256f8a405368b403443599b00bc8076a49ef7b4e123f66876935a1972668b`
-- **Name:** `USEROBJECTFLAGS`
+- **Name:** `tag::USEROBJECTFLAGS`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

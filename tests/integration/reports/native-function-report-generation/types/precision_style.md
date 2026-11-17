@@ -1,9 +1,9 @@
-# Type `precision_style`
+# Type `acrt::precision_style`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e8859695c114dd88ac4ff6a9b1332d304306d685f17482fdc4c9f837170ac179`
-- **Name:** `precision_style`
+- **Name:** `acrt::precision_style`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

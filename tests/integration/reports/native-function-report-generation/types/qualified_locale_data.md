@@ -1,9 +1,9 @@
-# Type `qualified_locale_data`
+# Type `crt::qualified_locale_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b0dd175ba13215744663863191d834ffa26067e847616e0ada9f384787abf3b6`
-- **Name:** `qualified_locale_data`
+- **Name:** `crt::qualified_locale_data`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `multibyte_data`
+# Type `crt::multibyte_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.469a18fe7223b89c0ced0c8425ca7da993f70b8861401a6e0803d832c2ae9c4c`
-- **Name:** `multibyte_data`
+- **Name:** `crt::multibyte_data`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

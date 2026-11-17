@@ -1,9 +1,9 @@
-# Type `variant_access`
+# Type `std::bad::variant_access`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b87b82112a7c891da5c80fc662c06676c3fde8afe87a11f0007e4df9af104d17`
-- **Name:** `variant_access`
+- **Name:** `std::bad::variant_access`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

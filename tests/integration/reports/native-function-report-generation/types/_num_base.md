@@ -1,9 +1,9 @@
-# Type `_Num_base`
+# Type `std::_Num_base`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.09242bddf73436a27612efc5a827f1ece97a47c32ee0ebb3305cc5dbb6ce5363`
-- **Name:** `_Num_base`
+- **Name:** `std::_Num_base`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

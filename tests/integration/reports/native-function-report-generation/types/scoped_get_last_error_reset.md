@@ -1,9 +1,9 @@
-# Type `scoped_get_last_error_reset`
+# Type `crt::scoped_get_last_error_reset`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1ec3cff2a7931fce5869b6cf1b3abd40acafcb1db0e889ae568f07fd491ecaa1`
-- **Name:** `scoped_get_last_error_reset`
+- **Name:** `crt::scoped_get_last_error_reset`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

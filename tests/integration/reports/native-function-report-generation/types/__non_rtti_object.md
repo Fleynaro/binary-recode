@@ -1,9 +1,9 @@
-# Type `__non_rtti_object`
+# Type `std::__non_rtti_object`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fa6d04eb0696212a832affe4150112f97cc762e14a81b009564ea58fa9eab52c`
-- **Name:** `__non_rtti_object`
+- **Name:** `std::__non_rtti_object`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

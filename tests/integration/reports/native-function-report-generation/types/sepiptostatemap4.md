@@ -1,9 +1,9 @@
-# Type `SepIPtoStateMap4`
+# Type `FH4::SepIPtoStateMap4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b06452d9b60c2921d36792eee22a7e1f9151d30689475f55ffaddf4b40db4b5d`
-- **Name:** `SepIPtoStateMap4`
+- **Name:** `FH4::SepIPtoStateMap4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -19,7 +19,7 @@
 | 0 | `0x0` | `_numEntries` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 1 | `0x8` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 2 | `0x10` | `_imageBase` | [`uint8`](uint8.md) | `8 bytes` |  |
-| 3 | `0x18` | `singleEntry` | [`SepIPtoStateMapEntry4`](sepiptostatemapentry4.md) | `8 bytes` |  |
+| 3 | `0x18` | `singleEntry` | [`FH4::SepIPtoStateMapEntry4`](sepiptostatemapentry4.md) | `8 bytes` |  |
 | 4 | `0x20` | `isSingle` | [`bool`](bool.md) | `1 bytes` |  |
 
 ## Generated C++

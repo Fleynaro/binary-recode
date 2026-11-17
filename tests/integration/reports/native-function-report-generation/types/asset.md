@@ -60,12 +60,12 @@ static_assert(offsetof(Asset, id) == 8, "ReCode field offset mismatch: id");
 
 ---
 
-# Type `Asset_`
+# Type `engine::Asset_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.cc510d3d476688a9a1c1ac6a7cda31d72bb93c91015be034b8e2ed53299d3114`
-- **Name:** `Asset_`
+- **Name:** `engine::Asset_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

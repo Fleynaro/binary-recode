@@ -1,9 +1,9 @@
-# Type `SepIPtoStateMapEntry4`
+# Type `FH4::SepIPtoStateMapEntry4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.12dde01b9388d44df084ec4225415a0a09e363baf29dde55310de076523dbd0b`
-- **Name:** `SepIPtoStateMapEntry4`
+- **Name:** `FH4::SepIPtoStateMapEntry4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `wide_environment_policy`
+# Type `scrt::wide_environment_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e54ca96e76d376542b41986e25638c20bf7cf2b12ef98b0997a44ee38e4c7c56`
-- **Name:** `wide_environment_policy`
+- **Name:** `scrt::wide_environment_policy`
 - **Namespace:** `scrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `CAC`
+# Type `tag::CAC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5f0547c4cf2fb9083a8f0e6ab373c078e39fddb12739008aef104b4cda69d0c1`
-- **Name:** `CAC`
+- **Name:** `tag::CAC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

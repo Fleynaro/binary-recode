@@ -1,9 +1,9 @@
-# Type `CAH`
+# Type `tag::CAH`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.16427c1f73a90eb63b293a6da825e02bfa11ff96d19c0526062aa82ecd7faaa4`
-- **Name:** `CAH`
+- **Name:** `tag::CAH`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `HandlerMap4`
+# Type `FH4::HandlerMap4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ca248e345b6877fd942c842d3286c8efa6e28cecbabf91816bb0b6ad6c969387`
-- **Name:** `HandlerMap4`
+- **Name:** `FH4::HandlerMap4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -19,7 +19,7 @@
 | 0 | `0x0` | `_numHandlers` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 1 | `0x8` | `_buffer` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 2 | `0x10` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
-| 3 | `0x18` | `_handler` | [`HandlerType4`](handlertype4.md) | `40 bytes` |  |
+| 3 | `0x18` | `_handler` | [`FH4::HandlerType4`](handlertype4.md) | `40 bytes` |  |
 | 4 | `0x40` | `_imageBase` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 5 | `0x48` | `_functionStart` | [`int4`](int4.md) | `4 bytes` |  |
 

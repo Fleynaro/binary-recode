@@ -1,9 +1,9 @@
-# Type `lc_time_data`
+# Type `crt::lc_time_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.97fbaea8c92304ae856f792a50d0501851a3756a1b150522d5e5933c241d2471`
-- **Name:** `lc_time_data`
+- **Name:** `crt::lc_time_data`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

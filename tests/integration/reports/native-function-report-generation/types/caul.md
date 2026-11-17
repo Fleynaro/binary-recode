@@ -1,9 +1,9 @@
-# Type `CAUL`
+# Type `tag::CAUL`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0c3376d50b7d79dcd9d7d5de2decd150a672704397b8c5c79344536979d237c6`
-- **Name:** `CAUL`
+- **Name:** `tag::CAUL`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

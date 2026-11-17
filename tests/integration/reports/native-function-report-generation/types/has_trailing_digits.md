@@ -1,9 +1,9 @@
-# Type `has_trailing_digits`
+# Type `acrt::has_trailing_digits`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e54e987f63e0ec6ade54c2de0bbe6c3a97e8cb0ce1dcf1508b39e521c6c0b6f3`
-- **Name:** `has_trailing_digits`
+- **Name:** `acrt::has_trailing_digits`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

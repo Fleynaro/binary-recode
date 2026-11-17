@@ -1,9 +1,9 @@
-# Type `state`
+# Type `crt::stdio_output::state`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.3af3fb62bef99c0f955f5d918df59d2e3c6773c0a4fa99d57761b2ed758563c2`
-- **Name:** `state`
+- **Name:** `crt::stdio_output::state`
 - **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

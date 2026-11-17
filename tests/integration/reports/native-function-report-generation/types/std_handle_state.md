@@ -1,9 +1,9 @@
-# Type `STD_HANDLE_STATE`
+# Type `PS::STD_HANDLE_STATE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.20a9d0e270ccf9ce5822db34866c55231a8108bdbffcd15f968d9e0d419986f3`
-- **Name:** `STD_HANDLE_STATE`
+- **Name:** `PS::STD_HANDLE_STATE`
 - **Namespace:** `PS`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

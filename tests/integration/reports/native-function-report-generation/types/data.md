@@ -1,9 +1,9 @@
-# Type `data`
+# Type `crt::locale::data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.75b23715e2cffa1a2c32fa11472c000410e15e79499b8405a26040a96cd9ecb0`
-- **Name:** `data`
+- **Name:** `crt::locale::data`
 - **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `_public` | [`data_public`](data_public.md) | `16 bytes` |  |
+| 0 | `0x0` | `_public` | [`crt::locale::data_public`](data_public.md) | `16 bytes` |  |
 | 1 | `0x10` | `refcount` | [`int4`](int4.md) | `4 bytes` |  |
 | 2 | `0x14` | `lc_collate_cp` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 3 | `0x18` | `lc_time_cp` | [`uint4`](uint4.md) | `4 bytes` |  |

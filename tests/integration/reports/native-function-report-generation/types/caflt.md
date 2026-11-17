@@ -1,9 +1,9 @@
-# Type `CAFLT`
+# Type `tag::CAFLT`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f8d325cc481ef19186b3f77a2de89373950c10d274de063a24425e717ddbae61`
-- **Name:** `CAFLT`
+- **Name:** `tag::CAFLT`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

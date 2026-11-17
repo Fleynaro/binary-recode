@@ -1,9 +1,9 @@
-# Type `rounding_mode`
+# Type `acrt::rounding_mode`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c19fd2c95738c3697eef59153da512d9f71fcc506b1985dca9c2a45690d264de`
-- **Name:** `rounding_mode`
+- **Name:** `acrt::rounding_mode`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

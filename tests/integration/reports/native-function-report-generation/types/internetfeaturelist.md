@@ -1,9 +1,9 @@
-# Type `INTERNETFEATURELIST`
+# Type `tag::INTERNETFEATURELIST`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.085dffaeceefa8a2ccbca5d1086daec44440db9bab83b9257b13fcbe3a02ba53`
-- **Name:** `INTERNETFEATURELIST`
+- **Name:** `tag::INTERNETFEATURELIST`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

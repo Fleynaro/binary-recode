@@ -1,9 +1,9 @@
-# Type `FEATURE_CONFIGURATION_PRIORITY`
+# Type `RTL::FEATURE_CONFIGURATION_PRIORITY`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.91ec1beaad45a53a73045fcfd58177d97cc42c618f60c2a3dbeaadd2e535ee33`
-- **Name:** `FEATURE_CONFIGURATION_PRIORITY`
+- **Name:** `RTL::FEATURE_CONFIGURATION_PRIORITY`
 - **Namespace:** `RTL`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

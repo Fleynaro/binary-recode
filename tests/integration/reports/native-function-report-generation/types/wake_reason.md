@@ -1,9 +1,9 @@
-# Type `WAKE_REASON`
+# Type `PS::WAKE_REASON`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d36a50bff1f5d4db31034c4bd58429a0e718a721b6a4d5cea71f541a6cf46515`
-- **Name:** `WAKE_REASON`
+- **Name:** `PS::WAKE_REASON`
 - **Namespace:** `PS`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

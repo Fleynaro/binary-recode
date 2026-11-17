@@ -1,9 +1,9 @@
-# Type `pointers`
+# Type `crt::locale::pointers`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.978785368e1d56a6595455f6031b651c44ce3d85f44a99e9335ccc22cfcb1b40`
-- **Name:** `pointers`
+- **Name:** `crt::locale::pointers`
 - **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `ARRAYDESC`
+# Type `tag::ARRAYDESC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7d8d1537aae8c931ecc7ca45ccb4b96cfb74c5cbf99ce9c1837e9eb234f6753a`
-- **Name:** `ARRAYDESC`
+- **Name:** `tag::ARRAYDESC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `tdescElem` | [`TYPEDESC`](typedesc.md) | `16 bytes` |  |
+| 0 | `0x0` | `tdescElem` | [`tag::TYPEDESC`](typedesc.md) | `16 bytes` |  |
 | 1 | `0x10` | `cDims` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 2 | `0x14` | `rgbounds` | `PdbFunctionType_7716` | `8 bytes` |  |
 

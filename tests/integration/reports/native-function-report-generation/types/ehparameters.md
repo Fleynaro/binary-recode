@@ -1,9 +1,9 @@
-# Type `EHParameters`
+# Type `EHExceptionRecord::EHParameters`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.26ce04e5e883c4109857e70246783decc73b33ff2fc3b4da2868f4274af00994`
-- **Name:** `EHParameters`
+- **Name:** `EHExceptionRecord::EHParameters`
 - **Namespace:** `EHExceptionRecord`
 - **Kind:** `structure`
 - **Path:** `PDB`

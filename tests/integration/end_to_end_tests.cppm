@@ -1165,6 +1165,16 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::map<std::string, std::string, std::less<>> type_report_markdown_by_filename;
     std::map<std::string, std::size_t, std::less<>> type_filename_member_counts;
     std::ostringstream type_report_index;
+    const auto markdown_entity_name = [](std::string_view markdown) {
+        constexpr std::string_view marker{"- **Name:** `"};
+        const auto start = markdown.find(marker);
+        if (start == std::string_view::npos)
+            return std::string{};
+        const auto name_start = start + marker.size();
+        const auto name_end = markdown.find('`', name_start);
+        return name_end == std::string_view::npos ? std::string{}
+                                                  : std::string{markdown.substr(name_start, name_end - name_start)};
+    };
     std::optional<std::size_t> total_type_count;
     std::size_t type_report_offset{};
     std::size_t enumerated_type_total{};
@@ -1217,6 +1227,19 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_NE(kind, "array") << filename;
 
             const auto& markdown = report.at("markdown").string();
+            const auto namespace_marker = std::string_view{"- **Namespace:** `"};
+            const auto namespace_offset = markdown.find(namespace_marker);
+            ASSERT_NE(namespace_offset, std::string::npos) << markdown;
+            const auto namespace_start = namespace_offset + namespace_marker.size();
+            const auto namespace_end = markdown.find('`', namespace_start);
+            ASSERT_NE(namespace_end, std::string::npos) << markdown;
+            const auto report_namespace = std::string_view{markdown}.substr(
+                namespace_start, namespace_end - namespace_start);
+            if (!report_namespace.empty() && report_namespace != "Global")
+                EXPECT_NE(markdown.find("# Type `" + std::string{report_namespace} + "::" +
+                                        report.at("name").string() + "`"), std::string::npos)
+                    << "A namespaced type must use its complete name in the Markdown heading: " << filename
+                    << "\n" << markdown;
             if (report.at("name").string() == "HandlerTypeHeader_") {
                 EXPECT_NE(markdown.find("union HandlerTypeHeader_;"), std::string::npos) << markdown;
                 EXPECT_NE(markdown.find("union alignas(1) HandlerTypeHeader_ {"), std::string::npos) << markdown;
@@ -1292,7 +1315,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             ++type_filename_member_counts[filename];
             type_report_filenames.emplace(filename);
             ++generated_type_total;
-            type_report_index << "| " << generated_type_total << " | `" << report.at("name").string()
+            type_report_index << "| " << generated_type_total << " | `" << markdown_entity_name(markdown)
                               << "` | [`" << filename << "`](types/" << filename << ") |\n";
             constexpr std::string_view markdown_link_start{"]("};
             for (auto link = markdown.find(markdown_link_start); link != std::string::npos;
@@ -1456,7 +1479,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
 
         instruction_total += static_cast<std::size_t>(report.at("originalInstructionCount").integer());
         pcode_total += static_cast<std::size_t>(report.at("pcodeOperationCount").integer());
-        summary << "| " << index + 1U << " | `" << report.at("name").string() << "` | `" << address << "` | "
+        summary << "| " << index + 1U << " | `" << markdown_entity_name(markdown) << "` | `" << address << "` | "
                 << report.at("originalInstructionCount").integer() << " | "
                 << report.at("pcodeOperationCount").integer() << " | [`" << filename << "`](" << filename
                 << ") |\n";

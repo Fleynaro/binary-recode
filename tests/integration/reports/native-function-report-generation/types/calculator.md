@@ -47,12 +47,12 @@ static_assert(alignof(Calculator) == 1, "ReCode type alignment mismatch: Calcula
 
 ---
 
-# Type `Calculator_`
+# Type `demangle_fixture::Calculator_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d536af2ea5799a7ea5b2123aaa43d8c471679944687e8fbe7c35e06304c58924`
-- **Name:** `Calculator_`
+- **Name:** `demangle_fixture::Calculator_`
 - **Namespace:** `demangle_fixture`
 - **Kind:** `structure`
 - **Path:** `PDB`

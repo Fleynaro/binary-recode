@@ -1,9 +1,9 @@
-# Type `TryBlockMap4`
+# Type `FH4::TryBlockMap4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.da6e8ae0c52453985844b2eb43e99201d8ffa44430456eb3bc2c8c07c4178a12`
-- **Name:** `TryBlockMap4`
+- **Name:** `FH4::TryBlockMap4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -19,7 +19,7 @@
 | 0 | `0x0` | `_numTryBlocks` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 1 | `0x8` | `_buffer` | `PdbSimplePointer_3` | `8 bytes` |  |
 | 2 | `0x10` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
-| 3 | `0x18` | `_tryBlock` | [`TryBlockMapEntry4`](tryblockmapentry4.md) | `16 bytes` |  |
+| 3 | `0x18` | `_tryBlock` | [`FH4::TryBlockMapEntry4`](tryblockmapentry4.md) | `16 bytes` |  |
 
 ## Generated C++
 

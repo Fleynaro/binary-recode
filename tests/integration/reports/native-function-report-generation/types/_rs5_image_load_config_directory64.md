@@ -41,7 +41,7 @@
 | 22 | `0x80` | `GuardCFFunctionTable` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 23 | `0x88` | `GuardCFFunctionCount` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 24 | `0x90` | `GuardFlags` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 25 | `0x94` | `CodeIntegrity` | [`LOAD_CONFIG_CODE_INTEGRITY`](load_config_code_integrity.md) | `12 bytes` |  |
+| 25 | `0x94` | `CodeIntegrity` | [`IMAGE::LOAD_CONFIG_CODE_INTEGRITY`](load_config_code_integrity.md) | `12 bytes` |  |
 | 26 | `0xA0` | `GuardAddressTakenIatEntryTable` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 27 | `0xA8` | `GuardAddressTakenIatEntryCount` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 28 | `0xB0` | `GuardLongJumpTargetTable` | [`uint8`](uint8.md) | `8 bytes` |  |

@@ -66,12 +66,12 @@ static_assert(offsetof(TextureAsset, height) == 20, "ReCode field offset mismatc
 
 ---
 
-# Type `TextureAsset_`
+# Type `engine::TextureAsset_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.280c552b1055f07104010ca4c8a0665dd45654471c4fede799eeb71df9524540`
-- **Name:** `TextureAsset_`
+- **Name:** `engine::TextureAsset_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

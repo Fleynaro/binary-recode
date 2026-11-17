@@ -1,9 +1,9 @@
-# Type `alloc`
+# Type `std::bad::alloc`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b0f42ad4a5256ef307f355091b0ec42f9ae471987a53c151ea12c51886621811`
-- **Name:** `alloc`
+- **Name:** `std::bad::alloc`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

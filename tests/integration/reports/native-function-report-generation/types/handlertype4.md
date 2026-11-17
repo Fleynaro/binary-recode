@@ -1,9 +1,9 @@
-# Type `HandlerType4`
+# Type `FH4::HandlerType4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.cbdef9b7be236fa6421581fd5f24ddd5c7caacde61a56960331d55b8395b08e9`
-- **Name:** `HandlerType4`
+- **Name:** `FH4::HandlerType4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `header` | [`HandlerTypeHeader_`](handlertypeheader.md) | `1 bytes` |  |
+| 0 | `0x0` | `header` | [`FH4::HandlerTypeHeader_`](handlertypeheader.md) | `1 bytes` |  |
 | 1 | `0x4` | `adjectives` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 2 | `0x8` | `dispType` | [`int4`](int4.md) | `4 bytes` |  |
 | 3 | `0xC` | `dispCatchObj` | [`uint4`](uint4.md) | `4 bytes` |  |

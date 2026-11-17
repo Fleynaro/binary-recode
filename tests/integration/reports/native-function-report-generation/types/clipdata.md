@@ -1,9 +1,9 @@
-# Type `CLIPDATA`
+# Type `tag::CLIPDATA`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b22fffa2c6dc4a2e1fde4a4a44af695acedbb2c470cff7705f0993c94b683916`
-- **Name:** `CLIPDATA`
+- **Name:** `tag::CLIPDATA`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

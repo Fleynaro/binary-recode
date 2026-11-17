@@ -1,9 +1,9 @@
-# Type `IDLDESC`
+# Type `tag::IDLDESC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.bf7d2622d29e814fba4a36ed0c639b16ca12a832dd8e39996497e51720d4ed43`
-- **Name:** `IDLDESC`
+- **Name:** `tag::IDLDESC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

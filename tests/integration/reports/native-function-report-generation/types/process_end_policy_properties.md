@@ -1,9 +1,9 @@
-# Type `process_end_policy_properties`
+# Type `acrt::get_process_end_policy::__l2::process_end_policy_properties`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7815d7aa7c9b859e6b98aa868da96bc51dcd5a86edcccb10bcfca444698beb14`
-- **Name:** `process_end_policy_properties`
+- **Name:** `acrt::get_process_end_policy::__l2::process_end_policy_properties`
 - **Namespace:** `acrt::get_process_end_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

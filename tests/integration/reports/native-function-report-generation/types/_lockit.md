@@ -1,9 +1,9 @@
-# Type `_Lockit`
+# Type `std::_Lockit`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.40a8e8ed52499c6082ca7f08732019e5b3abcaf666dc7eed51a56e581efe4b84`
-- **Name:** `_Lockit`
+- **Name:** `std::_Lockit`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

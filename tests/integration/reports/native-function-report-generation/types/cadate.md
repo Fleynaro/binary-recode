@@ -1,9 +1,9 @@
-# Type `CADATE`
+# Type `tag::CADATE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7dcc64f43fbe712c0864057fdccdc92247dce7388c7a16fb9613a4886495b2c4`
-- **Name:** `CADATE`
+- **Name:** `tag::CADATE`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

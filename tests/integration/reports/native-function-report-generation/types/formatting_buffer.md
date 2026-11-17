@@ -1,9 +1,9 @@
-# Type `formatting_buffer`
+# Type `crt::stdio_output::formatting_buffer`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f950c38c55a46439f481638c4051b6fbb178af0babb163270a9ba7738c76d502`
-- **Name:** `formatting_buffer`
+- **Name:** `crt::stdio_output::formatting_buffer`
 - **Namespace:** `crt::stdio_output`
 - **Kind:** `structure`
 - **Path:** `PDB`

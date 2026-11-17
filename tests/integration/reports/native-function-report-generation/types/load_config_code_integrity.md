@@ -1,9 +1,9 @@
-# Type `LOAD_CONFIG_CODE_INTEGRITY`
+# Type `IMAGE::LOAD_CONFIG_CODE_INTEGRITY`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.75740a0568a88c7e59e02c60828f49517a177dc32827461fb36db3e62c137357`
-- **Name:** `LOAD_CONFIG_CODE_INTEGRITY`
+- **Name:** `IMAGE::LOAD_CONFIG_CODE_INTEGRITY`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

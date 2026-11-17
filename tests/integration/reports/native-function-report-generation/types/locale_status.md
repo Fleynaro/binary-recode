@@ -1,9 +1,9 @@
-# Type `locale_status`
+# Type `crt::cached_ptd_host::locale_status`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.14a49bef068d4875c1ef65227c272e9bccc795af491a6f0d815f466bebd3c871`
-- **Name:** `locale_status`
+- **Name:** `crt::cached_ptd_host::locale_status`
 - **Namespace:** `crt::cached_ptd_host`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

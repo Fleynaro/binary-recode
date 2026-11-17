@@ -1,9 +1,9 @@
-# Type `CALPWSTR`
+# Type `tag::CALPWSTR`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c0faa31284a01c3662aa6e9aac7ae623e96ef38d3708254ec1131c03852fdb96`
-- **Name:** `CALPWSTR`
+- **Name:** `tag::CALPWSTR`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

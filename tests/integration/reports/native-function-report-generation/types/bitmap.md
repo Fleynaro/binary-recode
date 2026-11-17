@@ -1,9 +1,9 @@
-# Type `BITMAP`
+# Type `RTL::BITMAP`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.636f1481791be08978f71ece0cc8a2033f38a3bcfc0d902975acd727ba56f18a`
-- **Name:** `BITMAP`
+- **Name:** `RTL::BITMAP`
 - **Namespace:** `RTL`
 - **Kind:** `structure`
 - **Path:** `PDB`

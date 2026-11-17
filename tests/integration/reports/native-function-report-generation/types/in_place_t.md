@@ -1,9 +1,9 @@
-# Type `in_place_t`
+# Type `std::in_place_t`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ded8e49fc1beb02a94dc9facf11e24fc2232db7bc41a5d888a4b440b8cc8cb47`
-- **Name:** `in_place_t`
+- **Name:** `std::in_place_t`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

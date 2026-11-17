@@ -1,9 +1,9 @@
-# Type `CAI`
+# Type `tag::CAI`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.823c2e3236bac4819d90018f2458e1c534836c0bd50f7c955c4be43875f5a1ed`
-- **Name:** `CAI`
+- **Name:** `tag::CAI`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

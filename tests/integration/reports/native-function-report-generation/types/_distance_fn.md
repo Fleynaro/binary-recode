@@ -1,9 +1,9 @@
-# Type `_Distance_fn`
+# Type `std::ranges::_Distance_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a2e35bf5f54447ef294de17baa36e7931e26450da000951eb72b5521a3e23ed3`
-- **Name:** `_Distance_fn`
+- **Name:** `std::ranges::_Distance_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

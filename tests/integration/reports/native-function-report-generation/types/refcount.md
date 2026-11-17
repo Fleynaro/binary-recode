@@ -1,9 +1,9 @@
-# Type `refcount`
+# Type `crt::locale::refcount`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ff4c7f66e2d4b557a0cd77c79b3a605655b23e72f13e7858e9e94c5b51cd89cc`
-- **Name:** `refcount`
+- **Name:** `crt::locale::refcount`
 - **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`

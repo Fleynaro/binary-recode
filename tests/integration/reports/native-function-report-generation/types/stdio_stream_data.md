@@ -1,9 +1,9 @@
-# Type `stdio_stream_data`
+# Type `crt::stdio_stream_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.01efd95ec6a818c2da7460ef59c74b848390ef61b4ecace74aa22910d1568d96`
-- **Name:** `stdio_stream_data`
+- **Name:** `crt::stdio_stream_data`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -25,7 +25,7 @@
 | 6 | `0x1C` | `_charbuf` | [`int4`](int4.md) | `4 bytes` |  |
 | 7 | `0x20` | `_bufsiz` | [`int4`](int4.md) | `4 bytes` |  |
 | 8 | `0x28` | `_tmpfname` | `PdbSimplePointer_9` | `8 bytes` |  |
-| 9 | `0x30` | `_lock` | [`CRITICAL_SECTION`](critical_section.md) | `40 bytes` |  |
+| 9 | `0x30` | `_lock` | [`RTL::CRITICAL_SECTION`](critical_section.md) | `40 bytes` |  |
 
 ## Generated C++
 

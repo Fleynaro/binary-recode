@@ -1,9 +1,9 @@
-# Type `lowio_handle_data`
+# Type `crt::lowio_handle_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8ae9fc7f22326532e451858581ca3bd91a8ecb781281571a3e6ed4ef1e539013`
-- **Name:** `lowio_handle_data`
+- **Name:** `crt::lowio_handle_data`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,11 +16,11 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `lock` | [`CRITICAL_SECTION`](critical_section.md) | `40 bytes` |  |
+| 0 | `0x0` | `lock` | [`RTL::CRITICAL_SECTION`](critical_section.md) | `40 bytes` |  |
 | 1 | `0x28` | `osfhnd` | [`int8`](int8.md) | `8 bytes` |  |
 | 2 | `0x30` | `startpos` | [`int8`](int8.md) | `8 bytes` |  |
 | 3 | `0x38` | `osfile` | [`uint1`](uint1.md) | `1 bytes` |  |
-| 4 | `0x39` | `textmode` | [`lowio_text_mode`](lowio_text_mode.md) | `1 bytes` |  |
+| 4 | `0x39` | `textmode` | [`crt::lowio_text_mode`](lowio_text_mode.md) | `1 bytes` |  |
 | 5 | `0x3A` | `_pipe_lookahead` | `PdbFunctionType_7541` | `3 bytes` |  |
 | 6 | `0x3D` | `dbcsBufferUsed` | [`uint1`](uint1.md) | `1 bytes, bits 2..2` |  |
 | 7 | `0x3D` | `unicode` | [`uint1`](uint1.md) | `1 bytes, bits 0..0` |  |

@@ -1,9 +1,9 @@
-# Type `_Mismatch_fn`
+# Type `std::ranges::_Mismatch_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.16d5c820ce5be576f7a1d27f3edbbccb0b4d49118531583413918c2dda7adece`
-- **Name:** `_Mismatch_fn`
+- **Name:** `std::ranges::_Mismatch_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

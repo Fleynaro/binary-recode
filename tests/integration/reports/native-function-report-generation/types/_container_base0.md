@@ -1,9 +1,9 @@
-# Type `_Container_base0`
+# Type `std::_Container_base0`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.aa68d96488d0bbeff957bb4a2af8fbff9814b60bd144dbca9023f8e3ea986c7b`
-- **Name:** `_Container_base0`
+- **Name:** `std::_Container_base0`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

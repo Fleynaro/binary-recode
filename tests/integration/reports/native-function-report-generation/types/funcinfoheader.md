@@ -1,9 +1,9 @@
-# Type `FuncInfoHeader`
+# Type `FH4::FuncInfoHeader`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.14e3b47778655241808280e8eb763d097ee74bc3f6bbd8553635091695aed9d7`
-- **Name:** `FuncInfoHeader`
+- **Name:** `FH4::FuncInfoHeader`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`

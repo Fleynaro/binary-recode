@@ -1,9 +1,9 @@
-# Type `TYPEATTR`
+# Type `tag::TYPEATTR`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.4268e03aff71f52c299df47046c4efa357a9ad5ddc559d90e22d5b09f44b48d4`
-- **Name:** `TYPEATTR`
+- **Name:** `tag::TYPEATTR`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -23,7 +23,7 @@
 | 4 | `0x1C` | `memidDestructor` | [`int4`](int4.md) | `4 bytes` |  |
 | 5 | `0x20` | `lpstrSchema` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 6 | `0x28` | `cbSizeInstance` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 7 | `0x2C` | `typekind` | [`TYPEKIND`](typekind.md) | `4 bytes` |  |
+| 7 | `0x2C` | `typekind` | [`tag::TYPEKIND`](typekind.md) | `4 bytes` |  |
 | 8 | `0x30` | `cFuncs` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 9 | `0x32` | `cVars` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 10 | `0x34` | `cImplTypes` | [`uint2`](uint2.md) | `2 bytes` |  |
@@ -32,8 +32,8 @@
 | 13 | `0x3A` | `wTypeFlags` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 14 | `0x3C` | `wMajorVerNum` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 15 | `0x3E` | `wMinorVerNum` | [`uint2`](uint2.md) | `2 bytes` |  |
-| 16 | `0x40` | `tdescAlias` | [`TYPEDESC`](typedesc.md) | `16 bytes` |  |
-| 17 | `0x50` | `idldescType` | [`IDLDESC`](idldesc.md) | `16 bytes` |  |
+| 16 | `0x40` | `tdescAlias` | [`tag::TYPEDESC`](typedesc.md) | `16 bytes` |  |
+| 17 | `0x50` | `idldescType` | [`tag::IDLDESC`](idldesc.md) | `16 bytes` |  |
 
 ## Generated C++
 

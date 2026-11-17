@@ -1,9 +1,9 @@
-# Type `DISPPARAMS`
+# Type `tag::DISPPARAMS`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a37f1a111872402365f401ffbacc46ef9c10b51dc740b6a07249cc561f6b9cbf`
-- **Name:** `DISPPARAMS`
+- **Name:** `tag::DISPPARAMS`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

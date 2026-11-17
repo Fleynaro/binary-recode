@@ -1,9 +1,9 @@
-# Type `endian`
+# Type `std::endian`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.de906214446b1e01673ef89ec6c9ceb5924b7e0a99155139196e9c20123a90d0`
-- **Name:** `endian`
+- **Name:** `std::endian`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

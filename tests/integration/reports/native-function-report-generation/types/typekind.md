@@ -1,9 +1,9 @@
-# Type `TYPEKIND`
+# Type `tag::TYPEKIND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ffaf0e257657297355ce22525623c7b0fd2c6b63a6530c3a2c844106e34a3071`
-- **Name:** `TYPEKIND`
+- **Name:** `tag::TYPEKIND`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

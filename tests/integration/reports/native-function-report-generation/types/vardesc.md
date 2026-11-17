@@ -1,9 +1,9 @@
-# Type `VARDESC`
+# Type `tag::VARDESC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8fa4fcabbfa9a11c13d2e217d0779d4f5eca94d0003f608bbe0eab102a686b47`
-- **Name:** `VARDESC`
+- **Name:** `tag::VARDESC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -20,9 +20,9 @@
 | 1 | `0x8` | `lpstrSchema` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 2 | `0x10` | `lpvarValue` | `PdbFunctionType_7843` | `8 bytes` |  |
 | 3 | `0x10` | `oInst` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 4 | `0x18` | `elemdescVar` | [`ELEMDESC`](elemdesc.md) | `32 bytes` |  |
+| 4 | `0x18` | `elemdescVar` | [`tag::ELEMDESC`](elemdesc.md) | `32 bytes` |  |
 | 5 | `0x38` | `wVarFlags` | [`uint2`](uint2.md) | `2 bytes` |  |
-| 6 | `0x3C` | `varkind` | [`VARKIND`](varkind.md) | `4 bytes` |  |
+| 6 | `0x3C` | `varkind` | [`tag::VARKIND`](varkind.md) | `4 bytes` |  |
 
 ## Generated C++
 

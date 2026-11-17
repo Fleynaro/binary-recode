@@ -1,9 +1,9 @@
-# Type `TYSPEC`
+# Type `tag::TYSPEC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e858f1ba1e4126cba424741cac73b759b6fae539695540da2a1b1fc14ddd4534`
-- **Name:** `TYSPEC`
+- **Name:** `tag::TYSPEC`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

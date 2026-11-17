@@ -1,9 +1,9 @@
-# Type `PROPVARIANT`
+# Type `tag::PROPVARIANT`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.bf9c49bcca3aff0318f072c3f146a3834e4530baf4560ba4b79a7ab52146c2a5`
-- **Name:** `PROPVARIANT`
+- **Name:** `tag::PROPVARIANT`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,41 +16,41 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `decVal` | [`DEC`](dec.md) | `16 bytes` |  |
+| 0 | `0x0` | `decVal` | [`tag::DEC`](dec.md) | `16 bytes` |  |
 | 1 | `0x0` | `vt` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 2 | `0x2` | `wReserved1` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 3 | `0x4` | `wReserved2` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 4 | `0x6` | `wReserved3` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 5 | `0x8` | `__OBSOLETE__VARIANT_BOOL` | [`int2`](int2.md) | `2 bytes` |  |
 | 6 | `0x8` | `bVal` | [`uint1`](uint1.md) | `1 bytes` |  |
-| 7 | `0x8` | `blob` | [`BLOB`](blob.md) | `16 bytes` |  |
+| 7 | `0x8` | `blob` | [`tag::BLOB`](blob.md) | `16 bytes` |  |
 | 8 | `0x8` | `boolVal` | [`int2`](int2.md) | `2 bytes` |  |
 | 9 | `0x8` | `bstrVal` | `PdbSimplePointer_10` | `8 bytes` |  |
-| 10 | `0x8` | `bstrblobVal` | [`BSTRBLOB`](bstrblob.md) | `16 bytes` |  |
+| 10 | `0x8` | `bstrblobVal` | [`tag::BSTRBLOB`](bstrblob.md) | `16 bytes` |  |
 | 11 | `0x8` | `cVal` | [`int1`](int1.md) | `1 bytes` |  |
-| 12 | `0x8` | `cabool` | [`CABOOL`](cabool.md) | `16 bytes` |  |
-| 13 | `0x8` | `cabstr` | [`CABSTR`](cabstr.md) | `16 bytes` |  |
-| 14 | `0x8` | `cabstrblob` | [`CABSTRBLOB`](cabstrblob.md) | `16 bytes` |  |
-| 15 | `0x8` | `cac` | [`CAC`](cac.md) | `16 bytes` |  |
-| 16 | `0x8` | `caclipdata` | [`CACLIPDATA`](caclipdata.md) | `16 bytes` |  |
-| 17 | `0x8` | `cacy` | [`CACY`](cacy.md) | `16 bytes` |  |
-| 18 | `0x8` | `cadate` | [`CADATE`](cadate.md) | `16 bytes` |  |
-| 19 | `0x8` | `cadbl` | [`CADBL`](cadbl.md) | `16 bytes` |  |
-| 20 | `0x8` | `cafiletime` | [`CAFILETIME`](cafiletime.md) | `16 bytes` |  |
-| 21 | `0x8` | `caflt` | [`CAFLT`](caflt.md) | `16 bytes` |  |
-| 22 | `0x8` | `cah` | [`CAH`](cah.md) | `16 bytes` |  |
-| 23 | `0x8` | `cai` | [`CAI`](cai.md) | `16 bytes` |  |
-| 24 | `0x8` | `cal` | [`CAL`](cal.md) | `16 bytes` |  |
-| 25 | `0x8` | `calpstr` | [`CALPSTR`](calpstr.md) | `16 bytes` |  |
-| 26 | `0x8` | `calpwstr` | [`CALPWSTR`](calpwstr.md) | `16 bytes` |  |
-| 27 | `0x8` | `capropvar` | [`CAPROPVARIANT`](capropvariant.md) | `16 bytes` |  |
-| 28 | `0x8` | `cascode` | [`CASCODE`](cascode.md) | `16 bytes` |  |
-| 29 | `0x8` | `caub` | [`CAUB`](caub.md) | `16 bytes` |  |
-| 30 | `0x8` | `cauh` | [`CAUH`](cauh.md) | `16 bytes` |  |
-| 31 | `0x8` | `caui` | [`CAUI`](caui.md) | `16 bytes` |  |
-| 32 | `0x8` | `caul` | [`CAUL`](caul.md) | `16 bytes` |  |
-| 33 | `0x8` | `cauuid` | [`CACLSID`](caclsid.md) | `16 bytes` |  |
-| 34 | `0x8` | `cyVal` | [`CY`](cy.md) | `8 bytes` |  |
+| 12 | `0x8` | `cabool` | [`tag::CABOOL`](cabool.md) | `16 bytes` |  |
+| 13 | `0x8` | `cabstr` | [`tag::CABSTR`](cabstr.md) | `16 bytes` |  |
+| 14 | `0x8` | `cabstrblob` | [`tag::CABSTRBLOB`](cabstrblob.md) | `16 bytes` |  |
+| 15 | `0x8` | `cac` | [`tag::CAC`](cac.md) | `16 bytes` |  |
+| 16 | `0x8` | `caclipdata` | [`tag::CACLIPDATA`](caclipdata.md) | `16 bytes` |  |
+| 17 | `0x8` | `cacy` | [`tag::CACY`](cacy.md) | `16 bytes` |  |
+| 18 | `0x8` | `cadate` | [`tag::CADATE`](cadate.md) | `16 bytes` |  |
+| 19 | `0x8` | `cadbl` | [`tag::CADBL`](cadbl.md) | `16 bytes` |  |
+| 20 | `0x8` | `cafiletime` | [`tag::CAFILETIME`](cafiletime.md) | `16 bytes` |  |
+| 21 | `0x8` | `caflt` | [`tag::CAFLT`](caflt.md) | `16 bytes` |  |
+| 22 | `0x8` | `cah` | [`tag::CAH`](cah.md) | `16 bytes` |  |
+| 23 | `0x8` | `cai` | [`tag::CAI`](cai.md) | `16 bytes` |  |
+| 24 | `0x8` | `cal` | [`tag::CAL`](cal.md) | `16 bytes` |  |
+| 25 | `0x8` | `calpstr` | [`tag::CALPSTR`](calpstr.md) | `16 bytes` |  |
+| 26 | `0x8` | `calpwstr` | [`tag::CALPWSTR`](calpwstr.md) | `16 bytes` |  |
+| 27 | `0x8` | `capropvar` | [`tag::CAPROPVARIANT`](capropvariant.md) | `16 bytes` |  |
+| 28 | `0x8` | `cascode` | [`tag::CASCODE`](cascode.md) | `16 bytes` |  |
+| 29 | `0x8` | `caub` | [`tag::CAUB`](caub.md) | `16 bytes` |  |
+| 30 | `0x8` | `cauh` | [`tag::CAUH`](cauh.md) | `16 bytes` |  |
+| 31 | `0x8` | `caui` | [`tag::CAUI`](caui.md) | `16 bytes` |  |
+| 32 | `0x8` | `caul` | [`tag::CAUL`](caul.md) | `16 bytes` |  |
+| 33 | `0x8` | `cauuid` | [`tag::CACLSID`](caclsid.md) | `16 bytes` |  |
+| 34 | `0x8` | `cyVal` | [`tag::CY`](cy.md) | `8 bytes` |  |
 | 35 | `0x8` | `date` | [`double`](double.md) | `8 bytes` |  |
 | 36 | `0x8` | `dblVal` | [`double`](double.md) | `8 bytes` |  |
 | 37 | `0x8` | `filetime` | [`_FILETIME`](_filetime.md) | `8 bytes` |  |

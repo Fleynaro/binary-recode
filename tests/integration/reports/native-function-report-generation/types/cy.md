@@ -1,9 +1,9 @@
-# Type `CY`
+# Type `tag::CY`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8e95e79b5de10941ed09a88611e31fc65f61dd77c06d3e2cb04aa8f2b2b205b0`
-- **Name:** `CY`
+- **Name:** `tag::CY`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

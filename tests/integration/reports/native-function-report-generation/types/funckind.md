@@ -1,9 +1,9 @@
-# Type `FUNCKIND`
+# Type `tag::FUNCKIND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.41f5b0272d85f166afa027aa3c7f9f396de1f607d20714884240bd8927466312`
-- **Name:** `FUNCKIND`
+- **Name:** `tag::FUNCKIND`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

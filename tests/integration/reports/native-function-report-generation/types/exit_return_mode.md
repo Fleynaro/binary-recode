@@ -1,9 +1,9 @@
-# Type `exit_return_mode`
+# Type `crt::exit_return_mode`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f6ab20aa9cfd87f94c41211de6be54e6535aba898c94a39a97de28b13c5f95ed`
-- **Name:** `exit_return_mode`
+- **Name:** `crt::exit_return_mode`
 - **Namespace:** `crt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

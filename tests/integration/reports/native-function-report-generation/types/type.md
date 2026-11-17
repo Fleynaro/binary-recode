@@ -1,9 +1,9 @@
-# Type `Type`
+# Type `FH4::UnwindMapEntry4::Type`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.9193d6330c77dcc7e2b566ca8ec9f1e63dc93122c17362859db67b3360ba27a7`
-- **Name:** `Type`
+- **Name:** `FH4::UnwindMapEntry4::Type`
 - **Namespace:** `FH4::UnwindMapEntry4`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

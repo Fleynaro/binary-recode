@@ -1,9 +1,9 @@
-# Type `FuncInfo4`
+# Type `FH4::FuncInfo4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e53df3bebe19d9b016090f6dfb104607c019ba6d655d64d400d411fce88a8901`
-- **Name:** `FuncInfo4`
+- **Name:** `FH4::FuncInfo4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `header` | [`FuncInfoHeader`](funcinfoheader.md) | `1 bytes` |  |
+| 0 | `0x0` | `header` | [`FH4::FuncInfoHeader`](funcinfoheader.md) | `1 bytes` |  |
 | 1 | `0x4` | `bbtFlags` | [`uint4`](uint4.md) | `4 bytes` |  |
 | 2 | `0x8` | `dispUnwindMap` | [`int4`](int4.md) | `4 bytes` |  |
 | 3 | `0xC` | `dispTryBlockMap` | [`int4`](int4.md) | `4 bytes` |  |

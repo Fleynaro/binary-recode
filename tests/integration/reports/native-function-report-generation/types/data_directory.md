@@ -1,9 +1,9 @@
-# Type `DATA_DIRECTORY`
+# Type `IMAGE::DATA_DIRECTORY`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1568ef4bcac6fb241510685d54a11c2202594feb974c9bdff5490a4b4a9fa1c7`
-- **Name:** `DATA_DIRECTORY`
+- **Name:** `IMAGE::DATA_DIRECTORY`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

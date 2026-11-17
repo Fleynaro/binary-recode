@@ -1,9 +1,9 @@
-# Type `fenv_abstract_control`
+# Type `acrt::fenv_abstract_control`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c2ab74ebf7daeae78f0d4268e40016fa24f72424f09000232bb6acba8b3450c4`
-- **Name:** `fenv_abstract_control`
+- **Name:** `acrt::fenv_abstract_control`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

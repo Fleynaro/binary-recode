@@ -1,9 +1,9 @@
-# Type `UnwindMapEntry4_`
+# Type `FH4::UnwindMapEntry4_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d33de3d48cfea79bb6fae6815f16f0403f8f313fa1394925156aac69fc0a12aa`
-- **Name:** `UnwindMapEntry4_`
+- **Name:** `FH4::UnwindMapEntry4_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `nextOffset` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x4` | `type` | [`Type`](type.md) | `4 bytes` |  |
+| 1 | `0x4` | `type` | [`FH4::UnwindMapEntry4::Type`](type.md) | `4 bytes` |  |
 | 2 | `0x8` | `action` | [`int4`](int4.md) | `4 bytes` |  |
 | 3 | `0xC` | `object` | [`uint4`](uint4.md) | `4 bytes` |  |
 

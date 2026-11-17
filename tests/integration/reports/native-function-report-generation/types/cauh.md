@@ -1,9 +1,9 @@
-# Type `CAUH`
+# Type `tag::CAUH`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1be0a5e18eee0c34e356089ed6003b4209aee186721384bab3b0b9b67e995248`
-- **Name:** `CAUH`
+- **Name:** `tag::CAUH`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

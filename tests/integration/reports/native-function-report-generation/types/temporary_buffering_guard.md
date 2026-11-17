@@ -1,9 +1,9 @@
-# Type `temporary_buffering_guard`
+# Type `acrt::stdio::temporary_buffering_guard`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7f07b91e93f908911f8892e564569706056f1b3108e65da83190b0b494824190`
-- **Name:** `temporary_buffering_guard`
+- **Name:** `acrt::stdio::temporary_buffering_guard`
 - **Namespace:** `acrt::stdio`
 - **Kind:** `structure`
 - **Path:** `PDB`

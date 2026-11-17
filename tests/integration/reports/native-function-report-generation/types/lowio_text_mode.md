@@ -1,9 +1,9 @@
-# Type `lowio_text_mode`
+# Type `crt::lowio_text_mode`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c7d866dfb8c4ec861b31b0ad904ffc4d5c1f8b64892f2e898246f0ed39ac30ab`
-- **Name:** `lowio_text_mode`
+- **Name:** `crt::lowio_text_mode`
 - **Namespace:** `crt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

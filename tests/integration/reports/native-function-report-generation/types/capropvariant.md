@@ -1,9 +1,9 @@
-# Type `CAPROPVARIANT`
+# Type `tag::CAPROPVARIANT`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.15d7b8300bf2161e11126caddca071dd9f45436954200c3bfdd02376f541eade`
-- **Name:** `CAPROPVARIANT`
+- **Name:** `tag::CAPROPVARIANT`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

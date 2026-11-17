@@ -1,9 +1,9 @@
-# Type `unpack_index`
+# Type `crt::strtox::multiply_by_power_of_ten::__l2::unpack_index`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fc2823e760fc364d9e2629046c2a8a15e70d358415bb325e50d0e5d591612818`
-- **Name:** `unpack_index`
+- **Name:** `crt::strtox::multiply_by_power_of_ten::__l2::unpack_index`
 - **Namespace:** `crt::strtox::multiply_by_power_of_ten::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

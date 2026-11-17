@@ -1,9 +1,9 @@
-# Type `data_public`
+# Type `crt::locale::data_public`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a68ba1a331d36f3c428ebeb96140ca80dedc93034aac39a0a830c74bb2a4fec3`
-- **Name:** `data_public`
+- **Name:** `crt::locale::data_public`
 - **Namespace:** `crt::locale`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `URLZONE`
+# Type `tag::URLZONE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8f9fde2b0a6c216e2763a06f97a853c357fdc647de3db92790f81eb606976d81`
-- **Name:** `URLZONE`
+- **Name:** `tag::URLZONE`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

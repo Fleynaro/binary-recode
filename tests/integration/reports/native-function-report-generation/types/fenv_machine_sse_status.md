@@ -1,9 +1,9 @@
-# Type `fenv_machine_sse_status`
+# Type `acrt::fenv_machine_sse_status`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d85a6b5f479a1358e44eaecdb6466c7fd19a510d856ab7f11b60e24fd1e48bac`
-- **Name:** `fenv_machine_sse_status`
+- **Name:** `acrt::fenv_machine_sse_status`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

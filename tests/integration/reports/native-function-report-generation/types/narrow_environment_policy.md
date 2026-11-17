@@ -1,9 +1,9 @@
-# Type `narrow_environment_policy`
+# Type `scrt::narrow_environment_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.afac86ef8ef020d32a005c81fdf100c3aa47b7c4c58ea607035ab637205519de`
-- **Name:** `narrow_environment_policy`
+- **Name:** `scrt::narrow_environment_policy`
 - **Namespace:** `scrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

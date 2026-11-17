@@ -1,9 +1,9 @@
-# Type `lock_id`
+# Type `acrt::lock_id`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0837046239dddd1a6cb370e828125428c001b23fc70d74430b9ba05de632ab9a`
-- **Name:** `lock_id`
+- **Name:** `acrt::lock_id`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`
@@ -87,12 +87,12 @@ static_assert(alignof(lock_id) == 4, "ReCode enum alignment mismatch: lock_id");
 
 ---
 
-# Type `lock_id`
+# Type `vcrt::lock_id`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a31bffb938fde5a89a7955d0096dfeffdec0c9336a66edcf2bbd51a765a4fd5e`
-- **Name:** `lock_id`
+- **Name:** `vcrt::lock_id`
 - **Namespace:** `vcrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

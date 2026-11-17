@@ -1,9 +1,9 @@
-# Type `cast`
+# Type `std::bad::cast`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e4acfe6c30dbbc4b5498cef6ddb40c1d584bfd1b0af6bd86ff727a6d964ded9d`
-- **Name:** `cast`
+- **Name:** `std::bad::cast`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `CHANGEKIND`
+# Type `tag::CHANGEKIND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.72acfccfbbfc51c9246533f923eebcc19e74968cfca6d7bc987fdd0a74f9c16a`
-- **Name:** `CHANGEKIND`
+- **Name:** `tag::CHANGEKIND`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

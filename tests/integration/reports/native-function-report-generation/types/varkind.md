@@ -1,9 +1,9 @@
-# Type `VARKIND`
+# Type `tag::VARKIND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b537c59054ff90c345cc51c75153957cf797946e18f77892bf29d5af990a5ecd`
-- **Name:** `VARKIND`
+- **Name:** `tag::VARKIND`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `SYSTEM_OVERRIDE_ENUM`
+# Type `RTL::SYSTEM_OVERRIDE_ENUM`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7afdc945f031307df7a67aa6044cab66e14ea85c4ad4bb34098139e41efc701c`
-- **Name:** `SYSTEM_OVERRIDE_ENUM`
+- **Name:** `RTL::SYSTEM_OVERRIDE_ENUM`
 - **Namespace:** `RTL`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -21,7 +21,7 @@
 | 2 | `0x8` | `ExceptionRecord` | `PdbFunctionType_4457` | `8 bytes` |  |
 | 3 | `0x10` | `ExceptionAddress` | `PdbVoidPointer` | `8 bytes` |  |
 | 4 | `0x18` | `NumberParameters` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 5 | `0x20` | `params` | [`EHParameters`](ehparameters.md) | `32 bytes` |  |
+| 5 | `0x20` | `params` | [`EHExceptionRecord::EHParameters`](ehparameters.md) | `32 bytes` |  |
 
 ## Generated C++
 

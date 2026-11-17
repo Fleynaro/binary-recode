@@ -1,9 +1,9 @@
-# Type `no_argv_policy`
+# Type `scrt::no_argv_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ec4e05d7bfeb3f969963708a5766bf92a69f3ac6fd08f5a58e6ac234a9c52444`
-- **Name:** `no_argv_policy`
+- **Name:** `scrt::no_argv_policy`
 - **Namespace:** `scrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

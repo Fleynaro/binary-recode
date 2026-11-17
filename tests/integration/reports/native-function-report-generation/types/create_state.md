@@ -1,9 +1,9 @@
-# Type `CREATE_STATE`
+# Type `PS::CREATE_STATE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.12288d852ca600c2e07dc093e134ec6f5ef876354bec5dfa84c0f3acead361d5`
-- **Name:** `CREATE_STATE`
+- **Name:** `PS::CREATE_STATE`
 - **Namespace:** `PS`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

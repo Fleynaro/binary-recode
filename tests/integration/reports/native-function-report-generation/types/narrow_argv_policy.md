@@ -1,9 +1,9 @@
-# Type `narrow_argv_policy`
+# Type `scrt::narrow_argv_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.365c7c151204c6fa862f3aa38dc6653d2ceed8d8dcb31b9075d71bc714846863`
-- **Name:** `narrow_argv_policy`
+- **Name:** `scrt::narrow_argv_policy`
 - **Namespace:** `scrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

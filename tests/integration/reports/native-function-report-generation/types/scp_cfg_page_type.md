@@ -1,9 +1,9 @@
-# Type `SCP_CFG_PAGE_TYPE`
+# Type `RTL::SCP_CFG_PAGE_TYPE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.6d9fac0b952eaec301f6f1dc9c4e1d81900989106e2bb0f4050778a5bb93208f`
-- **Name:** `SCP_CFG_PAGE_TYPE`
+- **Name:** `RTL::SCP_CFG_PAGE_TYPE`
 - **Namespace:** `RTL`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

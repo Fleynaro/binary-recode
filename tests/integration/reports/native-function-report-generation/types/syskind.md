@@ -1,9 +1,9 @@
-# Type `SYSKIND`
+# Type `tag::SYSKIND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.88c876e9e7abfd9f43b6ff1c9b94fffcb5ec4e84b8f5fbbf0db9ca23c22aa45b`
-- **Name:** `SYSKIND`
+- **Name:** `tag::SYSKIND`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

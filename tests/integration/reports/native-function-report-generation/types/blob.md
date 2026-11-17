@@ -1,9 +1,9 @@
-# Type `BLOB`
+# Type `tag::BLOB`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.131f65566e7c700d796d980dfbbd379f80c73500ed99402ac6816501d52c2ce5`
-- **Name:** `BLOB`
+- **Name:** `tag::BLOB`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

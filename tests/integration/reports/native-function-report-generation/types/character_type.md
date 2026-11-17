@@ -1,9 +1,9 @@
-# Type `character_type`
+# Type `crt::stdio_output::character_type`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.4f5853fd4386b5520e06574b54de0f39a7ef10b325423092f699463936824106`
-- **Name:** `character_type`
+- **Name:** `crt::stdio_output::character_type`
 - **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

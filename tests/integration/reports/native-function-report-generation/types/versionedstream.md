@@ -1,9 +1,9 @@
-# Type `VersionedStream`
+# Type `tag::VersionedStream`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b8d3a0db5e91d1df9b725b3dff77f00343eca72d2ea01a630f2b8b3c212010c7`
-- **Name:** `VersionedStream`
+- **Name:** `tag::VersionedStream`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

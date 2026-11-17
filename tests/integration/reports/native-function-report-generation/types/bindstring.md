@@ -1,9 +1,9 @@
-# Type `BINDSTRING`
+# Type `tag::BINDSTRING`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.19c88c57c2039e80ea8e352037f298b39671ed475f81f1c6543fd89176c34c04`
-- **Name:** `BINDSTRING`
+- **Name:** `tag::BINDSTRING`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

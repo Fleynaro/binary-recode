@@ -1,9 +1,9 @@
-# Type `CLSCTX`
+# Type `tag::CLSCTX`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c0981ff5d9b7d1d5cef2822dc1a9cf8a468132ca79d7b0e67d0209506442a31b`
-- **Name:** `CLSCTX`
+- **Name:** `tag::CLSCTX`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

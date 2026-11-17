@@ -1,9 +1,9 @@
-# Type `DEC`
+# Type `tag::DEC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.3fee05a2e604c0aba159146873114cc6988dcc2410feaa16d963602b19e6cdaa`
-- **Name:** `DEC`
+- **Name:** `tag::DEC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

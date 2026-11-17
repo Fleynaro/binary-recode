@@ -1,9 +1,9 @@
-# Type `fp_class`
+# Type `acrt::fp_class`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b537fe90429e4b49041933d2b94263edbdb1d5400a64ec5d5704388315319684`
-- **Name:** `fp_class`
+- **Name:** `acrt::fp_class`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

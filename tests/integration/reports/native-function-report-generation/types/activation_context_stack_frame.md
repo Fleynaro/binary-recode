@@ -1,9 +1,9 @@
-# Type `ACTIVATION_CONTEXT_STACK_FRAME`
+# Type `RTL::ACTIVATION_CONTEXT_STACK_FRAME`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.eef4e95b513de09a2ad17dcdd47534391369cfb44913d2cf0af3c9e417077b2e`
-- **Name:** `ACTIVATION_CONTEXT_STACK_FRAME`
+- **Name:** `RTL::ACTIVATION_CONTEXT_STACK_FRAME`
 - **Namespace:** `RTL`
 - **Kind:** `structure`
 - **Path:** `PDB`

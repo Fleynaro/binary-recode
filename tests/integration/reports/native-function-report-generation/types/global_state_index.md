@@ -1,9 +1,9 @@
-# Type `global_state_index`
+# Type `crt::state_management::global_state_index`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d2596195a36df59f32b0dd8a7fd8ee1e14573ea94085f5c372a2dfc1bea4886b`
-- **Name:** `global_state_index`
+- **Name:** `crt::state_management::global_state_index`
 - **Namespace:** `crt::state_management`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

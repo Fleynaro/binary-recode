@@ -1,9 +1,9 @@
-# Type `SECTION_HEADER`
+# Type `IMAGE::SECTION_HEADER`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.11ddf0bbb7d4c77b7b972d41461d63651b2b931a319ecd84bbd2bbbfc4081535`
-- **Name:** `SECTION_HEADER`
+- **Name:** `IMAGE::SECTION_HEADER`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

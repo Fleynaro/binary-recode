@@ -1,9 +1,9 @@
-# Type `info_node`
+# Type `type::info_node`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e37ce4b778e97bcc04c5b368bbd953d44b5265e6ff87aebcd36800ced80b71ef`
-- **Name:** `info_node`
+- **Name:** `type::info_node`
 - **Namespace:** `type`
 - **Kind:** `structure`
 - **Path:** `PDB`

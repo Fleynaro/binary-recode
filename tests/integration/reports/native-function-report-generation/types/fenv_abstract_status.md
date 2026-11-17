@@ -1,9 +1,9 @@
-# Type `fenv_abstract_status`
+# Type `acrt::fenv_abstract_status`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d1aa01730e1048095f105f0fc710a526513d8a539eeacf458e280c0aabdd49b9`
-- **Name:** `fenv_abstract_status`
+- **Name:** `acrt::fenv_abstract_status`
 - **Namespace:** `acrt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

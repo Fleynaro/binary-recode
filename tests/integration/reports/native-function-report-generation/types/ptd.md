@@ -1,9 +1,9 @@
-# Type `ptd`
+# Type `acrt::ptd`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1c8d8a3322ceb96d4692ce1c33da7e12ae74bcf8d326ef45e1587ecb185ae098`
-- **Name:** `ptd`
+- **Name:** `acrt::ptd`
 - **Namespace:** `acrt`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -36,7 +36,7 @@
 | 17 | `0x80` | `_wcserror_buffer` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 18 | `0x88` | `_multibyte_info` | `PdbFunctionType_4227` | `8 bytes` |  |
 | 19 | `0x90` | `_locale_info` | `PdbFunctionType_4221` | `8 bytes` |  |
-| 20 | `0x98` | `_setloc_data` | [`qualified_locale_data`](qualified_locale_data.md) | `776 bytes` |  |
+| 20 | `0x98` | `_setloc_data` | [`crt::qualified_locale_data`](qualified_locale_data.md) | `776 bytes` |  |
 | 21 | `0x3A0` | `_setloc_downlevel_data` | `PdbFunctionType_4446` | `8 bytes` |  |
 | 22 | `0x3A8` | `_own_locale` | [`int4`](int4.md) | `4 bytes` |  |
 | 23 | `0x3AC` | `_putch_buffer` | `PdbFunctionType_4447` | `5 bytes` |  |
@@ -161,12 +161,12 @@ static_assert(offsetof(ptd, _beginthread_context) == 960, "ReCode field offset m
 
 ---
 
-# Type `ptd`
+# Type `vcrt::ptd`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fc32dc8c206e86711c9053b424b8bd89669e91e8e9e10e485de9241fb77ee470`
-- **Name:** `ptd`
+- **Name:** `vcrt::ptd`
 - **Namespace:** `vcrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

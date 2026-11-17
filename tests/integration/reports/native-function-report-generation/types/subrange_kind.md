@@ -1,9 +1,9 @@
-# Type `subrange_kind`
+# Type `std::ranges::subrange_kind`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a686f6a3d33fa4db181b7bc8ac11500e7ec73c772279b1c91772442ab4de0a0b`
-- **Name:** `subrange_kind`
+- **Name:** `std::ranges::subrange_kind`
 - **Namespace:** `std::ranges`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

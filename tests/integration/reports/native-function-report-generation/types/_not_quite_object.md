@@ -1,9 +1,9 @@
-# Type `_Not_quite_object`
+# Type `std::ranges::_Not_quite_object`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1013f49438425cd4db02f7d0271269d99a644515ab590eac3b4d6b3939addf36`
-- **Name:** `_Not_quite_object`
+- **Name:** `std::ranges::_Not_quite_object`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

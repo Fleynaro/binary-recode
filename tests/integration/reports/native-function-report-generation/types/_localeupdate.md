@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_ptd` | `PdbFunctionType_4508` | `8 bytes` |  |
-| 1 | `0x8` | `_locale_pointers` | [`pointers`](pointers.md) | `16 bytes` |  |
+| 1 | `0x8` | `_locale_pointers` | [`crt::locale::pointers`](pointers.md) | `16 bytes` |  |
 | 2 | `0x18` | `_updated` | [`bool`](bool.md) | `1 bytes` |  |
 
 ## Generated C++

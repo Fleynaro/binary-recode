@@ -1,9 +1,9 @@
-# Type `windowing_model_policy_properties`
+# Type `acrt::get_windowing_model_policy::__l2::windowing_model_policy_properties`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f75a46e88bfdc392966978949d2b66366b6f758cfc0fde18b1fa98ed5e32ee28`
-- **Name:** `windowing_model_policy_properties`
+- **Name:** `acrt::get_windowing_model_policy::__l2::windowing_model_policy_properties`
 - **Namespace:** `acrt::get_windowing_model_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

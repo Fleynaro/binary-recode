@@ -1,9 +1,9 @@
-# Type `COINITBASE`
+# Type `tag::COINITBASE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e3d530ada28ec7099026b27ae7883fddc739b9de092f5d99677b0483fdd9c52d`
-- **Name:** `COINITBASE`
+- **Name:** `tag::COINITBASE`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

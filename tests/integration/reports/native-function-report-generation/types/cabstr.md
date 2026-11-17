@@ -1,9 +1,9 @@
-# Type `CABSTR`
+# Type `tag::CABSTR`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b6a895331293ebeb43c1099b8239aa5183bcae6a9b92574f0646b5c63be764e7`
-- **Name:** `CABSTR`
+- **Name:** `tag::CABSTR`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `ShutdownType`
+# Type `tag::ShutdownType`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1411e6324b57ad05788005ae278aff61b2b9775df5776114bb9c03355f8d57c4`
-- **Name:** `ShutdownType`
+- **Name:** `tag::ShutdownType`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -3549,11 +3549,16 @@ public:
                 sql += '(' + std::to_string(index) + ",?)";
                 parameters.push_back(unique_type_ids[offset + index]);
             }
-            sql += ") SELECT requested.type_id,data_types.name,data_types.kind FROM requested "
+            sql += ") SELECT requested.type_id,data_types.name,COALESCE(type_search.namespace,''),data_types.kind "
+                   "FROM requested "
                    "CROSS JOIN data_types CROSS JOIN current_entity_events current "
+                   "LEFT JOIN data_type_search_documents type_search ON type_search.project_id=? "
+                   "AND type_search.type_id=requested.type_id AND type_search.event_id=current.event_id "
+                   "AND type_search.category<>'field' "
                    "WHERE data_types.entity_id=requested.type_id AND current.project_id=? "
                    "AND current.aggregate_kind='type' AND current.entity_id=data_types.entity_id "
                    "ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
             parameters.push_back(project_.value());
             const auto rows = connection_->query_text_rows_without_span(sql, parameters);
             ++query_count;
@@ -3562,13 +3567,13 @@ public:
                 return std::unexpected(rows.error());
             }
             for (const auto& row : *rows) {
-                if (row.size() != 3U || row[0].empty() || row[2].empty()) {
+                if (row.size() != 4U || row[0].empty() || row[3].empty()) {
                     const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Data-type name index returned a malformed row");
                     span.fail(error, "validate_type_name_row");
                     return std::unexpected(error);
                 }
-                result.push_back({row[0], row[1], row[2]});
+                result.push_back({row[0], row[1], row[2], row[3]});
             }
         }
         span.attribute("recode.storage.sqlite.type_name.query_count", static_cast<std::int64_t>(query_count));

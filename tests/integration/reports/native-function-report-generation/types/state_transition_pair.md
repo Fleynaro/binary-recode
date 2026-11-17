@@ -1,9 +1,9 @@
-# Type `state_transition_pair`
+# Type `crt::stdio_output::state_transition_pair`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.6888ea6d8745fdde8ad6556776ceefc2dadec9c6db01438eb3b3714892e95834`
-- **Name:** `state_transition_pair`
+- **Name:** `crt::stdio_output::state_transition_pair`
 - **Namespace:** `crt::stdio_output`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,8 +16,8 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `next_state` | [`state`](state.md) | `1 bytes` |  |
-| 1 | `0x1` | `current_class` | [`character_type`](character_type.md) | `1 bytes` |  |
+| 0 | `0x0` | `next_state` | [`crt::stdio_output::state`](state.md) | `1 bytes` |  |
+| 1 | `0x1` | `current_class` | [`crt::stdio_output::character_type`](character_type.md) | `1 bytes` |  |
 
 ## Generated C++
 

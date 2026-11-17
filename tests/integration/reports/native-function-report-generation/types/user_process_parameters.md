@@ -1,9 +1,9 @@
-# Type `USER_PROCESS_PARAMETERS`
+# Type `RTL::USER_PROCESS_PARAMETERS`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e0a105bf31c163550e721ffa8c517d05500bb7404b4777232ae23e78313083d7`
-- **Name:** `USER_PROCESS_PARAMETERS`
+- **Name:** `RTL::USER_PROCESS_PARAMETERS`
 - **Namespace:** `RTL`
 - **Kind:** `structure`
 - **Path:** `PDB`

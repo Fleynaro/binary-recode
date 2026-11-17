@@ -317,10 +317,12 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         ASSERT_NE(report, member_reports.at("reports").array().end()) << address;
         EXPECT_EQ(report->at("name").string(), expected_name) << address;
         const auto& markdown = report->at("markdown").string();
-        EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name} + "` at `" +
+        const auto qualified_name = std::string{expected_namespace} + "::" + std::string{expected_name};
+        EXPECT_NE(markdown.find(std::string{"# Function `"} + qualified_name + "` at `" +
                                 std::string{address} + "`"),
                   std::string::npos)
             << markdown;
+        EXPECT_NE(markdown.find("- **Name:** `" + qualified_name + "`"), std::string::npos) << markdown;
         EXPECT_NE(markdown.find(std::string{"- **Namespace:** `"} + std::string{expected_namespace} + "`"),
                   std::string::npos)
             << markdown;

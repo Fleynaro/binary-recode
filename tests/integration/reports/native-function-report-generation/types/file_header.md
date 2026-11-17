@@ -1,9 +1,9 @@
-# Type `FILE_HEADER`
+# Type `IMAGE::FILE_HEADER`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.af8a1eb9e224bdf3e6abbac6744bb2f50490c3922f87400a726f3c77608d69b0`
-- **Name:** `FILE_HEADER`
+- **Name:** `IMAGE::FILE_HEADER`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

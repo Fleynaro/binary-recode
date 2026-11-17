@@ -1,9 +1,9 @@
-# Type `developer_information_policy_properties`
+# Type `acrt::get_developer_information_policy::__l2::developer_information_policy_properties`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.bab3691bfda8d381282f3a228a786368f984ba65df688d1851095493b0b98fcc`
-- **Name:** `developer_information_policy_properties`
+- **Name:** `acrt::get_developer_information_policy::__l2::developer_information_policy_properties`
 - **Namespace:** `acrt::get_developer_information_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

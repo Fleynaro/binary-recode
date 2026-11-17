@@ -1,9 +1,9 @@
-# Type `CRITICAL_SECTION_DEBUG`
+# Type `RTL::CRITICAL_SECTION_DEBUG`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f7c0161504907b4d3d655462a536558e59026f912c4abdf7e52863746ffcad54`
-- **Name:** `CRITICAL_SECTION_DEBUG`
+- **Name:** `RTL::CRITICAL_SECTION_DEBUG`
 - **Namespace:** `RTL`
 - **Kind:** `structure`
 - **Path:** `PDB`

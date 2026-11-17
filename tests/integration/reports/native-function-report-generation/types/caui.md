@@ -1,9 +1,9 @@
-# Type `CAUI`
+# Type `tag::CAUI`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e5c296df9219de6614508f4f7910fe421012a22682fc8c0b229d8a8955528bf8`
-- **Name:** `CAUI`
+- **Name:** `tag::CAUI`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `begin_thread_init_policy_properties`
+# Type `acrt::get_begin_thread_init_policy::__l2::begin_thread_init_policy_properties`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.729cd23170ce28571da6eeec2385cc1e752d747832ba04fc823470191b58b339`
-- **Name:** `begin_thread_init_policy_properties`
+- **Name:** `acrt::get_begin_thread_init_policy::__l2::begin_thread_init_policy_properties`
 - **Namespace:** `acrt::get_begin_thread_init_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

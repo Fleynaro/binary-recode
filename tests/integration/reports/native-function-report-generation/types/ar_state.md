@@ -1,9 +1,9 @@
-# Type `AR_STATE`
+# Type `tag::AR_STATE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.db3072cdf33b59c53424f8fa594adff1acdf775633dc3b914eaf1e9bbf457e12`
-- **Name:** `AR_STATE`
+- **Name:** `tag::AR_STATE`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

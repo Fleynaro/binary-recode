@@ -1,9 +1,9 @@
-# Type `BSTRBLOB`
+# Type `tag::BSTRBLOB`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5e2cd0eeca030ca7aaef7223b299cae4f2a2b7c54360d4f4175bad6f313b181e`
-- **Name:** `BSTRBLOB`
+- **Name:** `tag::BSTRBLOB`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

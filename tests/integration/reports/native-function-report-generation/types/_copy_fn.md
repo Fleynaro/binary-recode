@@ -1,9 +1,9 @@
-# Type `_Copy_fn`
+# Type `std::ranges::_Copy_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2491917eb76261e469a66df7630a876dd47d8e21ba6901d2c6904df7666221a5`
-- **Name:** `_Copy_fn`
+- **Name:** `std::ranges::_Copy_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

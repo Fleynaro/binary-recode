@@ -1,9 +1,9 @@
-# Type `_Container_proxy`
+# Type `std::_Container_proxy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ed7d47bc068d0bb797404c1ad1022e9702282f3f39298cf5ad407161dea52101`
-- **Name:** `_Container_proxy`
+- **Name:** `std::_Container_proxy`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

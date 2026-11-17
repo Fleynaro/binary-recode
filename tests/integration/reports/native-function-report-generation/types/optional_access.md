@@ -1,9 +1,9 @@
-# Type `optional_access`
+# Type `std::bad::optional_access`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.15d739f19f7e88cb5a99042eb5429f2c1ed33c660b3c08fc0dc4a499671fea12`
-- **Name:** `optional_access`
+- **Name:** `std::bad::optional_access`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

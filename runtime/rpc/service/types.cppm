@@ -473,11 +473,11 @@ public:
                 auto markdown = render_type_report(type, referenced_names, generated_source);
                 markdown_byte_total += markdown.size();
                 ++generated_type_count;
-                const auto display_name = TypeRendering::report_display_name(type.name);
+                const auto local_name = TypeRendering::report_display_name(type.name);
                 reports.push_back(object({{"typeId", type.id},
-                                          {"name", display_name},
+                                          {"name", local_name},
                                           {"kind", core::events::data_type_kind_name(type.kind)},
-                                          {"filename", TypeRendering::report_filename(display_name)},
+                                          {"filename", TypeRendering::report_filename(local_name)},
                                           {"markdown", std::move(markdown)}}));
             }
             const auto next_offset = offset + types->size();
@@ -1186,10 +1186,13 @@ private:
         const auto name = names.find(type_id);
         if (name == names.end())
             return report_inline_code("Unknown type");
-        const auto display_name = TypeRendering::report_display_name(name->second.name);
+        const auto local_name = TypeRendering::report_display_name(name->second.name);
+        const auto display_name = name->second.namespace_name.empty()
+                                      ? local_name
+                                      : name->second.namespace_name + "::" + local_name;
         if (name->second.kind == "pointer" || name->second.kind == "array")
             return report_inline_code(display_name);
-        return "[" + report_inline_code(display_name) + "](" + TypeRendering::report_filename(display_name) + ")";
+        return "[" + report_inline_code(display_name) + "](" + TypeRendering::report_filename(local_name) + ")";
     }
 
     /// Renders the complete current descriptor into one navigable Markdown type page.
@@ -1200,7 +1203,10 @@ private:
         const core::DataTypeDescriptor& type,
         const std::map<std::string, core::contracts::ProjectModelDataTypeName, std::less<>>& referenced_names,
         std::string_view generated_source) {
-        const auto display_name = TypeRendering::report_display_name(type.name);
+        const auto local_name = TypeRendering::report_display_name(type.name);
+        const auto display_name = type.namespace_name.empty()
+                                      ? local_name
+                                      : type.namespace_name + "::" + local_name;
         std::vector<std::string> lines{"# Type " + report_inline_code(display_name), "", "## Type information", "",
                                        "- **Identity:** " + report_inline_code(type.id),
                                        "- **Name:** " + report_inline_code(display_name),

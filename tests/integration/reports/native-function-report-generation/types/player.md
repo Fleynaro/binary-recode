@@ -1,9 +1,9 @@
-# Type `Player_`
+# Type `engine::Player_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.425aecc36ca27da5241fe98162d8f1351dbbc16cfc9f3fe9e8ca5e66ea45688d`
-- **Name:** `Player_`
+- **Name:** `engine::Player_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

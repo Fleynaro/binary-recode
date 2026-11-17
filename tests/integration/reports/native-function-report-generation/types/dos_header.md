@@ -1,9 +1,9 @@
-# Type `DOS_HEADER`
+# Type `IMAGE::DOS_HEADER`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2776cde6aa945a65895f6018bc7a2dd14533a3dc6600a5298f723eeb69614ec9`
-- **Name:** `DOS_HEADER`
+- **Name:** `IMAGE::DOS_HEADER`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

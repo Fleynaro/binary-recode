@@ -1,9 +1,9 @@
-# Type `thread_parameter`
+# Type `acrt::thread_parameter`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0a11323d37560e667830fc5f69e45997416f415a3c29bbfc3712b878dcd47836`
-- **Name:** `thread_parameter`
+- **Name:** `acrt::thread_parameter`
 - **Namespace:** `acrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

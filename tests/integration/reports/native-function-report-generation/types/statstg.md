@@ -1,9 +1,9 @@
-# Type `STATSTG`
+# Type `tag::STATSTG`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.730c5ce0c542f8682498ae06235009e39412c45d4b20c639e55e5fb65d747306`
-- **Name:** `STATSTG`
+- **Name:** `tag::STATSTG`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

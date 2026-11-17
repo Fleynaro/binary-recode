@@ -1,9 +1,9 @@
-# Type `no_environment_policy`
+# Type `scrt::no_environment_policy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0c9ae792edceea59cc1605ee67a8ecb994b20c6be68deb1a728d90d8526fde32`
-- **Name:** `no_environment_policy`
+- **Name:** `scrt::no_environment_policy`
 - **Namespace:** `scrt`
 - **Kind:** `structure`
 - **Path:** `PDB`

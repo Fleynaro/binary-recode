@@ -1,9 +1,9 @@
-# Type `VARIANT`
+# Type `tag::VARIANT`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c84250e745ea7a4d45f2cb463d648019a22652f55fb4f786e2d7121285dadfb5`
-- **Name:** `VARIANT`
+- **Name:** `tag::VARIANT`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `decVal` | [`DEC`](dec.md) | `16 bytes` |  |
+| 0 | `0x0` | `decVal` | [`tag::DEC`](dec.md) | `16 bytes` |  |
 | 1 | `0x0` | `vt` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 2 | `0x2` | `wReserved1` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 3 | `0x4` | `wReserved2` | [`uint2`](uint2.md) | `2 bytes` |  |
@@ -28,7 +28,7 @@
 | 9 | `0x8` | `bstrVal` | `PdbSimplePointer_10` | `8 bytes` |  |
 | 10 | `0x8` | `byref` | `PdbVoidPointer` | `8 bytes` |  |
 | 11 | `0x8` | `cVal` | [`int1`](int1.md) | `1 bytes` |  |
-| 12 | `0x8` | `cyVal` | [`CY`](cy.md) | `8 bytes` |  |
+| 12 | `0x8` | `cyVal` | [`tag::CY`](cy.md) | `8 bytes` |  |
 | 13 | `0x8` | `date` | [`double`](double.md) | `8 bytes` |  |
 | 14 | `0x8` | `dblVal` | [`double`](double.md) | `8 bytes` |  |
 | 15 | `0x8` | `fltVal` | [`float`](float.md) | `4 bytes` |  |

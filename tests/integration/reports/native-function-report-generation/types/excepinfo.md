@@ -1,9 +1,9 @@
-# Type `EXCEPINFO`
+# Type `tag::EXCEPINFO`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.533039f676f18c5fb3993aaa9e9f0a6588f0575f46844c4a514b3250f9ea7485`
-- **Name:** `EXCEPINFO`
+- **Name:** `tag::EXCEPINFO`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

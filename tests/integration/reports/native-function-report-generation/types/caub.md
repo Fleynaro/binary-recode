@@ -1,9 +1,9 @@
-# Type `CAUB`
+# Type `tag::CAUB`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.776175057f53232e2505d03105deb092a5aa36b6d8bbae000743a9278cddab85`
-- **Name:** `CAUB`
+- **Name:** `tag::CAUB`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

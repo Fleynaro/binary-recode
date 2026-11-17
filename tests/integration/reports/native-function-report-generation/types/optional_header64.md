@@ -1,9 +1,9 @@
-# Type `OPTIONAL_HEADER64`
+# Type `IMAGE::OPTIONAL_HEADER64`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.6099eb79ea2877eb3a74fe01ff226a2c90650fd47d97e8a9cedb513362458034`
-- **Name:** `OPTIONAL_HEADER64`
+- **Name:** `IMAGE::OPTIONAL_HEADER64`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

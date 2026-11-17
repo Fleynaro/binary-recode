@@ -1,9 +1,9 @@
-# Type `CAFILETIME`
+# Type `tag::CAFILETIME`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.918c9ffe731f0d30eb7f44ccfab5ed30102ab438c1f6fd85fbab1421577ee02a`
-- **Name:** `CAFILETIME`
+- **Name:** `tag::CAFILETIME`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

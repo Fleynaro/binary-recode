@@ -1,9 +1,9 @@
-# Type `PROTECTED_TYPE`
+# Type `PS::PROTECTED_TYPE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1967a05a69e2355a7ba1d7e82c5b00abe49a6bbde658eaa99db7424c4598fd99`
-- **Name:** `PROTECTED_TYPE`
+- **Name:** `PS::PROTECTED_TYPE`
 - **Namespace:** `PS`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `scoped_global_state_reset`
+# Type `crt::state_management::scoped_global_state_reset`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2e5086fb9d67f44fffaa6cc333e3592feb9ebe9529ef832aee2d5e4009e5e1d8`
-- **Name:** `scoped_global_state_reset`
+- **Name:** `crt::state_management::scoped_global_state_reset`
 - **Namespace:** `crt::state_management`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `table`
+# Type `crt::locale::string::table`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.78149251fe7b08af48a86d6b6cc6d87c5e8276aeb07a30f9a251ab6f815b9374`
-- **Name:** `table`
+- **Name:** `crt::locale::string::table`
 - **Namespace:** `crt::locale::string`
 - **Kind:** `structure`
 - **Path:** `PDB`

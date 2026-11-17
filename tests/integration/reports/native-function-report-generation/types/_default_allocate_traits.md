@@ -1,9 +1,9 @@
-# Type `_Default_allocate_traits`
+# Type `std::_Default_allocate_traits`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.3944f55105f08bd11707d76f41792ca555729965460febd1c02a6385a4e23a3d`
-- **Name:** `_Default_allocate_traits`
+- **Name:** `std::_Default_allocate_traits`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

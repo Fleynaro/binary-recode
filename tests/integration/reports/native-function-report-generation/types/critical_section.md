@@ -1,9 +1,9 @@
-# Type `CRITICAL_SECTION`
+# Type `RTL::CRITICAL_SECTION`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d263a3913bc6fe6164d1c36a50636536046ccb68bd0db6aa4e31fd90036b63f0`
-- **Name:** `CRITICAL_SECTION`
+- **Name:** `RTL::CRITICAL_SECTION`
 - **Namespace:** `RTL`
 - **Kind:** `structure`
 - **Path:** `PDB`

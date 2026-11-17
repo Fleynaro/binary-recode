@@ -1,9 +1,9 @@
-# Type `INVOKEKIND`
+# Type `tag::INVOKEKIND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.35eaf3a135d5fc6632aa356cd0a6eaf9bd609e2f65c8193ee7e19c2984b0324b`
-- **Name:** `INVOKEKIND`
+- **Name:** `tag::INVOKEKIND`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

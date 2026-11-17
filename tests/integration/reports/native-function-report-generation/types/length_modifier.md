@@ -1,9 +1,9 @@
-# Type `length_modifier`
+# Type `crt::stdio_output::length_modifier`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0fb462e8a3147692742820d612f31273eb6dc0ac1b6a0d2be00de61346f29b23`
-- **Name:** `length_modifier`
+- **Name:** `crt::stdio_output::length_modifier`
 - **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

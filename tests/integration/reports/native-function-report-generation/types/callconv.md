@@ -1,9 +1,9 @@
-# Type `CALLCONV`
+# Type `tag::CALLCONV`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.97f2990cb58902d1faa4f384091a374b345ea3cd0cccffd744221ff8f0296a99`
-- **Name:** `CALLCONV`
+- **Name:** `tag::CALLCONV`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

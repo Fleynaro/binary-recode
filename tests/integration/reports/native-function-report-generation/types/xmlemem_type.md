@@ -1,9 +1,9 @@
-# Type `XMLEMEM_TYPE`
+# Type `tag::XMLEMEM_TYPE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.057decd7c15cc84d2487fd8049640ae2af48e1276d402172e72f0a9d23cd5a4f`
-- **Name:** `XMLEMEM_TYPE`
+- **Name:** `tag::XMLEMEM_TYPE`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

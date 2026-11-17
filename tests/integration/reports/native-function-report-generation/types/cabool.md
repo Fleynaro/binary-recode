@@ -1,9 +1,9 @@
-# Type `CABOOL`
+# Type `tag::CABOOL`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.72f90515e5ae5ab8175c41c4cd4c3b019108e32b90809b2a85cfe5a6ede2fda1`
-- **Name:** `CABOOL`
+- **Name:** `tag::CABOOL`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

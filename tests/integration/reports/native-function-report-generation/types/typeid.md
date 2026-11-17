@@ -1,9 +1,9 @@
-# Type `typeid_`
+# Type `std::bad::typeid_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.4394edb6ec21c2716d5104ae2cb2a821bce85b79fbcf45d3e3f0493730493c76`
-- **Name:** `typeid_`
+- **Name:** `std::bad::typeid_`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

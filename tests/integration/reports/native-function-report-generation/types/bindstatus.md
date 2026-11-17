@@ -1,9 +1,9 @@
-# Type `BINDSTATUS`
+# Type `tag::BINDSTATUS`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2d705216a0b9747905a642f58ba3a962b2a9b1158aad9539a537c27118d60e38`
-- **Name:** `BINDSTATUS`
+- **Name:** `tag::BINDSTATUS`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

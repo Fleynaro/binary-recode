@@ -1,9 +1,9 @@
-# Type `FUNCDESC`
+# Type `tag::FUNCDESC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1ce23ef62373cb4ba7ed8f0421f044d646d6a2a34e60a2a6dbdaefe554974f8a`
-- **Name:** `FUNCDESC`
+- **Name:** `tag::FUNCDESC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -19,14 +19,14 @@
 | 0 | `0x0` | `memid` | [`int4`](int4.md) | `4 bytes` |  |
 | 1 | `0x8` | `lprgscode` | `PdbSimplePointer_` | `8 bytes` |  |
 | 2 | `0x10` | `lprgelemdescParam` | `PdbFunctionType_7770` | `8 bytes` |  |
-| 3 | `0x18` | `funckind` | [`FUNCKIND`](funckind.md) | `4 bytes` |  |
-| 4 | `0x1C` | `invkind` | [`INVOKEKIND`](invokekind.md) | `4 bytes` |  |
-| 5 | `0x20` | `callconv` | [`CALLCONV`](callconv.md) | `4 bytes` |  |
+| 3 | `0x18` | `funckind` | [`tag::FUNCKIND`](funckind.md) | `4 bytes` |  |
+| 4 | `0x1C` | `invkind` | [`tag::INVOKEKIND`](invokekind.md) | `4 bytes` |  |
+| 5 | `0x20` | `callconv` | [`tag::CALLCONV`](callconv.md) | `4 bytes` |  |
 | 6 | `0x24` | `cParams` | [`int2`](int2.md) | `2 bytes` |  |
 | 7 | `0x26` | `cParamsOpt` | [`int2`](int2.md) | `2 bytes` |  |
 | 8 | `0x28` | `oVft` | [`int2`](int2.md) | `2 bytes` |  |
 | 9 | `0x2A` | `cScodes` | [`int2`](int2.md) | `2 bytes` |  |
-| 10 | `0x30` | `elemdescFunc` | [`ELEMDESC`](elemdesc.md) | `32 bytes` |  |
+| 10 | `0x30` | `elemdescFunc` | [`tag::ELEMDESC`](elemdesc.md) | `32 bytes` |  |
 | 11 | `0x50` | `wFuncFlags` | [`uint2`](uint2.md) | `2 bytes` |  |
 
 ## Generated C++

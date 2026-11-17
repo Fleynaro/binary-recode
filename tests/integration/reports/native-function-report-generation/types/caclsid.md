@@ -1,9 +1,9 @@
-# Type `CACLSID`
+# Type `tag::CACLSID`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d8e1b6801eac746ef639ed7f05792a2c82956a06a7bac1bd003ff0ba213066c0`
-- **Name:** `CACLSID`
+- **Name:** `tag::CACLSID`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

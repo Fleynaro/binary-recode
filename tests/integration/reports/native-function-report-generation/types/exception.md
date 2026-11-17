@@ -1,9 +1,9 @@
-# Type `exception_`
+# Type `std::exception_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.00207a78163e2bbc0607eb060b0a45e948b15656b2ed328d9863a138d2f67dc7`
-- **Name:** `exception_`
+- **Name:** `std::exception_`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -61,12 +61,12 @@ static_assert(offsetof(exception_, _Data) == 8, "ReCode field offset mismatch: _
 
 ---
 
-# Type `exception_`
+# Type `std::bad::exception_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.747f51260eebd7123180f9d047bdfb7ce62c885a362a312fab7c1b90a770ec6c`
-- **Name:** `exception_`
+- **Name:** `std::bad::exception_`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

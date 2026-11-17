@@ -1,9 +1,9 @@
-# Type `TYPEDESC`
+# Type `tag::TYPEDESC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.73f23ce8fd5f093a7d857352ab74ae131b0b449f13d7f7c8a2c2b888e5896368`
-- **Name:** `TYPEDESC`
+- **Name:** `tag::TYPEDESC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

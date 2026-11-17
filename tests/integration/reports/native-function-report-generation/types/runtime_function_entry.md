@@ -1,9 +1,9 @@
-# Type `RUNTIME_FUNCTION_ENTRY`
+# Type `IMAGE::RUNTIME_FUNCTION_ENTRY`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d05c9f0490ff25177598a997b89ca0e52bd5e07f114a698e8cde0ee553cb754d`
-- **Name:** `RUNTIME_FUNCTION_ENTRY`
+- **Name:** `IMAGE::RUNTIME_FUNCTION_ENTRY`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`

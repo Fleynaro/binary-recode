@@ -1,9 +1,9 @@
-# Type `HANDLER_DATA`
+# Type `GS::HANDLER_DATA`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a8686070490925293a47604d6796cd11d4460e914ae7b961df0070103a8b3c57`
-- **Name:** `HANDLER_DATA`
+- **Name:** `GS::HANDLER_DATA`
 - **Namespace:** `GS`
 - **Kind:** `structure`
 - **Path:** `PDB`

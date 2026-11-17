@@ -1,9 +1,9 @@
-# Type `SAFEARRAY`
+# Type `tag::SAFEARRAY`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.03973b6d71b0d2ba5186bb20e4d17244a4731538733876d2890eb1f7bb3e72ba`
-- **Name:** `SAFEARRAY`
+- **Name:** `tag::SAFEARRAY`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

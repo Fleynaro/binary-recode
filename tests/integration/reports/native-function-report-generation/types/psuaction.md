@@ -1,9 +1,9 @@
-# Type `PSUACTION`
+# Type `tag::PSUACTION`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.9441af13bfe1c7b867fe958232bd2b15c5842a6ef43bed213ee80fa0d1ecd8d8`
-- **Name:** `PSUACTION`
+- **Name:** `tag::PSUACTION`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

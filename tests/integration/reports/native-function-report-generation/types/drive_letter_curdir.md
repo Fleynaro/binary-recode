@@ -1,9 +1,9 @@
-# Type `DRIVE_LETTER_CURDIR`
+# Type `RTL::DRIVE_LETTER_CURDIR`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.401d0cbe8c291f88eea074d7196c22d7d54ba46db78f767d6109d0bc11674842`
-- **Name:** `DRIVE_LETTER_CURDIR`
+- **Name:** `RTL::DRIVE_LETTER_CURDIR`
 - **Namespace:** `RTL`
 - **Kind:** `structure`
 - **Path:** `PDB`

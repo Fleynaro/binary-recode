@@ -1,9 +1,9 @@
-# Type `array_new_length`
+# Type `std::bad::array_new_length`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d005ad9530e14c96ddebf52a295e71faa50a3a1fc5b871eeef59d6b4504b4ede`
-- **Name:** `array_new_length`
+- **Name:** `std::bad::array_new_length`
 - **Namespace:** `std::bad`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `GLOBALOPT_EH_VALUES`
+# Type `tag::GLOBALOPT_EH_VALUES`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.553b7079176c7e312fb118784dc86eaff911f0af911635e123faddbb6d26d7fa`
-- **Name:** `GLOBALOPT_EH_VALUES`
+- **Name:** `tag::GLOBALOPT_EH_VALUES`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

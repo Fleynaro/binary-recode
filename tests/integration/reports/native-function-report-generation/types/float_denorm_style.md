@@ -1,9 +1,9 @@
-# Type `float_denorm_style`
+# Type `std::float_denorm_style`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.3f22023f845053d95eb26e3b116631ddc37369dd5f23312b64c0db01bb79293f`
-- **Name:** `float_denorm_style`
+- **Name:** `std::float_denorm_style`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

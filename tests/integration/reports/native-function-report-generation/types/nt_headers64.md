@@ -1,9 +1,9 @@
-# Type `NT_HEADERS64`
+# Type `IMAGE::NT_HEADERS64`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b2950c1a41f8bd6630e61f9c1c21b8527b0bb6396533050b767d333ca2bc8de6`
-- **Name:** `NT_HEADERS64`
+- **Name:** `IMAGE::NT_HEADERS64`
 - **Namespace:** `IMAGE`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -17,8 +17,8 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `Signature` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x4` | `FileHeader` | [`FILE_HEADER`](file_header.md) | `20 bytes` |  |
-| 2 | `0x18` | `OptionalHeader` | [`OPTIONAL_HEADER64`](optional_header64.md) | `240 bytes` |  |
+| 1 | `0x4` | `FileHeader` | [`IMAGE::FILE_HEADER`](file_header.md) | `20 bytes` |  |
+| 2 | `0x18` | `OptionalHeader` | [`IMAGE::OPTIONAL_HEADER64`](optional_header64.md) | `240 bytes` |  |
 
 ## Generated C++
 

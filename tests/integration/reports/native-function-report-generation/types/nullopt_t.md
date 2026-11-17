@@ -1,9 +1,9 @@
-# Type `nullopt_t`
+# Type `std::nullopt_t`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.cf4f2c7f935d7ec2b7514dfdc99e1adfd1e91c004c54b87931b0587ed1d8c456`
-- **Name:** `nullopt_t`
+- **Name:** `std::nullopt_t`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

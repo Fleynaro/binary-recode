@@ -1,9 +1,9 @@
-# Type `app_type`
+# Type `crt::app_type`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.00ae0d97a198f79f31879eebac9625e692b88b09e24078ec1b0bd0eb9cf1ba8f`
-- **Name:** `app_type`
+- **Name:** `crt::app_type`
 - **Namespace:** `crt`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

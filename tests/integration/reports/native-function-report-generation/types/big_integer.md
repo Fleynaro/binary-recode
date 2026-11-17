@@ -1,9 +1,9 @@
-# Type `big_integer`
+# Type `crt::strtox::big_integer`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a9ac0168c9233c444565ea56314c75a1f516602b728cd7071783d36e5bd0c91c`
-- **Name:** `big_integer`
+- **Name:** `crt::strtox::big_integer`
 - **Namespace:** `crt::strtox`
 - **Kind:** `structure`
 - **Path:** `PDB`

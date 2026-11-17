@@ -1,9 +1,9 @@
-# Type `cached_ptd_host_`
+# Type `crt::cached_ptd_host_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.96e5ddef701c27841f2210f640715b524b985d45e08480580f6c8a95dfe96354`
-- **Name:** `cached_ptd_host_`
+- **Name:** `crt::cached_ptd_host_`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -19,8 +19,8 @@
 | 0 | `0x0` | `_ptd` | `PdbFunctionType_4508` | `8 bytes` |  |
 | 1 | `0x8` | `_current_global_state_index` | [`uint8`](uint8.md) | `8 bytes` |  |
 | 2 | `0x10` | `_current_global_state_index_valid` | [`bool`](bool.md) | `1 bytes` |  |
-| 3 | `0x18` | `_locale_pointers` | [`pointers`](pointers.md) | `16 bytes` |  |
-| 4 | `0x28` | `_locale_status` | [`locale_status`](locale_status.md) | `1 bytes` |  |
+| 3 | `0x18` | `_locale_pointers` | [`crt::locale::pointers`](pointers.md) | `16 bytes` |  |
+| 4 | `0x28` | `_locale_status` | [`crt::cached_ptd_host::locale_status`](locale_status.md) | `1 bytes` |  |
 | 5 | `0x2C` | `_current_errno` | [`PdbNestedType_4607`](pdbnestedtype_4607.md) | `8 bytes` |  |
 | 6 | `0x34` | `_current_doserrno` | [`PdbNestedType_4565`](pdbnestedtype_4565.md) | `8 bytes` |  |
 

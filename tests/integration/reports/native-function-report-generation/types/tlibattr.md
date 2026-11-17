@@ -1,9 +1,9 @@
-# Type `TLIBATTR`
+# Type `tag::TLIBATTR`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2828ca2ebe8867e7f7590340d354560c2ee5198513574b1f3d048472410ce0a6`
-- **Name:** `TLIBATTR`
+- **Name:** `tag::TLIBATTR`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -18,7 +18,7 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `guid` | [`_GUID`](_guid.md) | `16 bytes` |  |
 | 1 | `0x10` | `lcid` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 2 | `0x14` | `syskind` | [`SYSKIND`](syskind.md) | `4 bytes` |  |
+| 2 | `0x14` | `syskind` | [`tag::SYSKIND`](syskind.md) | `4 bytes` |  |
 | 3 | `0x18` | `wMajorVerNum` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 4 | `0x1A` | `wMinorVerNum` | [`uint2`](uint2.md) | `2 bytes` |  |
 | 5 | `0x1C` | `wLibFlags` | [`uint2`](uint2.md) | `2 bytes` |  |

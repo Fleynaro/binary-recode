@@ -1,9 +1,9 @@
-# Type `PARAMDESCEX`
+# Type `tag::PARAMDESCEX`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.9218150b62adc393f573bfe229fa9bbb852320bb5271326f2a6294192fb37e4a`
-- **Name:** `PARAMDESCEX`
+- **Name:** `tag::PARAMDESCEX`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -17,7 +17,7 @@
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `cBytes` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 1 | `0x8` | `varDefaultValue` | [`VARIANT`](variant.md) | `24 bytes` |  |
+| 1 | `0x8` | `varDefaultValue` | [`tag::VARIANT`](variant.md) | `24 bytes` |  |
 
 ## Generated C++
 

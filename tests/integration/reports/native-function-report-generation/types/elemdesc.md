@@ -1,9 +1,9 @@
-# Type `ELEMDESC`
+# Type `tag::ELEMDESC`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f53f61635fce9be7177fb99a46ee15c5cf680429a428868f30af12b73dc55201`
-- **Name:** `ELEMDESC`
+- **Name:** `tag::ELEMDESC`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,9 +16,9 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `tdesc` | [`TYPEDESC`](typedesc.md) | `16 bytes` |  |
-| 1 | `0x10` | `idldesc` | [`IDLDESC`](idldesc.md) | `16 bytes` |  |
-| 2 | `0x10` | `paramdesc` | [`PARAMDESC`](paramdesc.md) | `16 bytes` |  |
+| 0 | `0x0` | `tdesc` | [`tag::TYPEDESC`](typedesc.md) | `16 bytes` |  |
+| 1 | `0x10` | `idldesc` | [`tag::IDLDESC`](idldesc.md) | `16 bytes` |  |
+| 2 | `0x10` | `paramdesc` | [`tag::PARAMDESC`](paramdesc.md) | `16 bytes` |  |
 
 ## Generated C++
 

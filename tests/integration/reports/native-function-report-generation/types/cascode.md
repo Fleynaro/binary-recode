@@ -1,9 +1,9 @@
-# Type `CASCODE`
+# Type `tag::CASCODE`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ea7751fc4072b62322a6f4db4b3e0795e749e340d1860ec25071ce54081c968d`
-- **Name:** `CASCODE`
+- **Name:** `tag::CASCODE`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

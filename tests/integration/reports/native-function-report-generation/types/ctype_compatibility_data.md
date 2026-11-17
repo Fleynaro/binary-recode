@@ -1,9 +1,9 @@
-# Type `ctype_compatibility_data`
+# Type `crt::ctype_compatibility_data`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b9197d78ad047a950d430444fb8f055da31ed79e59274179812781b08d419c09`
-- **Name:** `ctype_compatibility_data`
+- **Name:** `crt::ctype_compatibility_data`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

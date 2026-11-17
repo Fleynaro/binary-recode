@@ -1,9 +1,9 @@
-# Type `hmodule_traits`
+# Type `crt::hmodule_traits`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d266da20183f715c472ad3762f4f5588d71192a68dc530c70a4ab80b18d49c0d`
-- **Name:** `hmodule_traits`
+- **Name:** `crt::hmodule_traits`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

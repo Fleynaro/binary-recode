@@ -1,9 +1,9 @@
-# Type `SAFEARRAYBOUND`
+# Type `tag::SAFEARRAYBOUND`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d418f4927283a1e107017198d9120c83db72791cef2755f2adb37e2cd982f53b`
-- **Name:** `SAFEARRAYBOUND`
+- **Name:** `tag::SAFEARRAYBOUND`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

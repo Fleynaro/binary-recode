@@ -1,9 +1,9 @@
-# Type `DOMNodeType`
+# Type `tag::DOMNodeType`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a4b0bfbced3d631cef00b354266a330c10058c59765ea976b44f422448e6e052`
-- **Name:** `DOMNodeType`
+- **Name:** `tag::DOMNodeType`
 - **Namespace:** `tag`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `ATTRIBUTE_NUM`
+# Type `PS::ATTRIBUTE_NUM`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8a168210cdc39b168dc0648f948b7b3118dacbb47c63c5d288110d5dc22f72b2`
-- **Name:** `ATTRIBUTE_NUM`
+- **Name:** `PS::ATTRIBUTE_NUM`
 - **Namespace:** `PS`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

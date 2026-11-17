@@ -1,9 +1,9 @@
-# Type `FLAG`
+# Type `crt::stdio_output::FLAG`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ad31642a1c995134904d22741a7f6cd2f70fd6a44c7cb3822d921de7e35d1980`
-- **Name:** `FLAG`
+- **Name:** `crt::stdio_output::FLAG`
 - **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

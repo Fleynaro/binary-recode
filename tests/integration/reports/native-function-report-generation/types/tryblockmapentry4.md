@@ -1,9 +1,9 @@
-# Type `TryBlockMapEntry4`
+# Type `FH4::TryBlockMapEntry4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7c76b41bc763284cc3b5030ed3e32821bfed4a9ba7ff1bda207dbaf622779635`
-- **Name:** `TryBlockMapEntry4`
+- **Name:** `FH4::TryBlockMapEntry4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`

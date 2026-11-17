@@ -1,9 +1,9 @@
-# Type `PROTECTED_SIGNER`
+# Type `PS::PROTECTED_SIGNER`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1afd2b853cf7c2a9ff95bee3ff575e17179c0d665eea2018510e78e6b537d2da`
-- **Name:** `PROTECTED_SIGNER`
+- **Name:** `PS::PROTECTED_SIGNER`
 - **Namespace:** `PS`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

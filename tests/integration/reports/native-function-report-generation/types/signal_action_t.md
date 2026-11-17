@@ -1,9 +1,9 @@
-# Type `signal_action_t`
+# Type `crt::signal_action_t`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0d04815a735c72179956cfdaf2fe3f18f57ff358a3c3d70c79a383974ef888b9`
-- **Name:** `signal_action_t`
+- **Name:** `crt::signal_action_t`
 - **Namespace:** `crt`
 - **Kind:** `structure`
 - **Path:** `PDB`

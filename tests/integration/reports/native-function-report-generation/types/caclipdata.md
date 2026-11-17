@@ -1,9 +1,9 @@
-# Type `CACLIPDATA`
+# Type `tag::CACLIPDATA`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1fe713a661e22c2e34fff3bdc1ff7e9325b0ca6c459c9ed4fe0bf6550f3e0690`
-- **Name:** `CACLIPDATA`
+- **Name:** `tag::CACLIPDATA`
 - **Namespace:** `tag`
 - **Kind:** `structure`
 - **Path:** `PDB`

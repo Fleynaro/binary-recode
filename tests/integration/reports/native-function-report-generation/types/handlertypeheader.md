@@ -1,9 +1,9 @@
-# Type `HandlerTypeHeader_`
+# Type `FH4::HandlerTypeHeader_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.423613f7a51d857f412d0d08720bbc6ead22b8ed91234487cecdc1ce738dec61`
-- **Name:** `HandlerTypeHeader_`
+- **Name:** `FH4::HandlerTypeHeader_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
