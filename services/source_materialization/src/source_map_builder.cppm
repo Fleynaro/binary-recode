@@ -199,7 +199,7 @@ public:
             forward_declarations_by_emitted_name;
         forward_declarations_by_emitted_name.reserve(types.size());
         for (const auto& type : types) {
-            if (type.kind != core::DataTypeKind::structure &&
+            if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type &&
                 type.kind != core::DataTypeKind::enumeration)
                 continue;
             const auto emitted_namespace = context.source_namespace_name
@@ -231,9 +231,7 @@ public:
                 kind = core::DataTypeKind::structure;
                 prefix = "struct ";
             } else if (code.starts_with("union ")) {
-                // C++ materialization may spell a canonical ReCode structure as a union when its complete
-                // recovered storage is one overlay component.
-                kind = core::DataTypeKind::structure;
+                kind = core::DataTypeKind::union_type;
                 prefix = "union ";
             } else if (code.starts_with("enum class ")) {
                 kind = core::DataTypeKind::enumeration;
@@ -338,7 +336,10 @@ public:
                                      ? std::string{forward->name}
                                      : emitted_namespace + "::" + std::string{forward->name};
                 if (const auto found = forward_declarations_by_emitted_name.find(key);
-                    found != forward_declarations_by_emitted_name.end() && found->second->kind == forward->kind) {
+                    found != forward_declarations_by_emitted_name.end() &&
+                    (found->second->kind == forward->kind ||
+                     (forward->kind == core::DataTypeKind::union_type &&
+                      found->second->kind == core::DataTypeKind::structure))) {
                     const auto& type = *found->second;
                     const auto name_end = forward->name_column + forward->name.size();
                     const auto range = core::SourceMapEntry{

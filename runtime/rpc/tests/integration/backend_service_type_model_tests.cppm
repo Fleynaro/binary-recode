@@ -316,31 +316,43 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                 [](const auto& value) { return value.string(); }),
               impact.at("affectedTypeIds").array().end());
 
-    JsonValue types{JsonValue::Array{}};
+    JsonValue::Array all_type_summaries;
     std::size_t type_timestamp_batch_count{};
     std::size_t type_snapshot_count{};
     std::size_t individual_type_event_read_count{};
-    {
+    std::size_t type_page_count{};
+    constexpr std::size_t type_page_size{64U};
+    for (std::size_t offset{};; offset += type_page_size) {
         telemetry::SpanCaptureScope captured_spans;
-        types = service().handle("types/get", object({}));
+        const auto page = service().handle(
+            "types/get", object({{"offset", static_cast<std::int64_t>(offset)},
+                                  {"limit", static_cast<std::int64_t>(type_page_size)}}));
+        ASSERT_TRUE(page.is_array()) << page.stringify();
+        ++type_page_count;
         type_timestamp_batch_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
             return span.name == "storage.sqlite_entity_query.last_modified_at_batch";
-        });
+        }) + type_timestamp_batch_count;
         type_snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
             return span.name == "storage.sqlite_projection.query_snapshot";
-        });
+        }) + type_snapshot_count;
         individual_type_event_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
             return span.name == "event_store.read_event";
-        });
+        }) + individual_type_event_read_count;
         EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+        const auto page_size = page.array().size();
+        all_type_summaries.insert(all_type_summaries.end(), page.array().begin(), page.array().end());
+        if (page_size < type_page_size)
+            break;
     }
-    EXPECT_FALSE(types.array().empty());
-    EXPECT_EQ(type_timestamp_batch_count,
-              (types.array().size() + core::contracts::maximum_entity_last_modified_batch_size - 1U) /
-                  core::contracts::maximum_entity_last_modified_batch_size);
-    EXPECT_EQ(type_snapshot_count, 1U);
+    EXPECT_FALSE(all_type_summaries.empty());
+    const auto expected_timestamp_batches =
+        (all_type_summaries.size() + core::contracts::maximum_entity_last_modified_batch_size - 1U) /
+        core::contracts::maximum_entity_last_modified_batch_size;
+    EXPECT_EQ(type_timestamp_batch_count, expected_timestamp_batches);
+    EXPECT_EQ(type_snapshot_count, type_page_count);
     EXPECT_EQ(individual_type_event_read_count, 0U);
-    EXPECT_EQ(find_type_summary(types, "type.rpc.struct").at("name").string(), "RpcStructRenamed");
+    EXPECT_EQ(find_type_summary(JsonValue{std::move(all_type_summaries)}, "type.rpc.struct").at("name").string(),
+              "RpcStructRenamed");
     expect_rpc_error([&] { return service().handle("type/delete", object({{"typeId", "type.rpc.struct"}})); }, -32602,
                      "dependents");
     const auto orphan = service().handle("type/create", object({{"type", object({{"id", "type.rpc.orphan"},

@@ -492,6 +492,145 @@ public:
             }
         }
 
+        // When optimized control-flow markup is serialized out of source order, independent token searches can bind
+        // different parts of one P-code expression to unrelated repeated identifiers. Re-align only incomplete or
+        // out-of-order operation token groups, using their ordered Clang-node provenance within a small source window.
+        constexpr std::size_t maximum_operation_markup_tokens = 128U;
+        constexpr std::size_t maximum_operation_markup_span = 1024U;
+        constexpr std::size_t operation_markup_window_margin = 512U;
+        constexpr std::size_t maximum_operation_markup_candidates = 8U;
+        for (const auto& operation : request.pcode_provenance) {
+            std::vector<std::size_t> token_indices;
+            token_indices.reserve(std::min(operation.clang_node_ids.size(), maximum_operation_markup_tokens));
+            std::set<std::size_t> seen_node_indices;
+            std::size_t resolved_count{};
+            std::size_t first_resolved = request.source.size();
+            std::size_t last_resolved{};
+            std::optional<std::size_t> previous_resolved_start;
+            bool out_of_order{};
+            for (const auto node_id : operation.clang_node_ids) {
+                const auto node_index = node_indices.find(node_id);
+                if (node_index == node_indices.end() || !seen_node_indices.emplace(node_index->second).second)
+                    continue;
+                const auto& node = request.nodes[node_index->second];
+                if (node.emitted_text.empty())
+                    continue;
+                if (token_indices.size() == maximum_operation_markup_tokens) {
+                    token_indices.clear();
+                    break;
+                }
+                token_indices.push_back(node_index->second);
+                if (const auto& location = resolved_node_locations[node_index->second]) {
+                    ++resolved_count;
+                    first_resolved = std::min(first_resolved, location->first);
+                    last_resolved = std::max(last_resolved, location->second);
+                    if (previous_resolved_start && location->first < *previous_resolved_start)
+                        out_of_order = true;
+                    previous_resolved_start = location->first;
+                }
+            }
+            if (token_indices.size() < 2U || (resolved_count == token_indices.size() && !out_of_order))
+                continue;
+            if (resolved_count != 0U && last_resolved - first_resolved > maximum_operation_markup_span)
+                continue;
+
+            const auto anchor = resolved_count != 0U ? first_resolved : std::min(search_cursor, request.source.size());
+            const auto window_start = std::max(
+                request.statement_search_start,
+                anchor > operation_markup_window_margin ? anchor - operation_markup_window_margin : std::size_t{});
+            const auto window_end = std::min(request.source.size(), anchor + maximum_operation_markup_span +
+                                                                         operation_markup_window_margin);
+            if (window_start >= window_end)
+                continue;
+
+            const auto find_node_text = [&](std::size_t index, std::size_t start, std::size_t end) {
+                const auto& node = request.nodes[index];
+                return node.element == "field" ? find_markup_field_token(node.emitted_text, start, end)
+                                                : find_markup_text(node.emitted_text, start, end);
+            };
+            std::optional<std::vector<core::SourceMaterializationTextRange>> best_ranges;
+            std::size_t best_span = maximum_operation_markup_span + 1U;
+            auto candidate_start = window_start;
+            for (std::size_t candidate_count{}; candidate_count < maximum_operation_markup_candidates;
+                 ++candidate_count) {
+                const auto [first_match, first_search_exceeded] =
+                    find_node_text(token_indices.front(), candidate_start, window_end);
+                if (first_search_exceeded)
+                    return search_limit();
+                if (first_match == std::string_view::npos)
+                    break;
+                const auto first_end = first_match + request.nodes[token_indices.front()].emitted_text.size();
+                candidate_start = first_match + 1U;
+                std::vector<core::SourceMaterializationTextRange> ranges;
+                ranges.reserve(token_indices.size());
+                ranges.emplace_back(first_match, first_end);
+                auto token_cursor = first_end;
+                bool complete_sequence = true;
+                for (std::size_t token_index = 1U; token_index < token_indices.size(); ++token_index) {
+                    const auto bounded_end = std::min(window_end, first_match + maximum_operation_markup_span);
+                    if (token_cursor >= bounded_end) {
+                        complete_sequence = false;
+                        break;
+                    }
+                    const auto [token_match, token_search_exceeded] =
+                        find_node_text(token_indices[token_index], token_cursor, bounded_end);
+                    if (token_search_exceeded)
+                        return search_limit();
+                    if (token_match == std::string_view::npos) {
+                        complete_sequence = false;
+                        break;
+                    }
+                    token_cursor = token_match + request.nodes[token_indices[token_index]].emitted_text.size();
+                    ranges.emplace_back(token_match, token_cursor);
+                }
+                if (complete_sequence && token_cursor - first_match <= maximum_operation_markup_span &&
+                    token_cursor - first_match < best_span) {
+                    best_span = token_cursor - first_match;
+                    best_ranges = std::move(ranges);
+                }
+                if (candidate_start >= window_end)
+                    break;
+            }
+            if (!best_ranges)
+                continue;
+
+            for (std::size_t token_index{}; token_index < token_indices.size(); ++token_index) {
+                const auto node_index = token_indices[token_index];
+                const auto& node = request.nodes[node_index];
+                const auto range = (*best_ranges)[token_index];
+                resolved_node_locations[node_index] = range;
+                if (!node.originating_addresses.empty() || node.selectable || node.varnode_ref ||
+                    node.primary_operation_ref) {
+                    const auto existing_node = result.node_locations.find(node.node_id);
+                    if (existing_node == result.node_locations.end() &&
+                        output_entry_count() >= request.maximum_output_entries)
+                        return output_limit();
+                    result.node_locations.insert_or_assign(node.node_id, range);
+                }
+                for (const auto address : node.originating_addresses) {
+                    if (!result.address_locations.contains(address) &&
+                        output_entry_count() >= request.maximum_output_entries)
+                        return output_limit();
+                    result.address_locations.insert_or_assign(address, range);
+                }
+            }
+        }
+
+        statement_ranges.clear();
+        for (std::size_t node_index{}; node_index < request.nodes.size(); ++node_index) {
+            const auto& node = request.nodes[node_index];
+            if (!node.statement_id || !resolved_node_locations[node_index])
+                continue;
+            const auto range = *resolved_node_locations[node_index];
+            const auto statement = statement_ranges.find(*node.statement_id);
+            if (statement == statement_ranges.end())
+                statement_ranges.emplace(*node.statement_id, range);
+            else {
+                statement->second.first = std::min(statement->second.first, range.first);
+                statement->second.second = std::max(statement->second.second, range.second);
+            }
+        }
+
         for (const auto& [statement_id, range] : statement_ranges) {
             if (output_entry_count() >= request.maximum_output_entries)
                 return output_limit();
@@ -637,6 +776,25 @@ public:
                     if (preference == 0U)
                         break;
                 }
+            }
+            // Some native P-code operations are attached to Clang nodes whose emitted token was changed by a
+            // compiler-facing source rewrite, so exact text lookup cannot find that node in the final source. If
+            // one of those nodes still identifies its enclosing statement, retain a truthful statement-level
+            // source mapping instead of dropping the machine instruction from navigation entirely.
+            if (!best_node_index) {
+                for (const auto node_id : operation.clang_node_ids) {
+                    const auto node_index = node_indices.find(node_id);
+                    if (node_index == node_indices.end())
+                        continue;
+                    const auto& node = request.nodes[node_index->second];
+                    if (!node.statement_id)
+                        continue;
+                    if (const auto statement_range = source_anchor(*node.statement_id)) {
+                        offer_exact_operation_range(operation, *statement_range, node.parent_id);
+                        break;
+                    }
+                }
+                continue;
             }
             if (best_node_index) {
                 const auto& node = request.nodes[*best_node_index];
@@ -1430,7 +1588,8 @@ public:
                 const auto* type = request.find_type(current_type_id);
                 if (type == nullptr)
                     return std::nullopt;
-                if (type->kind == core::DataTypeKind::structure) {
+                if (type->kind == core::DataTypeKind::structure ||
+                    type->kind == core::DataTypeKind::union_type) {
                     if (field_offset && (*field_offset < 0 || static_cast<std::uint64_t>(*field_offset) >
                                                                   std::numeric_limits<std::uint32_t>::max()))
                         return std::nullopt;

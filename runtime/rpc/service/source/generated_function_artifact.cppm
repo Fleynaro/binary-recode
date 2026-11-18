@@ -170,8 +170,20 @@ struct GeneratedFunctionArtifact final {
     // fixes namespace-wrapped declaration extraction and adapts mismatched direct-call arities; version 11 removes
     // native free-function qualifications that conflict with collision-resolved source namespaces; version 12
     // removes function-local fallback global declarations because globals now live in inline headers; version 19
-    // preserves compact local type roots in source-only presentations for implementation include closure.
-    static constexpr std::int64_t presentation_schema_version{19};
+    // preserves compact local type roots in source-only presentations for implementation include closure; version 20
+    // invalidates cached source text after generic C++ post-processing changes so regenerated files use current rules;
+    // version 21 invalidates source generated before thiscall receiver arguments were included in call-arity checks.
+    static constexpr std::int64_t presentation_schema_version{21};
+
+    /// Reports whether a durable source presentation was produced by the current source-generation rules.
+    /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.
+    [[nodiscard]] static bool has_current_presentation_schema(const JsonValue& value) noexcept {
+        if (!value.is_object())
+            return false;
+        const auto* schema_version = value.find("schemaVersion");
+        return schema_version != nullptr && schema_version->is_integer() &&
+               schema_version->integer() == presentation_schema_version;
+    }
 
     /// Complete generated C source for this function.
     std::string source;

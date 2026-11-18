@@ -15,6 +15,8 @@ import recode.runtime.project.state;
 import recode.runtime.project.session;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
+import recode.runtime.decompilation_index.index;
+import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
@@ -1399,11 +1401,20 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     const auto local_function_count = static_cast<std::uint64_t>(std::ranges::count_if(
         functions, [](const auto& function) { return !function.external; }));
     ASSERT_GT(local_function_count, 0U);
+    const auto preexisting_function = std::ranges::find_if(functions, [](const auto& function) {
+        return !function.external;
+    });
+    ASSERT_NE(preexisting_function, functions.end());
+    const auto preexisting_function_id = preexisting_function->key.entity.value();
+    const auto preexisting_function_token = core::sha256_digest_hex(preexisting_function_id);
+    const auto preexisting_header_id = "test-function-header:" + preexisting_function_token;
+    const auto preexisting_implementation_id = "test-function-implementation:" + preexisting_function_token;
     std::atomic_uint32_t project_header_callback_count{};
     std::atomic_bool project_headers_published{};
     std::atomic_bool source_file_published_before_headers{};
     std::atomic_bool source_file_published_before_initial_backfill{};
     std::atomic_bool source_file_published_before_function_tasks_settled{};
+    std::atomic_bool preexisting_function_source_published{};
     std::atomic_uint32_t source_file_publication_count{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
@@ -1412,7 +1423,9 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         return core::Result<void>{};
     });
     session->set_generated_source_file_task_publisher(
-        [&](const auto&, std::uint64_t, std::string_view, std::uint64_t, std::stop_token) {
+        [&](const auto& identity, std::uint64_t, std::string_view, std::uint64_t, std::stop_token) {
+        if (identity.id == preexisting_header_id || identity.id == preexisting_implementation_id)
+            preexisting_function_source_published.store(true, std::memory_order_release);
         if (!project_headers_published.load(std::memory_order_acquire))
             source_file_published_before_headers.store(true, std::memory_order_release);
         const auto function_tasks = session_observer->runtime_task_page(0U, 500U, std::nullopt, std::nullopt,
@@ -1453,6 +1466,33 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     ASSERT_TRUE(enumeration_complete) << "Function indexing must finish before the bulk task can start";
+    const auto indexed_work = session->runtime_decompilation_work_summary();
+    ASSERT_TRUE(indexed_work) << (indexed_work ? "" : indexed_work.error().message);
+    const auto project_revision = session->query()->current_revision();
+    ASSERT_EQ(indexed_work->indexed_revision, project_revision.value)
+        << "The current function fingerprints must be ready before seeding an already-current artifact";
+    std::uint64_t synthetic_task_id{1U};
+    for (const auto& function : functions) {
+        if (function.external)
+            continue;
+        const auto function_id = function.key.entity.value();
+        const auto fingerprint =
+            recode::runtime::decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function);
+        recode::runtime::decompilation_index::FunctionArtifactEnvelope artifact;
+        artifact.function_identity = function_id;
+        artifact.input_fingerprint = fingerprint;
+        artifact.project_revision = project_revision.value;
+        artifact.task_id = synthetic_task_id++;
+        artifact.artifact_json = R"({"source":"void preexisting_function(void) { return; }"})";
+        artifact.cfg_json = R"({"schemaVersion":1,"blocks":[],"edges":[]})";
+        artifact.dfg_json = R"({"schemaVersion":1,"operations":[],"values":[]})";
+        recode::runtime::decompilation_index::FunctionDependencySnapshot dependencies{
+            function_id, fingerprint, project_revision.value,
+            recode::runtime::decompilation_index::DependencyCoverage::complete, {}};
+        const auto published = session->dependency_index()->publish(std::move(artifact), std::move(dependencies));
+        ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    }
+
     const auto before_explicit_start = session->runtime_task_counts();
     ASSERT_TRUE(before_explicit_start) << (before_explicit_start ? "" : before_explicit_start.error().message);
     EXPECT_EQ(task_total(*before_explicit_start), 0U)
@@ -1470,11 +1510,14 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire), 1U);
     EXPECT_FALSE(source_file_published_before_headers.load(std::memory_order_acquire));
     const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{120};
-    while (source_file_publication_count.load(std::memory_order_acquire) == 0U &&
+    while ((source_file_publication_count.load(std::memory_order_acquire) == 0U ||
+            !preexisting_function_source_published.load(std::memory_order_acquire)) &&
            std::chrono::steady_clock::now() < publication_deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     EXPECT_GT(source_file_publication_count.load(std::memory_order_acquire), 0U)
         << "The coordinator must regenerate source files after the artifact phase";
+    EXPECT_TRUE(preexisting_function_source_published.load(std::memory_order_acquire))
+        << "The source-layout pass must materialize files for an artifact that was already current before bulk work";
     EXPECT_FALSE(source_file_published_before_function_tasks_settled.load(std::memory_order_acquire))
         << "No physical source file may be regenerated while function tasks remain active";
     EXPECT_FALSE(source_file_published_before_initial_backfill.load(std::memory_order_acquire));

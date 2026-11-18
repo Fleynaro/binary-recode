@@ -198,11 +198,42 @@ public:
                                           const FunctionSnapshot& callee,
                                           std::string_view source_qualified_name = {}) const = 0;
 
+    /// Repairs lambda call-operator addresses whose archive owner scope is absent from the generated lambda type.
+    [[nodiscard]] virtual bool rewrite_lambda_operator_address_qualifiers(std::string& source,
+                                                                          std::size_t body_start) const = 0;
+
+    /// Restores C's writable-string-literal argument conversion for mutable character-pointer parameters.
+    [[nodiscard]] virtual bool rewrite_character_string_literal_arguments(
+        std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
+        std::string_view source_name_alias, const std::vector<std::string>& parameter_type_spellings) const = 0;
+
+    /// Restores C writable-string-literal assignment to local mutable character pointers.
+    [[nodiscard]] virtual bool rewrite_character_string_literal_pointer_assignments(std::string& source,
+                                                                                     std::size_t body_start) const = 0;
+
+    /// Matches the host CRT's non-throwing ABI for the recovered `_msize_base` implementation.
+    [[nodiscard]] virtual bool rewrite_host_msize_base_exception_spec(std::string& source) const = 0;
+
+    /// Converts C integer-zero casts to value-initialization for selected complete aggregate types.
+    [[nodiscard]] virtual bool rewrite_zero_integer_casts_to_aggregate_types(
+        std::string& source, const std::vector<std::string>& aggregate_type_spellings) const = 0;
+
+    /// Replaces a C integer-zero assignment only when its direct destination is a known aggregate global.
+    [[nodiscard]] virtual bool rewrite_zero_assignments_to_aggregate_globals(
+        std::string& source, const std::vector<std::string>& aggregate_global_spellings) const = 0;
+
     /// Adapts only direct calls whose recovered argument count conflicts with the callee's current prototype.
     /// The emitted adapter calls the same function address through the source call site's variadic ABI shape.
     [[nodiscard]] virtual bool rewrite_mismatched_direct_call_arities(
         std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
-        std::string_view source_name_alias) const = 0;
+        std::string_view source_name_alias, bool has_aggregate_return_storage = false) const = 0;
+
+    /// Adds a native object-pointer cast to a verified direct thiscall whose receiver types differ.
+    /// Runtime calls this only after resolving both receiver descriptors as pointers to distinct structures.
+    [[nodiscard]] virtual bool rewrite_direct_call_receiver_pointer_cast(
+        std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
+        std::string_view source_name_alias, std::string_view receiver_identifier,
+        std::string_view target_pointer_type) const = 0;
 
     /// Normalizes MSVC/Ghidra quoted scoped-global spellings in one markup string.
     /// @param render_source_namespace Optional renderer matching generated declarations for namespace collisions.

@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.783db0e3cf9a07f5e7b520f58b9a95012c27727d10a9ec8ff8e7465d1785178e`
 - **Name:** `tagBINDPTR`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`

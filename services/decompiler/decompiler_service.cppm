@@ -37,7 +37,7 @@ struct ReadonlyStackInitializerScanStatistics final {
 /// The native readonly-propagation rule can turn untouched data sections into false writes when enabled broadly,
 /// so this request-local scan admits only values with a direct stack initializer use.
 /// @param instructions Address-ordered p-code snapshots belonging to one function body.
-/// @param readonly_ranges Immutable memory ranges already filtered for dynamic control-flow cells.
+/// @param readonly_ranges Immutable memory ranges already filtered for known dynamic control-flow cells.
 /// @param architecture Register storage and address-space metadata for the current native request.
 /// @param statistics Optional counters that localize misses without recording addresses or binary contents.
 /// @return Exact immutable source byte ranges that feed a stack-relative STORE.
@@ -1138,12 +1138,11 @@ public:
     }
 
     /// Promotes mapped non-writable regions into the native immutable-memory contract.
-    /// @return Read-only mapped ranges with exact dynamic control-flow pointer cells excluded.
+    /// These ranges inform native symbol and literal recognition. Constant propagation is limited separately by
+    /// `readonly_propagation_ranges()` after the bounded stack-initializer scan.
+    /// @return Read-only mapped ranges with known dynamic pointer cells excluded.
     [[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_ranges() const override {
         std::vector<recode::decompiler::MemoryRangeDescription> result;
-        // Unknown branch cells make readonly propagation unsafe, so skip the optional fold when listing admission fails.
-        if (!dynamic_branch_slots_complete_)
-            return result;
         const auto append_range = [&](std::uint64_t first, std::uint64_t last) {
             if (last < first || last - first == std::numeric_limits<std::uint64_t>::max())
                 return;
@@ -1156,8 +1155,8 @@ public:
                 !region.permissions.readable || region.permissions.writable || range.end.offset < range.start.offset ||
                 range.end.offset - range.start.offset == std::numeric_limits<std::uint64_t>::max())
                 continue;
-            // Import and indirect-jump pointer cells share read-only PE regions with constants, but their values
-            // describe runtime control flow rather than immutable scalars. Keep those exact cells symbolic.
+            // Import and known indirect-jump pointer cells share read-only PE regions with constants, but their
+            // values describe runtime control flow rather than immutable scalars. Keep those exact cells symbolic.
             std::uint64_t next = range.start.offset;
             bool exhausted = false;
             for (const std::uint64_t pointer_slot : dynamic_pointer_slots_) {
@@ -3125,6 +3124,8 @@ struct ProjectSymbolCatalogAccess final {
             }
             if (description.type_name.empty())
                 description.type_name = data_object->second->type.value();
+            description.string_data = data_object->second->selection == core::CandidateSelectionState::selected &&
+                                      data_object->second->string_value;
         }
 
         // Prefer the project's primary label, then its source priority; lexical fallback keeps equal aliases deterministic.
@@ -4085,6 +4086,8 @@ private:
                 return recode::decompiler::TypeKind::array;
             case core::DataTypeKind::structure:
                 return recode::decompiler::TypeKind::structure;
+            case core::DataTypeKind::union_type:
+                return recode::decompiler::TypeKind::union_type;
             case core::DataTypeKind::typedef_type:
                 return recode::decompiler::TypeKind::typedef_type;
             case core::DataTypeKind::enumeration:
@@ -4120,7 +4123,8 @@ private:
         const bool has_authoritative_member_layout = source.source_archive == "PDB Universal" ||
                                                      source.source_archive == "ghidra.gzf";
         result.explicit_layout = has_authoritative_member_layout &&
-                                 source.kind == core::DataTypeKind::structure;
+                                 (source.kind == core::DataTypeKind::structure ||
+                                  source.kind == core::DataTypeKind::union_type);
         // PDB flattening can expose anonymous-union alternatives as overlapping structure members; native TypeStruct
         // cannot represent that shape without inventing a false field identity for the shared storage.
         bool has_unrepresentable_overlay = false;
@@ -7690,11 +7694,18 @@ public:
             exception_stage = "imported_tail_call_provider_setup";
             auto readonly_ranges = legacy_memory->readonly_ranges();
             std::size_t readonly_initializer_pcode_enriched_instruction_count{};
+            // Immutable ranges remain available to the printer even when the listing scan is incomplete. They are
+            // not safe evidence for constant propagation in that case because omitted instructions could clobber
+            // a value tracked by the bounded stack-initializer scan.
+            const std::span<const recode::decompiler::MemoryRangeDescription> initializer_scan_ranges =
+                dynamic_branch_slots_complete ? std::span<const recode::decompiler::MemoryRangeDescription>{readonly_ranges}
+                                              : std::span<const recode::decompiler::MemoryRangeDescription>{};
             // Listing chunks intentionally omit p-code. For a small function, ask the same request-scoped provider
             // the native engine uses to fill those snapshots; its bounded fallback cache then serves the native pass
             // without repeating decoder work. Skip this prepass when a body could exceed that cache's 512 entries.
             constexpr std::size_t maximum_readonly_initializer_scan_instructions{512U};
-            if (!readonly_ranges.empty() && scoped_instructions.size() <= maximum_readonly_initializer_scan_instructions) {
+            if (!initializer_scan_ranges.empty() &&
+                scoped_instructions.size() <= maximum_readonly_initializer_scan_instructions) {
                 for (auto& instruction : scoped_instructions) {
                     if (!instruction.pcode.operations.empty())
                         continue;
@@ -7708,7 +7719,7 @@ public:
             }
             detail::ReadonlyStackInitializerScanStatistics readonly_initializer_scan_statistics;
             const auto stack_initializer_ranges = detail::readonly_stack_initializer_ranges(
-                scoped_instructions, readonly_ranges, architecture, &readonly_initializer_scan_statistics);
+                scoped_instructions, initializer_scan_ranges, architecture, &readonly_initializer_scan_statistics);
             // Broad readonly propagation creates false writes for immutable dispatch tables. Fold only constants
             // whose p-code dataflow proves that they initialize a stack-relative destination.
             const bool readonly_propagate = !stack_initializer_ranges.empty();

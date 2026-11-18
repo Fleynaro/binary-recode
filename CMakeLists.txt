@@ -191,7 +191,7 @@ if(BUILD_TESTING)
             "-DRECODE_APP_SMOKE_STDIN=${RECODE_APP_SMOKE_STDIN}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/recode_app_smoke.cmake"
     )
-    set_tests_properties(recode_app_smoke PROPERTIES TIMEOUT 15)
+    set_tests_properties(recode_app_smoke PROPERTIES TIMEOUT 45)
 
     # Includes every registered GoogleTest executable in the documented all-target test workflow.
     function(recode_collect_test_targets directory output_variable)

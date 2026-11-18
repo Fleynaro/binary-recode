@@ -1184,6 +1184,104 @@ TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAn
               "void update_state() {");
 }
 
+TEST(SourceMaterializationSourceMap, RecoversOutOfOrderStatementTokensWithinBoundedLookback) {
+    constexpr std::string_view source_text =
+        "void select_value() {\n"
+        "    if (param_1 < pxVar6) {\n"
+        "        auStack_438[iStack_448] = (uint8)param_1;\n"
+        "    }\n"
+        "    later_marker();\n"
+        "}\n";
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 100U,
+                                                     .element = "funcname",
+                                                     .emitted_text = "later_marker",
+                                                     .statement_id = 90U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                     .element = "op",
+                                                     .emitted_text = "if",
+                                                     .statement_id = 1U,
+                                                     .primary_operation_ref = 10U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                     .element = "variable",
+                                                     .emitted_text = "param_1",
+                                                     .statement_id = 1U,
+                                                     .primary_operation_ref = 11U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 3U,
+                                                     .element = "op",
+                                                     .emitted_text = "<",
+                                                     .statement_id = 1U,
+                                                     .primary_operation_ref = 11U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 4U,
+                                                     .element = "variable",
+                                                     .emitted_text = "pxVar6",
+                                                     .statement_id = 1U,
+                                                     .primary_operation_ref = 11U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 5U,
+                                                     .element = "variable",
+                                                     .emitted_text = "auStack_438",
+                                                     .statement_id = 2U,
+                                                     .primary_operation_ref = 30U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 6U,
+                                                     .element = "variable",
+                                                     .emitted_text = "iStack_448",
+                                                     .statement_id = 2U,
+                                                     .primary_operation_ref = 31U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 7U,
+                                                     .element = "op",
+                                                     .emitted_text = "=",
+                                                     .statement_id = 2U,
+                                                     .primary_operation_ref = 32U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 8U,
+                                                     .element = "type",
+                                                     .emitted_text = "uint8",
+                                                     .statement_id = 2U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 9U,
+                                                     .element = "variable",
+                                                     .emitted_text = "param_1",
+                                                     .statement_id = 2U,
+                                                     .primary_operation_ref = 33U},
+    };
+    const std::array pcode_provenance{
+        core::DecompilationPcodeOperationProvenance{.sequence = 11U,
+                                                    .opcode = "INT_LESS",
+                                                    .address = 0x100U,
+                                                    .clang_node_ids = {2U, 3U, 4U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 30U,
+                                                    .opcode = "STORE",
+                                                    .address = 0x102U,
+                                                    .clang_node_ids = {5U, 6U, 7U, 8U, 9U}},
+    };
+    const std::array instruction_provenance{
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = 0x100U, .pcode_operations = {11U}},
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = 0x102U, .pcode_operations = {30U}},
+    };
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = source_text.find("if ("),
+        .statement_search_start = source_text.find("if ("),
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto condition = std::ranges::find_if(mapped->instruction_mappings, [](const auto& mapping) {
+        return std::ranges::find(mapping.addresses, 0x100U) != mapping.addresses.end();
+    });
+    ASSERT_NE(condition, mapped->instruction_mappings.end());
+    EXPECT_EQ(condition->range.first, source_text.find("<", source_text.find("param_1")));
+    const auto body = std::ranges::find_if(mapped->instruction_mappings, [](const auto& mapping) {
+        return std::ranges::find(mapping.addresses, 0x102U) != mapping.addresses.end();
+    });
+    ASSERT_NE(body, mapped->instruction_mappings.end());
+    EXPECT_EQ(body->range.first, source_text.find("=", source_text.find("auStack_438")));
+}
+
 TEST(SourceMaterializationSourceMap, DoesNotMapIdentifierMarkupInsideAnotherIdentifier) {
     constexpr std::string_view source_text = "void_t __thiscall engine::Ped::damage(engine::Ped_* this_)\n";
     const std::array nodes{

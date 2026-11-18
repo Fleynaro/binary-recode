@@ -1493,6 +1493,7 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
         auto diagnostic = "instructionMappings=" + std::to_string(mappings.size()) +
                           ", instructionCoverageMappings=" +
                           std::to_string(source_map.at("instructionCoverageMappings").array().size());
+        diagnostic += "\nsourcePath=" + source_path;
         const auto source_line = [&source](std::size_t target_line) {
             std::size_t start{};
             for (std::size_t line{}; line < target_line; ++line) {
@@ -1510,6 +1511,8 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
                       source_line(static_cast<std::size_t>(body_line));
         for (const auto& mapping : mappings) {
             const auto mapped_line = mapping.at("range").at("startLine").integer();
+            diagnostic += "\nall mapping line " + std::to_string(mapped_line) + " addresses " +
+                          mapping.at("addresses").stringify();
             if (mapped_line != condition_line && mapped_line != body_line)
                 continue;
             diagnostic += "\nline " + std::to_string(mapped_line) + " instruction mapping " +

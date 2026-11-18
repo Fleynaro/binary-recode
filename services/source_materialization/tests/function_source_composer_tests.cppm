@@ -24,7 +24,7 @@ TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlaces
     request.function_namespace = "game";
     request.signature = &signature;
     request.own_header_path = "functions/game/tick.h";
-    request.function_type_header_paths = {"ignored/type.h"};
+    request.function_type_header_paths = {"types/locals.h"};
     request.callee_header_paths = {"functions/game/callee.h", "functions/game/tick.h"};
     request.global_header_paths = {"globals/default.h", "functions/game/callee.h"};
     request.imported_library_header_paths = {"types/libs/kernel32.h", "types/libs/kernel32.h"};
@@ -37,7 +37,7 @@ TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlaces
     EXPECT_NE(source.find("#include \"functions/game/callee.h\""), std::string::npos);
     EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos);
     EXPECT_NE(source.find("#include \"types/libs/kernel32.h\""), std::string::npos);
-    EXPECT_EQ(source.find("ignored/type.h"), std::string::npos);
+    EXPECT_NE(source.find("#include \"types/locals.h\""), std::string::npos);
     EXPECT_EQ(source.find("functions/game/callee.h"), source.rfind("functions/game/callee.h"));
     EXPECT_EQ(source.find("functions/game/tick.h"), source.rfind("functions/game/tick.h"));
     EXPECT_EQ(source.find("types/libs/kernel32.h"), source.rfind("types/libs/kernel32.h"));

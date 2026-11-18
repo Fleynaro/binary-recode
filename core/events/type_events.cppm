@@ -56,6 +56,8 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
         return DataTypeKind::array;
     if (value == "structure")
         return DataTypeKind::structure;
+    if (value == "union")
+        return DataTypeKind::union_type;
     if (value == "typedef")
         return DataTypeKind::typedef_type;
     if (value == "enumeration")
@@ -177,6 +179,8 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
             return "array";
         case DataTypeKind::structure:
             return "structure";
+        case DataTypeKind::union_type:
+            return "union";
         case DataTypeKind::typedef_type:
             return "typedef";
         case DataTypeKind::enumeration:

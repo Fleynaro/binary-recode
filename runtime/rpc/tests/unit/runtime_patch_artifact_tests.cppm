@@ -74,18 +74,10 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     {
         std::ifstream config_input{selection_config_path, std::ios::binary};
         const std::string config_text{std::istreambuf_iterator<char>{config_input}, std::istreambuf_iterator<char>{}};
-        EXPECT_NE(config_text.find("\"mode\": \"selected\""), std::string::npos) << config_text;
+        EXPECT_NE(config_text.find("\"mode\": \"all\""), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"includeAllHeaders\": true"), std::string::npos) << config_text;
         EXPECT_NE(config_text.find("\"pathRules\": ["), std::string::npos) << config_text;
-        for (const auto path : {"functions/FUN_140001000/FUN_140001000.cpp",
-                                "functions/FUN_140001070/FUN_140001070.cpp",
-                                "functions/FUN_140001090/FUN_140001090.cpp",
-                                "functions/FUN_140001150/FUN_140001150.cpp",
-                                "functions/FUN_140001180/FUN_140001180.cpp",
-                                "functions/FUN_1400011B0/FUN_1400011B0.cpp"})
-            EXPECT_NE(config_text.find("\"path\": \"" + std::string{path} + "\", \"action\": \"include\""),
-                      std::string::npos)
-                << config_text;
+        EXPECT_NE(config_text.find("\"pathRules\": []"), std::string::npos) << config_text;
         const std::string user_config{
             "{\n  \"mode\": \"types\",\n  \"includeAllHeaders\": true,\n  \"pathRules\": []\n}\n"};
         std::ofstream config_output{selection_config_path, std::ios::binary | std::ios::trunc};

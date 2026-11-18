@@ -43,8 +43,8 @@ struct tagEXCEPINFO;
 // <recode-type id="type.pdb.named.533039f676f18c5fb3993aaa9e9f0a6588f0575f46844c4a514b3250f9ea7485">
 #ifndef RECODE_TYPE_DECL_1e7149fd34a0858f
 #define RECODE_TYPE_DECL_1e7149fd34a0858f
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode_tagEXCEPINFO_prototype_1 = int4(*) (::std::uint8_t param_1);
+// Local signature alias keeps this composite layout self-contained.
+using recode_tagEXCEPINFO_prototype_1 = int4(*) (tagEXCEPINFO *param_1);
 
 #pragma pack(push, 1)
 struct alignas(8) tagEXCEPINFO {

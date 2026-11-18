@@ -3499,7 +3499,13 @@ protected:
     /// @param op P-code operation that consumes the constant, or null when unavailable.
     /// @return True if a read-only, terminated string was emitted.
     bool pushAddressStringConstant(uintb val, int4 addressSize, Datatype* charTypeHint, const Varnode* vn,
-                                   const PcodeOp* op);
+                                   const PcodeOp* op, bool explicit_string_data = false);
+    /// Prints a global read-only character array as its literal when the symbol is used as a value.
+    /// @param sym Symbol that may describe immutable string bytes.
+    /// @param vn Varnode carrying the mapped symbol, or null for a symbol-only expression.
+    /// @param op P-code operation consuming the symbol.
+    /// @return True if the symbol's mapped bytes were emitted as a string literal.
+    bool pushStringDataSymbol(const Symbol* sym, const Varnode* vn, const PcodeOp* op);
     bool pushPtrCodeConstant(uintb val, const TypePointer* ct, const Varnode* vn, const PcodeOp* op);
     /// Returns true so wide-character literals use the C-required `L` prefix.
     virtual bool doEmitWideCharPrefix(void) const {
@@ -3513,12 +3519,19 @@ protected:
     bool checkAddressOfCast(const PcodeOp* op) const; ///< Check if CAST can be printed as an '&'
     Datatype* cppRequiredCastTarget(const PcodeOp* op) const;
     Datatype* cppRequiredCastTarget(Datatype* target, Datatype* source) const;
+    Datatype* cppRequiredCastTarget(Datatype* target, const Varnode* source, const PcodeOp* op) const;
+    bool cppSourceHasMarkedStringData(const Varnode* source, const PcodeOp* op) const;
+    Datatype* cppEffectiveSourceType(const Varnode* source, const PcodeOp* op) const;
+    Datatype* cppScalarPointerValueType(Datatype* type, int4 value_size, const PcodeOp* op) const;
+    void opCppPointerComparison(const OpToken* token, const PcodeOp* op);
+    void opCppFunctionPointerBitwise(const OpToken* token, const PcodeOp* op);
     Datatype* cppCallOutputCastTarget(const PcodeOp* op) const;
     bool cppPointerCastNeedsVoidIntermediate(Datatype* target, Datatype* source) const;
     void pushCppStaticCastStart(Datatype* target, const PcodeOp* op);
     void pushCppReinterpretCastStart(Datatype* target, const PcodeOp* op);
     void pushCppStaticCast(Datatype* target, const Varnode* source, const PcodeOp* op);
     void pushCppRequiredCast(Datatype* target, const Varnode* source, const PcodeOp* op);
+    void pushCastedVn(Datatype* castTarget, const Varnode* vn, const PcodeOp* op, uint4 m) override;
     void pushCppCallOutputCastStart(Datatype* target, const PcodeOp* op);
     void emitStructDefinition(const TypeStruct* ct);  ///< Emit the definition of a \e structure data-type
     void emitEnumDefinition(const TypeEnum* ct);      ///< Emit the definition of an \e enumeration data-type
@@ -3692,22 +3705,22 @@ public:
     virtual void opConstructor(const PcodeOp* op, bool withNew);
     virtual void opReturn(const PcodeOp* op);
     virtual void opIntEqual(const PcodeOp* op) {
-        opBinary(&equal, op);
+        opCppPointerComparison(&equal, op);
     }
     virtual void opIntNotEqual(const PcodeOp* op) {
-        opBinary(&not_equal, op);
+        opCppPointerComparison(&not_equal, op);
     }
     virtual void opIntSless(const PcodeOp* op) {
-        opBinary(&less_than, op);
+        opCppPointerComparison(&less_than, op);
     }
     virtual void opIntSlessEqual(const PcodeOp* op) {
-        opBinary(&less_equal, op);
+        opCppPointerComparison(&less_equal, op);
     }
     virtual void opIntLess(const PcodeOp* op) {
-        opBinary(&less_than, op);
+        opCppPointerComparison(&less_than, op);
     }
     virtual void opIntLessEqual(const PcodeOp* op) {
-        opBinary(&less_equal, op);
+        opCppPointerComparison(&less_equal, op);
     }
     virtual void opIntZext(const PcodeOp* op, const PcodeOp* readOp);
     virtual void opIntSext(const PcodeOp* op, const PcodeOp* readOp);
@@ -3733,13 +3746,13 @@ public:
         opUnary(&bitwise_not, op);
     }
     virtual void opIntXor(const PcodeOp* op) {
-        opBinary(&bitwise_xor, op);
+        opCppFunctionPointerBitwise(&bitwise_xor, op);
     }
     virtual void opIntAnd(const PcodeOp* op) {
-        opBinary(&bitwise_and, op);
+        opCppFunctionPointerBitwise(&bitwise_and, op);
     }
     virtual void opIntOr(const PcodeOp* op) {
-        opBinary(&bitwise_or, op);
+        opCppFunctionPointerBitwise(&bitwise_or, op);
     }
     virtual void opIntLeft(const PcodeOp* op) {
         opBinary(&shift_left, op);
@@ -28555,6 +28568,7 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
     };
     Datatype* target = (Datatype*)0;
     Datatype* source = (Datatype*)0;
+    const Varnode* source_value = (const Varnode*)0;
     if (op->code() == CPUI_COPY && op->numInput() == 1 && op->getOut() != (const Varnode*)0) {
         target = op->getOut()->getHighTypeDefFacing();
         // A named project object can retain its declared pointee type even when HighVariable type propagation
@@ -28566,8 +28580,41 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
             Datatype* symbol_type = entry->getSymbol()->getType();
             if (symbol_type != (Datatype*)0 && symbol_type->getMetatype() == TYPE_PTR)
                 target = symbol_type;
+            else if (symbol_type != (Datatype*)0 && op->getOut()->getHigh() != (HighVariable*)0) {
+                // Some imported global references represent a whole pointer-sized one-field wrapper, so the
+                // HighVariable has no field offset even though the emitted lvalue is its scalar member (for
+                // example a one-element function-pointer array). Recover only an exact-size scalar pointer member.
+                Datatype* whole_symbol_value = cppScalarPointerValueType(symbol_type, op->getOut()->getSize(), op);
+                Datatype* resolved_whole_symbol_value = resolve_typedef(whole_symbol_value);
+                const bool recovered_whole_symbol_pointer = resolved_whole_symbol_value != (Datatype*)0 &&
+                                                             (resolved_whole_symbol_value->getMetatype() == TYPE_PTR ||
+                                                              resolved_whole_symbol_value->getMetatype() == TYPE_CODE);
+                if (recovered_whole_symbol_pointer)
+                    target = whole_symbol_value;
+
+                // A COPY into a mapped aggregate field can inherit an unrelated HighType from another use.
+                // Recover the field at the symbol-relative offset so a pointer field is not printed as an
+                // integer assignment (and then “fixed” with an invalid pointer-to-integer cast).
+                const int4 symbol_offset = op->getOut()->getHigh()->getSymbolOffset();
+                Datatype* aggregate_type = resolve_typedef(symbol_type);
+                if (!recovered_whole_symbol_pointer && symbol_offset >= 0 && aggregate_type != (Datatype*)0 &&
+                    symbol_offset <= aggregate_type->getSize() - op->getOut()->getSize()) {
+                    int8 field_offset = symbol_offset;
+                    Datatype* field_type = aggregate_type->getSubType(symbol_offset, &field_offset);
+                    Datatype* resolved_field_type = resolve_typedef(field_type);
+                    Datatype* scalar_field_type = cppScalarPointerValueType(field_type, op->getOut()->getSize(), op);
+                    Datatype* resolved_scalar_field_type = resolve_typedef(scalar_field_type);
+                    if (field_type != (Datatype*)0 && field_offset == 0 &&
+                        field_type->getSize() == op->getOut()->getSize() &&
+                        resolved_scalar_field_type != (Datatype*)0 &&
+                        (resolved_scalar_field_type->getMetatype() == TYPE_PTR ||
+                         resolved_scalar_field_type->getMetatype() == TYPE_CODE))
+                        target = scalar_field_type;
+                }
+            }
         }
-        source = op->getIn(0)->getHighTypeReadFacing(op);
+        source_value = op->getIn(0);
+        source = cppEffectiveSourceType(source_value, op);
     } else if (op->code() == CPUI_STORE && op->numInput() >= 3) {
         // Prefer a mapped destination symbol: Low P-Code can leave the effective address with an
         // incomplete/unknown pointer type even though the printer resolves the same STORE to a named global.
@@ -28575,8 +28622,46 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
         SymbolEntry* entry = address->getSymbolEntry();
         if (entry == (SymbolEntry*)0 && address->getHigh() != (HighVariable*)0)
             entry = address->getHigh()->getSymbolEntry();
-        if (entry != (SymbolEntry*)0 && entry->getSymbol() != (Symbol*)0)
-            target = entry->getSymbol()->getType();
+        if (entry != (SymbolEntry*)0 && entry->getSymbol() != (Symbol*)0) {
+            Datatype* address_symbol_type = entry->getSymbol()->getType();
+            Datatype* resolved_address_symbol_type = resolve_typedef(address_symbol_type);
+            const auto* address_symbol_pointer = dynamic_cast<const TypePointer*>(resolved_address_symbol_type);
+            if (address_symbol_pointer != nullptr) {
+                // STORE's second input is the address value. If that address is a named pointer variable or
+                // parameter, its declared type describes the address itself; the stored value type is its
+                // pointee. Using the pointer type here makes the C++ printer cast the RHS to a pointer and can
+                // turn ordinary scalar stores such as `*items = value` into ill-typed expressions.
+                target = address_symbol_pointer->getPtrTo();
+            } else if (resolved_address_symbol_type != (Datatype*)0 &&
+                       resolved_address_symbol_type->getMetatype() == TYPE_ARRAY) {
+                const auto* address_symbol_array = dynamic_cast<const TypeArray*>(resolved_address_symbol_type);
+                if (address_symbol_array != nullptr)
+                    target = address_symbol_array->getBase();
+            } else if (resolved_address_symbol_type != (Datatype*)0 &&
+                       (resolved_address_symbol_type->getMetatype() == TYPE_STRUCT ||
+                        resolved_address_symbol_type->getMetatype() == TYPE_UNION) &&
+                       address->getHigh() != (HighVariable*)0 && address->getHigh()->getSymbolOffset() >= 0) {
+                int8 field_offset = address->getHigh()->getSymbolOffset();
+                Datatype* field_type = resolved_address_symbol_type->getSubType(field_offset, &field_offset);
+                if (field_type != (Datatype*)0 && field_offset == 0 &&
+                    field_type->getSize() == op->getIn(2)->getSize()) {
+                    // Some named global fields are one-element arrays used as scalar pointer storage. A STORE
+                    // through the field address must be checked against the pointer element type, while ordinary
+                    // array fields retain their declared array type and normal C++ decay rules.
+                    Datatype* scalar_field_type =
+                        cppScalarPointerValueType(field_type, op->getIn(2)->getSize(), op);
+                    Datatype* resolved_scalar_field_type = resolve_typedef(scalar_field_type);
+                    if (resolved_scalar_field_type != (Datatype*)0 &&
+                        (resolved_scalar_field_type->getMetatype() == TYPE_PTR ||
+                         resolved_scalar_field_type->getMetatype() == TYPE_CODE))
+                        target = scalar_field_type;
+                    else
+                        target = field_type;
+                }
+            }
+            if (target == (Datatype*)0)
+                target = address_symbol_type;
+        }
 
         // A fixed global is represented by a constant address operand, so its HighVariable cannot carry the
         // destination symbol. Resolve that one address through the existing global symbol index instead.
@@ -28591,6 +28676,23 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
                     target = mapping->getSizedType(store_address, op->getIn(2)->getSize());
                     Datatype* declared_type = mapping->getSymbol()->getType();
                     Datatype* resolved_declared_type = resolve_typedef(declared_type);
+                    // A full-width write to a named one-field wrapper is a write to its scalar member in the
+                    // decompiler's C expression (for example global._value[0]). Recover that declared pointer
+                    // member just as for COPY outputs; otherwise the STORE keeps an integer/unknown target type
+                    // and misses the C++-required conversion at this exact assignment boundary.
+                    if (resolved_declared_type != (Datatype*)0 &&
+                        (resolved_declared_type->getMetatype() == TYPE_STRUCT ||
+                         resolved_declared_type->getMetatype() == TYPE_UNION ||
+                         resolved_declared_type->getMetatype() == TYPE_ARRAY) &&
+                        resolved_declared_type->getSize() == op->getIn(2)->getSize()) {
+                        Datatype* scalar_member_type =
+                            cppScalarPointerValueType(declared_type, op->getIn(2)->getSize(), op);
+                        Datatype* resolved_scalar_member_type = resolve_typedef(scalar_member_type);
+                        if (resolved_scalar_member_type != (Datatype*)0 &&
+                            (resolved_scalar_member_type->getMetatype() == TYPE_PTR ||
+                             resolved_scalar_member_type->getMetatype() == TYPE_CODE))
+                            target = scalar_member_type;
+                    }
                     if (resolved_declared_type != (Datatype*)0 &&
                         (resolved_declared_type->getMetatype() == TYPE_PTR ||
                          resolved_declared_type->getMetatype() == TYPE_ENUM_INT ||
@@ -28612,12 +28714,303 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
                 return (Datatype*)0;
             target = address_pointer->getPtrTo();
         }
-        source = op->getIn(2)->getHighTypeReadFacing(op);
+        source_value = op->getIn(2);
+        source = cppEffectiveSourceType(source_value, op);
+    } else if (op->code() == CPUI_LOAD && op->numInput() >= 2 && op->getOut() != (const Varnode*)0) {
+        // A LOAD expression can expose a C++-invalid conversion even when the value is not wrapped in COPY.
+        // Resolve the declared memory value type from the loaded address type; the LOAD output's HighType alone
+        // can already have been widened to the eventual assignment destination.
+        target = op->getOut()->getHighTypeDefFacing();
+        Datatype* address_type = resolve_typedef(op->getIn(1)->getHighTypeReadFacing(op));
+        const auto* address_pointer = dynamic_cast<const TypePointer*>(address_type);
+        if (address_pointer == nullptr)
+            return (Datatype*)0;
+        source = address_pointer->getPtrTo();
     } else {
         return (Datatype*)0;
     }
 
-    return cppRequiredCastTarget(target, source);
+    // Integer literal zero is a C++ null-pointer constant, so preserve the original compact C output for that
+    // already-valid conversion. Other integer-to-pointer conversions are handled explicitly in C++ mode.
+    Datatype* resolved_target = target;
+    while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
+        resolved_target = resolved_target->getTypedef();
+    if (source_value != (const Varnode*)0 && source_value->isConstant() && source_value->getOffset() == 0 &&
+        resolved_target != (Datatype*)0 && resolved_target->getMetatype() == TYPE_PTR)
+        return (Datatype*)0;
+    // LOAD's source type is its address pointee, not a value Varnode in source_value. Preserve that existing type
+    // path; the concrete Varnode-aware overload is used only for COPY and STORE expressions.
+    return source_value != (const Varnode*)0 ? cppRequiredCastTarget(target, source_value, op)
+                                             : cppRequiredCastTarget(target, source);
+}
+
+/// Uses an exact named symbol's declared type when HighType propagation has widened its read-facing type.
+Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* op) const {
+    if (source == (const Varnode*)0)
+        return (Datatype*)0;
+    const auto resolve_typedef = [](Datatype* type) {
+        while (type != (Datatype*)0 && type->getTypedef() != (Datatype*)0)
+            type = type->getTypedef();
+        return type;
+    };
+    const PcodeOp* definition = source->isWritten() ? source->getDef() : (const PcodeOp*)0;
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_COPY && definition->numInput() == 1) {
+        Datatype* copied_type = cppEffectiveSourceType(definition->getIn(0), op);
+        if (copied_type != (Datatype*)0 && copied_type->getSize() == source->getSize()) {
+            return copied_type;
+        }
+    }
+    // An unspecialized CALLOTHER has no declared result type, so its output's HighType can be widened by the
+    // typed destination that consumes it. Recover the operation's own result type from its declared output,
+    // otherwise treat the result as an integer of the output width before checking for a C++ pointer cast.
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_CALLOTHER && definition->numInput() > 0) {
+        UserPcodeOp* userop = glb->userops.getOp(definition->getIn(0)->getOffset());
+        Datatype* output_type = userop == (UserPcodeOp*)0 ? (Datatype*)0 : userop->getOutputLocal(definition);
+        if (output_type != (Datatype*)0 && output_type->getSize() == source->getSize())
+            return output_type;
+        // An unspecialized user's argument types do not establish the result type. Keep its unknown result as an
+        // integer of the actual output width, which is sufficient to choose a native pointer conversion at the
+        // assignment boundary without guessing from unrelated operands.
+        return glb->types->getBase(source->getSize(), TYPE_UINT);
+    }
+
+    HighVariable* high = source->getHigh();
+    Symbol* high_symbol = high == (HighVariable*)0 ? (Symbol*)0 : high->getSymbol();
+    const bool high_symbol_is_receiver = high_symbol != (Symbol*)0 &&
+                                         (high_symbol->isThisPointer() || high_symbol->getName() == "this");
+    if (op != (const PcodeOp*)0) {
+        // A flow-overridden tail call can widen the HighVariable to the callee's receiver type. The caller's
+        // FuncProto is the source-level declaration and must take precedence when the argument is still one of its
+        // ABI inputs; otherwise the printer compares the callee type with the already-widened HighType and misses
+        // the required conversion.
+        const Funcdata* function = op->getParent()->getFuncdata();
+        if (function != (const Funcdata*)0) {
+            const FuncProto& prototype = function->getFuncProto();
+            for (int4 index = 0; index < prototype.numParams(); ++index) {
+                ProtoParameter* parameter = prototype.getParam(index);
+                if (parameter == (ProtoParameter*)0 || parameter->getType() == (Datatype*)0)
+                    continue;
+                const bool parameter_is_receiver = parameter->isThisPointer() || parameter->getName() == "this";
+                const bool source_matches_parameter = !source->isWritten() &&
+                                                      parameter->getAddress() == source->getAddr();
+                if (source_matches_parameter && parameter->getType()->getSize() == source->getSize())
+                    return parameter->getType();
+                if (parameter_is_receiver && (source_matches_parameter || high_symbol_is_receiver))
+                    return parameter->getType();
+            }
+        }
+    }
+    if (high_symbol_is_receiver) {
+        Datatype* declared_receiver_type = high_symbol->getType();
+        if (declared_receiver_type != (Datatype*)0 && declared_receiver_type->getMetatype() == TYPE_PTR)
+            return declared_receiver_type;
+        Datatype* receiver_value_type = high == (HighVariable*)0 ? (Datatype*)0 : high->getType();
+        if (receiver_value_type != (Datatype*)0 && receiver_value_type->getMetatype() == TYPE_PTR)
+            return receiver_value_type;
+    }
+    if (high_symbol != (Symbol*)0) {
+        Datatype* declared_type = high_symbol->getType();
+        if (declared_type != (Datatype*)0 && declared_type->getMetatype() == TYPE_PTR &&
+            declared_type->getSize() == source->getSize())
+            return declared_type;
+    }
+
+    // P-Code may reference a fixed global directly instead of expressing its read as LOAD. Resolve only the exact
+    // byte range requested, so mixed integer and pointer uses retain the mapped global's declared type.
+    if (op != (const PcodeOp*)0 && !source->isConstant()) {
+        const Funcdata* function = op->getParent()->getFuncdata();
+        if (function != (const Funcdata*)0) {
+            const Address source_address = source->getAddr();
+            MapEntry* mapping = function->getArch()->symboltab->getGlobalScope()->queryByAddr(source_address,
+                                                                                               op->getAddr());
+            if (mapping != (MapEntry*)0) {
+                Datatype* mapped_type = mapping->getSizedType(source_address, source->getSize());
+                if (mapped_type != (Datatype*)0 && mapped_type->getSize() == source->getSize()) {
+                    // A global wrapper with one scalar array member is printed as that member's [0] value when
+                    // Low P-Code reads the complete wrapper value. Keep the expression's scalar type here;
+                    // treating the member array as an array expression falsely models integer-to-pointer decay
+                    // (for example, `state._value[0]` must not become reinterpret_cast<uint64_t>(...).
+                    Datatype* root_type = mapping->getSymbol() == (Symbol*)0
+                                              ? (Datatype*)0
+                                              : resolve_typedef(mapping->getSymbol()->getType());
+                    if (root_type != (Datatype*)0 &&
+                        (root_type->getMetatype() == TYPE_STRUCT || root_type->getMetatype() == TYPE_UNION) &&
+                        root_type->getSize() == source->getSize() && root_type->numDepend() == 1) {
+                        int8 member_offset = 0;
+                        Datatype* member_type = resolve_typedef(root_type->getSubType(0, &member_offset));
+                        const auto* member_array = dynamic_cast<const TypeArray*>(member_type);
+                        Datatype* element_type =
+                            member_array == nullptr ? (Datatype*)0 : resolve_typedef(member_array->getBase());
+                        // The mapped varnode is the whole value of this exact one-field wrapper, not the address
+                        // of its array member. Its emitted C expression selects [0], so keep the scalar element
+                        // type regardless of whether a later COPY, call, or RETURN consumes the value.
+                        if (member_offset == 0 && member_array != nullptr && member_array->numElements() == 1 &&
+                            element_type != (Datatype*)0 && element_type->getSize() == source->getSize())
+                            return element_type;
+                    }
+                    return mapped_type;
+                }
+            }
+        }
+    }
+
+    // A named parameter or global can be displayed by its symbol name even after another use has widened its
+    // HighType. Prefer the exact declared symbol type, or the exact member/array element when the value is a mapped
+    // subobject. Requiring a full-size match keeps partial byte and integer projections on their recovered types.
+    if (high != (HighVariable*)0) {
+        SymbolEntry* entry = source->getSymbolEntry();
+        if (entry == (SymbolEntry*)0)
+            entry = high->getSymbolEntry();
+        Symbol* symbol = entry == (SymbolEntry*)0 ? (Symbol*)0 : entry->getSymbol();
+        Datatype* symbol_type = symbol == (Symbol*)0 ? (Datatype*)0 : symbol->getType();
+        const int4 symbol_offset = high->getSymbolOffset();
+        Datatype* aggregate_type = resolve_typedef(symbol_type);
+        if (symbol_offset >= 0 && aggregate_type != (Datatype*)0 &&
+            (aggregate_type->getMetatype() == TYPE_ARRAY || aggregate_type->getMetatype() == TYPE_STRUCT ||
+             aggregate_type->getMetatype() == TYPE_UNION) &&
+            symbol_offset <= aggregate_type->getSize() - source->getSize()) {
+            int8 field_offset = symbol_offset;
+            Datatype* field_type = aggregate_type->getSubType(symbol_offset, &field_offset);
+            if (field_type != (Datatype*)0 && field_offset == 0 && field_type->getSize() == source->getSize())
+                return field_type;
+        }
+        // A field at offset zero can have the same width as its containing aggregate (a common single-field
+        // wrapper). Prefer that exact field when the HighVariable identifies a subobject; -1 remains the marker
+        // for a value representing the whole aggregate.
+        if (symbol_type != (Datatype*)0 && symbol_type->getSize() == source->getSize() && symbol_offset == -1)
+            return symbol_type;
+    }
+
+    // A global LOAD can be widened to an integer or opaque type by another use of the same value. Recover the
+    // exact mapped object at the loaded address so function-pointer and object-pointer consumers see its declared
+    // type rather than the merged HighType.
+    if (op != (const PcodeOp*)0 && definition != (const PcodeOp*)0 && definition->code() == CPUI_LOAD &&
+        definition->numInput() >= 2 && definition->getIn(1)->isConstant()) {
+        AddrSpace* load_space = definition->getIn(0)->getSpaceFromConst();
+        const Funcdata* function = op->getParent()->getFuncdata();
+        if (load_space != (AddrSpace*)0 && function != (const Funcdata*)0) {
+            const Address load_address(load_space, definition->getIn(1)->getOffset());
+            MapEntry* mapping = function->getArch()->symboltab->getGlobalScope()->queryByAddr(load_address, op->getAddr());
+            if (mapping != (MapEntry*)0) {
+                Datatype* mapped_type = mapping->getSizedType(load_address, source->getSize());
+                if (mapped_type != (Datatype*)0 && mapped_type->getSize() == source->getSize())
+                    return mapped_type;
+            }
+        }
+    }
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_LOAD && definition->numInput() >= 2) {
+        Datatype* address_type = resolve_typedef(definition->getIn(1)->getHighTypeReadFacing(definition));
+        const auto* address_pointer = dynamic_cast<const TypePointer*>(address_type);
+        Datatype* loaded_type = address_pointer == nullptr ? (Datatype*)0 : address_pointer->getPtrTo();
+        if (loaded_type != (Datatype*)0 && loaded_type->getSize() == source->getSize())
+            return loaded_type;
+    }
+    if (high != (HighVariable*)0 && high->getSymbolOffset() == -1) {
+        SymbolEntry* entry = source->getSymbolEntry();
+        if (entry == (SymbolEntry*)0)
+            entry = high->getSymbolEntry();
+        if (entry != (SymbolEntry*)0 && entry->getSymbol() != (Symbol*)0) {
+            Datatype* declared_type = entry->getSymbol()->getType();
+            if (declared_type != (Datatype*)0)
+                return declared_type;
+        }
+    }
+
+    // A PTRSUB that selects an array member is an array lvalue in the printed C expression. When the selected
+    // member starts at offset zero, HighType propagation can merge its address with the containing object and
+    // widen the temporary to the eventual call parameter type (for example, void**). Recover only the declared
+    // array member type for this direct member-address case; cppRequiredCastTarget will then decide whether C++
+    // actually needs a cast for the expression's normal array-to-pointer decay.
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_PTRSUB && definition->numInput() >= 2 &&
+        definition->getIn(1)->isConstant()) {
+        Datatype* base_type = resolve_typedef(definition->getIn(0)->getHighTypeReadFacing(definition));
+        const auto* base_pointer = dynamic_cast<const TypePointer*>(base_type);
+        Datatype* aggregate_type = base_pointer == nullptr ? (Datatype*)0
+                                                            : resolve_typedef(base_pointer->getPtrTo());
+        if (aggregate_type != (Datatype*)0 &&
+            (aggregate_type->getMetatype() == TYPE_STRUCT || aggregate_type->getMetatype() == TYPE_UNION)) {
+            int8 field_offset = static_cast<int8>(definition->getIn(1)->getOffset());
+            if (field_offset >= 0 && field_offset <= aggregate_type->getSize()) {
+                Datatype* field_type = aggregate_type->getSubType(field_offset, &field_offset);
+                Datatype* resolved_field_type = resolve_typedef(field_type);
+                if (field_type != (Datatype*)0 && field_offset == 0 && resolved_field_type != (Datatype*)0 &&
+                    resolved_field_type->getMetatype() == TYPE_ARRAY)
+                    return field_type;
+            }
+        }
+    }
+    return source->getHighTypeReadFacing(op);
+}
+
+/// Normalizes a function type used as a stored value to its function-pointer type.
+/// Ghidra's type model may expose the function signature itself for a function pointer field, while C++ stores
+/// and operates on a pointer-sized value. Keep ordinary types unchanged and use the actual P-Code value width.
+Datatype* PrintC::cppScalarPointerValueType(Datatype* type, int4 value_size, const PcodeOp* op) const {
+    while (type != (Datatype*)0 && type->getTypedef() != (Datatype*)0)
+        type = type->getTypedef();
+    if (type == (Datatype*)0)
+        return type;
+
+    // A one-member wrapper and a one-element array can both represent the storage of a scalar pointer. HighType
+    // propagation sometimes assigns the wrapper's full type to a LOAD of its only member. GZF pointer and array
+    // descriptors can have size zero, so an exact-sized parent field also supplies the extent for a one-element
+    // wrapper; the actual P-Code value width then supplies the missing pointer width.
+    bool extent_inferred_from_parent = false;
+    for (int4 depth = 0; depth < 4; ++depth) {
+        const type_metatype metatype = type->getMetatype();
+        const auto* sized_array = dynamic_cast<const TypeArray*>(type);
+        const bool unknown_single_element_wrapper = extent_inferred_from_parent && type->getSize() == 0 &&
+                                                    (metatype == TYPE_PTR ||
+                                                     (sized_array != nullptr && sized_array->numElements() == 1));
+        if (type->getSize() != value_size && !unknown_single_element_wrapper)
+            break;
+        Datatype* member_type = (Datatype*)0;
+        if (metatype == TYPE_ARRAY) {
+            if (sized_array != nullptr && sized_array->numElements() == 1)
+                member_type = sized_array->getBase();
+        } else if (type->getMetatype() == TYPE_STRUCT || type->getMetatype() == TYPE_UNION) {
+            if (type->numDepend() == 1) {
+                int8 member_offset = 0;
+                member_type = type->getSubType(0, &member_offset);
+                while (member_type != (Datatype*)0 && member_type->getTypedef() != (Datatype*)0)
+                    member_type = member_type->getTypedef();
+                const auto* member_array = dynamic_cast<const TypeArray*>(member_type);
+                const bool field_extent_inferred = member_type != (Datatype*)0 && member_type->getSize() == 0 &&
+                                                   (member_type->getMetatype() == TYPE_PTR ||
+                                                    (member_array != nullptr && member_array->numElements() == 1));
+                if (member_offset != 0 || member_type == (Datatype*)0 ||
+                    (member_type->getSize() != value_size && !field_extent_inferred))
+                    member_type = (Datatype*)0;
+                else
+                    extent_inferred_from_parent = field_extent_inferred;
+            }
+        }
+        if (member_type == (Datatype*)0)
+            break;
+        while (member_type->getTypedef() != (Datatype*)0)
+            member_type = member_type->getTypedef();
+        const type_metatype member_meta = member_type->getMetatype();
+        if (dynamic_cast<const TypePointer*>(member_type) == nullptr && member_meta != TYPE_CODE &&
+            member_meta != TYPE_ARRAY)
+            break;
+        type = member_type;
+    }
+    if (type->getMetatype() == TYPE_PTR && type->getSize() == 0 && value_size > 0) {
+        uint4 word_size = 1;
+        if (op != (const PcodeOp*)0 && op->getAddr().getSpace() != (AddrSpace*)0)
+            word_size = op->getAddr().getSpace()->getWordSize();
+        const auto* pointer_type = dynamic_cast<const TypePointer*>(type);
+        if (pointer_type != nullptr)
+            return glb->types->getTypePointer(value_size, pointer_type->getPtrTo(), word_size);
+    }
+    if (type->getMetatype() != TYPE_CODE)
+        return type;
+
+    uint4 word_size = 1;
+    if (op != (const PcodeOp*)0 && op->getAddr().getSpace() != (AddrSpace*)0)
+        word_size = op->getAddr().getSpace()->getWordSize();
+    const int4 pointer_size = value_size > 0 ? value_size : type->getSize();
+    return glb->types->getTypePointer(pointer_size, type, word_size);
 }
 
 /// Returns the destination only when C++ requires an explicit cast for a decompiler-emitted conversion.
@@ -28629,6 +29022,18 @@ Datatype* PrintC::cppRequiredCastTarget(Datatype* target, Datatype* source) cons
             type = type->getTypedef();
         return type;
     };
+    // Stored function pointers can arrive here as a one-member wrapper, a one-element array, or the bare
+    // function type. Normalize only scalar-sized pointer-like wrappers; ordinary aggregates and arrays remain
+    // unchanged. This lets assignments and call arguments apply the same required C++ conversion rules as direct
+    // function-pointer values.
+    const int4 pointer_size = std::max(target->getSize(), source->getSize());
+    target = cppScalarPointerValueType(target, pointer_size, (const PcodeOp*)0);
+    // A one-element array can be wrapper storage for a scalar pointer, but an array expression still decays by
+    // exactly one C++ dimension. Keep its rank here: unwrapping `[1][N]` to `[N]` would falsely make it appear to
+    // convert implicitly to `T*`, even though the expression decays to `T (*)[N]` and needs an explicit cast.
+    Datatype* resolved_source = resolve_typedef(source);
+    if (resolved_source == (Datatype*)0 || resolved_source->getMetatype() != TYPE_ARRAY)
+        source = cppScalarPointerValueType(source, pointer_size, (const PcodeOp*)0);
     Datatype* original_target = target;
     target = resolve_typedef(target);
     source = resolve_typedef(source);
@@ -28652,19 +29057,50 @@ Datatype* PrintC::cppRequiredCastTarget(Datatype* target, Datatype* source) cons
         }
     };
     const auto* target_pointer = dynamic_cast<const TypePointer*>(target);
-    const auto* source_pointer = dynamic_cast<const TypePointer*>(source);
+    const TypePointer* source_pointer = dynamic_cast<const TypePointer*>(source);
     if (target_pointer != nullptr) {
+        Datatype* target_pointee = resolve_typedef(target_pointer->getPtrTo());
+        if (target_pointee == (Datatype*)0)
+            return (Datatype*)0;
+        // Function pointers have no implicit conversions from object pointers or integers in C++. Keep them
+        // ahead of the pointer-relative early exit: these are precisely the conversions that need a
+        // reinterpret_cast at a call, return, or store boundary. Equivalent function signatures already have
+        // the same C++ type and must not acquire a redundant cast.
+        if (target_pointee->getMetatype() == TYPE_CODE) {
+            if (source_pointer != nullptr) {
+                Datatype* source_pointee = resolve_typedef(source_pointer->getPtrTo());
+                if (source_pointee != (Datatype*)0 && source_pointee->getMetatype() == TYPE_CODE &&
+                    target_pointee->compare(*source_pointee, 10) == 0)
+                    return (Datatype*)0;
+            }
+            return original_target;
+        }
         if (target->isPointerRel())
             return (Datatype*)0;
+
+        // Array expressions decay to a pointer to their first element in calls and assignments. Use that effective
+        // source type so a pointer array passed to an incompatible pointer parameter can receive a native cast.
+        if (source_pointer == nullptr) {
+            const auto* source_array = dynamic_cast<const TypeArray*>(source);
+            if (source_array != nullptr && source_array->getBase() != (Datatype*)0) {
+                source = glb->types->getTypePointer(target_pointer->getSize(), source_array->getBase(),
+                                                   target_pointer->getWordSize());
+                source_pointer = dynamic_cast<const TypePointer*>(source);
+            }
+        }
         if (source_pointer == nullptr)
             return is_integral(source) ? original_target : (Datatype*)0;
-        if (target_pointer->getSize() != source_pointer->getSize() || source->isPointerRel())
+        if (target_pointer->getSize() != source_pointer->getSize())
             return (Datatype*)0;
 
-        Datatype* target_pointee = resolve_typedef(target_pointer->getPtrTo());
         Datatype* source_pointee = resolve_typedef(source_pointer->getPtrTo());
-        if (target_pointee == (Datatype*)0 || source_pointee == (Datatype*)0 ||
-            target_pointee->getId() == source_pointee->getId())
+        if (target_pointee == (Datatype*)0 || source_pointee == (Datatype*)0)
+            return (Datatype*)0;
+        if (target_pointee->getId() == source_pointee->getId())
+            return (Datatype*)0;
+        if (source_pointee->getMetatype() == TYPE_CODE)
+            return original_target;
+        if (source->isPointerRel())
             return (Datatype*)0;
 
         // Any object pointer converts implicitly to void*. Only the reverse conversion needs a cast.
@@ -28675,10 +29111,19 @@ Datatype* PrintC::cppRequiredCastTarget(Datatype* target, Datatype* source) cons
         // Function pointers cannot pass through void* with static_cast and need reinterpret_cast instead.
         return original_target;
     }
-    if (source_pointer != nullptr && target->getMetatype() == TYPE_BOOL)
+    if (source_pointer != nullptr) {
+        // The C printer can represent pointer-to-integer conversions with a C cast. MSVC does not accept
+        // static_cast for this conversion, so the emitter uses reinterpret_cast (and a separate static_cast
+        // when the destination integer is narrower than the pointer).
+        if (is_integral(target))
+            return original_target;
         return (Datatype*)0;
-    if (source_pointer != nullptr)
-        return is_integral(target) ? original_target : (Datatype*)0;
+    }
+    // In C, an array expression decays to a pointer before the pointer-to-integer conversion. Preserve that
+    // effective source type so the native C++ emitter can use reinterpret_cast instead of leaving an invalid
+    // implicit array-to-integer assignment.
+    if (source->getMetatype() == TYPE_ARRAY && is_integral(target))
+        return original_target;
 
     // enum class values do not implicitly convert in C++. Integer and boolean values can be explicitly
     // converted to the inferred enum type with static_cast.
@@ -28693,9 +29138,292 @@ Datatype* PrintC::cppRequiredCastTarget(Datatype* target, Datatype* source) cons
     return (Datatype*)0;
 }
 
+/// Selects a conversion for a concrete expression while preserving valid null-pointer constants unchanged.
+Datatype* PrintC::cppRequiredCastTarget(Datatype* target, const Varnode* source, const PcodeOp* op) const {
+    if (target == (Datatype*)0 || source == (const Varnode*)0)
+        return (Datatype*)0;
+    if (!option_cpp_features)
+        return (Datatype*)0;
+    bool null_pointer_constant = source->isConstant() && source->getOffset() == 0;
+    if (!null_pointer_constant && source->isWritten()) {
+        const PcodeOp* definition = source->getDef();
+        // The C printer may preserve an explicit P-Code cast of integer zero to void*. In C++ that typed void*
+        // cannot initialize an unrelated object pointer, while the original zero remains a valid null pointer
+        // constant. Recognize this one transparent cast so the assignment does not need a needless conversion.
+        if (definition != (const PcodeOp*)0 && definition->code() == CPUI_CAST && definition->numInput() == 1 &&
+            definition->getIn(0)->isConstant() && definition->getIn(0)->getOffset() == 0) {
+            Datatype* definition_target = definition->getOut()->getHighTypeDefFacing();
+            while (definition_target != (Datatype*)0 && definition_target->getTypedef() != (Datatype*)0)
+                definition_target = definition_target->getTypedef();
+            null_pointer_constant = definition_target != (Datatype*)0 &&
+                                    definition_target->getMetatype() == TYPE_PTR;
+        }
+    }
+    if (null_pointer_constant) {
+        Datatype* resolved_target = target;
+        while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
+            resolved_target = resolved_target->getTypedef();
+        if (resolved_target != (Datatype*)0 && resolved_target->getMetatype() == TYPE_PTR)
+            return (Datatype*)0;
+    }
+    // A selected string global is rendered as a const C++ string literal. Imported P-Code can still model that
+    // value as void* or as an unqualified pointer, so ordinary type comparison alone misses the required cast at
+    // assignments and call arguments. The cast emitter keeps the original compact C-style spelling in this case.
+    Datatype* resolved_target = target;
+    while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
+        resolved_target = resolved_target->getTypedef();
+    if (resolved_target != (Datatype*)0 && resolved_target->getMetatype() == TYPE_PTR &&
+        cppSourceHasMarkedStringData(source, op))
+        return target;
+    return cppRequiredCastTarget(target, cppEffectiveSourceType(source, op));
+}
+
+/// Finds a selected string-data symbol behind simple address-producing P-Code without following pointer arithmetic.
+bool PrintC::cppSourceHasMarkedStringData(const Varnode* source, const PcodeOp* op) const {
+    if (source == (const Varnode*)0 || glb == (Architecture*)0 || glb->symboltab == (Database*)0)
+        return false;
+
+    vector<const Varnode*> pending{source};
+    vector<const Varnode*> visited;
+    while (!pending.empty() && visited.size() < 32U) {
+        const Varnode* candidate = pending.back();
+        pending.pop_back();
+        if (candidate == (const Varnode*)0 || std::ranges::find(visited, candidate) != visited.end())
+            continue;
+        visited.push_back(candidate);
+
+        SymbolEntry* entry = candidate->getSymbolEntry();
+        if (entry == (SymbolEntry*)0 && candidate->getHigh() != (HighVariable*)0)
+            entry = candidate->getHigh()->getSymbolEntry();
+        if (entry != (SymbolEntry*)0 && entry->getSymbol() != (Symbol*)0 &&
+            entry->getSymbol()->getScope()->isGlobal() && entry->getSymbol()->isStringData())
+            return true;
+        if (candidate->getHigh() != (HighVariable*)0 && candidate->getHigh()->getSymbol() != (Symbol*)0 &&
+            candidate->getHigh()->getSymbol()->getScope()->isGlobal() &&
+            candidate->getHigh()->getSymbol()->isStringData())
+            return true;
+
+        if (!candidate->isWritten())
+            continue;
+        const PcodeOp* definition = candidate->getDef();
+        if (definition == (const PcodeOp*)0)
+            continue;
+        if (definition->code() == CPUI_COPY || definition->code() == CPUI_CAST) {
+            if (definition->numInput() == 1)
+                pending.push_back(definition->getIn(0));
+            continue;
+        }
+        if (definition->code() == CPUI_MULTIEQUAL) {
+            for (int4 index = 0; index < definition->numInput(); ++index)
+                pending.push_back(definition->getIn(index));
+            continue;
+        }
+        if (definition->code() != CPUI_PTRSUB || definition->numInput() < 2 ||
+            !definition->getIn(0)->isConstant() || definition->getIn(0)->getOffset() != 0 ||
+            !definition->getIn(1)->isConstant())
+            continue;
+
+        // PTRSUB from the null spacebase with an absolute constant is how the native printer represents a global
+        // address. Query only that exact address so fields inside strings and arbitrary read-only data are excluded.
+        AddrSpace* data_space = glb->getDefaultDataSpace();
+        if (data_space == (AddrSpace*)0)
+            continue;
+        const Address address(data_space, definition->getIn(1)->getOffset());
+        const Address usepoint = op == (const PcodeOp*)0 ? definition->getAddr() : op->getAddr();
+        MapEntry* mapping = glb->symboltab->getGlobalScope()->queryByAddr(address, usepoint);
+        if (mapping != (MapEntry*)0 && mapping->getSymbol() != (Symbol*)0 &&
+            mapping->getSymbol()->isStringData())
+            return true;
+    }
+    return false;
+}
+
+/// Makes C's comparison of unrelated object pointers valid in C++ by converting the right operand to void*.
+/// Existing C output is unchanged; C++ mode uses a native static_cast that preserves ordinary pointer comparison.
+void PrintC::opCppPointerComparison(const OpToken* token, const PcodeOp* op) {
+    if (!option_cpp_features || op == (const PcodeOp*)0 || op->numInput() != 2) {
+        opBinary(token, op);
+        return;
+    }
+
+    const auto resolve_typedef = [](Datatype* type) {
+        while (type != (Datatype*)0 && type->getTypedef() != (Datatype*)0)
+            type = type->getTypedef();
+        return type;
+    };
+    Datatype* left_type = cppScalarPointerValueType(cppEffectiveSourceType(op->getIn(0), op),
+                                                    op->getIn(0)->getSize(), op);
+    Datatype* right_type = cppScalarPointerValueType(cppEffectiveSourceType(op->getIn(1), op),
+                                                     op->getIn(1)->getSize(), op);
+    left_type = resolve_typedef(left_type);
+    right_type = resolve_typedef(right_type);
+    const auto* left_pointer = dynamic_cast<const TypePointer*>(left_type);
+    const auto* right_pointer = dynamic_cast<const TypePointer*>(right_type);
+    const auto is_integral = [](const Datatype* type) {
+        if (type == (const Datatype*)0)
+            return false;
+        switch (type->getMetatype()) {
+            case TYPE_INT:
+            case TYPE_UINT:
+            case TYPE_BOOL:
+            case TYPE_UNKNOWN:
+            case TYPE_ENUM_INT:
+            case TYPE_ENUM_UINT:
+            case TYPE_PARTIALENUM:
+                return true;
+            default:
+                return false;
+        }
+    };
+    if (left_pointer == nullptr && right_pointer == nullptr) {
+        opBinary(token, op);
+        return;
+    }
+
+    // Non-zero integer sentinels cannot be compared directly with pointers in C++. Convert only the integer
+    // operand; literal zero is already a valid C++ null-pointer constant and stays unchanged.
+    if (left_pointer != nullptr && right_pointer == nullptr && is_integral(right_type)) {
+        if (left_type->isPointerRel() ||
+            (op->getIn(1)->isConstant() && op->getIn(1)->getOffset() == 0)) {
+            opBinary(token, op);
+            return;
+        }
+        pushOp(token, op);
+        queueVnWithCppCast(op->getIn(1), op, mods, left_type);
+        pushVn(op->getIn(0), op, mods);
+        return;
+    }
+    if (left_pointer == nullptr && right_pointer != nullptr && is_integral(left_type)) {
+        if (right_type->isPointerRel() ||
+            (op->getIn(0)->isConstant() && op->getIn(0)->getOffset() == 0)) {
+            opBinary(token, op);
+            return;
+        }
+        pushOp(token, op);
+        pushVn(op->getIn(1), op, mods);
+        queueVnWithCppCast(op->getIn(0), op, mods, right_type);
+        return;
+    }
+    if (left_pointer == nullptr || right_pointer == nullptr || left_type->isPointerRel() ||
+        right_type->isPointerRel()) {
+        opBinary(token, op);
+        return;
+    }
+
+    Datatype* left_pointee = resolve_typedef(left_pointer->getPtrTo());
+    Datatype* right_pointee = resolve_typedef(right_pointer->getPtrTo());
+    if (left_pointee == (Datatype*)0 || right_pointee == (Datatype*)0 ||
+        left_pointer->getSize() != right_pointer->getSize()) {
+        opBinary(token, op);
+        return;
+    }
+
+    if (left_pointee->getId() == right_pointee->getId() || left_pointee->getMetatype() == TYPE_VOID ||
+        right_pointee->getMetatype() == TYPE_VOID) {
+        opBinary(token, op);
+        return;
+    }
+
+    if (left_pointee->getMetatype() == TYPE_CODE || right_pointee->getMetatype() == TYPE_CODE) {
+        pushOp(token, op);
+        queueVnWithCppCast(op->getIn(1), op, mods, left_type);
+        pushVn(op->getIn(0), op, mods);
+        return;
+    }
+
+    Datatype* void_type = glb->types->getTypeVoid();
+    Datatype* common_pointer = glb->types->getTypePointer(
+        right_pointer->getSize(), void_type, right_pointer->getWordSize());
+    pushOp(token, op);
+    queueVnWithCppCast(op->getIn(1), op, mods, common_pointer);
+    pushVn(op->getIn(0), op, mods);
+}
+
+/// Emits pointer operands of bitwise operations as integers where C++ rejects P-Code's bitwise pointer operation.
+void PrintC::opCppFunctionPointerBitwise(const OpToken* token, const PcodeOp* op) {
+    if (!option_cpp_features || op == (const PcodeOp*)0 || op->numInput() != 2) {
+        opBinary(token, op);
+        return;
+    }
+    const auto resolve_typedef = [](Datatype* type) {
+        while (type != (Datatype*)0 && type->getTypedef() != (Datatype*)0)
+            type = type->getTypedef();
+        return type;
+    };
+    const auto scalar_pointer_type = [&](int4 index) {
+        const Varnode* operand = op->getIn(index);
+        Datatype* source_type = cppEffectiveSourceType(operand, op);
+        Datatype* pointer_type = cppScalarPointerValueType(source_type, operand->getSize(), op);
+        if (dynamic_cast<const TypePointer*>(pointer_type) != nullptr || !operand->isWritten() ||
+            operand->getDef()->code() != CPUI_CAST || operand->getDef()->numInput() != 1 ||
+            operand->getDef()->getIn(0)->getSize() != operand->getSize())
+            return pointer_type;
+        Datatype* cast_source_type = cppEffectiveSourceType(operand->getDef()->getIn(0), operand->getDef());
+        Datatype* cast_source_pointer =
+            cppScalarPointerValueType(cast_source_type, operand->getSize(), operand->getDef());
+        return dynamic_cast<const TypePointer*>(cast_source_pointer) != nullptr ? cast_source_pointer : pointer_type;
+    };
+    Datatype* left_type = scalar_pointer_type(0);
+    Datatype* right_type = scalar_pointer_type(1);
+    left_type = resolve_typedef(left_type);
+    right_type = resolve_typedef(right_type);
+    const auto* left_pointer = dynamic_cast<const TypePointer*>(left_type);
+    const auto* right_pointer = dynamic_cast<const TypePointer*>(right_type);
+    if (left_pointer == nullptr && right_pointer == nullptr) {
+        opBinary(token, op);
+        return;
+    }
+
+    const auto emit_integer_operand = [&](int4 index, const TypePointer* pointer) {
+        const Varnode* operand = op->getIn(index);
+        if (pointer != nullptr && operand->isWritten() && operand->getDef()->code() == CPUI_CAST &&
+            operand->getDef()->numInput() == 1 && operand->getDef()->getIn(0)->getSize() == operand->getSize()) {
+            Datatype* original_type = cppScalarPointerValueType(
+                cppEffectiveSourceType(operand->getDef()->getIn(0), operand->getDef()), operand->getSize(),
+                operand->getDef());
+            if (dynamic_cast<const TypePointer*>(original_type) != nullptr)
+                operand = operand->getDef()->getIn(0);
+        }
+        if (pointer == nullptr) {
+            pushVn(operand, op, mods);
+        } else {
+            Datatype* integer_type = glb->types->getBase(pointer->getSize(), TYPE_UINT);
+            queueVnWithCppCast(operand, op, mods, integer_type);
+        }
+    };
+    pushOp(token, op);
+    emit_integer_operand(1, right_pointer);
+    emit_integer_operand(0, left_pointer);
+}
+
 /// Returns a call result's destination type when the call expression itself needs a C++ object-pointer cast.
 Datatype* PrintC::cppCallOutputCastTarget(const PcodeOp* op) const {
-    if (!option_cpp_features || op == (const PcodeOp*)0 || op->getOut() == (const Varnode*)0 || !op->isCall())
+    if (!option_cpp_features || op == (const PcodeOp*)0 || op->getOut() == (const Varnode*)0)
+        return (Datatype*)0;
+    if (op->code() == CPUI_CALLOTHER && op->numInput() > 0) {
+        UserPcodeOp* userop = glb->userops.getOp(op->getIn(0)->getOffset());
+        if (userop == (UserPcodeOp*)0)
+            return (Datatype*)0;
+        Datatype* source = userop->getOutputLocal(op);
+        if (source == (Datatype*)0)
+            source = glb->types->getBase(op->getOut()->getSize(), TYPE_UINT);
+
+        Datatype* target = op->getOut()->getHighTypeDefFacing();
+        SymbolEntry* output_entry = op->getOut()->getSymbolEntry();
+        if (output_entry == (SymbolEntry*)0 && op->getOut()->getHigh() != (HighVariable*)0)
+            output_entry = op->getOut()->getHigh()->getSymbolEntry();
+        if (output_entry != (SymbolEntry*)0 && output_entry->getSymbol() != (Symbol*)0) {
+            Datatype* declared_type = output_entry->getSymbol()->getType();
+            // A bare function type has size one in the type system even when this local stores its pointer.
+            // Normalize that scalar function value using the actual output width before checking compatibility.
+            Datatype* declared_value_type = cppScalarPointerValueType(declared_type, op->getOut()->getSize(), op);
+            if (declared_value_type != (Datatype*)0 &&
+                declared_value_type->getSize() == op->getOut()->getSize())
+                target = declared_value_type;
+        }
+        return cppRequiredCastTarget(target, source);
+    }
+    if (!op->isCall())
         return (Datatype*)0;
     const Funcdata* function = op->getParent()->getFuncdata();
     FuncCallSpecs* call = function->getCallSpecs(op);
@@ -28704,7 +29432,29 @@ Datatype* PrintC::cppCallOutputCastTarget(const PcodeOp* op) const {
         call = FuncCallSpecs::getFspecFromConst(op->getIn(0)->getAddr());
     if (call == (FuncCallSpecs*)0)
         return (Datatype*)0;
-    return cppRequiredCastTarget(op->getOut()->getHighTypeDefFacing(), call->getOutputType());
+
+    Datatype* target = op->getOut()->getHighTypeDefFacing();
+    // A call result can be printed directly as a named global even when HighType recovery widened the
+    // register-backed output to an integer or opaque type. Use the exact global mapped at that output storage
+    // when it is available, so C++ mode can cast a void* return to the declared object-pointer destination.
+    SymbolEntry* output_entry = op->getOut()->getSymbolEntry();
+    if (output_entry == (SymbolEntry*)0 && op->getOut()->getHigh() != (HighVariable*)0)
+        output_entry = op->getOut()->getHigh()->getSymbolEntry();
+    if (output_entry != (SymbolEntry*)0 && output_entry->getOffset() == 0) {
+        const auto* mapped_output = dynamic_cast<const MapEntry*>(output_entry);
+        const Funcdata* function = op->getParent()->getFuncdata();
+        if (mapped_output != nullptr && function != (const Funcdata*)0) {
+            const Address output_address = mapped_output->getAddr();
+            MapEntry* global_mapping = function->getArch()->symboltab->getGlobalScope()->queryByAddr(
+                output_address, op->getAddr());
+            if (global_mapping != (MapEntry*)0) {
+                Datatype* declared_type = global_mapping->getSymbol()->getType();
+                if (declared_type != (Datatype*)0 && declared_type->getMetatype() == TYPE_PTR)
+                    target = declared_type;
+            }
+        }
+    }
+    return cppRequiredCastTarget(target, call->getOutputType());
 }
 
 /// Emits a targeted native cast for a conversion C permits but C++ does not.
@@ -28718,11 +29468,40 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
             type = type->getTypedef();
         return type;
     };
-    Datatype* target_type = resolve_typedef(target);
-    Datatype* source_type = resolve_typedef(source->getHighTypeReadFacing(op));
+    Datatype* target_type = cppScalarPointerValueType(target, source->getSize(), op);
+    Datatype* source_type = cppScalarPointerValueType(cppEffectiveSourceType(source, op),
+                                                      source->getSize(), op);
+    target_type = resolve_typedef(target_type);
+    source_type = resolve_typedef(source_type);
     const auto* target_pointer = dynamic_cast<const TypePointer*>(target_type);
-    const auto* source_pointer = dynamic_cast<const TypePointer*>(source_type);
+    const TypePointer* source_pointer = dynamic_cast<const TypePointer*>(source_type);
+    Datatype* emitted_target = target_pointer != nullptr ? target_type : target;
+    if (target_pointer != nullptr && source_pointer == nullptr) {
+        const auto* source_array = dynamic_cast<const TypeArray*>(source_type);
+        if (source_array != nullptr && source_array->getBase() != (Datatype*)0) {
+            source_type = glb->types->getTypePointer(target_pointer->getSize(), source_array->getBase(),
+                                                    target_pointer->getWordSize());
+            source_pointer = dynamic_cast<const TypePointer*>(source_type);
+        }
+    } else if (source_pointer == nullptr) {
+        const auto* source_array = dynamic_cast<const TypeArray*>(source_type);
+        const AddrSpace* address_space = op == (const PcodeOp*)0 ? (AddrSpace*)0 : op->getAddr().getSpace();
+        if (source_array != nullptr && source_array->getBase() != (Datatype*)0 && address_space != (AddrSpace*)0) {
+            source_type = glb->types->getTypePointer(address_space->getAddrSize(), source_array->getBase(),
+                                                    address_space->getWordSize());
+            source_pointer = dynamic_cast<const TypePointer*>(source_type);
+        }
+    }
     const auto push_reinterpret_start = [&](Datatype* cast_target) { pushCppReinterpretCastStart(cast_target, op); };
+
+    if (target_pointer != nullptr && cppSourceHasMarkedStringData(source, op)) {
+        // static_cast cannot remove the constness of a C++ string literal (and an unrelated character pointer also
+        // needs a reinterpretation). Use Ghidra's concise C-style cast at this original cast site.
+        pushOp(&typecast, op);
+        pushType(emitted_target);
+        pushVn(source, op, mods);
+        return;
+    }
 
     if (target_pointer != nullptr && source_pointer != nullptr) {
         Datatype* target_pointee = resolve_typedef(target_pointer->getPtrTo());
@@ -28731,11 +29510,11 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
                                       (target_pointee->getMetatype() == TYPE_CODE ||
                                        source_pointee->getMetatype() == TYPE_CODE);
         if (function_pointer) {
-            push_reinterpret_start(target);
+            push_reinterpret_start(emitted_target);
             pushVn(source, op, mods);
             return;
         }
-        pushCppStaticCast(target, source, op);
+        pushCppStaticCast(emitted_target, source, op);
         return;
     }
 
@@ -28748,7 +29527,7 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
                               target_type->getMetatype() == TYPE_ENUM_UINT);
 
     if (target_pointer != nullptr) {
-        push_reinterpret_start(target);
+        push_reinterpret_start(emitted_target);
         if (source_enum) {
             Datatype* uintptr_type = glb->types->getBase(target_pointer->getSize(), TYPE_UINT);
             pushCppStaticCastStart(uintptr_type, op);
@@ -28769,6 +29548,29 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
     }
 
     if (source_pointer != nullptr) {
+        const type_metatype target_meta = target_type == (Datatype*)0 ? TYPE_UNKNOWN : target_type->getMetatype();
+        const bool integral_target = target_meta == TYPE_INT || target_meta == TYPE_UINT || target_meta == TYPE_BOOL ||
+                                     target_meta == TYPE_UNKNOWN || target_meta == TYPE_ENUM_INT ||
+                                     target_meta == TYPE_ENUM_UINT;
+        if (integral_target && target_type->getSize() >= source_pointer->getSize()) {
+            // MSVC rejects static_cast from an object pointer to an integer, including pointer-width integers.
+            // reinterpret_cast is the native C++ operation for preserving the address bits.
+            if (target_meta == TYPE_BOOL)
+                pushCppStaticCastStart(target, op);
+            else
+                pushCppReinterpretCastStart(target, op);
+            pushVn(source, op, mods);
+            return;
+        }
+        if (integral_target) {
+            // Preserve the complete address in a pointer-width integer, then perform the requested
+            // narrowing/sign conversion as an ordinary integral static_cast.
+            Datatype* uintptr_type = glb->types->getBase(source_pointer->getSize(), TYPE_UINT);
+            pushCppStaticCastStart(target, op);
+            pushCppReinterpretCastStart(uintptr_type, op);
+            pushVn(source, op, mods);
+            return;
+        }
         if (target_type != (Datatype*)0 && target_type->getSize() < source_pointer->getSize()) {
             Datatype* uintptr_type = glb->types->getBase(source_pointer->getSize(), TYPE_UINT);
             pushCppStaticCastStart(target, op);
@@ -28793,6 +29595,12 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
     pushVn(source, op, mods);
 }
 
+/// Applies a queued C++ cast while the containing expression is resolving its RPN inputs.
+void PrintC::pushCastedVn(Datatype* castTarget, const Varnode* vn, const PcodeOp* op, uint4 m) {
+    static_cast<void>(m); // The pending node has already installed this modifier set in the printer.
+    pushCppRequiredCast(castTarget, vn, op);
+}
+
 /// Chooses a legal native cast around a call result whose output and destination types differ.
 void PrintC::pushCppCallOutputCastStart(Datatype* target, const PcodeOp* op) {
     Datatype* original_target = target;
@@ -28802,6 +29610,12 @@ void PrintC::pushCppCallOutputCastStart(Datatype* target, const PcodeOp* op) {
         op->getIn(0)->getSpace()->getType() == IPTR_FSPEC)
         call = FuncCallSpecs::getFspecFromConst(op->getIn(0)->getAddr());
     Datatype* source = call == (FuncCallSpecs*)0 ? (Datatype*)0 : call->getOutputType();
+    if (op->code() == CPUI_CALLOTHER && op->numInput() > 0) {
+        UserPcodeOp* userop = glb->userops.getOp(op->getIn(0)->getOffset());
+        source = userop == (UserPcodeOp*)0 ? (Datatype*)0 : userop->getOutputLocal(op);
+        if (source == (Datatype*)0 && op->getOut() != (const Varnode*)0)
+            source = glb->types->getBase(op->getOut()->getSize(), TYPE_UINT);
+    }
     const auto resolve_typedef = [](Datatype* type) {
         while (type != (Datatype*)0 && type->getTypedef() != (Datatype*)0)
             type = type->getTypedef();
@@ -28855,14 +29669,18 @@ bool PrintC::cppPointerCastNeedsVoidIntermediate(Datatype* target, Datatype* sou
     target = resolve_typedef(target);
     source = resolve_typedef(source);
     if (target == (Datatype*)0 || source == (Datatype*)0 || target->isPointerRel() || source->isPointerRel() ||
-        target->getMetatype() != TYPE_PTR || source->getMetatype() != TYPE_PTR)
+        target->getMetatype() != TYPE_PTR ||
+        (source->getMetatype() != TYPE_PTR && source->getMetatype() != TYPE_ARRAY))
         return false;
     const auto* target_pointer = dynamic_cast<const TypePointer*>(target);
     const auto* source_pointer = dynamic_cast<const TypePointer*>(source);
-    if (target_pointer == nullptr || source_pointer == nullptr)
+    const auto* source_array = dynamic_cast<const TypeArray*>(source);
+    if (target_pointer == nullptr || (source_pointer == nullptr && source_array == nullptr))
         return false;
     Datatype* target_pointee = resolve_typedef(target_pointer->getPtrTo());
-    Datatype* source_pointee = resolve_typedef(source_pointer->getPtrTo());
+    Datatype* source_pointee = source_pointer != nullptr
+                                   ? resolve_typedef(source_pointer->getPtrTo())
+                                   : resolve_typedef(source_array->getBase());
     return target_pointee != (Datatype*)0 && source_pointee != (Datatype*)0 &&
            target_pointee->getMetatype() != TYPE_VOID && source_pointee->getMetatype() != TYPE_VOID &&
            target_pointee->getMetatype() != TYPE_CODE && source_pointee->getMetatype() != TYPE_CODE;
@@ -28886,8 +29704,23 @@ void PrintC::pushCppReinterpretCastStart(Datatype* target, const PcodeOp* op) {
 
 /// Pushes a typed native static_cast expression onto the C printer's RPN stack.
 void PrintC::pushCppStaticCast(Datatype* target, const Varnode* source, const PcodeOp* op) {
+    Datatype* source_type = source->getHighTypeReadFacing(op);
+    while (source_type != (Datatype*)0 && source_type->getTypedef() != (Datatype*)0)
+        source_type = source_type->getTypedef();
+    const auto* source_pointer = dynamic_cast<const TypePointer*>(source_type);
+    if (source_pointer == nullptr) {
+        const auto* source_array = dynamic_cast<const TypeArray*>(source_type);
+        Datatype* resolved_target = target;
+        while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
+            resolved_target = resolved_target->getTypedef();
+        const auto* target_pointer = dynamic_cast<const TypePointer*>(resolved_target);
+        if (source_array != nullptr && target_pointer != nullptr && source_array->getBase() != (Datatype*)0) {
+            source_type = glb->types->getTypePointer(target_pointer->getSize(), source_array->getBase(),
+                                                    target_pointer->getWordSize());
+            source_pointer = dynamic_cast<const TypePointer*>(source_type);
+        }
+    }
     if (cppPointerCastNeedsVoidIntermediate(target, source->getHighTypeReadFacing(op))) {
-        const auto* source_pointer = dynamic_cast<const TypePointer*>(source->getHighTypeReadFacing(op));
         if (source_pointer != nullptr) {
             Datatype* void_type = glb->types->getTypeVoid();
             Datatype* intermediate = glb->types->getTypePointer(
@@ -28929,13 +29762,79 @@ void PrintC::opFunc(const PcodeOp* op) {
 /// \param op is the given PcodeOp
 void PrintC::opTypeCast(const PcodeOp* op) {
     Datatype* dt = op->getOut()->getHighTypeDefFacing();
+    if (option_cpp_features && op->getIn(0)->isConstant() && op->getIn(0)->getOffset() == 0) {
+        Datatype* target_type = dt;
+        while (target_type != (Datatype*)0 && target_type->getTypedef() != (Datatype*)0)
+            target_type = target_type->getTypedef();
+        // An integral constant expression with value zero already converts to every object or function pointer in
+        // C++. Keeping an explicit cast can give the null value an unrelated pointer type and make an otherwise
+        // valid comparison or assignment fail (for example `char* != (long long*)0`).
+        if (target_type != (Datatype*)0 && target_type->getMetatype() == TYPE_PTR) {
+            pushVn(op->getIn(0), op, mods);
+            return;
+        }
+    }
     if (option_cpp_features) {
-        if (Datatype* cast_target = cppRequiredCastTarget(dt, op->getIn(0)->getHighTypeReadFacing(op));
-            cast_target != (Datatype*)0) {
+        Datatype* target_type = dt;
+        while (target_type != (Datatype*)0 && target_type->getTypedef() != (Datatype*)0)
+            target_type = target_type->getTypedef();
+        const auto* target_pointer = dynamic_cast<const TypePointer*>(target_type);
+        Datatype* target_pointee = target_pointer == nullptr ? (Datatype*)0 : target_pointer->getPtrTo();
+        while (target_pointee != (Datatype*)0 && target_pointee->getTypedef() != (Datatype*)0)
+            target_pointee = target_pointee->getTypedef();
+        const auto* generic_function_type = dynamic_cast<const TypeCode*>(target_pointee);
+        Datatype* source_type = cppScalarPointerValueType(cppEffectiveSourceType(op->getIn(0), op),
+                                                          op->getIn(0)->getSize(), op);
+        while (source_type != (Datatype*)0 && source_type->getTypedef() != (Datatype*)0)
+            source_type = source_type->getTypedef();
+        const auto* source_pointer = dynamic_cast<const TypePointer*>(source_type);
+        Datatype* source_pointee = source_pointer == nullptr ? (Datatype*)0 : source_pointer->getPtrTo();
+        while (source_pointee != (Datatype*)0 && source_pointee->getTypedef() != (Datatype*)0)
+            source_pointee = source_pointee->getTypedef();
+        const bool source_is_function_pointer = source_pointee != (Datatype*)0 &&
+                                                source_pointee->getMetatype() == TYPE_CODE;
+        if (generic_function_type != nullptr && generic_function_type->getPrototype() == nullptr &&
+            source_is_function_pointer) {
+            // The indirect-call printer supplies the call site's recovered signature. Leave this intermediate
+            // generic `code *` conversion to that one typed call-site cast when the value is already a function
+            // pointer. Integer and object-pointer results still need their explicit conversion before assignment.
+            for (list<PcodeOp*>::const_iterator use = op->getOut()->beginDescend();
+                 use != op->getOut()->endDescend(); ++use) {
+                if ((*use)->code() == CPUI_CALLIND && (*use)->numInput() > 0 && (*use)->getIn(0) == op->getOut()) {
+                    pushVn(op->getIn(0), op, mods);
+                    return;
+                }
+            }
+        }
+    }
+    Datatype* normalized_target = cppScalarPointerValueType(dt, op->getIn(0)->getSize(), op);
+    Datatype* declared_target = dt;
+    while (declared_target != (Datatype*)0 && declared_target->getTypedef() != (Datatype*)0)
+        declared_target = declared_target->getTypedef();
+    if (normalized_target != declared_target) {
+        Datatype* normalized_source = cppScalarPointerValueType(
+            cppEffectiveSourceType(op->getIn(0), op), op->getIn(0)->getSize(), op);
+        while (normalized_source != (Datatype*)0 && normalized_source->getTypedef() != (Datatype*)0)
+            normalized_source = normalized_source->getTypedef();
+        if (normalized_target != (Datatype*)0 && normalized_source != (Datatype*)0 &&
+            normalized_target->getMetatype() == TYPE_PTR && normalized_source->getMetatype() == TYPE_PTR &&
+            normalized_target->compare(*normalized_source, 10) == 0) {
+            // A CAST between a scalar pointer and its one-element aggregate storage wrapper has no C++ value-level
+            // conversion. Keep the native pointer value and let the aggregate's actual field access select [0].
+            pushVn(op->getIn(0), op, mods);
+            return;
+        }
+        if (Datatype* cast_target = cppRequiredCastTarget(dt, op->getIn(0), op); cast_target != (Datatype*)0) {
+            // A function type or one-scalar wrapper cannot be the target of a C-style cast. Use the actual
+            // pointer value type in this narrow case; ordinary explicit casts retain Ghidra's compact spelling.
             pushCppRequiredCast(cast_target, op->getIn(0), op);
             return;
         }
     }
+    // CPUI_CAST is already explicit in the input and the ordinary C-style spelling remains valid C++ for
+    // recovered scalar, enum, and pointer conversions. Preserve that spelling instead of wrapping each such
+    // operation in static_cast/reinterpret_cast. Native casts are introduced at implicit assignment, call,
+    // return, LOAD, and STORE boundaries only when those expressions would otherwise be rejected by C++.
     if (dt->isPointerToArray()) {
         if (checkAddressOfCast(op)) {
             pushOp(&addressof, op);
@@ -28974,6 +29873,31 @@ void PrintC::opCopy(const PcodeOp* op) {
 }
 
 void PrintC::opLoad(const PcodeOp* op) {
+    Datatype* cast_target = cppRequiredCastTarget(op);
+    Datatype* cast_source = (Datatype*)0;
+    if (cast_target != (Datatype*)0) {
+        Datatype* address_type = op->getIn(1)->getHighTypeReadFacing(op);
+        while (address_type != (Datatype*)0 && address_type->getTypedef() != (Datatype*)0)
+            address_type = address_type->getTypedef();
+        const auto* address_pointer = dynamic_cast<const TypePointer*>(address_type);
+        if (address_pointer != nullptr)
+            cast_source = address_pointer->getPtrTo();
+    }
+    // A void* field loaded into an object-pointer value must be explicit in C++. Keep the cast at the
+    // expression-producing LOAD so it also covers assignments that the high-level printer folded together.
+    if (cast_target != (Datatype*)0 && cast_source != (Datatype*)0) {
+        if (cppPointerCastNeedsVoidIntermediate(cast_target, cast_source)) {
+            const auto* source_pointer = dynamic_cast<const TypePointer*>(cast_source);
+            if (source_pointer != nullptr) {
+                Datatype* intermediate = glb->types->getTypePointer(
+                    source_pointer->getSize(), glb->types->getTypeVoid(), source_pointer->getWordSize());
+                pushCppStaticCastStart(cast_target, op);
+                pushCppStaticCastStart(intermediate, op);
+            }
+        } else {
+            pushCppStaticCastStart(cast_target, op);
+        }
+    }
     bool usearray = checkArrayDeref(op->getIn(1));
     uint4 m = mods;
     if (usearray && (!isSet(force_pointer)))
@@ -28999,7 +29923,7 @@ void PrintC::opStore(const PcodeOp* op) {
     // implied vn's pushed on in reverse order for efficiency
     // see PrintLanguage::pushVnImplied
     if (Datatype* target = cppRequiredCastTarget(op); target != (Datatype*)0)
-        pushCppRequiredCast(target, op->getIn(2), op);
+        queueVnWithCppCast(op->getIn(2), op, mods, target);
     else
         pushVn(op->getIn(2), op, mods);
     pushVn(op->getIn(1), op, m);
@@ -29076,21 +30000,78 @@ void PrintC::opCall(const PcodeOp* op) {
     pushOp(&function_call, op);
     const Varnode* callpoint = op->getIn(0);
     FuncCallSpecs* fc;
+    Funcdata* direct_target = (Funcdata*)0;
     if (callpoint->getSpace()->getType() == IPTR_FSPEC) {
         fc = FuncCallSpecs::getFspecFromConst(callpoint->getAddr());
         if (fc->getName().size() == 0) {
             string nm = genericFunctionName(fc->getEntryAddress());
             pushAtom(Atom(nm, functoken, EmitMarkup::funcname_color, op, (const Funcdata*)0));
         } else {
-            Funcdata* fd = fc->getFuncdata();
-            if (fd != (Funcdata*)0)
-                pushSymbolScope(fd->getSymbol());
+            direct_target = fc->getFuncdata();
+            if (direct_target != (Funcdata*)0)
+                pushSymbolScope(direct_target->getSymbol());
             pushAtom(Atom(fc->getName(), functoken, EmitMarkup::funcname_color, op, (const Funcdata*)0));
         }
     } else {
         clear();
         throw LowlevelError("Missing function callspec");
     }
+    if (option_cpp_features && direct_target == (Funcdata*)0 && !fc->getEntryAddress().isInvalid()) {
+        // A flow override can create a fresh FuncCallSpecs with the right address and display name but without its
+        // Funcdata link. Recover the already-known direct target from the architecture's indexed function scope.
+        const Funcdata* caller = op->getParent()->getFuncdata();
+        if (caller != (const Funcdata*)0) {
+            Scope* global_scope = caller->getArch()->symboltab->getGlobalScope();
+            direct_target = global_scope->queryFunction(fc->getEntryAddress());
+        }
+    }
+    if (option_cpp_features && direct_target == (Funcdata*)0 && fc->getEntryAddress().isInvalid() &&
+        !fc->getName().empty()) {
+        // Imported CALL_RETURN sites can retain a named target while the native call spec has neither a Funcdata
+        // link nor an address. Use a name only when it identifies exactly one function in the current symbol table;
+        // ambiguous overloads stay untyped rather than borrowing an unrelated signature.
+        const Funcdata* caller = op->getParent()->getFuncdata();
+        if (caller != (const Funcdata*)0) {
+            Database* symbol_table = caller->getArch()->symboltab;
+            Scope* global_scope = symbol_table->getGlobalScope();
+            const string& display_name = fc->getName();
+            const std::size_t namespace_separator = display_name.rfind("::");
+            const string function_name = namespace_separator == string::npos
+                                             ? display_name
+                                             : display_name.substr(namespace_separator + 2U);
+            string basename;
+            Scope* target_scope = symbol_table->resolveScopeFromSymbolName(display_name, basename, global_scope);
+            if (target_scope != (Scope*)0)
+                direct_target = target_scope->queryFunction(basename);
+
+            // Some imported names are intentionally only partially qualified. The legacy scope lookup walks the
+            // current scope and its parents, but never descends into child namespaces; keep it as a conservative
+            // fallback only when the exact qualified lookup did not resolve a function.
+            if (direct_target == (Funcdata*)0) {
+                vector<Symbol*> candidates;
+                global_scope->queryByName(function_name, candidates);
+                Funcdata* unique_target{};
+                for (Symbol* candidate : candidates) {
+                    auto* function_symbol = dynamic_cast<FunctionSymbol*>(candidate);
+                    Funcdata* candidate_function =
+                        function_symbol == (FunctionSymbol*)0 ? (Funcdata*)0 : function_symbol->getFunction();
+                    if (candidate_function == (Funcdata*)0)
+                        continue;
+                    if (unique_target != (Funcdata*)0 && unique_target != candidate_function) {
+                        unique_target = (Funcdata*)0;
+                        break;
+                    }
+                    unique_target = candidate_function;
+                }
+                direct_target = unique_target;
+            }
+        }
+    }
+    // A direct target's declaration is the source compiler's authority. Flow-overridden tail branches may become
+    // CALLs after prototype recovery, leaving the call-site FuncCallSpecs without the target's typed parameters.
+    // Use the known callee prototype for C++ cast selection so its emitted call matches that declaration.
+    const FuncProto* argument_prototype =
+        option_cpp_features && direct_target != (Funcdata*)0 ? &direct_target->getFuncProto() : fc;
     // TODO: Cannot hide "this" on a direct call until we print the whole
     // thing with the proper C++ method invocation format. Otherwise the output
     // gives no indication of what object has a method being called.
@@ -29106,13 +30087,14 @@ void PrintC::opCall(const PcodeOp* op) {
         for (int4 i = op->numInput() - 1; i >= 1; --i) {
             if (i == skip)
                 continue;
-            ProtoParameter* parameter = i - 1 < fc->numParams() ? fc->getParam(i - 1) : (ProtoParameter*)0;
+            ProtoParameter* parameter = i - 1 < argument_prototype->numParams()
+                                            ? argument_prototype->getParam(i - 1)
+                                            : (ProtoParameter*)0;
             Datatype* cast_target = (parameter != (ProtoParameter*)0)
-                                        ? cppRequiredCastTarget(parameter->getType(),
-                                                                   op->getIn(i)->getHighTypeReadFacing(op))
+                                        ? cppRequiredCastTarget(parameter->getType(), op->getIn(i), op)
                                         : (Datatype*)0;
             if (cast_target != (Datatype*)0)
-                pushCppRequiredCast(cast_target, op->getIn(i), op);
+                queueVnWithCppCast(op->getIn(i), op, mods, cast_target);
             else
                 pushVn(op->getIn(i), op, mods);
         }
@@ -29127,11 +30109,61 @@ void PrintC::opCallind(const PcodeOp* op) {
     FuncCallSpecs* fc = fd->getCallSpecs(op);
     if (fc == (FuncCallSpecs*)0)
         throw LowlevelError("Missing indirect function callspec");
+    Datatype* indirect_target_cast = (Datatype*)0;
+    if (option_cpp_features) {
+        Datatype* target_type = cppEffectiveSourceType(op->getIn(0), op);
+        while (target_type != (Datatype*)0 && target_type->getTypedef() != (Datatype*)0)
+            target_type = target_type->getTypedef();
+        const auto* target_pointer = dynamic_cast<const TypePointer*>(target_type);
+        Datatype* target_pointee = target_pointer == nullptr ? (Datatype*)0 : target_pointer->getPtrTo();
+        while (target_pointee != (Datatype*)0 && target_pointee->getTypedef() != (Datatype*)0)
+            target_pointee = target_pointee->getTypedef();
+        const auto* typed_target = dynamic_cast<const TypeCode*>(target_pointee);
+        const FuncProto* target_prototype = typed_target == nullptr ? nullptr : typed_target->getPrototype();
+        const FuncProto* signature_prototype = fc;
+        if (target_prototype != nullptr &&
+            (target_prototype->numParams() > fc->numParams() ||
+             (fc->getOutputType()->getMetatype() == TYPE_VOID &&
+              target_prototype->getOutputType()->getMetatype() != TYPE_VOID)))
+            signature_prototype = target_prototype;
+
+        const int4 actual_parameter_count = op->numInput() - 1;
+        const bool arguments_exceed_signature = !signature_prototype->isDotdotdot() &&
+                                                actual_parameter_count > signature_prototype->numParams();
+        const bool missing_result_type = op->getOut() != (Varnode*)0 &&
+                                         signature_prototype->getOutputType()->getMetatype() == TYPE_VOID;
+
+        // A CALLIND through an imported void* (or Ghidra's generic, prototype-free `code *`) is still an executable
+        // code reference. Also repair an under-specified call-site type when the P-Code contains more arguments or a
+        // return value than its recovered prototype describes. Retain recovered parameters and use the actual P-Code
+        // operand types only for missing trailing arguments; these are the ABI values that the emitted call already
+        // passes, and a C++ function pointer must admit them.
+        if (typed_target == nullptr || target_prototype == nullptr || arguments_exceed_signature || missing_result_type) {
+            PrototypePieces call_signature;
+            signature_prototype->getPieces(call_signature);
+            while (static_cast<int4>(call_signature.intypes.size()) < actual_parameter_count) {
+                const int4 input_index = static_cast<int4>(call_signature.intypes.size()) + 1;
+                call_signature.intypes.push_back(op->getIn(input_index)->getType());
+                call_signature.innames.emplace_back();
+            }
+            if (missing_result_type)
+                call_signature.outtype = op->getOut()->getType();
+            TypeCode* function_type = glb->types->getTypeCode(call_signature);
+            indirect_target_cast = glb->types->getTypePointer(
+                glb->types->getSizeOfPointer(), function_type, op->getIn(0)->getSpace()->getWordSize());
+        }
+    }
+    const auto push_indirect_target = [&]() {
+        if (indirect_target_cast != (Datatype*)0)
+            queueVnWithCppCast(op->getIn(0), op, mods, indirect_target_cast);
+        else
+            pushVn(op->getIn(0), op, mods);
+    };
     int4 skip = getHiddenThisSlot(op, fc);
     int4 count = op->numInput() - 1;
     count -= (skip < 0) ? 0 : 1;
     if (count > 1) { // Multiple parameters
-        pushVn(op->getIn(0), op, mods);
+        push_indirect_target();
         for (int4 i = 0; i < count - 1; ++i)
             pushOp(&comma, op);
         // implied vn's pushed on in reverse order for efficiency
@@ -29141,11 +30173,10 @@ void PrintC::opCallind(const PcodeOp* op) {
                 continue;
             ProtoParameter* parameter = i - 1 < fc->numParams() ? fc->getParam(i - 1) : (ProtoParameter*)0;
             Datatype* cast_target = (parameter != (ProtoParameter*)0)
-                                        ? cppRequiredCastTarget(parameter->getType(),
-                                                                   op->getIn(i)->getHighTypeReadFacing(op))
+                                        ? cppRequiredCastTarget(parameter->getType(), op->getIn(i), op)
                                         : (Datatype*)0;
             if (cast_target != (Datatype*)0)
-                pushCppRequiredCast(cast_target, op->getIn(i), op);
+                queueVnWithCppCast(op->getIn(i), op, mods, cast_target);
             else
                 pushVn(op->getIn(i), op, mods);
         }
@@ -29154,16 +30185,15 @@ void PrintC::opCallind(const PcodeOp* op) {
         ProtoParameter* parameter = input_slot - 1 < fc->numParams() ? fc->getParam(input_slot - 1)
                                                                       : (ProtoParameter*)0;
         Datatype* cast_target = parameter != (ProtoParameter*)0
-                                    ? cppRequiredCastTarget(parameter->getType(),
-                                                            op->getIn(input_slot)->getHighTypeReadFacing(op))
+                                    ? cppRequiredCastTarget(parameter->getType(), op->getIn(input_slot), op)
                                     : (Datatype*)0;
         if (cast_target != (Datatype*)0)
-            pushCppRequiredCast(cast_target, op->getIn(input_slot), op);
+            queueVnWithCppCast(op->getIn(input_slot), op, mods, cast_target);
         else
             pushVn(op->getIn(input_slot), op, mods);
-        pushVn(op->getIn(0), op, mods);
+        push_indirect_target();
     } else { // A void function
-        pushVn(op->getIn(0), op, mods);
+        push_indirect_target();
         pushAtom(Atom(EMPTY_STRING, blanktoken, EmitMarkup::no_color));
     }
 }
@@ -29247,8 +30277,39 @@ void PrintC::opReturn(const PcodeOp* op) {
                 emit->spaces(1);
                 const Varnode* return_value = op->getIn(1);
                 const Funcdata* function = op->getParent()->getFuncdata();
-                Datatype* cast_target = cppRequiredCastTarget(
-                    function->getFuncProto().getOutputType(), return_value->getHighTypeReadFacing(op));
+                Datatype* function_output = function->getFuncProto().getOutputType();
+                Datatype* cast_target = cppRequiredCastTarget(function_output,
+                                                             cppEffectiveSourceType(return_value, op));
+                const PcodeOp* copied_value = return_value->isWritten() ? return_value->getDef() : nullptr;
+                if (cast_target != nullptr && copied_value != nullptr && copied_value->code() == CPUI_COPY) {
+                    Datatype* copy_cast_target = cppRequiredCastTarget(copied_value);
+                    Datatype* resolved_return_target = function_output;
+                    Datatype* resolved_copy_target = copy_cast_target;
+                    while (resolved_return_target != nullptr && resolved_return_target->getTypedef() != nullptr)
+                        resolved_return_target = resolved_return_target->getTypedef();
+                    while (resolved_copy_target != nullptr && resolved_copy_target->getTypedef() != nullptr)
+                        resolved_copy_target = resolved_copy_target->getTypedef();
+                    // The COPY expression itself emits this same conversion. Let that expression own it instead
+                    // of wrapping the copied value in a duplicate cast at the return boundary.
+                    if (resolved_return_target != nullptr && resolved_copy_target != nullptr &&
+                        resolved_return_target->compare(*resolved_copy_target, 10) == 0)
+                        cast_target = nullptr;
+                }
+                const PcodeOp* explicit_cast = return_value->isWritten() ? return_value->getDef() : nullptr;
+                if (cast_target != nullptr && explicit_cast != nullptr && explicit_cast->code() == CPUI_CAST &&
+                    explicit_cast->getOut() != nullptr) {
+                    Datatype* cast_output = explicit_cast->getOut()->getHighTypeDefFacing();
+                    Datatype* resolved_output = function_output;
+                    while (resolved_output != nullptr && resolved_output->getTypedef() != nullptr)
+                        resolved_output = resolved_output->getTypedef();
+                    while (cast_output != nullptr && cast_output->getTypedef() != nullptr)
+                        cast_output = cast_output->getTypedef();
+                    // The explicit P-Code cast already supplies the declared return type. Do not wrap the same
+                    // conversion again merely because effective-source analysis looks through that cast.
+                    if (resolved_output != nullptr && cast_output != nullptr &&
+                        resolved_output->compare(*cast_output, 10) == 0)
+                        cast_target = nullptr;
+                }
                 if (cast_target != (Datatype*)0)
                     pushCppRequiredCast(cast_target, return_value, op);
                 else
@@ -29365,6 +30426,17 @@ void PrintC::opPtradd(const PcodeOp* op) {
     // see PrintLanguage::pushVnImplied
     const Varnode* index = op->getIn(1);
     Datatype* index_type = index->getHighTypeReadFacing(op);
+    // High type propagation can widen an enum parameter to its integer representation even though the emitted
+    // declaration remains enum class. Recover the source-level type from the mapped symbol before printing an array
+    // subscript, since enum class does not implicitly convert to the required integer index in C++.
+    if (index_type == (Datatype*)0 ||
+        (index_type->getMetatype() != TYPE_ENUM_INT && index_type->getMetatype() != TYPE_ENUM_UINT)) {
+        SymbolEntry* entry = index->getSymbolEntry();
+        if (entry == (SymbolEntry*)0 && index->getHigh() != (HighVariable*)0)
+            entry = index->getHigh()->getSymbolEntry();
+        if (entry != (SymbolEntry*)0 && entry->getSymbol() != (Symbol*)0)
+            index_type = entry->getSymbol()->getType();
+    }
     while (index_type != (Datatype*)0 && index_type->getTypedef() != (Datatype*)0)
         index_type = index_type->getTypedef();
     if (printval && option_cpp_features && index_type != (Datatype*)0 &&
@@ -29439,6 +30511,58 @@ void PrintC::opPtrsub(const PcodeOp* op) {
     m = mods & ~(print_load_value | print_store_value); // Current state of mods
     valueon = (mods & (print_load_value | print_store_value)) != 0;
     flex = isValueFlexible(in0);
+
+    // An absolute-address PTRSUB can also be the definition of a named global pointer wrapper. In that form the
+    // source array address is rendered directly as its global name, while the output HighVariable carries the
+    // destination wrapper type. Recover both declared symbols at this boundary so C++ mode can cast only when the
+    // array's one-dimension decay is incompatible with the wrapper's scalar pointer field.
+    if (option_cpp_features && op->getOut() != (const Varnode*)0 && in0->isConstant() && in0->getOffset() == 0 &&
+        op->getIn(1)->isConstant()) {
+        const Funcdata* function = op->getParent()->getFuncdata();
+        AddrSpace* data_space = glb->getDefaultDataSpace();
+        if (function != (const Funcdata*)0 && data_space != (AddrSpace*)0) {
+            const Address source_address(data_space, in1const);
+            MapEntry* source_mapping = function->getArch()->symboltab->getGlobalScope()->queryByAddr(
+                source_address, op->getAddr());
+            if (source_mapping != (MapEntry*)0 && source_mapping->getAddr() == source_address) {
+                Datatype* source_type = source_mapping->getSymbol()->getType();
+                Datatype* resolved_source_type = source_type;
+                while (resolved_source_type != (Datatype*)0 && resolved_source_type->getTypedef() != (Datatype*)0)
+                    resolved_source_type = resolved_source_type->getTypedef();
+                if (resolved_source_type != (Datatype*)0 && resolved_source_type->getMetatype() == TYPE_ARRAY) {
+                    SymbolEntry* output_entry = op->getOut()->getSymbolEntry();
+                    if (output_entry == (SymbolEntry*)0 && op->getOut()->getHigh() != (HighVariable*)0)
+                        output_entry = op->getOut()->getHigh()->getSymbolEntry();
+                    const auto* output_mapping = dynamic_cast<const MapEntry*>(output_entry);
+                    if (output_mapping != nullptr && output_mapping->getAddr().getSpace() == data_space &&
+                        output_entry->getOffset() == 0) {
+                        Datatype* output_type = output_mapping->getSymbol()->getType();
+                        Datatype* pointer_target = cppScalarPointerValueType(output_type, op->getOut()->getSize(), op);
+                        if (Datatype* cast_target = cppRequiredCastTarget(pointer_target, source_type);
+                            cast_target != (Datatype*)0) {
+                            if (cppPointerCastNeedsVoidIntermediate(cast_target, source_type)) {
+                                Datatype* resolved_target = cast_target;
+                                while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
+                                    resolved_target = resolved_target->getTypedef();
+                                const auto* target_pointer = dynamic_cast<const TypePointer*>(resolved_target);
+                                if (target_pointer != nullptr) {
+                                    Datatype* intermediate = glb->types->getTypePointer(
+                                        target_pointer->getSize(), glb->types->getTypeVoid(),
+                                        target_pointer->getWordSize());
+                                    pushCppStaticCastStart(cast_target, op);
+                                    pushCppStaticCastStart(intermediate, op);
+                                } else {
+                                    pushCppStaticCastStart(cast_target, op);
+                                }
+                            } else {
+                                pushCppStaticCastStart(cast_target, op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (ct->getMetatype() == TYPE_STRUCT || ct->getMetatype() == TYPE_UNION) {
         int8 suboff = (int4)in1const; // How far into container
@@ -30167,7 +31291,7 @@ void PrintC::pushEnumConstant(uintb val, const TypeEnum* ct, tagtype tag, const 
 /// @param op P-code operation that consumes the constant, or null when unavailable.
 /// @return True if a read-only, terminated string was emitted.
 bool PrintC::pushAddressStringConstant(uintb val, int4 addressSize, Datatype* charTypeHint, const Varnode* vn,
-                                      const PcodeOp* op) {
+                                      const PcodeOp* op, bool explicit_string_data) {
     if (val == 0)
         return false;
     AddrSpace* spc = glb->getDefaultDataSpace();
@@ -30193,32 +31317,63 @@ bool PrintC::pushAddressStringConstant(uintb val, int4 addressSize, Datatype* ch
         charTypeHint != nullptr && charTypeHint->getSize() == 1 &&
         (charTypeHint->getMetatype() == TYPE_INT || charTypeHint->getMetatype() == TYPE_UINT);
     bool isEmptyByteStringValueFlow = false;
-    if (!hasCharacterTypeHint) {
+    if (!hasCharacterTypeHint && !explicit_string_data) {
         // Untyped read-only addresses also describe lookup tables and other binary data. Allow inference only at
         // call boundaries and pointer stores, where a lost character-pointer type is plausible and the value is
         // being used as an address rather than as an arithmetic base.
         bool isStringPointerUse = false;
-        if (op != nullptr && vn != nullptr && (op->code() == CPUI_CALL || op->code() == CPUI_CALLIND)) {
-            for (int4 slot = 1; slot < op->numInput(); ++slot) {
-                if (op->getIn(slot) == vn) {
+        struct StringUseCandidate final {
+            const Varnode* value;
+            bool passed_through_value_flow;
+        };
+        vector<StringUseCandidate> pending;
+        vector<StringUseCandidate> visited;
+        if (vn != nullptr)
+            pending.push_back(StringUseCandidate{vn, false});
+        while (!pending.empty() && visited.size() < 32U) {
+            const StringUseCandidate candidate = pending.back();
+            pending.pop_back();
+            if (std::ranges::any_of(visited, [&](const StringUseCandidate& prior) {
+                    return prior.value == candidate.value &&
+                           prior.passed_through_value_flow == candidate.passed_through_value_flow;
+                }))
+                continue;
+            visited.push_back(candidate);
+            for (auto use = candidate.value->beginDescend(); use != candidate.value->endDescend(); ++use) {
+                const PcodeOp* consumer = *use;
+                const int4 slot = consumer->getSlot(candidate.value);
+                if ((consumer->code() == CPUI_CALL || consumer->code() == CPUI_CALLIND) && slot > 0) {
+                    isStringPointerUse = true;
+                    isEmptyByteStringValueFlow = candidate.passed_through_value_flow;
+                    break;
+                }
+                if (consumer->code() == CPUI_LOAD && slot == 1) {
+                    // A byte read through the value selected by a pointer merge also consumes the address as a
+                    // string pointer. Empty-string inference remains restricted below to marked byte-pointer flows.
+                    isStringPointerUse = true;
+                    isEmptyByteStringValueFlow = candidate.passed_through_value_flow;
+                    break;
+                }
+                if (consumer->code() == CPUI_STORE && slot == 2) {
                     isStringPointerUse = true;
                     break;
                 }
-            }
-        } else if (op != nullptr && vn != nullptr && op->code() == CPUI_STORE && op->numInput() > 2) {
-            isStringPointerUse = op->getIn(2) == vn;
-        } else if (op != nullptr && vn != nullptr && hasBytePointerHint &&
-                   (op->code() == CPUI_COPY || op->code() == CPUI_MULTIEQUAL)) {
-            for (int4 slot = 0; slot < op->numInput(); ++slot) {
-                if (op->getIn(slot) == vn) {
-                    // Empty strings have no printable bytes to validate, so allow them only as a byte-pointer value
-                    // selected or copied into a variable, never as an arbitrary call argument or table base.
-                    isStringPointerUse = true;
-                    isEmptyByteStringValueFlow = true;
-                    break;
+                if (consumer->getOut() == nullptr)
+                    continue;
+                if (consumer->code() == CPUI_COPY || consumer->code() == CPUI_CAST ||
+                    consumer->code() == CPUI_MULTIEQUAL) {
+                    // Keep string recognition bounded to value-preserving expressions. We do not follow pointer
+                    // arithmetic, table indexing, or arbitrary operations that could turn a data address into
+                    // an unrelated value.
+                    pending.push_back(StringUseCandidate{consumer->getOut(), true});
                 }
             }
+            if (isStringPointerUse)
+                break;
         }
+        // Empty strings have no printable bytes to validate, so allow them only after a value-preserving copy or
+        // merge, never as an arbitrary call argument or table base.
+        isEmptyByteStringValueFlow = isEmptyByteStringValueFlow && hasBytePointerHint;
         if (!isStringPointerUse)
             return false;
     }
@@ -30259,7 +31414,7 @@ bool PrintC::pushAddressStringConstant(uintb val, int4 addressSize, Datatype* ch
     if (charType == nullptr)
         charType = glb->types->getTypeChar(charSize);
 
-    if (!hasCharacterTypeHint) {
+    if (!hasCharacterTypeHint && !explicit_string_data) {
         // Generic pointer guesses must contain at least three printable UTF-8 bytes; empty, control-byte, and
         // very short data commonly belong to module IDs, vtable entries, or tables rather than string literals.
         bool isTruncated = false;
@@ -30354,6 +31509,46 @@ void PrintC::pushConstant(uintb val, const Datatype* ct, tagtype tag, const Varn
             throw LowlevelError("Cannot have a constant of type void");
         case TYPE_PTR:
         case TYPE_PTRREL:
+            if (option_cpp_features && val == 0 && vn != nullptr && op != nullptr && op->numInput() == 2 &&
+                (op->code() == CPUI_INT_EQUAL || op->code() == CPUI_INT_NOTEQUAL)) {
+                const Varnode* other = op->getIn(0) == vn ? op->getIn(1) :
+                                       op->getIn(1) == vn ? op->getIn(0) : nullptr;
+                Datatype* other_type = other == nullptr ? nullptr : cppEffectiveSourceType(other, op);
+                if (other_type != nullptr && other != nullptr)
+                    other_type = cppScalarPointerValueType(other_type, other->getSize(), op);
+                Datatype* null_type = const_cast<Datatype*>(ct);
+                const auto resolve_typedef = [](Datatype* type) {
+                    while (type != nullptr && type->getTypedef() != nullptr)
+                        type = type->getTypedef();
+                    return type;
+                };
+                null_type = resolve_typedef(null_type);
+                other_type = resolve_typedef(other_type);
+                const auto* null_pointer = dynamic_cast<const TypePointer*>(null_type);
+                const auto* other_pointer = dynamic_cast<const TypePointer*>(other_type);
+                if (null_pointer != nullptr && other_pointer != nullptr &&
+                    null_pointer->getSize() == other_pointer->getSize()) {
+                    Datatype* null_pointee = resolve_typedef(null_pointer->getPtrTo());
+                    Datatype* other_pointee = resolve_typedef(other_pointer->getPtrTo());
+                    if (null_pointee != nullptr && other_pointee != nullptr &&
+                        null_pointee->getId() != other_pointee->getId() &&
+                        null_pointee->getMetatype() != TYPE_VOID && other_pointee->getMetatype() != TYPE_VOID &&
+                        null_pointee->getMetatype() != TYPE_CODE && other_pointee->getMetatype() != TYPE_CODE) {
+                        // Zero is a C++ null-pointer constant. Preserve it as an integer literal when type recovery
+                        // assigned it an unrelated object-pointer type; the compiler then converts it to the
+                        // compared pointer's type without a redundant or conflicting cast.
+                        pushAtom(Atom("0", vartoken, EmitMarkup::const_color, op, vn));
+                        return;
+                    }
+                }
+            }
+            if (option_cpp_features && val == 0) {
+                // A zero-valued pointer constant is already a null pointer constant in C++. Preserve that
+                // property instead of printing an unrelated typed pointer such as `(void_t*)0`, which cannot
+                // initialize a differently typed object pointer even though the original zero can.
+                pushAtom(Atom("0", vartoken, EmitMarkup::const_color, op, vn));
+                return;
+            }
             if (option_NULL && (val == 0)) { // A null pointer
                 pushAtom(Atom(nullToken, vartoken, EmitMarkup::var_color, op, vn));
                 return;
@@ -30477,7 +31672,68 @@ void PrintC::pushAnnotation(const Varnode* vn, const PcodeOp* op) {
     }
 }
 
+bool PrintC::pushStringDataSymbol(const Symbol* sym, const Varnode* vn, const PcodeOp* op) {
+    if (sym == nullptr || !sym->getScope()->isGlobal() || sym->getDisplayFormat() != 0 ||
+        sym->getType() == nullptr)
+        return false;
+
+    Datatype* resolved_symbol_type = sym->getType();
+    while (resolved_symbol_type != nullptr && resolved_symbol_type->getTypedef() != nullptr)
+        resolved_symbol_type = resolved_symbol_type->getTypedef();
+    if (resolved_symbol_type == nullptr)
+        return false;
+    Datatype* data_element_type = nullptr;
+    // GZF can preserve an explicit string-data object while its imported type remains unknown. Symbol installation
+    // then gives that unknown type the object's storage extent; retain the string evidence instead of requiring
+    // the unknown type to have size zero. Ordinary unknown globals still need the zero-size shape below.
+    const bool is_untyped_string_symbol =
+        resolved_symbol_type->getMetatype() == TYPE_UNKNOWN &&
+        (resolved_symbol_type->getSize() == 0 || sym->isStringData());
+    if (const auto* array_type = dynamic_cast<const TypeArray*>(resolved_symbol_type); array_type != nullptr) {
+        data_element_type = array_type->getBase();
+    } else if (const auto* pointer_type = dynamic_cast<const TypePointer*>(resolved_symbol_type);
+               pointer_type != nullptr) {
+        data_element_type = pointer_type->getPtrTo();
+    } else if (!is_untyped_string_symbol) {
+        return false;
+    }
+    Datatype* character_type = nullptr;
+    if (!is_untyped_string_symbol) {
+        while (data_element_type != nullptr && data_element_type->getTypedef() != nullptr)
+            data_element_type = data_element_type->getTypedef();
+        if (data_element_type == nullptr || data_element_type->getSize() == 0 || data_element_type->getSize() > 2 ||
+            (data_element_type->getMetatype() != TYPE_INT && data_element_type->getMetatype() != TYPE_UINT &&
+             data_element_type->getMetatype() != TYPE_UNKNOWN))
+            return false;
+        if (data_element_type->isCharPrint() ||
+            (data_element_type->getMetatype() == TYPE_INT && data_element_type->getSize() == 1))
+            character_type = data_element_type;
+    }
+
+    MapEntry* mapping = vn == nullptr ? nullptr : sym->getMapEntry(vn->getAddr());
+    if (mapping == nullptr) {
+        for (int4 index = 0; index < sym->numEntries(); ++index) {
+            SymbolEntry* entry = sym->getMapEntry(index);
+            if (entry->isDynamic() || entry->isPiece() || entry->getOffset() != 0 ||
+                entry->getSize() < sym->getType()->getSize())
+                continue;
+            mapping = (MapEntry*)entry;
+            break;
+        }
+    }
+    if (mapping == nullptr || mapping->getAddr().getSpace() != glb->getDefaultDataSpace())
+        return false;
+
+    // An untyped or wide-character global may still be a string in migrated input. Leave its encoding unknown here;
+    // the address reader infers narrow versus UTF-16 only when the value flows through a call or pointer store.
+    return pushAddressStringConstant(mapping->getAddr().getOffset(), glb->types->getSizeOfPointer(), character_type,
+                                     vn, op, sym->isStringData());
+}
+
 void PrintC::pushSymbol(const Symbol* sym, const Varnode* vn, const PcodeOp* op) {
+    if (pushStringDataSymbol(sym, vn, op))
+        return;
+
     EmitMarkup::syntax_highlight tokenColor;
     if (sym->isVolatile())
         tokenColor = EmitMarkup::special_color;
@@ -30516,6 +31772,9 @@ void PrintC::pushUnnamedLocation(const Address& addr, const Varnode* vn, const P
 
 void PrintC::pushPartialSymbol(const Symbol* sym, int4 off, int4 sz, const Varnode* vn, const PcodeOp* op, int4 slot,
                                bool allowCast) {
+    if (off == 0 && pushStringDataSymbol(sym, vn, op))
+        return;
+
     // We need to print "bottom up" in order to get parentheses right
     // I.e. we want to print globalstruct.arrayfield[0], rather than
     //                       globalstruct.(arrayfield[0])

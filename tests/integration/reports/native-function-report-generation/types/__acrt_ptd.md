@@ -61,7 +61,7 @@ struct __crt_multibyte_data;
 struct __crt_qualified_locale_data;
 struct __crt_qualified_locale_data_downlevel;
 struct __crt_signal_action_t;
-struct tm;
+struct tm_;
 
 
 #include "types/builtins.h"
@@ -70,10 +70,10 @@ struct tm;
 // <recode-type id="type.pdb.named.1c8d8a3322ceb96d4692ce1c33da7e12ae74bcf8d326ef45e1587ecb185ae098">
 #ifndef RECODE_TYPE_DECL_a426faeeb96f1805
 #define RECODE_TYPE_DECL_a426faeeb96f1805
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode___acrt_ptd_prototype_1 = ::std::uint8_t(*) ();
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode___acrt_ptd_prototype_2 = ::std::uint8_t(*) (::std::uint8_t param_1, ::std::uint8_t param_2, ::std::uint8_t param_3, uint4 param_4, ::std::uint8_t param_5);
+// Local signature alias keeps this composite layout self-contained.
+using recode___acrt_ptd_prototype_1 = void_t(*) ();
+// Local signature alias keeps this composite layout self-contained.
+using recode___acrt_ptd_prototype_2 = void_t(*) (wchar_t *param_1, wchar_t *param_2, wchar_t *param_3, uint4 param_4, uint8 param_5);
 
 #pragma pack(push, 1)
 struct alignas(8) __acrt_ptd {
@@ -94,7 +94,7 @@ struct alignas(8) __acrt_ptd {
     wchar_t *_tmpnam_wide_buffer; // offset 80 | No comment
     int1 *_asctime_buffer; // offset 88 | No comment
     wchar_t *_wasctime_buffer; // offset 96 | No comment
-    tm *_gmtime_buffer; // offset 104 | No comment
+    tm_ *_gmtime_buffer; // offset 104 | No comment
     int1 *_cvtbuf; // offset 112 | No comment
     int1 *_strerror_buffer; // offset 120 | No comment
     wchar_t *_wcserror_buffer; // offset 128 | No comment

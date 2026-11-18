@@ -171,6 +171,110 @@ TEST(SourceMaterializationService, TypeCommentAfterNamespaceOpenerDoesNotDuplica
     return input;
 }
 
+TEST(SourceMaterializationService, SelectsCollisionResolvedNativeTypeAliasFromFunctionNamespace) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+
+    core::DataTypeDescriptor global_file;
+    global_file.id = "type.global-file";
+    global_file.name = "FILE";
+    global_file.kind = core::DataTypeKind::structure;
+    global_file.size = 8U;
+    global_file.alignment = 8U;
+
+    core::DataTypeDescriptor game_file = global_file;
+    game_file.id = "type.game-file";
+    game_file.namespace_name = "game";
+
+    input.types = {global_file, game_file};
+    const std::array global_file_id{global_file.id};
+    const std::array game_file_id{game_file.id};
+    input.generated_source_files = {
+        type_source_file("types.global-file", "types/global-file.h", global_file_id),
+        type_source_file("types.game-file", "types/game-file.h", game_file_id),
+    };
+    input.decompilations.front().c_source = "void update(void) { FILE* stream{}; }\n";
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find("::game::FILE* stream"), std::string::npos)
+        << result->files.front().content;
+    EXPECT_EQ(result->files.front().content.find("::FILE_* stream"), std::string::npos)
+        << result->files.front().content;
+}
+
+TEST(SourceMaterializationService, RewritesTrailingUnderscoreAliasUsedByNativeBodyCasts) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.functions.front().namespace_name = "LocaleUpdate_ns";
+
+    core::DataTypeDescriptor locale_pointers;
+    locale_pointers.id = "type.crt-locale-pointers";
+    locale_pointers.name = "__crt_locale_pointers";
+    locale_pointers.kind = core::DataTypeKind::structure;
+    locale_pointers.size = 16U;
+    locale_pointers.alignment = 8U;
+    input.types = {locale_pointers};
+    const std::array locale_type_id{locale_pointers.id};
+    input.generated_source_files = {
+        type_source_file("types.crt-locale-pointers", "types/crt/locale-pointers.h", locale_type_id),
+    };
+    input.decompilations.front().c_source =
+        "void update(void) { auto locale = (__crt_locale_pointers*)0; int4* ordinary = (int4*)0; }\n";
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find("auto locale = (::__crt_locale_pointers_*)0"), std::string::npos)
+        << result->files.front().content;
+    EXPECT_EQ(result->files.front().content.find("(__crt_locale_pointers*)"), std::string::npos)
+        << result->files.front().content;
+    EXPECT_NE(result->files.front().content.find("int4* ordinary = (int4*)0"), std::string::npos)
+        << "Alias rewriting must leave compilable pointer casts unchanged. " << result->files.front().content;
+}
+
+/// Rewrites a temporary enum local whose metadata carries a qualified source type name instead of its stable ID.
+TEST(SourceMaterializationService, ResolvesTemporaryEnumLocalTypeByQualifiedSourceName) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto& function = input.functions.front();
+    function.variables.push_back(core::VariableDescription{
+        .id = core::EntityId{"local.module-id"},
+        .name = "_Var7",
+        .type = core::DataTypeId{"_anon_391CF84C::module_id"},
+    });
+
+    core::DataTypeDescriptor module_id;
+    module_id.id = "ghidra.type.module-id";
+    module_id.name = "module_id";
+    module_id.namespace_name = "_anon_391CF84C";
+    module_id.kind = core::DataTypeKind::enumeration;
+    module_id.size = 4U;
+    module_id.alignment = 4U;
+    module_id.enum_values = {core::DataTypeEnumValue{"enum.module-id.kernel32", "kernel32", 18, 18, {}}};
+    input.types.push_back(module_id);
+    const std::array module_id_types{module_id.id};
+    input.generated_source_files = {type_source_file("types.module-id", "types/ghidra/module_id.h", module_id_types)};
+
+    const std::string source =
+        "void update(void) { _anon_391CF84C::module_id _Var7; auto value = module_handles_[_Var7]; }\n";
+    input.decompilations.front().c_source = source;
+    input.function_artifacts.push_back(
+        core::SourceMaterializationFunctionArtifact{function.key.entity.value(), source, std::nullopt});
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find(
+                  "module_handles_[static_cast<::std::underlying_type_t<decltype(_Var7)>>(_Var7)]"),
+              std::string::npos)
+        << result->files.front().content;
+}
+
 TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSourceFile) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
@@ -321,7 +425,7 @@ TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenIts
     const auto& header = result->files.front().content;
     EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
     EXPECT_EQ(header.find("#include \"types/z_scalars.h\""), std::string::npos) << header;
-    EXPECT_NE(header.find("::std::uint16_t value"), std::string::npos) << header;
+    EXPECT_NE(header.find("::std::uint16_t"), std::string::npos) << header;
     EXPECT_EQ(header.find("wchar16 value"), std::string::npos) << header;
 }
 
@@ -387,6 +491,85 @@ TEST(SourceMaterializationService, ExpandsOmittedTypedefBehindPointerDescriptors
     EXPECT_EQ(header.find("#include \"types/z_target.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("using VisiblePointerAlias = Target**;"), std::string::npos) << header;
     EXPECT_EQ(header.find("OmittedTargetPointer"), std::string::npos) << header;
+}
+
+/// Keeps an imported pointer field typed when an omitted header leaves typedefs inside its pointee chain.
+TEST(SourceMaterializationService, KeepsPointerFieldWhenPointeeTypedefHeaderIsOmitted) {
+    core::DataTypeDescriptor exception_record;
+    exception_record.id = "type.omitted-pointer-field.exception-record";
+    exception_record.name = "_EXCEPTION_RECORD";
+    exception_record.namespace_name = "excpt_h";
+    exception_record.kind = core::DataTypeKind::structure;
+    exception_record.size = 8U;
+    exception_record.alignment = 8U;
+    exception_record.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor exception_record_alias;
+    exception_record_alias.id = "type.omitted-pointer-field.exception-record-alias";
+    exception_record_alias.name = "EXCEPTION_RECORD";
+    exception_record_alias.namespace_name = "winnt_h";
+    exception_record_alias.kind = core::DataTypeKind::typedef_type;
+    exception_record_alias.element_type = exception_record.id;
+    exception_record_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor exception_record_pointer;
+    exception_record_pointer.id = "type.omitted-pointer-field.exception-record-pointer";
+    exception_record_pointer.name = "PEXCEPTION_RECORD_value";
+    exception_record_pointer.namespace_name = "winnt_h";
+    exception_record_pointer.kind = core::DataTypeKind::pointer;
+    exception_record_pointer.element_type = exception_record_alias.id;
+    exception_record_pointer.size = 8U;
+    exception_record_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor exception_record_pointer_alias;
+    exception_record_pointer_alias.id = "type.omitted-pointer-field.exception-record-pointer-alias";
+    exception_record_pointer_alias.name = "PEXCEPTION_RECORD";
+    exception_record_pointer_alias.namespace_name = "winnt_h";
+    exception_record_pointer_alias.kind = core::DataTypeKind::typedef_type;
+    exception_record_pointer_alias.element_type = exception_record_pointer.id;
+    exception_record_pointer_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor exception_pointers;
+    exception_pointers.id = "type.omitted-pointer-field.exception-pointers";
+    exception_pointers.name = "_EXCEPTION_POINTERS";
+    exception_pointers.namespace_name = "excpt_h";
+    exception_pointers.kind = core::DataTypeKind::structure;
+    exception_pointers.size = 8U;
+    exception_pointers.alignment = 8U;
+    exception_pointers.source_archive = "ghidra.gzf";
+    exception_pointers.fields.push_back(core::DataTypeField{
+        .id = "field.omitted-pointer-field.exception-record",
+        .name = "ExceptionRecord",
+        .type_id = exception_record_pointer_alias.id,
+        .offset = 0U,
+        .length = 8U,
+    });
+
+    const std::array visible_ids{exception_record.id, exception_pointers.id};
+    const std::array omitted_ids{exception_record_alias.id, exception_record_pointer.id,
+                                 exception_record_pointer_alias.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.omitted-pointer-field";
+    input.project_revision = 1U;
+    input.file_generation = 1U;
+    input.file = type_source_file("types.omitted-pointer-field", "types/a_exception.h", visible_ids);
+    input.types = {exception_record, exception_record_alias, exception_record_pointer,
+                   exception_record_pointer_alias, exception_pointers};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.omitted-pointer-dependencies", "types/z_winnt.h", omitted_ids),
+    };
+    input.omitted_header_dependencies["types/a_exception.h"].emplace("types/z_winnt.h");
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("excpt_h::_EXCEPTION_RECORD *ExceptionRecord"), std::string::npos) << header;
+    EXPECT_EQ(header.find("uint8_t ExceptionRecord[8]"), std::string::npos) << header;
+    EXPECT_EQ(header.find("PEXCEPTION_RECORD ExceptionRecord"), std::string::npos) << header;
 }
 
 /// Keeps dependency includes at file scope when namespace-grouped declaration prefixes are composed into blocks.
@@ -816,6 +999,42 @@ TEST(SourceMaterializationService, EmitsCompilableThrowingStubForImportedSymbolW
         << output->files.front().content;
 }
 
+TEST(SourceMaterializationService, ValueInitializesOmittedArgumentsForImportedApiStubs) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    auto& function = input.functions.front();
+    function.name = "FlsGetValue";
+    function.namespace_name = "KERNEL32_DLL";
+    function.external = true;
+
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.parameters = {core::FunctionParameter{
+        .name = "dwFlsIndex", .type = core::DataTypeId{integer.id}, .ordinal = 0U}};
+    function.signature = signature;
+    input.types.push_back(integer);
+    input.decompilations.front().c_source = "int4 FlsGetValue(int4 dwFlsIndex) { return dwFlsIndex; }\n";
+    input.decompilations.front().recovered_signature = signature;
+    input.function_artifacts.front().source = input.decompilations.front().c_source;
+    input.function_artifacts.front().signature = signature;
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find("dwFlsIndex = {}"), std::string::npos)
+        << output->files.front().content;
+    EXPECT_NE(output->files.front().content.find("No implementation for imported API KERNEL32_DLL::FlsGetValue"),
+              std::string::npos)
+        << output->files.front().content;
+}
+
 TEST(SourceMaterializationService, UsesValidVariadicCallingConventionForVectorcallAdapter) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_materialization_input();
@@ -880,6 +1099,62 @@ TEST(SourceMaterializationService, AdaptsRecoveredCStringReturnToTheCanonicalWri
                   "return reinterpret_cast<int1*>(const_cast<char*>(\"Ped\"));"),
               std::string::npos)
         << output_with_builtin->files.front().content;
+}
+
+TEST(SourceMaterializationService, RewritesSingleUnderscoreNativeTypeToItsSafeImportedSpelling) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+
+    core::DataTypeDescriptor mbstate;
+    mbstate.id = "ghidra.type.mbstatet";
+    mbstate.name = "_Mbstatet_";
+    mbstate.source_name = "_Mbstatet_";
+    mbstate.kind = core::DataTypeKind::structure;
+    mbstate.size = 8U;
+    mbstate.alignment = 4U;
+    input.types.push_back(mbstate);
+    input.function_artifacts = {{"function.main", "int4 __cdecl update(void)\n{\n    _Mbstatet* state;\n    return 0;\n}\n", std::nullopt}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find("::_Mbstatet__* state"), std::string::npos)
+        << output->files.front().content;
+    EXPECT_NE(output->files.front().content.find("_Mbstatet__* state"), std::string::npos)
+        << output->files.front().content;
+    EXPECT_EQ(output->files.front().content.find("_Mbstatet* state"), std::string::npos)
+        << output->files.front().content;
+}
+
+TEST(SourceMaterializationService, NormalizesLambdaFunctionCallsAfterTypeNamespaceRewrites) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.function_artifacts = {{
+        "function.main",
+        "void update(void) { ::::common_exit::__l2::_lambda_6e4b09bc_::operator__(closure); "
+        "__crt_seh_guarded_call_void::\n"
+        "__crt_seh_guarded_call_void::operator_lambda_hash(value); }\n",
+        std::nullopt,
+    }};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& implementation = output->files.front().content;
+    EXPECT_NE(implementation.find("::_lambda_6e4b09bc::operator__(closure)"), std::string::npos)
+        << implementation;
+    EXPECT_EQ(implementation.find("::::"), std::string::npos) << implementation;
+    EXPECT_EQ(implementation.find("common_exit::__l2::_lambda_6e4b09bc::operator__"), std::string::npos)
+        << implementation;
+    EXPECT_NE(implementation.find("__crt_seh_guarded_call_void::\noperator_lambda_hash(value)"), std::string::npos)
+        << implementation;
+    EXPECT_EQ(implementation.find("__crt_seh_guarded_call_void::\n__crt_seh_guarded_call_void::"),
+              std::string::npos)
+        << implementation;
 }
 
 TEST(SourceMaterializationService, AdaptsCStringReturnsWhenGzfArtifactOmitsItsRecoveredSignature) {

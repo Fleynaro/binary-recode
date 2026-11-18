@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.627cf47e8ca78631309f23e143a934da3a69645be0b8b0d424d710296dffc7dd`
 - **Name:** `_LARGE_INTEGER`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`
@@ -48,6 +48,10 @@ union alignas(8) _LARGE_INTEGER {
     };
     int8 QuadPart; // offset 0 | No comment
     PdbNestedType_7004 u; // offset 0 | No comment
+    constexpr _LARGE_INTEGER() noexcept {}
+    template <typename Value> requires (::std::is_integral_v<Value>)
+    constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<winnt_h::LONGLONG>(value)) {}
+    constexpr operator winnt_h::LONGLONG() const noexcept { return QuadPart; }
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

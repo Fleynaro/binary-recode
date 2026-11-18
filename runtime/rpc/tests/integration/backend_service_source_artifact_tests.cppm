@@ -204,10 +204,12 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     EXPECT_EQ(editable_path, generated_source);
     // Preserve both vtable calls as indirect calls; the typed displacement reflects the current native body facts.
     EXPECT_NE(editable_source.find("iVar1 ="), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("(*(code *)**(undefined8 **)param_1)(param_1,"), std::string::npos)
+    EXPECT_NE(editable_source.find("reinterpret_cast<int4 (*)(engine::Entity_*,uint8)>"), std::string::npos)
         << editable_source;
     EXPECT_NE(editable_source.find("pcVar2 ="), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("(**(code **)(*(int8 *)param_1 + 8))(param_1)"), std::string::npos)
+    EXPECT_NE(editable_source.find("reinterpret_cast<undefined8 (*)(engine::Entity_*)>"), std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("*(int8 *)param_1 + 8"), std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;

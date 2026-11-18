@@ -69,6 +69,58 @@ TEST(TypeDependencyClosure, FollowsOwnerDeclarationsAndExternalPointerArrayTyped
     EXPECT_EQ(requested.size(), result->requested_count);
 }
 
+/// A callback reached through a function parameter still needs its signature types to render the header declaration.
+TEST(TypeDependencyClosure, FollowsSignatureTypesForNonOwnerFunctionPointers) {
+    std::unordered_map<std::string, core::DataTypeDescriptor> catalog;
+    catalog.emplace("callback_pointer", core::DataTypeDescriptor{.id = "callback_pointer",
+                                                                  .kind = core::DataTypeKind::pointer,
+                                                                  .element_type = "callback",
+                                                                  .source_archive = "ghidra.gzf"});
+    catalog.emplace("callback", core::DataTypeDescriptor{
+                                     .id = "callback",
+                                     .name = "Callback",
+                                     .kind = core::DataTypeKind::function_definition,
+                                     .function_signature = core::DataTypeFunctionSignature{
+                                         .return_type = "type.int4",
+                                         .parameters = {{.id = "callback.param", .type_id = "type.uint4"}},
+                                         .calling_convention = "cdecl",
+                                     },
+                                     .source_archive = "ghidra.gzf"});
+    catalog.emplace("type.int4", core::DataTypeDescriptor{.id = "type.int4",
+                                                            .name = "int4",
+                                                            .kind = core::DataTypeKind::signed_integer,
+                                                            .size = 4U});
+    catalog.emplace("type.uint4", core::DataTypeDescriptor{.id = "type.uint4",
+                                                             .name = "uint4",
+                                                             .kind = core::DataTypeKind::unsigned_integer,
+                                                             .size = 4U});
+
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    const auto result = TypeDependencyClosure::resolve(
+        {}, {"callback_pointer"}, cache,
+        [&](std::span<const std::string> ids) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            std::vector<core::DataTypeDescriptor> selected;
+            for (const auto& id : ids)
+                if (const auto found = catalog.find(id); found != catalog.end())
+                    selected.push_back(found->second);
+            return selected;
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; });
+
+    ASSERT_TRUE(result.has_value());
+    for (const auto* id : {"callback_pointer", "callback", "type.int4", "type.uint4"})
+        ASSERT_TRUE(cache.contains(id)) << id;
+    EXPECT_EQ(cache.at("type.int4")->name, "int4");
+    EXPECT_EQ(cache.at("type.uint4")->name, "uint4");
+
+    const auto resolve = [&cache](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto found = cache.find(std::string{id});
+        return found == cache.end() ? std::nullopt : found->second;
+    };
+    EXPECT_EQ(TypeRendering::source_declaration("callback_pointer", "param_4", resolve),
+              "int4 (__cdecl *param_4)(uint4)");
+}
+
 TEST(TypeDependencyClosure, UsesSingleLookupOnlyWhenBatchLookupIsUnsupported) {
     const auto descriptor = core::DataTypeDescriptor{.id = "selected"};
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;

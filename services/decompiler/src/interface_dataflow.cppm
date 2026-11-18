@@ -3225,6 +3225,7 @@ protected:
     mutable const Scope* depthScope;  ///< Scope associated with current depth resolution
     mutable int4 depthResolution;     ///< Number of namespace elements required to resolve symbol in current scope
     uint4 wholeCount;                 ///< Number of SymbolEntries that map to the whole Symbol
+    bool stringData{};                ///< Provider confirms this mapped global represents a string object
     virtual ~Symbol(void);            ///< Destructor
     void setDisplayFormat(uint4 val); ///< Set the display format for \b this Symbol
     void checkSizeTypeLock(void);     ///< Calculate if \b size_typelock property is on
@@ -3296,6 +3297,12 @@ public:
     bool isVolatile(void) const {
         return ((flags & Varnode::volatil) != 0);
     } ///< Is the Symbol volatile
+    bool isStringData(void) const {
+        return stringData;
+    } ///< Was this global explicitly identified as a string data object by its provider
+    void setStringData(bool val) {
+        stringData = val;
+    } ///< Records whether this mapped global represents a provider-confirmed string object
     bool isThisPointer(void) const {
         return ((dispflags & is_this_ptr) != 0);
     } ///< Is \b this the "this" pointer

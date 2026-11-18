@@ -7028,6 +7028,10 @@ private:
         if (class_name.find("IntegerDataType") != std::string_view::npos ||
             class_name.find("UnsignedIntegerDataType") != std::string_view::npos || name == "int" || name == "uint")
             return widths.integer_size;
+        // WideCharDataType also contains the substring `CharDataType`; handle it before the generic byte/char
+        // branches so a Windows wchar_t with an omitted serialized size receives the target ABI width.
+        if (class_name.find("WideCharDataType") != std::string_view::npos || name == "wchar_t")
+            return widths.wide_character_size;
         if (class_name.find("ShortDataType") != std::string_view::npos ||
             class_name.find("UnsignedShortDataType") != std::string_view::npos)
             return 2U;
@@ -7057,8 +7061,19 @@ private:
         const auto class_value = field_value(row.fields_json, "Class Name");
         const auto name = name_value.is_string() ? name_value.get_ref<const std::string&>() : std::string{};
         const auto class_name = class_value.is_string() ? class_value.get_ref<const std::string&>() : std::string{};
+        // Wide-character identity is semantically different from a fixed-width integer of the same ABI size. Keep
+        // wchar_t/wchar16/wchar32 as imported Ghidra built-ins so signatures such as wcsncmp remain wide pointers.
+        if (name == "wchar_t" || name == "wchar16" || name == "wchar32" ||
+            class_name.find("WideChar") != std::string::npos)
+            return std::nullopt;
         if (name == "void" || class_name.find("VoidDataType") != std::string::npos)
             return "type.void";
+
+        // Keep the nominal Windows LLP64 `long` spellings as imported identities. Although their width is four
+        // bytes, `long` and `int` are distinct C++ types and declarations such as `unsigned long* __doserrno()`
+        // must continue to match the CRT prototype instead of being collapsed to `uint4*`.
+        if (name == "ulong" || name == "long")
+            return std::nullopt;
 
         auto size = nonnegative_value(field_value(row.fields_json, "Length"))
                         .value_or(nonnegative_value(field_value(row.fields_json, "Size")).value_or(0U));
@@ -7216,6 +7231,11 @@ private:
                 kind = "boolean";
             } else if (source_class.find("Float") != std::string::npos || source_class.find("Double") != std::string::npos) {
                 kind = "floating_point";
+            } else if (source_class.find("WideChar") != std::string::npos || name == "wchar_t" ||
+                       name == "wchar16" || name == "wchar32") {
+                // Preserve the native C++ wide-character spelling; it is not a signed integer alias even when the
+                // archived width equals one of ReCode's canonical integer widths.
+                kind = "unknown";
             } else if (source_class.find("Unsigned") != std::string::npos ||
                        source_class.find("DWordDataType") != std::string::npos ||
                        source_class.find("QWordDataType") != std::string::npos ||
@@ -7239,8 +7259,10 @@ private:
         } else if (table_name == "Pointers") {
             kind = "pointer";
         } else if (table_name == "Composite Data Types") {
-            // Both Ghidra composite kinds enter the canonical model as structures; member ranges preserve overlays.
-            kind = "structure";
+            // Ghidra stores structures and unions in one table and records the distinction on each row. Preserve
+            // that semantic kind for the decompiler and source renderer instead of inferring it from field overlap.
+            const auto is_union = field_value(row.fields_json, "Is Union");
+            kind = is_union.is_boolean() && is_union.get<bool>() ? "union" : "structure";
         } else if (table_name == "Enumeration Data Types") {
             kind = "enumeration";
         } else if (table_name == "Function Definitions") {

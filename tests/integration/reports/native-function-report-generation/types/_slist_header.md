@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.5be79252e409529ade51348da34e62ea69488db25e09c7feb0629c8478290b85`
 - **Name:** `_SLIST_HEADER`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `16 bytes`
 - **Alignment:** `8 bytes`

@@ -251,11 +251,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     EXPECT_GE(*functions, static_cast<std::uint64_t>(counts.at("function").integer()));
     const auto types = (*database)->scalar_u64("SELECT COUNT(*) FROM data_types;");
     ASSERT_TRUE(types.has_value()) << (types ? "" : types.error().message);
-    constexpr std::uint64_t collapsed_builtin_alias_count = 5U;
+    // The signed and unsigned int aliases reuse canonical ReCode identities. Nominal Windows `long`/`ulong` and
+    // semantically distinct `wchar_t` retain their imported identities instead of collapsing by storage width.
+    constexpr std::uint64_t collapsed_builtin_alias_count = 2U;
     const auto source_data_type_count = static_cast<std::uint64_t>(counts.at("data_type").integer());
     ASSERT_GE(source_data_type_count, collapsed_builtin_alias_count);
     EXPECT_EQ(*types, source_data_type_count - collapsed_builtin_alias_count)
-        << "Five Ghidra primitive aliases must reuse canonical ReCode built-in type identities";
+        << "Ghidra integer aliases must reuse canonical built-ins while wchar_t remains distinct";
     const auto source_namespace_alias = (*database)->query_text_rows(
         "SELECT source_path FROM project_namespaces WHERE source_path=?;",
         std::array<std::string, 1U>{"_GS_HANDLER_DATA::_unnamed_type_u"});
@@ -2516,7 +2518,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             // Ghidra and the migrated type printer spell the same offset-zero vtable loads through different
             // aggregate views; preserve the first vtable slot, second slot offset, argument packing, and state write.
             EXPECT_NE(generated_c.find("**(undefined8 **)param_1"), std::string::npos) << generated_c;
-            EXPECT_NE(generated_c.find("+ 8"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("*(int8 *)param_1 + 8"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("CONCAT44"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("engine_state = engine_state ^"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return iVar1"), std::string::npos) << generated_c;
@@ -2581,6 +2583,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             throw std::runtime_error("No migrated function exists at " + std::string{address});
         return function->at("id").string();
     };
+    // Ghidra preserves the native CRT type name in this call-site cast, while the generated callee header uses a
+    // collision-resolved C++ alias. Materialization must see the direct callee's signature type and rewrite only
+    // that conflicting token so its body call agrees with the declaration.
+    const auto locale_update_caller_id = function_id_for_address("0x140004074");
+    static_cast<void>(decompiler_get_when_ready(migration_service, locale_update_caller_id));
+    static_cast<void>(migration_service.handle(
+        "source/refreshEntity", object({{"entityId", locale_update_caller_id}})));
+    const auto locale_update_source_tree = wait_for_function_source_files(migration_service, locale_update_caller_id);
+    const auto locale_update_implementation = std::ranges::find_if(
+        locale_update_source_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "implementation" &&
+                   source_file_has_member(file, "function", locale_update_caller_id, "definition");
+        });
+    ASSERT_NE(locale_update_implementation, locale_update_source_tree.at("files").array().end())
+        << locale_update_source_tree.stringify();
+    std::ifstream locale_update_source_file{locale_update_implementation->at("absolutePath").string(),
+                                            std::ios::binary};
+    ASSERT_TRUE(locale_update_source_file.is_open()) << locale_update_implementation->stringify();
+    const std::string locale_update_source{std::istreambuf_iterator<char>{locale_update_source_file},
+                                           std::istreambuf_iterator<char>{}};
+    EXPECT_NE(locale_update_source.find("LocaleUpdate_ns::_LocaleUpdate(&iStack_28,0);"), std::string::npos)
+        << locale_update_source;
+    EXPECT_EQ(locale_update_source.find("(__crt_locale_pointers_*)0x0"), std::string::npos) << locale_update_source;
     const auto no_code_function_ids = std::array{
         function_id_for_address("0x14000b400"), function_id_for_address("0x14000b420")};
     EXPECT_EQ(completed_migration_queue.at("counts").at("failed").integer(), 0)
@@ -2758,6 +2783,19 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(exit_or_terminate_source.find("TerminateProcess"), std::string::npos) << exit_or_terminate_source;
     EXPECT_NE(exit_or_terminate_source.find("try_cor_exit_process"), std::string::npos) << exit_or_terminate_source;
     EXPECT_NE(exit_or_terminate_source.find("ExitProcess"), std::string::npos) << exit_or_terminate_source;
+
+    const auto try_cor_exit_process = checked_migration_rpc(
+        "try_cor_exit_process string materialization", "decompiler/get",
+        object({{"functionId", find_migrated_function("try_cor_exit_process", "migration-cor-exit-search")}}));
+    const auto& try_cor_exit_process_source = try_cor_exit_process.at("source").string();
+    EXPECT_NE(try_cor_exit_process_source.find("L\"mscoree.dll\""), std::string::npos)
+        << try_cor_exit_process_source;
+    EXPECT_NE(try_cor_exit_process_source.find("\"CorExitProcess\""), std::string::npos)
+        << try_cor_exit_process_source;
+    EXPECT_EQ(try_cor_exit_process_source.find("u_mscoree_dll"), std::string::npos)
+        << try_cor_exit_process_source;
+    EXPECT_EQ(try_cor_exit_process_source.find("s_CorExitProcess"), std::string::npos)
+        << try_cor_exit_process_source;
 
     std::string update_entity_pointer_id;
     std::size_t timestamp_batch_count{};

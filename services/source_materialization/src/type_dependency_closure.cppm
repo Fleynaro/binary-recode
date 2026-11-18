@@ -30,8 +30,9 @@ public:
 
     /// Loads owner declarations and their referenced descriptors into a caller-owned request cache.
     ///
-    /// Owner declarations follow element, field, and function-signature types. Non-owner pointer, array, and typedef
-    /// wrappers follow only their element type, which preserves the existing generated-header dependency policy.
+    /// Owner declarations follow element, field, and function-signature types. Any referenced function-signature
+    /// descriptor follows its return and parameter types because its declarator is rendered inline. Non-owner
+    /// pointer, array, and typedef wrappers otherwise follow only their element type.
     /// The caller supplies indexed lookup functions and owns project-query selection, telemetry, and error conversion.
     [[nodiscard]] static core::Result<TypeDependencyClosureStats>
     resolve(const std::unordered_set<std::string>& owner_type_ids, std::vector<std::string> pending_type_ids,
@@ -72,18 +73,18 @@ public:
                 for (const auto& field : descriptor.fields)
                     if (!enqueue_type(field.type_id))
                         return false;
-                if (descriptor.function_signature) {
-                    if (!enqueue_type(descriptor.function_signature->return_type))
-                        return false;
-                    for (const auto& parameter : descriptor.function_signature->parameters)
-                        if (!enqueue_type(parameter.type_id))
-                            return false;
-                }
             } else if ((descriptor.kind == core::DataTypeKind::pointer ||
                         descriptor.kind == core::DataTypeKind::array ||
                         descriptor.kind == core::DataTypeKind::typedef_type) &&
                        !enqueue_type(descriptor.element_type)) {
                 return false;
+            }
+            if (descriptor.function_signature) {
+                if (!enqueue_type(descriptor.function_signature->return_type))
+                    return false;
+                for (const auto& parameter : descriptor.function_signature->parameters)
+                    if (!enqueue_type(parameter.type_id))
+                        return false;
             }
             return true;
         };

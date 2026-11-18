@@ -2057,12 +2057,14 @@ public:
         const Varnode* vn; ///< The implied Varnode
         const PcodeOp* op; ///< The single operator consuming value from the implied Varnode
         uint4 vnmod;       ///< Printing modifications to enforce on the expression
+        Datatype* cppCastTarget; ///< Optional C++ conversion around this expression
 
         /// \brief Construct a pending data-flow node
-        NodePending(const Varnode* v, const PcodeOp* o, uint4 m) {
+        NodePending(const Varnode* v, const PcodeOp* o, uint4 m, Datatype* castTarget = (Datatype*)0) {
             vn = v;
             op = o;
             vnmod = m;
+            cppCastTarget = castTarget;
         }
     };
 
@@ -2200,6 +2202,10 @@ protected:
     void pushAtom(const Atom& atom);                    ///< Push a variable token onto the RPN stack
     void pushVn(const Varnode* vn, const PcodeOp* op,
                 uint4 m); ///< Push an expression rooted at a Varnode onto the RPN stack
+    void queueVnWithCppCast(const Varnode* vn, const PcodeOp* op, uint4 m,
+                            Datatype* castTarget); ///< Queue a typed C++ conversion around a Varnode expression
+    virtual void pushCastedVn(Datatype* castTarget, const Varnode* vn, const PcodeOp* op,
+                              uint4 m); ///< Push a queued C++ conversion while resolving pending expressions
     void pushVnExplicit(const Varnode* vn, const PcodeOp* op); ///< Push an explicit variable onto the RPN stack
     void pushSymbolDetail(const Varnode* vn, const PcodeOp* op,
                           bool isRead); ///< Push symbol name with adornments matching given Varnode

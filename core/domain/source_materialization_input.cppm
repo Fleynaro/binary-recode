@@ -123,7 +123,7 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::string own_header_path;
     /// Verified imported calls are rewritten again at the final translation-unit boundary.
     std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
-    /// Type headers needed by the signature/local types when the own declaration header is unavailable.
+    /// Additional type headers needed by the function body, including local types not declared in its own header.
     std::vector<std::string> function_type_header_paths;
     /// Headers for direct call targets, already resolved to current generated-file paths.
     std::vector<std::string> callee_header_paths;

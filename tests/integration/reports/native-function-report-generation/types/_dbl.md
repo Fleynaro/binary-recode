@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.83d62a16f085e31e98ad1ef333ef708b5619bbf8992a0508ceb804b007afd730`
 - **Name:** `_dbl`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`

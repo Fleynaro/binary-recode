@@ -188,6 +188,17 @@ void PrintLanguage::pushVn(const Varnode* vn, const PcodeOp* op, uint4 m) {
     nodepend.emplace_back(vn, op, m);
 }
 
+/// Queue a typed C++ conversion with its expression so multi-input operators can preserve RPN input order.
+void PrintLanguage::queueVnWithCppCast(const Varnode* vn, const PcodeOp* op, uint4 m, Datatype* castTarget) {
+    nodepend.emplace_back(vn, op, m, castTarget);
+}
+
+/// Default implementation for languages that do not emit C++ conversions.
+void PrintLanguage::pushCastedVn(Datatype* castTarget, const Varnode* vn, const PcodeOp* op, uint4 m) {
+    static_cast<void>(castTarget);
+    pushVn(vn, op, m);
+}
+
 /// This method pushes a given Varnode as a \b leaf of the current expression.
 /// It decides how the Varnode should get emitted, as a symbol, constant, etc.,
 /// and then pushes the resulting leaf Atom onto the stack.
@@ -505,9 +516,12 @@ void PrintLanguage::recurse(void) {
         const Varnode* vn = nodepend.back().vn;
         const PcodeOp* op = nodepend.back().op;
         mods = nodepend.back().vnmod;
+        Datatype* cppCastTarget = nodepend.back().cppCastTarget;
         nodepend.pop_back();
         pending -= 1;
-        if (vn->isImplied()) {
+        if (cppCastTarget != (Datatype*)0) {
+            pushCastedVn(cppCastTarget, vn, op, mods);
+        } else if (vn->isImplied()) {
             if (vn->hasImpliedField()) {
                 pushImpliedField(vn, op);
             } else {

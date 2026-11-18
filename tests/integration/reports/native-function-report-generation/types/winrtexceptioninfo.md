@@ -44,7 +44,7 @@ struct _s_ThrowInfo;
 // <recode-type id="type.pdb.named.1bf666f168835f91e0de8fb6b745a1c1e3ee1a134f6e81fbf6bb50869cbf87ea">
 #ifndef RECODE_TYPE_DECL_07ec4718027220a2
 #define RECODE_TYPE_DECL_07ec4718027220a2
-// Local signature alias for this structure keeps its vtable layout self-contained.
+// Local signature alias keeps this composite layout self-contained.
 using recode_WinRTExceptionInfo_prototype_1 = void_t(*) (void_t *param_1);
 
 #pragma pack(push, 1)

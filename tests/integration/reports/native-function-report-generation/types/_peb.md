@@ -161,7 +161,7 @@ struct _UNICODE_STRING;
 // <recode-type id="type.pdb.named.87e9de7ce8fc49cec3ab9e6b2620dc3c627263a62ccd083a168be936dc5a6777">
 #ifndef RECODE_TYPE_DECL_0fa38e58de97621c
 #define RECODE_TYPE_DECL_0fa38e58de97621c
-// Local signature alias for this structure keeps its vtable layout self-contained.
+// Local signature alias keeps this composite layout self-contained.
 using recode__PEB_prototype_1 = void_t(*) ();
 
 #pragma pack(push, 1)

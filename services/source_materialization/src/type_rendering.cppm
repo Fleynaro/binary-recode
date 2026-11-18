@@ -117,12 +117,12 @@ public:
 
     /// Checks names known to the MSVC CRT and Windows SDK before those headers can be included by a caller.
     [[nodiscard]] static bool is_host_global_type_name(std::string_view name) {
-        if (core::is_host_global_source_type_name(name))
+        if (core::is_host_global_source_identifier(name))
             return true;
         // Imported declarations often gain a trailing underscore when their archive name is a host-reserved
         // identifier (for example CLIENT_ID -> CLIENT_ID_). Keep that spelling protected as well so a generated
         // type cannot collide with the archive's own escaped declaration.
-        return name.ends_with('_') && core::is_host_global_source_type_name(name.substr(0U, name.size() - 1U));
+        return name.ends_with('_') && core::is_host_global_source_identifier(name.substr(0U, name.size() - 1U));
     }
 
     /// Resolves an explicit stable type identity written as a source type token.
@@ -422,6 +422,12 @@ public:
         if (type.source_archive && *type.source_archive == "ghidra.gzf") {
             if (type.kind == core::DataTypeKind::void_type)
                 return "void_t";
+            // Preserve the Windows ABI's distinct C++ `unsigned long` type. Normalizing it to uint4 makes
+            // declarations such as `__doserrno` conflict with the CRT prototype despite both types being four bytes.
+            if (type.kind == core::DataTypeKind::unsigned_integer && recovered_name == "ulong")
+                return "unsigned long";
+            if (type.kind == core::DataTypeKind::signed_integer && recovered_name == "long")
+                return "long";
             if ((type.kind == core::DataTypeKind::signed_integer ||
                  type.kind == core::DataTypeKind::unsigned_integer) &&
                 (type.size == 1U || type.size == 2U || type.size == 4U || type.size == 8U))
@@ -657,6 +663,8 @@ public:
                 return "array";
             case core::DataTypeKind::structure:
                 return "struct";
+            case core::DataTypeKind::union_type:
+                return "union";
             case core::DataTypeKind::typedef_type:
                 return "typedef";
             case core::DataTypeKind::enumeration:
@@ -684,6 +692,7 @@ public:
             {"array", core::DataTypeKind::array},
             {"struct", core::DataTypeKind::structure},
             {"structure", core::DataTypeKind::structure},
+            {"union", core::DataTypeKind::union_type},
             {"typedef", core::DataTypeKind::typedef_type},
             {"enum", core::DataTypeKind::enumeration},
             {"enumeration", core::DataTypeKind::enumeration},
@@ -786,7 +795,9 @@ public:
             if (!type)
                 return std::nullopt;
             if (type->kind != core::DataTypeKind::typedef_type)
-                return type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::enumeration
+                return type->kind == core::DataTypeKind::structure ||
+                               type->kind == core::DataTypeKind::union_type ||
+                               type->kind == core::DataTypeKind::enumeration
                            ? std::optional<std::string>{current_id}
                            : std::nullopt;
             if (type->element_type.empty())
@@ -849,8 +860,8 @@ public:
                 auto target = resolve_type(type->element_type);
                 if (target && target->kind == core::DataTypeKind::function_definition && target->source_archive &&
                     *target->source_archive == "ghidra.gzf")
-                    // The generated GZF function-definition alias is itself a function-pointer alias.
-                    result = qualified_name(*target, render_namespace, render_type_name);
+                    // A GZF function definition is a function type; only its explicit pointer wrapper adds `*`.
+                    result = qualified_name(*target, render_namespace, render_type_name) + "*";
                 else if (const auto aggregate_target =
                              forward_declarable_aggregate_target(type->element_type, resolve_type))
                     // A pointer can name a forward-declared aggregate directly when its typedef alias appears later.
@@ -859,9 +870,10 @@ public:
                     result = self(self, type->element_type) + "*";
             } else if (type->kind == core::DataTypeKind::pointer) {
                 const auto target = resolve_type(type->element_type);
-                // Function-definition aliases are emitted as function-pointer aliases. The first pointer wrapper
-                // represents that pointer already; only additional pointer levels need another `*`.
-                if (target && target->kind == core::DataTypeKind::function_definition)
+                // Non-GZF function definitions are kept as pointer aliases. GZF definitions retain the function
+                // signature itself, so their pointer wrapper must remain visible in the declarator.
+                if (target && target->kind == core::DataTypeKind::function_definition &&
+                    (!target->source_archive || *target->source_archive != "ghidra.gzf"))
                     result = self(self, type->element_type);
                 else if (const auto aggregate_target =
                              forward_declarable_aggregate_target(type->element_type, resolve_type))
@@ -987,10 +999,11 @@ public:
                     }
                     break;
                 }
-                if (!function_pointer_return.empty() && !current_declarator.empty()) {
+                if (!function_pointer_return.empty()) {
                     // Inline a function-pointer return into the enclosing abstract declarator. Depending on a
                     // separately named function alias here creates cross-header cycles between large recovered
-                    // type shards and can leave the alias unavailable after a cycle edge is removed.
+                    // type shards and can leave the alias unavailable after a cycle edge is removed. The same
+                    // declarator works for a named declaration and for an unnamed function-type alias.
                     std::string nested_declarator{"("};
                     if (!convention.empty())
                         nested_declarator += convention + " ";

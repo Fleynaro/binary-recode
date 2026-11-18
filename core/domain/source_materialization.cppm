@@ -159,24 +159,27 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
     }
 }
 
-/// Reports names reserved in the global C++ scope by the host SDK and runtime headers.
-/// These names cannot also be used for a generated namespace component at global scope.
-[[nodiscard]] inline bool is_host_global_source_type_name(std::string_view name) {
+/// Reports identifiers reserved in the global C++ scope by the host SDK and runtime headers.
+/// These identifiers cannot also be used for a generated namespace component or declaration at global scope.
+[[nodiscard]] inline bool is_host_global_source_identifier(std::string_view name) {
     static const std::set<std::string, std::less<>> names{
         "GUID", "CLIENT_ID", "va_list", "_CRT_DOUBLE", "_CatchableType", "_CatchableTypeArray", "_exception",
         "_ldiv_t", "_lldiv_t", "ldiv_t", "lldiv_t", "_locale_t", "_Mbstatet", "mbstate_t",
+        "_JUMP_BUFFER", "_SETJMP_FLOAT128", "_JBTYPE", "_iobuf", "tm", "FILE", "SETJMP_FLOAT128",
+        "__m128i", "__m256i",
         "_CoreCrtNonSecureSearchSortCompareFunction", "_invalid_parameter_handler", "_PMD", "_ThrowInfo",
         "_TypeDescriptor", "__RTTIBaseClassArray", "__RTTIBaseClassDescriptor", "__RTTIClassHierarchyDescriptor",
         "__crt_locale_data_public", "__crt_cached_ptd_host", "__crt_seh_guarded_call_int_",
         "__crt_seh_guarded_call_void_", "__crt_seh_guarded_call_void____cdecl_int_", "__FrameHandler3",
         "_LocaleUpdate", "setmbcp_internal", "__crt_locale_pointers", "_s__CatchableType",
         "_s__CatchableTypeArray", "_s__RTTIBaseClassArray", "_s__RTTIBaseClassDescriptor",
-        "_s__RTTIClassHierarchyDescriptor", "_s__RTTICompleteObjectLocator2", "_s__ThrowInfo", "type_info"};
+        "_s__RTTIClassHierarchyDescriptor", "_s__RTTICompleteObjectLocator2", "_s__ThrowInfo", "type_info",
+        "fflush", "_wsetlocale", "_putwch"};
     return names.contains(name);
 }
 
 /// Maps an imported namespace path to the C++ identifier path used by generated source.
-/// Namespace aliases for host-global type names remain short and deterministic; ordinary components use the shared
+/// Namespace aliases for host-global identifiers remain short and deterministic; ordinary components use the shared
 /// identifier sanitizer so entity-name allocation can detect collisions before materialization.
 [[nodiscard]] inline std::string source_namespace_identifier_path(std::string_view path) {
     std::string result;
@@ -192,7 +195,7 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
         // identifier that will actually be emitted, otherwise a quoted `__FrameHandler3` bypasses the same host
         // collision rule used for the ordinary spelling and declarations diverge between generated files.
         const bool host_namespace = original_parent.empty() && identifier == "std";
-        const bool host_type = original_parent.empty() && is_host_global_source_type_name(identifier);
+        const bool host_type = original_parent.empty() && is_host_global_source_identifier(identifier);
         if (host_namespace || host_type) {
             auto base = identifier;
             if (!base.empty() && base.front() == '_') {
@@ -205,7 +208,7 @@ index_namespace_path_mappings(std::span<const NamespacePathMapping> mappings) {
                 auto candidate = host_namespace
                                      ? source_symbol_collision_identifier(base, suffix)
                                      : base + "_ns" + (suffix == 1U ? std::string{} : std::to_string(suffix));
-                if (candidate != "std" && !is_host_global_source_type_name(candidate)) {
+                if (candidate != "std" && !is_host_global_source_identifier(candidate)) {
                     identifier = std::move(candidate);
                     break;
                 }

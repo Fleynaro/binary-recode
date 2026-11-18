@@ -207,7 +207,9 @@ namespace {
     std::map<std::string, std::string> local_symbol_names = {},
     source::GeneratedFunctionArtifactBuildMode mode = source::GeneratedFunctionArtifactBuildMode::complete,
     std::function<std::string(std::string_view)> source_namespace_name = {},
-    std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings = {}) {
+    std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings = {},
+    std::map<std::string, std::string> type_names = {},
+    std::map<std::string, std::string> type_source_paths = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -271,7 +273,15 @@ namespace {
                 return source::GeneratedSourceTextBuilder::render_function_declaration(target, generated_source,
                                                                                        signature, text_context);
             },
-        .type_name = [](std::string_view type_id) { return std::string{type_id}; },
+        .type_name = [type_names = std::move(type_names)](std::string_view type_id) {
+            const auto found = type_names.find(std::string{type_id});
+            return found == type_names.end() ? std::string{type_id} : found->second;
+        },
+        .type_source_path = [type_source_paths = std::move(type_source_paths)](
+                                std::string_view type_id) -> std::optional<std::string> {
+            const auto found = type_source_paths.find(std::string{type_id});
+            return found == type_source_paths.end() ? std::nullopt : std::optional<std::string>{found->second};
+        },
         .source_namespace_name = std::move(source_namespace_name),
         .global_file_path = std::move(global_file_path),
         // Direct callee snapshots let focused cases exercise namespace qualification without a project database.
@@ -358,6 +368,168 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddres
     EXPECT_NE(artifact.source.find("void_t __cdecl __acrt_errno_map_os_error_ptd(uint8 param_1)"), std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+/// Uses a compact-through-void static_cast only when direct thiscall receiver structures differ.
+TEST(RuntimeRpcGeneratedFunctionArtifact, CastsMismatchedDirectObjectReceiverDuringMaterialization) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = core::FunctionKey{core::EntityId{"function.script_asset_destructor"},
+                                   core::Address{ram, 0x140002030U}};
+    caller.name = "_ScriptAsset";
+    caller.namespace_name = "engine::ScriptAsset";
+    core::FunctionSignature caller_signature;
+    caller_signature.return_type = core::DataTypeId{"type.void"};
+    caller_signature.calling_convention.name = "__thiscall";
+    caller_signature.this_call = true;
+    caller_signature.parameters = {
+        core::FunctionParameter{.name = "this", .type = core::DataTypeId{"type.script_asset_ptr"}, .ordinal = 0U},
+    };
+    caller.signature = std::move(caller_signature);
+
+    core::FunctionSnapshot callee;
+    callee.key = core::FunctionKey{core::EntityId{"function.asset_destructor"},
+                                   core::Address{ram, 0x140001FD0U}};
+    callee.name = "_Asset";
+    callee.namespace_name = "engine::Asset";
+    core::FunctionSignature callee_signature;
+    callee_signature.return_type = core::DataTypeId{"type.void"};
+    callee_signature.calling_convention.name = "__thiscall";
+    callee_signature.this_call = true;
+    callee_signature.parameters = {
+        core::FunctionParameter{.name = "this", .type = core::DataTypeId{"type.asset_ptr"}, .ordinal = 0U},
+    };
+    callee.signature = std::move(callee_signature);
+
+    std::vector<core::DataTypeDescriptor> data_types{
+        core::DataTypeDescriptor{.id = "type.asset",
+                                 .name = "Asset_",
+                                 .namespace_name = "engine",
+                                 .kind = core::DataTypeKind::structure,
+                                 .size = 16U,
+                                 .alignment = 8U},
+        core::DataTypeDescriptor{.id = "type.script_asset",
+                                 .name = "ScriptAsset_",
+                                 .namespace_name = "engine",
+                                 .kind = core::DataTypeKind::structure,
+                                 .size = 24U,
+                                 .alignment = 8U},
+        core::DataTypeDescriptor{.id = "type.asset_ptr",
+                                 .name = "Asset_*",
+                                 .namespace_name = "engine",
+                                 .kind = core::DataTypeKind::pointer,
+                                 .element_type = "type.asset"},
+        core::DataTypeDescriptor{.id = "type.script_asset_ptr",
+                                 .name = "ScriptAsset_*",
+                                 .namespace_name = "engine",
+                                 .kind = core::DataTypeKind::pointer,
+                                 .element_type = "type.script_asset"},
+    };
+    core::Decompilation decompilation;
+    decompilation.function = caller.key;
+    decompilation.c_source =
+        "void_t __thiscall engine::ScriptAsset::_ScriptAsset(engine::ScriptAsset_* this_) {\n"
+        "  engine::Asset::_Asset(this_);\n"
+        "  return;\n"
+        "}\n";
+    const std::array callees{callee};
+
+    const auto artifact = build_named_function_artifact(
+        caller, decompilation, data_types, nullptr, {}, {}, callees, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::source_text, {}, {},
+        {{"type.asset_ptr", "engine::Asset_*"}, {"type.script_asset_ptr", "engine::ScriptAsset_*"}});
+
+    EXPECT_NE(artifact.source.find(
+                  "engine::Asset::_Asset(static_cast<engine::Asset_*>(static_cast<void*>(this_)))"),
+              std::string::npos)
+        << artifact.source;
+}
+
+/// Includes a recovered temporary's owning type header even when the function declaration has its own header.
+TEST(RuntimeRpcGeneratedFunctionArtifact, IncludesHeaderForRecoveredTemporaryType) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"recovered-temp-header"}, core::Address{ram, 0x140001375U}};
+    function.name = "uses_recovered_temporary";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001375(void) { return; }";
+    decompilation.recovered_variables.push_back(core::VariableDescription{
+        .id = core::EntityId{"recovered-temp-header.local.temporary"},
+        .name = "temporary",
+        .type = core::DataTypeId{"type.generated_temporary"},
+    });
+
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::source_text, {}, {}, {},
+        {{"type.generated_temporary", "types/ghidra/generated_temporary.h"}});
+
+    EXPECT_NE(artifact.source.find("#include \"types/ghidra/generated_temporary.h\""), std::string::npos)
+        << artifact.source;
+}
+
+/// Finds aggregate-cast candidates from the function's reachable types and fixes Ghidra's C-only zero cast.
+TEST(RuntimeRpcGeneratedFunctionArtifact, ValueInitializesZeroCastsToReferencedAggregateTypes) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"aggregate-zero-cast"}, core::Address{ram, 0x140001380U}};
+    function.name = "clear_stream_data";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.stream_data.pointer"}},
+    };
+    function.signature = signature;
+
+    core::DataTypeDescriptor aggregate{
+        .id = "type.stream_data_union",
+        .name = "__crt_stdio_stream_data_u_0",
+        .namespace_name = "__crt_stdio_stream_data",
+        .kind = core::DataTypeKind::structure,
+        .size = 8U,
+        .alignment = 8U,
+        .fields = {
+            core::DataTypeField{.id = "field.stream_data_union.bytes", .name = "_public_file",
+                                .type_id = "type.bytes", .offset = 0U, .length = 8U, .ordinal = 0U},
+            core::DataTypeField{.id = "field.stream_data_union.pointer", .name = "_ptr",
+                                .type_id = "type.char.pointer", .offset = 0U, .length = 8U, .ordinal = 1U},
+        },
+    };
+    core::DataTypeDescriptor wrapper{
+        .id = "type.stream_data",
+        .name = "stream_data",
+        .kind = core::DataTypeKind::structure,
+        .size = 8U,
+        .alignment = 8U,
+        .fields = {core::DataTypeField{.id = "field.stream_data.union", .name = "field_0",
+                                       .type_id = aggregate.id, .offset = 0U, .length = 8U}},
+    };
+    core::DataTypeDescriptor pointer{
+        .id = "type.stream_data.pointer",
+        .name = "stream_data_ptr",
+        .kind = core::DataTypeKind::pointer,
+        .size = 8U,
+        .element_type = wrapper.id,
+    };
+    const std::array data_types{aggregate, wrapper, pointer};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "void FUN_140001380(stream_data* param_1) { "
+        "param_1->field_0 = (__crt_stdio_stream_data::__crt_stdio_stream_data_u_0)0x0; }";
+
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, data_types, nullptr, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::source_text, {}, {},
+        {{aggregate.id, "__crt_stdio_stream_data::__crt_stdio_stream_data_u_0"}});
+
+    EXPECT_NE(artifact.source.find(
+                  "param_1->field_0 = __crt_stdio_stream_data::__crt_stdio_stream_data_u_0{};"),
+              std::string::npos)
+        << artifact.source;
 }
 
 /// Ensures punctuation-heavy function names use readable identifiers inside their actual namespace.
@@ -547,6 +719,30 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesNamespaceOnConstructorCalls) 
         << already_qualified.source;
     EXPECT_EQ(already_qualified.source.find("recode_function_namespace_"), std::string::npos)
         << already_qualified.source;
+}
+
+/// Ensures the source-only path used to publish generated files applies generic lambda-address normalization.
+TEST(RuntimeRpcGeneratedFunctionArtifact, NormalizesLambdaOperatorQualifiersInSourceOnlyBuild) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"lambda-address-caller"}, core::Address{ram, 0x140001000U}};
+    function.name = "lambda_address_caller";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "void FUN_140001000(void) { ::recode_call::invoke(&::::owner::__l2::"
+        "_lambda_0123456789abcdef::operator__, closure); "
+        "::::common_exit::__l2::_lambda_0123456789abcdef::operator__(closure); }\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
+                                                        source::GeneratedFunctionArtifactBuildMode::source_text);
+
+    EXPECT_NE(artifact.source.find("invoke(&::_lambda_0123456789abcdef::operator__, closure)"), std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("::_lambda_0123456789abcdef::operator__(closure)"), std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("::::"), std::string::npos) << artifact.source;
 }
 
 /// Ensures a resolved class destructor keeps its existing namespace and destructor marker.
@@ -996,6 +1192,19 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     EXPECT_EQ(restored_local.live_ranges, local.live_ranges);
     EXPECT_EQ(restored_local.first_use_address, local.first_use_address);
     EXPECT_TRUE(restored_local.isolated);
+}
+
+/// Ensures cached source from an older generation schema is never treated as current after source-rule changes.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DetectsStalePresentationSchema) {
+    const auto stale = object({{"schemaVersion",
+                                source::GeneratedFunctionArtifact::presentation_schema_version - 1},
+                               {"source", "old generated source"}});
+    const auto current = object({{"schemaVersion", source::GeneratedFunctionArtifact::presentation_schema_version},
+                                 {"source", "current generated source"}});
+
+    EXPECT_FALSE(source::GeneratedFunctionArtifact::has_current_presentation_schema(stale));
+    EXPECT_TRUE(source::GeneratedFunctionArtifact::has_current_presentation_schema(current));
+    EXPECT_FALSE(source::GeneratedFunctionArtifact::has_current_presentation_schema(JsonValue{"not an object"}));
 }
 
 /// Verifies a cold RPC source build restores saved native provenance instead of requiring a decompiler result.

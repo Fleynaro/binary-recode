@@ -540,6 +540,8 @@ namespace recode::runtime::rpc::service {
     if (!ownership_plan)
         throw RpcError{-32602, "Unable to plan structure-method ownership: " + ownership_plan.error().message};
     auto superseded_function_header_paths = ownership_plan->superseded_function_header_paths;
+    if (!current_type_path.empty() && current_type_path != header_path)
+        superseded_function_header_paths.emplace(current_type_path);
     auto files_to_upsert = ownership_plan->files_to_upsert;
     const auto& files_to_remove = ownership_plan->file_ids_to_remove;
     const bool publish_implementation = ownership_plan->publish_implementation;

@@ -568,13 +568,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos)
         << "localId=" << local_id << "\nrenameResponse=" << renamed.stringify()
         << "\ntypeResponse=" << signed_array_type.stringify() << "\n" << signed_array_source;
-    // `param_1` is a pointer stored in an eight-byte integer array slot. Native type propagation can spell the
-    // same-width pointer-to-integer conversion as signed or unsigned; the mapped array declaration above is the
-    // authoritative check that the selected local type was applied.
-    const bool signed_pointer_store =
-        signed_array_source.find("arrayScratch[iStack_448] = (int8)param_1;") != std::string::npos;
+    // A recovered pointer is stored in an eight-byte integer array slot. The C++ printer uses an explicit
+    // pointer-to-integer cast, while the mapped declaration above verifies the selected local type.
+    const bool signed_pointer_store = signed_array_source.find("arrayScratch[iStack_448] = (int8)param_1;") !=
+                                          std::string::npos ||
+                                      signed_array_source.find("arrayScratch[iStack_448] = reinterpret_cast<int8>(") !=
+                                          std::string::npos;
     const bool unsigned_pointer_store =
-        signed_array_source.find("arrayScratch[iStack_448] = (uint8)param_1;") != std::string::npos;
+        signed_array_source.find("arrayScratch[iStack_448] = (uint8)param_1;") != std::string::npos ||
+        signed_array_source.find("arrayScratch[iStack_448] = reinterpret_cast<uint8>(") != std::string::npos;
     EXPECT_TRUE(signed_pointer_store || unsigned_pointer_store)
         << "The indexed pointer value must remain an explicit eight-byte integer store:\n" << signed_array_source;
 
@@ -635,8 +637,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
                                        std::istreambuf_iterator<char>{}};
     EXPECT_NE(published_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << published_source;
-    EXPECT_EQ(published_source.find("#include \"types/rpc-local-array.h\""), std::string::npos)
-        << "Pointer and array descriptors are emitted as C++ declarators and do not require standalone type headers:\n"
+    EXPECT_NE(published_source.find("#include \"types/rpc-local-array.h\""), std::string::npos)
+        << "The generated materialized-array wrapper declarations are owned by this type header:\n"
         << published_source;
     const auto final_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
@@ -2518,6 +2520,11 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     const auto regrouped = collect_with_index_retry(
         object({{"typeId", "type.integration.entity"}, {"relativePath", "classes/grouped/EntityMethods.h"}}));
     EXPECT_EQ(regrouped.at("functionCount").integer(), grouped.at("functionCount").integer());
+    // Relocating the structure refreshes existing function headers that depend on its old owner path. Wait for the
+    // resulting source-refresh coordinator before compiling the new grouped implementation, so the compile check
+    // observes the final set of headers after both synchronous grouping and queued dependency refresh work.
+    static_cast<void>(wait_for_function_source_files(function_id));
+    static_cast<void>(wait_for_function_source_files(callee_function_id));
     const auto dependency_coverage =
         service().handle("function/dependents", object({{"entityKind", "dataType"},
                                                         {"entityId", "type.integration.entity"},

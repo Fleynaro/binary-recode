@@ -168,7 +168,7 @@ using recode::runtime::rpc::object;
 /// Stabilizes equivalent frame-handler ABI spellings that depend on which parallel decompile worker first persisted
 /// a callee's recovered ABI. Both forms are retained across scheduler orderings.
 [[nodiscard]] std::string normalize_frame_handler_report_abi_spelling(std::string_view report) {
-    const std::array<std::pair<std::string_view, std::string_view>, 5> call_spellings{{
+    const std::array<std::pair<std::string_view, std::string_view>, 8> call_spellings{{
         {"__FrameHandler3::StateFromIp((int8)param_5,(int8)param_4,param_4->TargetIp)",
          "__FrameHandler3::StateFromIp(param_5,param_4,param_4->TargetIp)"},
         {"__FrameHandler3::GetHandlerSearchState(param_2,param_4,(int8)param_5)",
@@ -179,6 +179,17 @@ using recode::runtime::rpc::object;
          "__FrameHandler3::ExecutionInCatch(param_4,param_5)"},
         {"__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,(int8)param_5)",
          "__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,param_5)"},
+        {"__FrameHandler3::StateFromIp\n"
+         "                        (reinterpret_cast<int8>(param_5),reinterpret_cast<int8>(param_4),\n"
+         "                         param_4->TargetIp)",
+         "__FrameHandler3::StateFromIp(param_5,param_4,param_4->TargetIp)"},
+        {"__FrameHandler3::GetRangeOfTrysToCheck\n"
+         "              (static_cast<undefined8 *>(static_cast<void *>(&xStack_60)),\n"
+         "               reinterpret_cast<undefined8>(&local_res98),param_6,reinterpret_cast<int8>(param_4),\n"
+         "               reinterpret_cast<int8>(param_5),param_7);",
+         "__FrameHandler3::GetRangeOfTrysToCheck(&xStack_60,&local_res98,param_6,param_4,param_5,param_7);"},
+        {"__FrameHandler3::SetState(static_cast<int8 *>(static_cast<void *>(local_res20)),param_3,iVar1)",
+         "__FrameHandler3::SetState(local_res20,param_3,iVar1)"},
     }};
     std::string normalized = normalize_boolean_report_return_aliases(report);
     constexpr std::string_view recovered_frame_handler_scope{"FrameHandler3_::"};
@@ -821,6 +832,30 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
     EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_byte_execution_in_catch),
               canonical_byte_execution_in_catch);
 
+    constexpr std::string_view recovered_multiline_state_from_ip{R"(      iVar1 = FrameHandler3_ns::StateFromIp
+                        (reinterpret_cast<int8>(param_5),reinterpret_cast<int8>(param_4),
+                         param_4->TargetIp);)"};
+    constexpr std::string_view canonical_multiline_state_from_ip{
+        "      iVar1 = __FrameHandler3::StateFromIp(param_5,param_4,param_4->TargetIp);"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_multiline_state_from_ip),
+              canonical_multiline_state_from_ip);
+
+    constexpr std::string_view recovered_pointer_argument_casts{R"(    FrameHandler3_ns::GetRangeOfTrysToCheck
+              (static_cast<undefined8 *>(static_cast<void *>(&xStack_60)),
+               reinterpret_cast<undefined8>(&local_res98),param_6,reinterpret_cast<int8>(param_4),
+               reinterpret_cast<int8>(param_5),param_7);)"};
+    constexpr std::string_view canonical_pointer_argument_casts{
+        "    __FrameHandler3::GetRangeOfTrysToCheck(&xStack_60,&local_res98,param_6,param_4,param_5,param_7);"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_pointer_argument_casts),
+              canonical_pointer_argument_casts);
+
+    constexpr std::string_view recovered_frame_state_pointer_cast{
+        "FrameHandler3_ns::SetState(static_cast<int8 *>(static_cast<void *>(local_res20)),param_3,iVar1)"};
+    constexpr std::string_view canonical_frame_state_pointer{
+        "__FrameHandler3::SetState(local_res20,param_3,iVar1)"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_frame_state_pointer_cast),
+              canonical_frame_state_pointer);
+
     constexpr std::string_view recovered_wide_return{R"(  uint8 uVar6;
   __vcrt_ptd* p_Var7;
   uint8 uVar8;
@@ -1065,8 +1100,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 EXPECT_EQ(markdown.find("union {", definition), std::string::npos) << markdown;
             }
             if (report.at("name").string() == "__m256i") {
-                EXPECT_NE(markdown.find("union alignas(8) __m256i {"), std::string::npos) << markdown;
-                const auto definition = markdown.find("union alignas(8) __m256i {");
+                EXPECT_NE(markdown.find("union alignas(8) __m256i_ {"), std::string::npos) << markdown;
+                const auto definition = markdown.find("union alignas(8) __m256i_ {");
                 const auto definition_end = markdown.find("#pragma pack(pop)", definition);
                 ASSERT_NE(definition_end, std::string::npos) << markdown;
                 const auto nested_union = markdown.find("union {", definition);
@@ -1281,8 +1316,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             normalizer = &normalize_commit_report_local_type_spelling;
         else if (filename == "FUN_14000AB08.md")
             normalizer = &normalize_double_translated_writer_return_cast;
-        else if (filename == "FUN_1400063F4.md" || filename == "FUN_140006420.md" ||
-                 filename == "FUN_1400076EC.md" || filename == "FUN_140007F20.md")
+        else if (markdown.find("FrameHandler3") != std::string::npos)
             normalizer = &normalize_frame_handler_report_abi_spelling;
         else if (filename == "FUN_14000B880.md")
             normalizer = &normalize_boolean_report_return_aliases;

@@ -588,8 +588,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     });
     ASSERT_NE(source_composite_table, source_catalog->end());
     std::string source_player_id;
+    std::set<std::string> source_union_type_ids;
     const auto source_player_scan = gzf::GzfDatabaseReader::for_each_table_record(
         output.path(), *source_composite_table, [&](gzf::GzfDatabaseRecord row) {
+            const auto is_union = field_value(row.fields_json, "Is Union");
+            if (is_union.is_boolean() && is_union.get<bool>())
+                source_union_type_ids.insert("ghidra.type." + row.key);
             if (field_value(row.fields_json, "Name") == "Player")
                 source_player_id = row.key;
             return recode::core::Result<void>{};
@@ -620,6 +624,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << (source_component_scan ? "" : source_component_scan.error().message);
     EXPECT_EQ(source_player_padding_count, 4U)
         << "The source fixture must preserve the four physical PDB filler components in its engine layout";
+    EXPECT_FALSE(source_union_type_ids.empty()) << "The checked-in archive must exercise Ghidra union records";
 
     recode::core::contracts::MigrationSourceInspection inspection;
     inspection.format = recode::core::contracts::MigrationFormat{
@@ -1065,7 +1070,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool named_global_symbol_found{};
     std::string named_global_payload;
     bool normalized_void_type_found{};
+    bool nominal_ulong_builtin_preserved{};
     bool function_signature_link_found{};
+    nlohmann::json wcsncmp_model;
     bool global_namespace_thiscall_receiver_found{};
     bool imported_write_file_library_preserved{};
     std::string imported_write_file_entry;
@@ -1102,6 +1109,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
             const auto name = payload.value("name", std::string{});
+            if (name == "wcsncmp")
+                wcsncmp_model = payload;
             if (name == "__NLG_Dispatch2") {
                 const auto& body_ranges = payload.at("body_ranges");
                 ASSERT_EQ(body_ranges.size(), 1U) << payload.dump();
@@ -1224,6 +1233,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
+            if (model.value("name", std::string{}) == "ulong") {
+                EXPECT_TRUE(model.value("id", std::string{}).starts_with("ghidra.type.")) << model.dump();
+                EXPECT_EQ(model.value("kind", std::string{}), "unsigned_integer") << model.dump();
+                EXPECT_EQ(model.value("size", 0U), 4U) << model.dump();
+                nominal_ulong_builtin_preserved = true;
+            }
             if (model.at("kind") == "structure") {
                 for (const auto& field : model.at("fields"))
                     EXPECT_NE(field.value("name", std::string{}), "_padding_") << model.dump();
@@ -1419,8 +1434,55 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     ASSERT_TRUE(named_global.contains("data_type_id")) << named_global_payload;
     EXPECT_EQ(named_global.at("data_type_id"), "type.uint4") << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);
+    EXPECT_TRUE(data_type_kinds.contains("union"))
+        << "The GZF Composite Data Types Is Union flag must survive datatype normalization";
+    bool migrated_union_found{};
+    for (const auto& type_id : source_union_type_ids) {
+        const auto model = data_type_models_by_id.find(type_id);
+        if (model == data_type_models_by_id.end())
+            continue;
+        EXPECT_EQ(model->second.at("kind"), "union") << model->second.dump();
+        migrated_union_found |= model->second.at("kind") == "union";
+    }
+    EXPECT_TRUE(migrated_union_found)
+        << "At least one source row marked Is Union must be present as a union in the migrated datatype models";
+    EXPECT_TRUE(nominal_ulong_builtin_preserved)
+        << "Ghidra's Windows `ulong` builtin must keep its nominal identity; a four-byte width alone does not make "
+           "it interchangeable with `uint4` in C++ declarations";
     EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
+    ASSERT_TRUE(wcsncmp_model.is_object()) << "The checked-in GZF fixture must retain its wcsncmp declaration";
+    ASSERT_EQ(wcsncmp_model.at("parameters").size(), 3U) << wcsncmp_model.dump();
+    for (std::size_t index{}; index < 2U; ++index) {
+        const auto parameter_type_id = wcsncmp_model.at("parameters")[index].at("type_id").get<std::string>();
+        ASSERT_TRUE(data_type_models_by_id.contains(parameter_type_id)) << wcsncmp_model.dump();
+        const auto& pointer_type = data_type_models_by_id.at(parameter_type_id);
+        ASSERT_EQ(pointer_type.at("kind"), "pointer") << pointer_type.dump();
+        const auto element_type_id = pointer_type.at("element_type").get<std::string>();
+        ASSERT_TRUE(data_type_models_by_id.contains(element_type_id)) << pointer_type.dump();
+        const auto& wide_character_type = data_type_models_by_id.at(element_type_id);
+        EXPECT_TRUE(wide_character_type.value("name", std::string{}) == "wchar_t" ||
+                    wide_character_type.value("name", std::string{}) == "wchar16" ||
+                    wide_character_type.value("name", std::string{}) == "wchar32" ||
+                    wide_character_type.value("name", std::string{}) == "wchar_t_")
+            << "Ghidra reports wcsncmp parameters as wchar_t*. The migration input must preserve the wide-character "
+               "datatype instead of collapsing it to an integer alias: "
+            << wcsncmp_model.dump() << "\n" << wide_character_type.dump();
+        auto resolved_character_id = element_type_id;
+        auto resolved_character = data_type_models_by_id.find(resolved_character_id);
+        for (std::size_t depth{}; depth < 8U && resolved_character != data_type_models_by_id.end() &&
+                                   resolved_character->second.value("kind", std::string{}) == "typedef";
+             ++depth) {
+            resolved_character_id = resolved_character->second.at("element_type").get<std::string>();
+            resolved_character = data_type_models_by_id.find(resolved_character_id);
+        }
+        ASSERT_NE(resolved_character, data_type_models_by_id.end()) << wide_character_type.dump();
+        const auto resolved_character_name = resolved_character->second.value("name", std::string{});
+        EXPECT_TRUE(resolved_character_name == "wchar_t" || resolved_character_name == "wchar16" ||
+                    resolved_character_name == "wchar32")
+            << "The wchar_t alias must ultimately resolve to a Ghidra wide-character built-in, not type.intN: "
+            << resolved_character->second.dump();
+    }
     EXPECT_TRUE(global_namespace_thiscall_receiver_found);
     EXPECT_TRUE(imported_write_file_library_preserved)
         << "The GZF External Manager library namespace must survive function normalization";
@@ -1575,37 +1637,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     ASSERT_EQ(callback_signature.at("function_signature").at("parameters").size(), 2U);
     EXPECT_EQ(callback_signature.at("source_archive"), "ghidra.gzf");
     EXPECT_TRUE(data_type_kinds.contains("structure"));
-    EXPECT_FALSE(data_type_kinds.contains("union"));
-    bool imported_overlapping_structure_found{};
-    for (const auto& [type_id, model] : data_type_models_by_id) {
-        static_cast<void>(type_id);
-        if (model.value("kind", std::string{}) != "structure" || !model.contains("fields"))
-            continue;
-        const auto& fields = model.at("fields");
-        for (std::size_t left_index{}; left_index < fields.size() && !imported_overlapping_structure_found;
-             ++left_index) {
-            const auto& left = fields[left_index];
-            if (left.value("bit_size", 0U) != 0U)
-                continue;
-            const auto left_start = left.value("offset", 0U);
-            const auto left_end = static_cast<std::uint64_t>(left_start) + left.value("length", 0U);
-            for (std::size_t right_index = left_index + 1U; right_index < fields.size(); ++right_index) {
-                const auto& right = fields[right_index];
-                if (right.value("bit_size", 0U) != 0U)
-                    continue;
-                const auto right_start = right.value("offset", 0U);
-                const auto right_end = static_cast<std::uint64_t>(right_start) + right.value("length", 0U);
-                if (left_start < right_end && right_start < left_end) {
-                    imported_overlapping_structure_found = true;
-                    break;
-                }
-            }
-        }
-        if (imported_overlapping_structure_found)
-            break;
-    }
-    EXPECT_TRUE(imported_overlapping_structure_found)
-        << "A source union must survive migration as a structure with overlapping ordinary fields";
+    EXPECT_TRUE(data_type_kinds.contains("union"));
     EXPECT_TRUE(data_type_kinds.contains("enumeration"));
     EXPECT_TRUE(data_type_kinds.contains("function_definition"));
     EXPECT_TRUE(data_type_kinds.contains("typedef"));

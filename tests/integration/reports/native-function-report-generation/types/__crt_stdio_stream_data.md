@@ -38,7 +38,7 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _RTL_CRITICAL_SECTION;
 struct __crt_stdio_stream_data;
-struct _iobuf;
+struct _iobuf_;
 
 
 #include "types/builtins.h"
@@ -51,7 +51,7 @@ struct _iobuf;
 struct alignas(8) __crt_stdio_stream_data {
     union {
         int1 *_ptr; // offset 0 | No comment
-        _iobuf _public_file; // offset 0 | No comment
+        _iobuf_ _public_file; // offset 0 | No comment
     };
     int1 *_base; // offset 8 | No comment
     int4 _cnt; // offset 16 | No comment

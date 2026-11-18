@@ -50,7 +50,7 @@ struct __vcrt_ptd;
 // <recode-type id="type.pdb.named.fc32dc8c206e86711c9053b424b8bd89669e91e8e9e10e485de9241fb77ee470">
 #ifndef RECODE_TYPE_DECL_a1937ba843e2aa40
 #define RECODE_TYPE_DECL_a1937ba843e2aa40
-// Local signature alias for this structure keeps its vtable layout self-contained.
+// Local signature alias keeps this composite layout self-contained.
 using recode___vcrt_ptd_prototype_1 = void_t(*) ();
 
 #pragma pack(push, 1)

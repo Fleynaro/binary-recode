@@ -24,6 +24,8 @@ enum class DataTypeKind : std::uint8_t {
     enumeration,
     function_definition,
     unknown,
+    // Keep this value last so adding the composite kind does not change existing numeric fingerprints.
+    union_type,
 };
 
 /// Describes one named field in an aggregate descriptor; overlapping byte ranges encode alternatives.
@@ -147,7 +149,7 @@ struct DataTypeDescriptor {
 /// Fields are visited in ordinal order, with input order retained for equal ordinals.
 /// @param type Mutable datatype snapshot to normalize.
 inline void resolve_data_type_field_names(DataTypeDescriptor& type) {
-    if (type.kind != DataTypeKind::structure)
+    if (type.kind != DataTypeKind::structure && type.kind != DataTypeKind::union_type)
         return;
     std::vector<std::size_t> ordered_indices(type.fields.size());
     for (std::size_t index{}; index < ordered_indices.size(); ++index)
@@ -210,7 +212,7 @@ inline void resolve_data_type_field_names(DataTypeDescriptor& type) {
         }
         return std::nullopt;
     }
-    if (type.kind != DataTypeKind::structure)
+    if (type.kind != DataTypeKind::structure && type.kind != DataTypeKind::union_type)
         return std::nullopt;
     std::uint64_t maximum_end = 0;
     std::set<std::string> field_names;
@@ -230,7 +232,7 @@ inline void resolve_data_type_field_names(DataTypeDescriptor& type) {
             return "Field '" + field.name + "' extends beyond the declared type size";
     }
     if (type.size != 0 && maximum_end > type.size)
-        return "Structure layout exceeds the declared type size";
+        return "Composite layout exceeds the declared type size";
     return std::nullopt;
 }
 

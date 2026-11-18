@@ -28,14 +28,20 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
+struct _CONTEXT;
+enum class _EXCEPTION_DISPOSITION : ::std::int32_t;
+struct _EXCEPTION_RECORD;
 struct _EXCEPTION_REGISTRATION_RECORD;
 
+
+#include "types/builtins.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.6786a9868d8d2f764a8dfeccd82fbe86b3837af7cab37ae336b96e9934d3796b">
 #ifndef RECODE_TYPE_DECL_793efc47e5983534
 #define RECODE_TYPE_DECL_793efc47e5983534
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__EXCEPTION_REGISTRATION_RECORD_prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1, ::std::uint8_t param_2, ::std::uint8_t param_3, ::std::uint8_t param_4);
+// Local signature alias keeps this composite layout self-contained.
+using recode__EXCEPTION_REGISTRATION_RECORD_prototype_1 = _EXCEPTION_DISPOSITION(*) (_EXCEPTION_RECORD *param_1, void_t *param_2, _CONTEXT *param_3, void_t *param_4);
 
 #pragma pack(push, 1)
 struct alignas(1) _EXCEPTION_REGISTRATION_RECORD {

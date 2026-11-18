@@ -43,6 +43,28 @@ TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {
     EXPECT_EQ(fields.at("signature.parameter.0.comment"), "Callback argument");
 }
 
+/// Verifies unions retain their independent type kind through core serialization and composite validation.
+TEST(CoreDataTypeTest, UnionPayloadPreservesKindAndOverlappingMembers) {
+    DataTypeDescriptor type;
+    type.id = "type.value-overlay";
+    type.name = "ValueOverlay";
+    type.kind = DataTypeKind::union_type;
+    type.size = 8U;
+    type.alignment = 8U;
+    type.fields = {DataTypeField{"field.pointer", "value", "type.pointer", 0U, 8U, 0U, 0U, 0U, {}},
+                   DataTypeField{"field.integer", "value", "type.uint64", 0U, 8U, 0U, 0U, 1U, {}}};
+
+    resolve_data_type_field_names(type);
+    EXPECT_EQ(type.fields[0].name, "value");
+    EXPECT_EQ(type.fields[1].name, "value_");
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
+
+    const auto fields = events::decode_fields(events::encode_data_type(ProjectId{"test-project"}, type));
+    EXPECT_EQ(fields.at("kind"), "union");
+    EXPECT_EQ(events::parse_data_type_kind(fields.at("kind")), DataTypeKind::union_type);
+    EXPECT_EQ(fields.at("field.1.offset"), "0");
+}
+
 /// Verifies bitfields sharing storage, overlapping bit alternatives, and overlapping ordinary fields remain valid data.
 TEST(CoreDataTypeTest, CompositeLayoutAllowsBitFieldAndOrdinaryOverlapAlternatives) {
     DataTypeDescriptor type;

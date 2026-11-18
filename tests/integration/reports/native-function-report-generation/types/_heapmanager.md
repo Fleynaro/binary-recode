@@ -42,10 +42,10 @@ struct _HeapManager_;
 // <recode-type id="type.pdb.named.500255897432f55cf8e440d234833975388146ca4c62eb909ac263e6363a018a">
 #ifndef RECODE_TYPE_DECL_dc912782fec46e71
 #define RECODE_TYPE_DECL_dc912782fec46e71
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__HeapManager__prototype_1 = ::std::uint8_t(*) (uint8 param_1);
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__HeapManager__prototype_2 = ::std::uint8_t(*) (::std::uint8_t param_1);
+// Local signature alias keeps this composite layout self-contained.
+using recode__HeapManager__prototype_1 = void_t*(*) (uint8 param_1);
+// Local signature alias keeps this composite layout self-contained.
+using recode__HeapManager__prototype_2 = void_t(*) (void_t *param_1);
 
 #pragma pack(push, 1)
 struct alignas(8) _HeapManager_ {

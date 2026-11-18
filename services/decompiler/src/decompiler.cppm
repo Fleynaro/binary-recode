@@ -182,6 +182,8 @@ struct SymbolDescription {
     /// alias. This permits aliases to use different provider names while
     /// retaining one native variable identity.
     std::uint64_t alias_identity = 0;
+    /// Marks a global data object whose imported Ghidra interpretation is a string.
+    bool string_data = false;
 };
 
 /// Describes an inclusive P-code access or an address constant that may lead to a global access.

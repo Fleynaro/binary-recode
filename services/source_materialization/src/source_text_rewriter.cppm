@@ -14,6 +14,77 @@ using GeneratedTextRange = std::pair<std::size_t, std::size_t>;
 /// Provides deterministic lookup and replacement for one local declaration in generated C++ text.
 class SourceTextRewriter final {
 public:
+    /// Collects simple declarations whose type matches a caller-supplied predicate.
+    ///
+    /// Materialized function bodies can contain enum-class temporaries synthesized after symbol recovery. Those
+    /// declarations are absent from the persisted variable map, so source-level C++ repairs need a bounded way to
+    /// recover their names and exact declared type. Only complete single-line declarations are considered.
+    template <typename TypePredicate>
+    [[nodiscard]] static std::vector<std::string> collect_declared_variables_of_type(
+        std::string_view source,
+        TypePredicate&& matches_type,
+        std::size_t maximum_source_bytes) {
+        std::vector<std::string> result;
+        if (source.size() > maximum_source_bytes)
+            return result;
+
+        const auto is_identifier = [](std::string_view value) {
+            if (value.empty())
+                return false;
+            const auto first = static_cast<unsigned char>(value.front());
+            if (std::isalpha(first) == 0 && value.front() != '_')
+                return false;
+            return std::ranges::all_of(value.substr(1U), [](char character) {
+                const auto byte = static_cast<unsigned char>(character);
+                return std::isalnum(byte) != 0 || character == '_';
+            });
+        };
+        const auto trim = [](std::string_view value) {
+            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0)
+                value.remove_prefix(1U);
+            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0)
+                value.remove_suffix(1U);
+            return value;
+        };
+
+        for (std::size_t line_start{}; line_start < source.size();) {
+            const auto line_end = source.find('\n', line_start);
+            auto line = source.substr(line_start,
+                                     line_end == std::string_view::npos ? std::string_view::npos
+                                                                        : line_end - line_start);
+            line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+            if (const auto comment = line.find("//"); comment != std::string_view::npos)
+                line = line.substr(0U, comment);
+            if (const auto comment = line.find("/*"); comment != std::string_view::npos)
+                line = line.substr(0U, comment);
+            line = trim(line);
+            if (line.empty() || line.back() != ';')
+                continue;
+
+            line.remove_suffix(1U);
+            line = trim(line);
+            if (const auto initializer = line.find('='); initializer != std::string_view::npos)
+                line = trim(line.substr(0U, initializer));
+            const auto split = line.find_last_of(" \t\r\n");
+            if (split == std::string_view::npos)
+                continue;
+
+            auto type_name = trim(line.substr(0U, split));
+            auto variable_name = trim(line.substr(split + 1U));
+            if (type_name.starts_with("const "))
+                type_name = trim(type_name.substr(6U));
+            if (type_name.starts_with("volatile "))
+                type_name = trim(type_name.substr(9U));
+            if (!is_identifier(variable_name) || type_name.empty() || type_name.find_first_of("*&[]") !=
+                                                                          std::string_view::npos ||
+                !std::invoke(matches_type, type_name))
+                continue;
+            if (std::ranges::find(result, variable_name) == result.end())
+                result.emplace_back(variable_name);
+        }
+        return result;
+    }
+
     /// Removes blank padding before one function and between its declaration and body brace.
     /// Blank lines inside comments and the function body remain unchanged.
     /// @param source One generated function definition.
@@ -732,8 +803,66 @@ public:
         std::vector<IdentifierEdit> edits;
         static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
             const auto identifier = std::string_view{source}.substr(start, end - start);
-            if (const auto replacement = replacements.find(identifier); replacement != replacements.end())
-                edits.push_back({start, end, replacement->second});
+            const auto replacement = replacements.find(identifier);
+            if (replacement == replacements.end())
+                return true;
+
+            // A token immediately followed by an argument list is a callable name in recovered C source. Type
+            // spellings are used in C-style casts/declarators, so do not turn a same-named function into a qualified
+            // type while applying collision aliases.
+            auto following_token = end;
+            while (following_token < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[following_token])) != 0)
+                ++following_token;
+            if (following_token < source.size() && source[following_token] == '(')
+                return true;
+
+            // The replacement can be an absolute qualified name such as `::excpt_h::_EXCEPTION_POINTERS`.
+            // Preserve an existing named qualification when it already identifies this type, and do not turn a
+            // different explicit namespace into a different type by applying an unrelated unqualified-name alias.
+            const auto replacement_name = std::string_view{replacement->second};
+            const auto namespace_separator = replacement_name.rfind("::");
+            auto target_namespace = namespace_separator == std::string_view::npos
+                                        ? std::string_view{}
+                                        : replacement_name.substr(0U, namespace_separator);
+            while (target_namespace.starts_with("::"))
+                target_namespace.remove_prefix(2U);
+            const auto replacement_leaf = namespace_separator == std::string_view::npos
+                                              ? replacement_name
+                                              : replacement_name.substr(namespace_separator + 2U);
+            auto qualifier_end = start;
+            while (qualifier_end > 0U &&
+                   std::isspace(static_cast<unsigned char>(source[qualifier_end - 1U])) != 0)
+                --qualifier_end;
+            if (qualifier_end >= 2U && source.compare(qualifier_end - 2U, 2U, "::") == 0) {
+                auto qualifier_begin = qualifier_end - 2U;
+                const auto is_qualifier_character = [](char value) {
+                    const auto character = static_cast<unsigned char>(value);
+                    return std::isalnum(character) != 0 || value == '_' || value == ':';
+                };
+                while (qualifier_begin > 0U && is_qualifier_character(source[qualifier_begin - 1U]))
+                    --qualifier_begin;
+                auto native_namespace =
+                    std::string_view{source}.substr(qualifier_begin, qualifier_end - qualifier_begin);
+                const bool explicitly_global = native_namespace.starts_with("::");
+                if (native_namespace.ends_with("::"))
+                    native_namespace.remove_suffix(2U);
+                // A root-scope prefix alone still denotes the unqualified native spelling; adapt it to the
+                // materialized namespace when the owning declaration moved under a generated namespace.
+                while (native_namespace.starts_with("::"))
+                    native_namespace.remove_prefix(2U);
+                if (native_namespace.empty() || native_namespace == target_namespace) {
+                    if (explicitly_global && !target_namespace.empty()) {
+                        edits.push_back({start, end, replacement_name});
+                    } else if (replacement_leaf != identifier) {
+                        edits.push_back({start, end, replacement_leaf});
+                    }
+                    return true;
+                }
+                // An explicit different namespace identifies another declaration with the same leaf spelling.
+                return true;
+            }
+            edits.push_back({start, end, replacement->second});
             return true;
         }));
         if (edits.empty())
@@ -796,7 +925,7 @@ public:
                       "::AppPolicyProcessTerminationMethod::AppPolicyProcessTerminationMethod_ExitProcess"sv},
             std::pair{"AppPolicyProcessTerminationMethod_TerminateProcess"sv,
                       "::AppPolicyProcessTerminationMethod::AppPolicyProcessTerminationMethod_TerminateProcess"sv},
-            std::pair{"uninitialized"sv, "::locale_status::uninitialized"sv},
+            std::pair{"uninitialized"sv, "::crt_cached_ptd_host_ns::locale_status::uninitialized"sv},
         };
         if (source.empty() || source.size() > maximum_output_bytes)
             return false;
@@ -838,6 +967,475 @@ public:
         for (const auto& edit : edits)
             source.replace(edit.start, edit.end - edit.start, edit.replacement);
         return !edits.empty();
+    }
+
+    /// Adds the required C++ enum-class conversion to recovered CRT locale-status assignments.
+    /// Ghidra models this C enum as a scalar assignment, while the materialized declaration is a scoped enum.
+    [[nodiscard]] static bool rewrite_crt_locale_status_assignments(std::string& source,
+                                                                     std::size_t maximum_output_bytes) {
+        constexpr std::string_view variable{"_locale_status"};
+        constexpr std::string_view enum_type{"::crt_cached_ptd_host_ns::locale_status"};
+        if (source.empty() || source.size() > maximum_output_bytes)
+            return false;
+
+        const auto find_statement_end = [&source](std::size_t cursor) {
+            std::size_t parentheses{};
+            std::size_t brackets{};
+            std::size_t braces{};
+            while (cursor < source.size()) {
+                if (source.compare(cursor, 2U, "//") == 0) {
+                    const auto line_end = source.find('\n', cursor + 2U);
+                    cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                    continue;
+                }
+                if (source.compare(cursor, 2U, "/*") == 0) {
+                    const auto comment_end = source.find("*/", cursor + 2U);
+                    cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                    continue;
+                }
+                if (source[cursor] == '"' || source[cursor] == '\'') {
+                    const auto quote = source[cursor++];
+                    while (cursor < source.size()) {
+                        if (source[cursor] == '\\') {
+                            cursor = std::min(source.size(), cursor + 2U);
+                            continue;
+                        }
+                        if (source[cursor++] == quote)
+                            break;
+                    }
+                    continue;
+                }
+                switch (source[cursor]) {
+                    case '(':
+                        ++parentheses;
+                        break;
+                    case ')':
+                        if (parentheses != 0U)
+                            --parentheses;
+                        break;
+                    case '[':
+                        ++brackets;
+                        break;
+                    case ']':
+                        if (brackets != 0U)
+                            --brackets;
+                        break;
+                    case '{':
+                        ++braces;
+                        break;
+                    case '}':
+                        if (braces != 0U)
+                            --braces;
+                        break;
+                    case ';':
+                        if (parentheses == 0U && brackets == 0U && braces == 0U)
+                            return cursor;
+                        break;
+                    default:
+                        break;
+                }
+                ++cursor;
+            }
+            return std::string::npos;
+        };
+
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (std::string_view{source}.substr(start, end - start) != variable)
+                return true;
+            auto assignment = end;
+            while (assignment < source.size() && std::isspace(static_cast<unsigned char>(source[assignment])) != 0)
+                ++assignment;
+            if (assignment == source.size() || source[assignment] != '=' ||
+                (assignment + 1U < source.size() && source[assignment + 1U] == '='))
+                return true;
+            auto expression_start = assignment + 1U;
+            while (expression_start < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[expression_start])) != 0)
+                ++expression_start;
+            const auto statement_end = find_statement_end(expression_start);
+            if (statement_end == std::string::npos || statement_end == expression_start)
+                return true;
+            const auto expression = std::string_view{source}.substr(expression_start, statement_end - expression_start);
+            if (expression.starts_with("static_cast<"))
+                return true;
+            std::string replacement;
+            replacement.reserve(enum_type.size() + expression.size() + 20U);
+            replacement.append("static_cast<");
+            replacement.append(enum_type);
+            replacement.append(">(");
+            replacement.append(expression);
+            replacement.push_back(')');
+            edits.push_back({expression_start, statement_end, std::move(replacement)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::size_t output_size = source.size();
+        for (const auto& edit : edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() > removed) {
+                const auto growth = edit.replacement.size() - removed;
+                if (growth > maximum_output_bytes - std::min(maximum_output_bytes, output_size))
+                    return false;
+                output_size += growth;
+            } else {
+                output_size -= removed - edit.replacement.size();
+            }
+        }
+        if (output_size > maximum_output_bytes)
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Preserves the declared enum return type when the decompiler casts its value through an integer temporary.
+    [[nodiscard]] static bool rewrite_enum_class_integer_returns(std::string& source,
+                                                                  std::string_view enum_type,
+                                                                  std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes || enum_type.empty())
+            return false;
+        static constexpr std::array<std::string_view, 12> integer_types{
+            "int1", "uint1", "int2", "uint2", "int4", "uint4", "int8", "uint8", "char", "short", "int", "long"};
+
+        const auto find_statement_end = [&source](std::size_t cursor) {
+            std::size_t parentheses{};
+            std::size_t brackets{};
+            while (cursor < source.size()) {
+                if (source.compare(cursor, 2U, "//") == 0) {
+                    const auto line_end = source.find('\n', cursor + 2U);
+                    cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                    continue;
+                }
+                if (source.compare(cursor, 2U, "/*") == 0) {
+                    const auto comment_end = source.find("*/", cursor + 2U);
+                    cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                    continue;
+                }
+                if (source[cursor] == '"' || source[cursor] == '\'') {
+                    const auto quote = source[cursor++];
+                    while (cursor < source.size()) {
+                        if (source[cursor] == '\\') {
+                            cursor = std::min(source.size(), cursor + 2U);
+                            continue;
+                        }
+                        if (source[cursor++] == quote)
+                            break;
+                    }
+                    continue;
+                }
+                if (source[cursor] == '(')
+                    ++parentheses;
+                else if (source[cursor] == ')' && parentheses != 0U)
+                    --parentheses;
+                else if (source[cursor] == '[')
+                    ++brackets;
+                else if (source[cursor] == ']' && brackets != 0U)
+                    --brackets;
+                else if (source[cursor] == ';' && parentheses == 0U && brackets == 0U)
+                    return cursor;
+                ++cursor;
+            }
+            return std::string::npos;
+        };
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (std::string_view{source}.substr(start, end - start) != "return")
+                return true;
+            auto expression_start = end;
+            while (expression_start < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[expression_start])) != 0)
+                ++expression_start;
+            if (expression_start == source.size() || source[expression_start] != '(')
+                return true;
+            const auto cast_end = source.find(')', expression_start + 1U);
+            if (cast_end == std::string::npos)
+                return true;
+            auto cast_type = std::string_view{source}.substr(expression_start + 1U, cast_end - expression_start - 1U);
+            while (!cast_type.empty() && std::isspace(static_cast<unsigned char>(cast_type.front())) != 0)
+                cast_type.remove_prefix(1U);
+            while (!cast_type.empty() && std::isspace(static_cast<unsigned char>(cast_type.back())) != 0)
+                cast_type.remove_suffix(1U);
+            if (std::ranges::find(integer_types, cast_type) == integer_types.end())
+                return true;
+            auto after_cast = cast_end + 1U;
+            while (after_cast < source.size() && std::isspace(static_cast<unsigned char>(source[after_cast])) != 0)
+                ++after_cast;
+            if (after_cast == source.size() || source[after_cast] != '(')
+                return true;
+            const auto statement_end = find_statement_end(expression_start);
+            if (statement_end == std::string::npos)
+                return true;
+            const auto expression = std::string_view{source}.substr(expression_start, statement_end - expression_start);
+            std::string replacement;
+            replacement.reserve(enum_type.size() + expression.size() + 20U);
+            replacement.append("static_cast<");
+            replacement.append(enum_type);
+            replacement.append(">(");
+            replacement.append(expression);
+            replacement.push_back(')');
+            edits.push_back({expression_start, statement_end, std::move(replacement)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::size_t output_size = source.size();
+        for (const auto& edit : edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() > removed) {
+                const auto growth = edit.replacement.size() - removed;
+                if (growth > maximum_output_bytes - std::min(maximum_output_bytes, output_size))
+                    return false;
+                output_size += growth;
+            } else {
+                output_size -= removed - edit.replacement.size();
+            }
+        }
+        if (output_size > maximum_output_bytes)
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Allows wide literals at calls to the recovered C `wcsncmp` implementation, whose binary type is mutable.
+    [[nodiscard]] static bool rewrite_wcsncmp_wide_literal_arguments(std::string& source,
+                                                                      std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes)
+            return false;
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (std::string_view{source}.substr(start, end - start) != "wcsncmp")
+                return true;
+            auto open = end;
+            while (open < source.size() && std::isspace(static_cast<unsigned char>(source[open])) != 0)
+                ++open;
+            if (open == source.size() || source[open] != '(')
+                return true;
+            std::vector<std::pair<std::size_t, std::size_t>> arguments;
+            auto argument_start = open + 1U;
+            auto cursor = argument_start;
+            std::size_t parentheses{1U};
+            std::size_t brackets{};
+            std::size_t braces{};
+            while (cursor < source.size()) {
+                if (source.compare(cursor, 2U, "//") == 0) {
+                    const auto line_end = source.find('\n', cursor + 2U);
+                    cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                    continue;
+                }
+                if (source.compare(cursor, 2U, "/*") == 0) {
+                    const auto comment_end = source.find("*/", cursor + 2U);
+                    cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                    continue;
+                }
+                if (source[cursor] == '"' || source[cursor] == '\'') {
+                    const auto quote = source[cursor++];
+                    while (cursor < source.size()) {
+                        if (source[cursor] == '\\') {
+                            cursor = std::min(source.size(), cursor + 2U);
+                            continue;
+                        }
+                        if (source[cursor++] == quote)
+                            break;
+                    }
+                    continue;
+                }
+                switch (source[cursor]) {
+                    case '(':
+                        ++parentheses;
+                        break;
+                    case ')':
+                        if (parentheses == 1U) {
+                            arguments.emplace_back(argument_start, cursor);
+                            cursor = source.size();
+                            continue;
+                        }
+                        --parentheses;
+                        break;
+                    case '[':
+                        ++brackets;
+                        break;
+                    case ']':
+                        if (brackets != 0U)
+                            --brackets;
+                        break;
+                    case '{':
+                        ++braces;
+                        break;
+                    case '}':
+                        if (braces != 0U)
+                            --braces;
+                        break;
+                    case ',':
+                        if (parentheses == 1U && brackets == 0U && braces == 0U) {
+                            arguments.emplace_back(argument_start, cursor);
+                            argument_start = cursor + 1U;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                ++cursor;
+            }
+            if (arguments.size() < 2U)
+                return true;
+            auto [argument_begin, argument_end] = arguments[1];
+            while (argument_begin < argument_end &&
+                   std::isspace(static_cast<unsigned char>(source[argument_begin])) != 0)
+                ++argument_begin;
+            while (argument_end > argument_begin &&
+                   std::isspace(static_cast<unsigned char>(source[argument_end - 1U])) != 0)
+                --argument_end;
+            if (source.compare(argument_begin, 2U, "L\"") != 0)
+                return true;
+            const auto argument = std::string_view{source}.substr(argument_begin, argument_end - argument_begin);
+            std::string replacement{"const_cast<wchar_t*>("};
+            replacement.append(argument);
+            replacement.push_back(')');
+            edits.push_back({argument_begin, argument_end, std::move(replacement)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::size_t output_size = source.size();
+        for (const auto& edit : edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() > removed) {
+                const auto growth = edit.replacement.size() - removed;
+                if (growth > maximum_output_bytes - std::min(maximum_output_bytes, output_size))
+                    return false;
+                output_size += growth;
+            } else {
+                output_size -= removed - edit.replacement.size();
+            }
+        }
+        if (output_size > maximum_output_bytes)
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Removes a repeated namespace component when a class-qualified imported call is lowered to a free function.
+    /// Materialized methods already live in the owner namespace and take their receiver as an ordinary argument.
+    [[nodiscard]] static bool rewrite_duplicate_namespace_qualifiers(std::string& source,
+                                                                      std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes)
+            return false;
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            auto prefix = start;
+            while (prefix > 0U && std::isspace(static_cast<unsigned char>(source[prefix - 1U])) != 0)
+                --prefix;
+            const bool is_address = prefix > 0U && source[prefix - 1U] == '&' &&
+                                    (prefix < 2U || source[prefix - 2U] != '&');
+            if (source.compare(end, 2U, "::") != 0)
+                return true;
+            auto duplicate_start = end + 2U;
+            while (duplicate_start < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[duplicate_start])) != 0)
+                ++duplicate_start;
+            const auto name = std::string_view{source}.substr(start, end - start);
+            if (source.compare(duplicate_start, name.size(), name) != 0)
+                return true;
+            const auto duplicate_end = duplicate_start + name.size();
+            if (duplicate_end < source.size() &&
+                (std::isalnum(static_cast<unsigned char>(source[duplicate_end])) != 0 || source[duplicate_end] == '_'))
+                return true;
+            auto separator = duplicate_end;
+            while (separator < source.size() && std::isspace(static_cast<unsigned char>(source[separator])) != 0)
+                ++separator;
+            if (source.compare(separator, 2U, "::") != 0)
+                return true;
+            if (!is_address) {
+                auto function_start = separator + 2U;
+                while (function_start < source.size() &&
+                       std::isspace(static_cast<unsigned char>(source[function_start])) != 0)
+                    ++function_start;
+                auto function_end = function_start;
+                while (function_end < source.size() &&
+                       (std::isalnum(static_cast<unsigned char>(source[function_end])) != 0 ||
+                        source[function_end] == '_'))
+                    ++function_end;
+                if (function_end == function_start ||
+                    !std::string_view{source}.substr(function_start, function_end - function_start)
+                         .starts_with("operator_"))
+                    return true;
+                while (function_end < source.size() &&
+                       std::isspace(static_cast<unsigned char>(source[function_end])) != 0)
+                    ++function_end;
+                if (function_end >= source.size() || source[function_end] != '(')
+                    return true;
+            }
+            edits.push_back({duplicate_start, separator + 2U});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.erase(edit.start, edit.end - edit.start);
+        return true;
+    }
+
+    /// Converts recovered lambda type names used as scopes to their materialized namespace spelling.
+    /// Ghidra prints a closure type such as `_lambda_<hash>_`, while its lowered operator proxy and nested recovered
+    /// declarations are emitted inside the corresponding namespace `_lambda_<hash>`.
+    [[nodiscard]] static bool rewrite_lambda_type_scope_qualifiers(std::string& source,
+                                                                    std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes)
+            return false;
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            constexpr std::string_view lambda_prefix{"_lambda_"};
+            if (end - start <= lambda_prefix.size() + 1U ||
+                std::string_view{source}.substr(start, lambda_prefix.size()) != lambda_prefix ||
+                source[end - 1U] != '_' || source.compare(end, 2U, "::") != 0)
+                return true;
+            const auto hash = std::string_view{source}.substr(start + lambda_prefix.size(),
+                                                               end - start - lambda_prefix.size() - 1U);
+            if (hash.size() < 8U ||
+                !std::ranges::all_of(hash, [](char value) {
+                    return std::isxdigit(static_cast<unsigned char>(value)) != 0;
+                }))
+                return true;
+            edits.push_back({end - 1U, end});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.erase(edit.start, edit.end - edit.start);
+        return true;
     }
 
     /// Rewrites Ghidra's little-endian one-byte subpiece member (`value._1_1_`) into a C++ byte extraction.
@@ -1060,7 +1658,7 @@ public:
                 std::from_chars(width_text.data(), width_text.data() + width_text.size(), width);
             if (offset_error != std::errc{} || offset_end != offset_text.data() + offset_text.size() ||
                 width_error != std::errc{} || width_end != width_text.data() + width_text.size() || width == 0U ||
-                width > 8U || offset > 4096U || offset + width > 4096U) {
+                width > 16U || offset > 4096U || offset + width > 4096U) {
                 cursor = digit_cursor;
                 continue;
             }
@@ -1595,6 +2193,415 @@ public:
             return left.start > right.start;
         });
         for (const auto& edit : cast_edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+
+        // C arrays decay to their first element when a scalar reinterpret cast consumes them. A materialized
+        // array wrapper is a class, so spell that decay explicitly for casts such as
+        // reinterpret_cast<uint8>(local_bytes).
+        std::vector<ArrayEdit> reinterpret_array_edits;
+        cursor = body_start;
+        while (cursor < source.size()) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto end = source.find('\n', cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto end = source.find("*/", cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            constexpr std::string_view cast_prefix{"reinterpret_cast<"};
+            if (source.compare(cursor, cast_prefix.size(), cast_prefix) != 0) {
+                ++cursor;
+                continue;
+            }
+            const auto type_start = cursor + cast_prefix.size();
+            const auto type_end = source.find('>', type_start);
+            if (type_end == std::string::npos) {
+                cursor = source.size();
+                continue;
+            }
+            auto operand_open = type_end + 1U;
+            while (operand_open < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[operand_open])) != 0)
+                ++operand_open;
+            if (operand_open == source.size() || source[operand_open] != '(') {
+                cursor = type_end + 1U;
+                continue;
+            }
+            auto name_start = operand_open + 1U;
+            while (name_start < source.size() && std::isspace(static_cast<unsigned char>(source[name_start])) != 0)
+                ++name_start;
+            if (name_start == source.size() ||
+                !is_identifier_start(static_cast<unsigned char>(source[name_start]))) {
+                cursor = operand_open + 1U;
+                continue;
+            }
+            auto name_end = name_start + 1U;
+            while (name_end < source.size() && is_identifier_character(static_cast<unsigned char>(source[name_end])))
+                ++name_end;
+            auto operand_close = name_end;
+            while (operand_close < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[operand_close])) != 0)
+                ++operand_close;
+            if (operand_close == source.size() || source[operand_close] != ')') {
+                cursor = name_end;
+                continue;
+            }
+            const auto name = std::string_view{source}.substr(name_start, name_end - name_start);
+            if (wrapped_array_names.contains(std::string{name})) {
+                reinterpret_array_edits.push_back({name_start, name_end, std::string{name} + ".data()"});
+                cursor = operand_close + 1U;
+                continue;
+            }
+            cursor = operand_close + 1U;
+        }
+        std::size_t reinterpret_array_output_size = source.size();
+        for (const auto& edit : reinterpret_array_edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() > removed) {
+                const auto growth = edit.replacement.size() - removed;
+                if (growth > maximum_output_bytes - std::min(maximum_output_bytes, reinterpret_array_output_size))
+                    return true;
+                reinterpret_array_output_size += growth;
+            } else {
+                reinterpret_array_output_size -= removed - edit.replacement.size();
+            }
+        }
+        if (reinterpret_array_output_size > maximum_output_bytes)
+            return true;
+        std::ranges::sort(reinterpret_array_edits, [](const ArrayEdit& left, const ArrayEdit& right) {
+            return left.start > right.start;
+        });
+        for (const auto& edit : reinterpret_array_edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Moves an integer reinterpret cast from an invalid assignment target onto the pointer value being stored.
+    /// A cast expression is never an assignable lvalue; native C output can place the cast on the left because C
+    /// permits lvalue casts, while the equivalent C++ assignment must convert the right-hand value.
+    /// @param source One generated function definition.
+    /// @param maximum_output_bytes Hard output bound after moving casts.
+    /// @return True when one or more casted assignment targets were rewritten.
+    [[nodiscard]] static bool rewrite_integer_casted_assignment_targets(std::string& source,
+                                                                         std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes)
+            return false;
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        const auto is_identifier_start = [](unsigned char character) {
+            return std::isalpha(character) != 0 || character == '_';
+        };
+        const auto skip_space = [&source](std::size_t& position) {
+            while (position < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[position])) != 0)
+                ++position;
+        };
+        const auto skip_quoted = [&source](std::size_t& position) {
+            const auto quote = source[position++];
+            while (position < source.size()) {
+                if (source[position] == '\\') {
+                    position = std::min(source.size(), position + 2U);
+                    continue;
+                }
+                if (source[position++] == quote)
+                    break;
+            }
+        };
+        const auto integer_type = [](std::string_view type) {
+            while (!type.empty() && std::isspace(static_cast<unsigned char>(type.front())) != 0)
+                type.remove_prefix(1U);
+            while (!type.empty() && std::isspace(static_cast<unsigned char>(type.back())) != 0)
+                type.remove_suffix(1U);
+            if (type.empty() || type.find('*') != std::string_view::npos ||
+                type.find('&') != std::string_view::npos)
+                return false;
+            const auto leaf = type.substr(type.rfind("::") == std::string_view::npos
+                                              ? 0U
+                                              : type.rfind("::") + 2U);
+            return leaf.starts_with("int") || leaf.starts_with("uint") || leaf.starts_with("undefined") ||
+                   leaf.starts_with("long") || leaf.starts_with("ulong") || leaf == "uintptr_t" ||
+                   leaf == "intptr_t" || leaf == "size_t" || leaf == "DWORD64";
+        };
+        std::vector<Edit> edits;
+        std::size_t cursor{};
+        while (cursor < source.size()) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto end = source.find('\n', cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto end = source.find("*/", cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                skip_quoted(cursor);
+                continue;
+            }
+            constexpr std::string_view cast_prefix{"reinterpret_cast<"};
+            if (source.compare(cursor, cast_prefix.size(), cast_prefix) != 0) {
+                ++cursor;
+                continue;
+            }
+            const auto cast_start = cursor;
+            const auto type_start = cursor + cast_prefix.size();
+            const auto type_end = source.find('>', type_start);
+            if (type_end == std::string::npos) {
+                cursor = source.size();
+                continue;
+            }
+            const auto type = std::string_view{source}.substr(type_start, type_end - type_start);
+            if (!integer_type(type)) {
+                cursor = type_end + 1U;
+                continue;
+            }
+            std::size_t expression_start = type_end + 1U;
+            skip_space(expression_start);
+            if (expression_start == source.size() || source[expression_start] != '(') {
+                cursor = type_end + 1U;
+                continue;
+            }
+            const auto operand_start = expression_start + 1U;
+            auto position = operand_start;
+            std::size_t paren_depth{1U};
+            std::size_t bracket_depth{};
+            while (position < source.size() && paren_depth != 0U) {
+                if (source[position] == '"' || source[position] == '\'') {
+                    skip_quoted(position);
+                    continue;
+                }
+                if (source[position] == '(')
+                    ++paren_depth;
+                else if (source[position] == ')')
+                    --paren_depth;
+                else if (source[position] == '[')
+                    ++bracket_depth;
+                else if (source[position] == ']' && bracket_depth > 0U)
+                    --bracket_depth;
+                ++position;
+            }
+            if (paren_depth != 0U) {
+                cursor = type_end + 1U;
+                continue;
+            }
+            const auto cast_end = position;
+            skip_space(position);
+            if (position == source.size() || source[position] != '=' ||
+                (position + 1U < source.size() && source[position + 1U] == '=')) {
+                cursor = cast_end;
+                continue;
+            }
+            auto rhs_start = position + 1U;
+            skip_space(rhs_start);
+            auto rhs_end = rhs_start;
+            std::size_t rhs_paren_depth{};
+            std::size_t rhs_bracket_depth{};
+            while (rhs_end < source.size()) {
+                if (source[rhs_end] == '"' || source[rhs_end] == '\'') {
+                    skip_quoted(rhs_end);
+                    continue;
+                }
+                if (source[rhs_end] == '(')
+                    ++rhs_paren_depth;
+                else if (source[rhs_end] == ')' && rhs_paren_depth > 0U)
+                    --rhs_paren_depth;
+                else if (source[rhs_end] == '[')
+                    ++rhs_bracket_depth;
+                else if (source[rhs_end] == ']' && rhs_bracket_depth > 0U)
+                    --rhs_bracket_depth;
+                else if (source[rhs_end] == ';' && rhs_paren_depth == 0U && rhs_bracket_depth == 0U)
+                    break;
+                ++rhs_end;
+            }
+            if (rhs_end == source.size() || rhs_start == rhs_end) {
+                cursor = cast_end;
+                continue;
+            }
+            auto lhs_start = operand_start;
+            auto lhs_end = cast_end - 1U;
+            while (lhs_start < lhs_end && std::isspace(static_cast<unsigned char>(source[lhs_start])) != 0)
+                ++lhs_start;
+            while (lhs_end > lhs_start && std::isspace(static_cast<unsigned char>(source[lhs_end - 1U])) != 0)
+                --lhs_end;
+            if (lhs_start == lhs_end || !is_identifier_start(static_cast<unsigned char>(source[lhs_start]))) {
+                cursor = cast_end;
+                continue;
+            }
+            const auto lhs = std::string_view{source}.substr(lhs_start, lhs_end - lhs_start);
+            const auto rhs = std::string_view{source}.substr(rhs_start, rhs_end - rhs_start);
+            std::string replacement;
+            replacement.reserve(lhs.size() + type.size() + rhs.size() + 32U);
+            replacement.append(lhs);
+            replacement.append(" = reinterpret_cast<");
+            replacement.append(type);
+            replacement.append(">( ");
+            replacement.append(rhs);
+            replacement.append(");");
+            edits.push_back({cast_start, rhs_end + 1U, std::move(replacement)});
+            cursor = rhs_end + 1U;
+        }
+        if (edits.empty())
+            return false;
+        std::size_t output_size = source.size();
+        for (const auto& edit : edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() > removed) {
+                const auto growth = edit.replacement.size() - removed;
+                if (growth > maximum_output_bytes - std::min(maximum_output_bytes, output_size))
+                    return false;
+                output_size += growth;
+            } else {
+                output_size -= removed - edit.replacement.size();
+            }
+        }
+        if (output_size > maximum_output_bytes)
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Converts enum-class variables used directly as array indexes to their exact native underlying type.
+    /// High-Pcode can keep the integer storage type for an index even when the generated parameter or local remains
+    /// an enum class. The materializer uses the declared variable metadata to add a cast only at this C++ boundary.
+    /// @param source One generated function definition.
+    /// @param enum_variable_names Names whose declared source type is an enumeration.
+    /// @param maximum_output_bytes Hard output bound after inserted casts.
+    /// @return True when one or more enum-class subscripts were rewritten.
+    [[nodiscard]] static bool rewrite_enum_class_array_indices(std::string& source,
+                                                                std::span<const std::string> enum_variable_names,
+                                                                std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes || enum_variable_names.empty())
+            return false;
+
+        const std::unordered_set<std::string_view> enum_names{enum_variable_names.begin(), enum_variable_names.end()};
+        struct IndexEdit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<IndexEdit> edits;
+        std::size_t cursor{};
+        while (cursor < source.size()) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto line_end = source.find('\n', cursor + 2U);
+                cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto comment_end = source.find("*/", cursor + 2U);
+                cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                continue;
+            }
+            if (source.compare(cursor, 2U, "R\"") == 0) {
+                const auto delimiter_end = source.find('(', cursor + 2U);
+                if (delimiter_end != std::string::npos && delimiter_end - (cursor + 2U) <= 16U) {
+                    const auto delimiter = std::string_view{source}.substr(
+                        cursor + 2U, delimiter_end - (cursor + 2U));
+                    const auto terminator = ")" + std::string{delimiter} + "\"";
+                    const auto literal_end = source.find(terminator, delimiter_end + 1U);
+                    cursor = literal_end == std::string::npos ? source.size() : literal_end + terminator.size();
+                    continue;
+                }
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            if (source[cursor] != '[') {
+                ++cursor;
+                continue;
+            }
+
+            const auto open = cursor++;
+            const auto expression_start = cursor;
+            std::size_t nested{};
+            while (cursor < source.size()) {
+                if (source[cursor] == '[') {
+                    ++nested;
+                } else if (source[cursor] == ']') {
+                    if (nested == 0U)
+                        break;
+                    --nested;
+                }
+                ++cursor;
+            }
+            if (cursor == source.size())
+                break;
+            auto name_start = expression_start;
+            auto name_end = cursor;
+            while (name_start < name_end && std::isspace(static_cast<unsigned char>(source[name_start])) != 0)
+                ++name_start;
+            while (name_end > name_start && std::isspace(static_cast<unsigned char>(source[name_end - 1U])) != 0)
+                --name_end;
+            const auto candidate = std::string_view{source}.substr(name_start, name_end - name_start);
+            const auto is_identifier = [](std::string_view value) {
+                if (value.empty())
+                    return false;
+                const auto start = static_cast<unsigned char>(value.front());
+                if (std::isalpha(start) == 0 && value.front() != '_')
+                    return false;
+                return std::ranges::all_of(value.substr(1U), [](char character) {
+                    const auto byte = static_cast<unsigned char>(character);
+                    return std::isalnum(byte) != 0 || character == '_';
+                });
+            };
+            if (is_identifier(candidate) && enum_names.contains(candidate)) {
+                const auto name = std::string{candidate};
+                const auto replacement = "[static_cast<::std::underlying_type_t<decltype(" + name + ")>>(" + name + ")]";
+                edits.push_back({open, cursor + 1U, replacement});
+            }
+            ++cursor;
+        }
+
+        if (edits.empty())
+            return false;
+        std::size_t expanded_size = source.size();
+        for (const auto& edit : edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() < removed) {
+                expanded_size -= removed - edit.replacement.size();
+                continue;
+            }
+            const auto growth = edit.replacement.size() - removed;
+            if (growth > maximum_output_bytes - std::min(maximum_output_bytes, expanded_size))
+                return false;
+            expanded_size += growth;
+        }
+        if (expanded_size > maximum_output_bytes)
+            return false;
+        std::ranges::sort(edits, [](const IndexEdit& left, const IndexEdit& right) {
+            return left.start > right.start;
+        });
+        for (const auto& edit : edits)
             source.replace(edit.start, edit.end - edit.start, edit.replacement);
         return true;
     }
@@ -2297,9 +3304,25 @@ public:
                         return indirect_call_open < source.size() && source[indirect_call_open] == '(' &&
                                expression_start < cursor && source[expression_start] == '(';
                     }();
+                const bool casted_function_pointer =
+                    call_start < source.size() && source[call_start] == ')' && [&] {
+                        auto after_wrapper = call_start;
+                        while (after_wrapper < source.size() && source[after_wrapper] == ')')
+                            ++after_wrapper;
+                        while (after_wrapper < source.size() &&
+                               std::isspace(static_cast<unsigned char>(source[after_wrapper])) != 0)
+                            ++after_wrapper;
+                        if (after_wrapper >= source.size() || source[after_wrapper] != '(')
+                            return false;
+                        const auto cast_start = source.rfind("reinterpret_cast<", cursor);
+                        if (cast_start == std::string::npos)
+                            return false;
+                        const auto expression_boundary = source.find_last_of(";{}", cast_start);
+                        return expression_boundary == std::string::npos || cast_start > expression_boundary;
+                    }();
                 if (name_end > cursor + import_prefix.size() &&
                     ((call_start < source.size() && source[call_start] == '(') ||
-                     parenthesized_function_pointer)) {
+                     parenthesized_function_pointer || casted_function_pointer)) {
                     const auto imported_name = std::string_view{source}.substr(
                         cursor + import_prefix.size(), name_end - cursor - import_prefix.size());
                     const auto binding = std::ranges::find(bindings, imported_name,
@@ -2316,7 +3339,14 @@ public:
                         ++cursor;
                         continue;
                     }
-                    if (parenthesized_function_pointer) {
+                    if (casted_function_pointer) {
+                        // The recovered C output may call an IAT slot through a native function-pointer cast,
+                        // e.g. `(*reinterpret_cast<R (*)(...)>(__imp_Foo))(args)`. Keep the call-site signature
+                        // and replace only the unavailable data slot with the address of its verified import stub.
+                        replacement.insert(replacement.begin(), '&');
+                        source.replace(cursor, name_end - cursor, replacement);
+                        cursor += replacement.size();
+                    } else if (parenthesized_function_pointer) {
                         source.replace(expression_start, call_start + 1U - expression_start, replacement);
                         cursor = expression_start + replacement.size();
                     } else {
@@ -2442,6 +3472,84 @@ public:
             append_unique(leaf_namespace + "::" + leaf_name);
         append_unique(canonical_qualified_name);
         append_unique(leaf_name);
+
+        // Ghidra models lambda call operators as functions in a synthetic `<lambda_...>` namespace, while their
+        // recovered closure types are nested under the owning function's namespace. The C printer can therefore
+        // emit `&Owner::...::_lambda_hash::operator__` even though the materialized operator is a free function in
+        // `_lambda_hash`. Retarget only that address-of form when the fully qualified suffix matches this callee.
+        const auto lambda_namespace = callee.namespace_name.find("<lambda_") != std::string::npos ||
+                                      callee.namespace_name.starts_with("_lambda_");
+        const auto lambda_operator = callee.name == "operator()" || callee.name.starts_with("operator_");
+        if (lambda_operator && lambda_namespace && !qualified_name.empty()) {
+            std::vector<std::string_view> expected_components;
+            std::size_t component_start{};
+            while (component_start <= qualified_name.size()) {
+                const auto component_end = qualified_name.find("::", component_start);
+                expected_components.emplace_back(qualified_name.data() + component_start,
+                                                 (component_end == std::string::npos ? qualified_name.size()
+                                                                                     : component_end) -
+                                                     component_start);
+                if (component_end == std::string::npos)
+                    break;
+                component_start = component_end + 2U;
+            }
+            const auto operator_leaf = TypeRendering::source_function_identifier(leaf_name);
+            struct LambdaOperatorEdit final {
+                std::size_t start{};
+                std::size_t end{};
+            };
+            std::vector<LambdaOperatorEdit> lambda_operator_edits;
+            static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+                if (start < body_start)
+                    return true;
+                if (std::string_view{source}.substr(start, end - start) != operator_leaf)
+                    return true;
+                std::vector<std::string_view> actual_components;
+                actual_components.emplace_back(source.data() + start, end - start);
+                auto chain_start = start;
+                while (chain_start >= 2U && source.compare(chain_start - 2U, 2U, "::") == 0) {
+                    auto component_end = chain_start - 2U;
+                    auto component_begin = component_end;
+                    while (component_begin > 0U &&
+                           (std::isalnum(static_cast<unsigned char>(source[component_begin - 1U])) != 0 ||
+                            source[component_begin - 1U] == '_'))
+                        --component_begin;
+                    if (component_begin == component_end)
+                        break;
+                    actual_components.emplace_back(source.data() + component_begin,
+                                                   component_end - component_begin);
+                    chain_start = component_begin;
+                }
+                if (actual_components.size() <= expected_components.size())
+                    return true;
+                for (std::size_t index{}; index < expected_components.size(); ++index)
+                    if (actual_components[index] != expected_components[expected_components.size() - 1U - index])
+                        return true;
+
+                auto replacement_start = chain_start;
+                if (replacement_start >= 2U && source.compare(replacement_start - 2U, 2U, "::") == 0 &&
+                    (replacement_start == 2U ||
+                     (source[replacement_start - 3U] == '&' ||
+                      std::isspace(static_cast<unsigned char>(source[replacement_start - 3U])) != 0)))
+                    replacement_start -= 2U;
+                auto before = replacement_start;
+                while (before > body_start && std::isspace(static_cast<unsigned char>(source[before - 1U])) != 0)
+                    --before;
+                if (before == body_start || source[before - 1U] != '&')
+                    return true;
+                lambda_operator_edits.push_back({replacement_start, end});
+                return true;
+            }));
+            std::ranges::sort(lambda_operator_edits,
+                              [](const LambdaOperatorEdit& left, const LambdaOperatorEdit& right) {
+                                  return left.start > right.start;
+                              });
+            const auto emitted_lambda_name = qualified_name.starts_with("::")
+                                                 ? qualified_name
+                                                 : "::" + qualified_name;
+            for (const auto& edit : lambda_operator_edits)
+                source.replace(edit.start, edit.end - edit.start, emitted_lambda_name);
+        }
         std::ranges::sort(call_spellings, [](const auto& left, const auto& right) {
             return left.size() > right.size();
         });
@@ -2505,6 +3613,695 @@ public:
         }
     }
 
+    /// Drops the archive owner path from lambda-call-operator addresses, which are function pointers rather than
+    /// direct calls and therefore may not appear in the recovered callee list.
+    [[nodiscard]] static bool rewrite_lambda_operator_address_qualifiers(std::string& source,
+                                                                         std::size_t body_start) {
+        if (body_start >= source.size() || source.size() > 16U * 1024U * 1024U)
+            return false;
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (start < body_start)
+                return true;
+            const auto operator_name = std::string_view{source}.substr(start, end - start);
+            if (operator_name != "operator__" && operator_name != "operator_")
+                return true;
+
+            struct Component final {
+                std::size_t start{};
+                std::size_t end{};
+            };
+            std::vector<Component> components{{start, end}};
+            auto chain_start = start;
+            while (chain_start >= 2U && source.compare(chain_start - 2U, 2U, "::") == 0) {
+                const auto component_end = chain_start - 2U;
+                auto component_start = component_end;
+                while (component_start > 0U &&
+                       (std::isalnum(static_cast<unsigned char>(source[component_start - 1U])) != 0 ||
+                        source[component_start - 1U] == '_'))
+                    --component_start;
+                if (component_start == component_end)
+                    break;
+                components.push_back({component_start, component_end});
+                chain_start = component_start;
+            }
+            std::optional<std::size_t> lambda_component_index;
+            for (std::size_t index{1U}; index < components.size(); ++index)
+                if (std::string_view{source}.substr(components[index].start,
+                                                    components[index].end - components[index].start)
+                        .starts_with("_lambda_")) {
+                    lambda_component_index = index;
+                    break;
+                }
+            if (!lambda_component_index)
+                return true;
+
+            auto qualified_name_start = chain_start;
+            while (qualified_name_start >= 2U && source.compare(qualified_name_start - 2U, 2U, "::") == 0)
+                qualified_name_start -= 2U;
+            auto before_name = qualified_name_start;
+            while (before_name > body_start &&
+                   std::isspace(static_cast<unsigned char>(source[before_name - 1U])) != 0)
+                --before_name;
+            const bool is_address = before_name > body_start && source[before_name - 1U] == '&' &&
+                                    (before_name < 2U || source[before_name - 2U] != '&');
+            auto after_name = end;
+            while (after_name < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[after_name])) != 0)
+                ++after_name;
+            const bool is_direct_call = after_name < source.size() && source[after_name] == '(';
+            if (!is_address && !is_direct_call)
+                return true;
+
+            const auto lambda_component_start = components[*lambda_component_index].start;
+            edits.push_back({is_address ? before_name - 1U : qualified_name_start, end,
+                             std::string{is_address ? "&::" : "::"} +
+                                 source.substr(lambda_component_start, end - lambda_component_start)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Restores the C call-site conversion when a string literal flows to a mutable character pointer.
+    /// C++ makes narrow and wide literals const, so the byte representation is cast only at a matched parameter.
+    [[nodiscard]] static bool rewrite_character_string_literal_arguments(
+        std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
+        std::string_view source_name_alias, const std::vector<std::string>& parameter_type_spellings) {
+        if (body_start >= source.size() || !callee.signature || parameter_type_spellings.empty() ||
+            parameter_type_spellings.size() > 512U || source.size() > 16U * 1024U * 1024U)
+            return false;
+
+        const auto normalize_name = [](std::string_view value) {
+            while (value.starts_with("::"))
+                value.remove_prefix(2U);
+            std::string normalized{value};
+            for (auto& character : normalized)
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            return normalized;
+        };
+        std::set<std::string, std::less<>> candidate_names;
+        const auto function_identifier = TypeRendering::source_function_identifier(callee.name);
+        const auto qualified_function_name =
+            TypeRendering::source_qualified_function_name(callee.name, callee.namespace_name);
+        for (const auto spelling : {std::string_view{callee.name}, source_name_alias,
+                                    std::string_view{function_identifier}, std::string_view{qualified_function_name}}) {
+            if (!spelling.empty()) {
+                candidate_names.emplace(normalize_name(spelling));
+                const auto separator = spelling.rfind("::");
+                if (separator != std::string_view::npos && separator + 2U < spelling.size())
+                    candidate_names.emplace(normalize_name(spelling.substr(separator + 2U)));
+            }
+        }
+
+        const auto mutable_pointer_target = [](std::string_view spelling) -> std::optional<std::string> {
+            std::string compact;
+            compact.reserve(spelling.size());
+            for (const auto character : spelling)
+                if (std::isspace(static_cast<unsigned char>(character)) == 0)
+                    compact.push_back(character);
+            if (!compact.ends_with('*') || compact.find("const") != std::string::npos)
+                return std::nullopt;
+            compact.pop_back();
+            if (compact.empty() || compact.find_first_of("()&") != std::string::npos)
+                return std::nullopt;
+            return compact;
+        };
+        const auto skip_literal_sequence = [](std::string_view text) -> std::optional<bool> {
+            std::size_t cursor{};
+            bool wide{};
+            bool saw_literal{};
+            while (cursor < text.size()) {
+                while (cursor < text.size() && std::isspace(static_cast<unsigned char>(text[cursor])) != 0)
+                    ++cursor;
+                if (cursor == text.size())
+                    return saw_literal ? std::optional<bool>{wide} : std::nullopt;
+                bool current_wide{};
+                if (text.substr(cursor).starts_with("L\"")) {
+                    current_wide = true;
+                    ++cursor;
+                } else if (text[cursor] == 'u' || text[cursor] == 'U') {
+                    return std::nullopt;
+                }
+                if (cursor >= text.size() || text[cursor] != '"')
+                    return std::nullopt;
+                const auto quote = text[cursor++];
+                bool closed{};
+                while (cursor < text.size()) {
+                    if (text[cursor] == '\\') {
+                        cursor = std::min(text.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (text[cursor++] == quote) {
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed || (saw_literal && current_wide != wide))
+                    return std::nullopt;
+                wide = current_wide;
+                saw_literal = true;
+                while (cursor < text.size() && std::isspace(static_cast<unsigned char>(text[cursor])) != 0)
+                    ++cursor;
+                if (cursor == text.size())
+                    return wide;
+            }
+            return std::nullopt;
+        };
+
+        struct Edit final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) != 0 || character == '_';
+        };
+        const auto skip_non_code = [&source](std::size_t offset) {
+            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '/') {
+                const auto line_end = source.find('\n', offset + 2U);
+                return line_end == std::string::npos ? source.size() : line_end + 1U;
+            }
+            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '*') {
+                const auto comment_end = source.find("*/", offset + 2U);
+                return comment_end == std::string::npos ? source.size() : comment_end + 2U;
+            }
+            if (source[offset] == '"' || source[offset] == '\'') {
+                const auto quote = source[offset];
+                auto cursor = offset + 1U;
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                return cursor;
+            }
+            return offset;
+        };
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t token_start, std::size_t token_end) {
+            if (token_start < body_start ||
+                !candidate_names.contains(normalize_name(std::string_view{source}.substr(
+                    token_start, token_end - token_start))))
+                return true;
+            auto opening = token_end;
+            while (opening < source.size() && std::isspace(static_cast<unsigned char>(source[opening])) != 0)
+                ++opening;
+            auto before = token_start;
+            while (before > body_start && std::isspace(static_cast<unsigned char>(source[before - 1U])) != 0)
+                --before;
+            if (opening == source.size() || source[opening] != '(' ||
+                (before > body_start && (source[before - 1U] == '.' || source[before - 1U] == '>')))
+                return true;
+
+            std::vector<std::pair<std::size_t, std::size_t>> arguments;
+            auto argument_begin = opening + 1U;
+            std::size_t parentheses{};
+            std::size_t brackets{};
+            std::size_t braces{};
+            bool has_argument{};
+            for (auto cursor = argument_begin; cursor < source.size();) {
+                const auto skipped = skip_non_code(cursor);
+                if (skipped != cursor) {
+                    has_argument = true;
+                    cursor = skipped;
+                    continue;
+                }
+                const auto character = source[cursor];
+                if (character == ')' && parentheses == 0U && brackets == 0U && braces == 0U) {
+                    if (has_argument)
+                        arguments.emplace_back(argument_begin, cursor);
+                    break;
+                }
+                if (character == ',' && parentheses == 0U && brackets == 0U && braces == 0U) {
+                    arguments.emplace_back(argument_begin, cursor);
+                    argument_begin = cursor + 1U;
+                    has_argument = false;
+                    ++cursor;
+                    continue;
+                }
+                switch (character) {
+                    case '(': ++parentheses; break;
+                    case ')': if (parentheses != 0U) --parentheses; break;
+                    case '[': ++brackets; break;
+                    case ']': if (brackets != 0U) --brackets; break;
+                    case '{': ++braces; break;
+                    case '}': if (braces != 0U) --braces; break;
+                    default:
+                        if (std::isspace(static_cast<unsigned char>(character)) == 0)
+                            has_argument = true;
+                        break;
+                }
+                ++cursor;
+            }
+            for (std::size_t index{}; index < arguments.size() && index < parameter_type_spellings.size(); ++index) {
+                const auto target_type = mutable_pointer_target(parameter_type_spellings[index]);
+                if (!target_type)
+                    continue;
+                auto [begin, end] = arguments[index];
+                while (begin < end && std::isspace(static_cast<unsigned char>(source[begin])) != 0)
+                    ++begin;
+                while (end > begin && std::isspace(static_cast<unsigned char>(source[end - 1U])) != 0)
+                    --end;
+                const auto argument = std::string_view{source}.substr(begin, end - begin);
+                const auto literal_wide = skip_literal_sequence(argument);
+                if (!literal_wide)
+                    continue;
+                const bool target_wide = *target_type == "wchar_t" || *target_type == "wchar_t_";
+                std::string replacement;
+                if (*literal_wide && target_wide)
+                    replacement = "const_cast<wchar_t*>(" + std::string{argument} + ")";
+                else if (!*literal_wide && (*target_type == "char" || *target_type == "signedchar" ||
+                                            *target_type == "int1"))
+                    replacement = "reinterpret_cast<" + *target_type + "*>(const_cast<char*>(" +
+                                  std::string{argument} + "))";
+                else if (!*literal_wide && (*target_type == "unsignedchar" || *target_type == "uint1"))
+                    replacement = "reinterpret_cast<" + *target_type + "*>(const_cast<char*>(" +
+                                  std::string{argument} + "))";
+                else if (*literal_wide)
+                    replacement = "reinterpret_cast<" + *target_type + "*>(const_cast<wchar_t*>(" +
+                                  std::string{argument} + "))";
+                else
+                    replacement = "reinterpret_cast<" + *target_type + "*>(const_cast<char*>(" +
+                                  std::string{argument} + "))";
+                edits.push_back({begin, end, std::move(replacement)});
+            }
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });
+        for (const auto& edit : edits)
+            source.replace(edit.begin, edit.end - edit.begin, edit.replacement);
+        return true;
+    }
+
+    /// Restores C's writable-string-literal assignment conversion for local mutable character-pointer variables.
+    [[nodiscard]] static bool rewrite_character_string_literal_pointer_assignments(std::string& source,
+                                                                                    std::size_t body_start) {
+        if (body_start >= source.size() || source.size() > 16U * 1024U * 1024U)
+            return false;
+        const auto skip_space = [&source](std::size_t& cursor) {
+            while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                ++cursor;
+        };
+        const auto identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) != 0 || character == '_';
+        };
+        std::unordered_map<std::string, std::string> mutable_pointer_locals;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (start < body_start)
+                return true;
+            const auto base_type = std::string_view{source}.substr(start, end - start);
+            if (base_type != "char" && base_type != "int1" && base_type != "uint1" &&
+                base_type != "wchar_t" && base_type != "wchar_t_")
+                return true;
+            auto previous_token_end = start;
+            while (previous_token_end > body_start &&
+                   std::isspace(static_cast<unsigned char>(source[previous_token_end - 1U])) != 0)
+                --previous_token_end;
+            auto previous_token_start = previous_token_end;
+            while (previous_token_start > body_start &&
+                   identifier_character(source[previous_token_start - 1U]))
+                --previous_token_start;
+            if (std::string_view{source}.substr(previous_token_start, previous_token_end - previous_token_start) ==
+                "const")
+                return true;
+            auto cursor = end;
+            skip_space(cursor);
+            if (cursor >= source.size() || source[cursor] != '*')
+                return true;
+            while (cursor < source.size() && source[cursor] == '*') {
+                ++cursor;
+                skip_space(cursor);
+            }
+            const auto name_start = cursor;
+            if (cursor >= source.size() ||
+                (std::isalpha(static_cast<unsigned char>(source[cursor])) == 0 && source[cursor] != '_'))
+                return true;
+            ++cursor;
+            while (cursor < source.size() && identifier_character(source[cursor]))
+                ++cursor;
+            const auto name_end = cursor;
+            skip_space(cursor);
+            if (cursor < source.size() &&
+                (source[cursor] == ';' || source[cursor] == '=' || source[cursor] == ',' || source[cursor] == '['))
+                mutable_pointer_locals.insert_or_assign(
+                    std::string{std::string_view{source}.substr(name_start, name_end - name_start)},
+                    std::string{base_type});
+            return true;
+        }));
+        if (mutable_pointer_locals.empty())
+            return false;
+
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (start < body_start)
+                return true;
+            const auto variable = mutable_pointer_locals.find(
+                std::string{std::string_view{source}.substr(start, end - start)});
+            if (variable == mutable_pointer_locals.end())
+                return true;
+            auto equals = end;
+            skip_space(equals);
+            if (equals >= source.size() || source[equals] != '=' ||
+                (equals + 1U < source.size() && source[equals + 1U] == '='))
+                return true;
+            auto literal_start = equals + 1U;
+            skip_space(literal_start);
+            auto cursor = literal_start;
+            bool wide{};
+            if (cursor + 1U < source.size() && source[cursor] == 'L' && source[cursor + 1U] == '"') {
+                wide = true;
+                ++cursor;
+            }
+            if (cursor >= source.size() || source[cursor] != '"')
+                return true;
+            const auto literal_expression_start = literal_start;
+            auto literal_end = cursor;
+            for (;;) {
+                if (cursor >= source.size() || source[cursor] != '"')
+                    return true;
+                ++cursor;
+                bool closed{};
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == '"') {
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed)
+                    return true;
+                literal_end = cursor;
+                auto next = cursor;
+                skip_space(next);
+                if (next >= source.size() || source[next] != '"')
+                    break;
+                cursor = next;
+            }
+            const auto literal = std::string_view{source}.substr(literal_expression_start,
+                                                                 literal_end - literal_expression_start);
+            const auto& target_type = variable->second;
+            const bool target_wide = target_type == "wchar_t" || target_type == "wchar_t_";
+            if (wide != target_wide)
+                return true;
+            std::string replacement;
+            if (target_type == "char" || target_wide)
+                replacement = std::string{"const_cast<"} + (target_wide ? "wchar_t*>(" : "char*>(") +
+                              std::string{literal} + ")";
+            else
+                replacement = "reinterpret_cast<" + target_type + "*>(const_cast<char*>(" +
+                              std::string{literal} + "))";
+            edits.push_back({literal_expression_start, literal_end, std::move(replacement)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
+    /// Adds the host CRT's `noexcept` contract to the recovered `_msize_base` function definition.
+    [[nodiscard]] static bool rewrite_host_msize_base_exception_spec(std::string& source) {
+        if (source.empty() || source.size() > 16U * 1024U * 1024U)
+            return false;
+        std::optional<std::size_t> insertion;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (std::string_view{source}.substr(start, end - start) != "_msize_base")
+                return true;
+            const auto line_start_position = source.rfind('\n', start);
+            const auto line_start = line_start_position == std::string::npos ? 0U : line_start_position + 1U;
+            const auto declaration_prefix = std::string_view{source}.substr(line_start, start - line_start);
+            if (declaration_prefix.find("__cdecl") == std::string_view::npos)
+                return true;
+            auto opening = end;
+            while (opening < source.size() && std::isspace(static_cast<unsigned char>(source[opening])) != 0)
+                ++opening;
+            if (opening >= source.size() || source[opening] != '(')
+                return true;
+            std::size_t depth{};
+            auto closing = opening;
+            for (; closing < source.size(); ++closing) {
+                if (source[closing] == '(')
+                    ++depth;
+                else if (source[closing] == ')' && --depth == 0U)
+                    break;
+            }
+            if (closing >= source.size())
+                return true;
+            auto after_signature = closing + 1U;
+            while (after_signature < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[after_signature])) != 0)
+                ++after_signature;
+            if (after_signature < source.size() && source[after_signature] == '{' &&
+                std::string_view{source}.substr(closing + 1U, after_signature - closing - 1U).find("noexcept") ==
+                    std::string_view::npos)
+                insertion = closing + 1U;
+            return true;
+        }));
+        if (!insertion)
+            return false;
+        source.insert(*insertion, " noexcept");
+        return true;
+    }
+
+    /// Replaces C-only casts of integer zero to a selected aggregate with valid C++ value-initialization.
+    [[nodiscard]] static bool rewrite_zero_integer_casts_to_aggregate_types(
+        std::string& source, const std::vector<std::string>& aggregate_type_spellings) {
+        if (source.empty() || source.size() > 16U * 1024U * 1024U || aggregate_type_spellings.empty() ||
+            aggregate_type_spellings.size() > 4096U)
+            return false;
+        std::set<std::string, std::less<>> candidates;
+        for (const auto& spelling : aggregate_type_spellings) {
+            if (spelling.empty())
+                continue;
+            std::string normalized{spelling};
+            while (normalized.starts_with("::"))
+                normalized.erase(0U, 2U);
+            candidates.emplace(std::move(normalized));
+        }
+        if (candidates.empty())
+            return false;
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) != 0 || character == '_';
+        };
+        struct Edit final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            auto type_start = start;
+            while (type_start >= 2U && source.compare(type_start - 2U, 2U, "::") == 0) {
+                const auto component_end = type_start - 2U;
+                if (component_end == 0U || !is_identifier_character(source[component_end - 1U])) {
+                    type_start -= 2U;
+                    break;
+                }
+                auto component_start = component_end;
+                while (component_start > 0U && is_identifier_character(source[component_start - 1U]))
+                    --component_start;
+                type_start = component_start;
+            }
+            const auto original_type_name = std::string_view{source}.substr(type_start, end - type_start);
+            auto type_name = original_type_name;
+            while (type_name.starts_with("::"))
+                type_name.remove_prefix(2U);
+            if (!candidates.contains(std::string{type_name}))
+                return true;
+
+            auto opening = type_start;
+            while (opening > 0U && std::isspace(static_cast<unsigned char>(source[opening - 1U])) != 0)
+                --opening;
+            if (opening == 0U || source[opening - 1U] != '(')
+                return true;
+            --opening;
+            auto closing = end;
+            while (closing < source.size() && std::isspace(static_cast<unsigned char>(source[closing])) != 0)
+                ++closing;
+            if (closing >= source.size() || source[closing] != ')')
+                return true;
+            auto number = closing + 1U;
+            while (number < source.size() && std::isspace(static_cast<unsigned char>(source[number])) != 0)
+                ++number;
+            if (number >= source.size() || source[number] != '0')
+                return true;
+            auto number_end = number + 1U;
+            bool all_zero = true;
+            if (number_end < source.size() && (source[number_end] == 'x' || source[number_end] == 'X')) {
+                ++number_end;
+                const auto digit_start = number_end;
+                while (number_end < source.size() &&
+                       std::isxdigit(static_cast<unsigned char>(source[number_end])) != 0) {
+                    all_zero = all_zero && source[number_end] == '0';
+                    ++number_end;
+                }
+                if (number_end == digit_start)
+                    return true;
+            } else {
+                while (number_end < source.size() &&
+                       std::isdigit(static_cast<unsigned char>(source[number_end])) != 0) {
+                    all_zero = all_zero && source[number_end] == '0';
+                    ++number_end;
+                }
+            }
+            if (!all_zero)
+                return true;
+            while (number_end < source.size() &&
+                   (source[number_end] == 'u' || source[number_end] == 'U' || source[number_end] == 'l' ||
+                    source[number_end] == 'L'))
+                ++number_end;
+            if (number_end < source.size() && is_identifier_character(source[number_end]))
+                return true;
+            edits.push_back({opening, number_end, std::string{original_type_name} + "{}"});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });
+        for (const auto& edit : edits)
+            source.replace(edit.begin, edit.end - edit.begin, edit.replacement);
+        return true;
+    }
+
+    /// Replaces direct integer-zero stores to selected aggregate globals with C++ value-initialization.
+    [[nodiscard]] static bool rewrite_zero_assignments_to_aggregate_globals(
+        std::string& source, const std::vector<std::string>& aggregate_global_spellings) {
+        if (source.empty() || source.size() > 16U * 1024U * 1024U || aggregate_global_spellings.empty() ||
+            aggregate_global_spellings.size() > 4096U)
+            return false;
+        std::set<std::string, std::less<>> candidates;
+        for (const auto& spelling : aggregate_global_spellings) {
+            if (spelling.empty())
+                continue;
+            std::string normalized{spelling};
+            while (normalized.starts_with("::"))
+                normalized.erase(0U, 2U);
+            candidates.emplace(std::move(normalized));
+        }
+        if (candidates.empty())
+            return false;
+
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) != 0 || character == '_';
+        };
+        struct Edit final {
+            std::size_t begin{};
+            std::size_t end{};
+        };
+        std::vector<Edit> edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            auto lhs_start = start;
+            while (lhs_start >= 2U && source.compare(lhs_start - 2U, 2U, "::") == 0) {
+                const auto component_end = lhs_start - 2U;
+                if (component_end == 0U || !is_identifier_character(source[component_end - 1U])) {
+                    lhs_start -= 2U;
+                    break;
+                }
+                auto component_start = component_end;
+                while (component_start > 0U && is_identifier_character(source[component_start - 1U]))
+                    --component_start;
+                lhs_start = component_start;
+            }
+            auto lhs = std::string_view{source}.substr(lhs_start, end - lhs_start);
+            while (lhs.starts_with("::"))
+                lhs.remove_prefix(2U);
+            if (!candidates.contains(std::string{lhs}))
+                return true;
+
+            auto previous = lhs_start;
+            while (previous > 0U && std::isspace(static_cast<unsigned char>(source[previous - 1U])) != 0)
+                --previous;
+            if (previous > 0U && (source[previous - 1U] == '.' || source[previous - 1U] == '>'))
+                return true;
+
+            auto equals = end;
+            while (equals < source.size() && std::isspace(static_cast<unsigned char>(source[equals])) != 0)
+                ++equals;
+            if (equals >= source.size() || source[equals] != '=' ||
+                (equals + 1U < source.size() && source[equals + 1U] == '='))
+                return true;
+            if (equals > 0U && (source[equals - 1U] == '=' || source[equals - 1U] == '!' ||
+                                source[equals - 1U] == '<' || source[equals - 1U] == '>'))
+                return true;
+
+            auto number = equals + 1U;
+            while (number < source.size() && std::isspace(static_cast<unsigned char>(source[number])) != 0)
+                ++number;
+            if (number >= source.size() || source[number] != '0')
+                return true;
+            auto number_end = number + 1U;
+            bool all_zero = true;
+            if (number_end < source.size() && (source[number_end] == 'x' || source[number_end] == 'X')) {
+                ++number_end;
+                const auto digit_start = number_end;
+                while (number_end < source.size() &&
+                       std::isxdigit(static_cast<unsigned char>(source[number_end])) != 0) {
+                    all_zero = all_zero && source[number_end] == '0';
+                    ++number_end;
+                }
+                if (number_end == digit_start)
+                    return true;
+            } else {
+                while (number_end < source.size() &&
+                       std::isdigit(static_cast<unsigned char>(source[number_end])) != 0) {
+                    all_zero = all_zero && source[number_end] == '0';
+                    ++number_end;
+                }
+            }
+            if (!all_zero)
+                return true;
+            while (number_end < source.size() &&
+                   (source[number_end] == 'u' || source[number_end] == 'U' || source[number_end] == 'l' ||
+                    source[number_end] == 'L'))
+                ++number_end;
+            if (number_end < source.size() && is_identifier_character(source[number_end]))
+                return true;
+            auto after_number = number_end;
+            while (after_number < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[after_number])) != 0)
+                ++after_number;
+            if (after_number >= source.size() || source[after_number] != ';')
+                return true;
+            edits.push_back({number, number_end});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });
+        for (const auto& edit : edits)
+            source.replace(edit.begin, edit.end - edit.begin, "{}");
+        return true;
+    }
+
     /// Wraps direct calls whose argument count differs from a project's recovered prototype.
     /// The call uses a variadic function-pointer view so the compiler preserves the arguments expressed at that site.
     /// @param source Complete generated function translation unit.
@@ -2514,7 +4311,7 @@ public:
     /// @return True when one or more direct call expressions were adapted.
     [[nodiscard]] static bool rewrite_mismatched_direct_call_arities(
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
-        std::string_view source_name_alias) {
+        std::string_view source_name_alias, bool has_aggregate_return_storage = false) {
         if (body_start >= source.size() || !callee.signature)
             return false;
 
@@ -2649,9 +4446,11 @@ public:
             callee.signature->parameters, [](const core::FunctionParameter& parameter) {
                 return parameter.name == "this" || parameter.name == "this_" || parameter.name == "this_ptr";
             });
+        const auto& calling_convention = callee.signature->calling_convention.name;
+        const bool uses_this_call = callee.signature->this_call || calling_convention == "__thiscall" ||
+                                    calling_convention == "thiscall";
         const auto expected_arguments = callee.signature->parameters.size() +
-                                        static_cast<std::size_t>(callee.signature->this_call &&
-                                                                 !signature_has_explicit_receiver);
+                                        static_cast<std::size_t>(uses_this_call && !signature_has_explicit_receiver);
         for (std::size_t cursor = body_start; cursor < source.size();) {
             const auto skipped = skip_non_code(cursor);
             if (skipped != cursor) {
@@ -2728,12 +4527,217 @@ public:
                             call_expression_start = component_start;
                             prefix_cursor = component_start;
                         }
-                        std::string replacement{"::recode_call::invoke(&"};
+                        auto first_argument = call_parenthesis + 1U;
+                        while (first_argument < source.size() &&
+                               std::isspace(static_cast<unsigned char>(source[first_argument])) != 0)
+                            ++first_argument;
+                        const bool has_hidden_aggregate_return_argument =
+                            has_aggregate_return_storage && supplied_arguments == expected_arguments + 1U &&
+                            first_argument < source.size() && source[first_argument] == '&';
+                        std::string replacement{has_hidden_aggregate_return_argument
+                                                    ? "::recode_call::invoke_return_storage(&"
+                                                    : "::recode_call::invoke(&"};
                         replacement.append(source, call_expression_start, token_end - call_expression_start);
                         if (supplied_arguments != 0U)
                             replacement += ", ";
                         rewrites.push_back({call_expression_start, call_parenthesis + 1U, std::move(replacement)});
                     }
+                }
+            }
+            cursor = token_end;
+        }
+        if (rewrites.empty())
+            return false;
+        std::ranges::sort(rewrites, [](const Rewrite& left, const Rewrite& right) {
+            return left.begin > right.begin;
+        });
+        for (const auto& rewrite : rewrites)
+            source.replace(rewrite.begin, rewrite.end - rewrite.begin, rewrite.replacement);
+        return true;
+    }
+
+    /// Casts an exact receiver expression for direct object calls whose generated C++ types are unrelated.
+    /// Runtime supplies the target pointer spelling only after comparing the caller and callee object descriptors.
+    [[nodiscard]] static bool rewrite_direct_call_receiver_pointer_cast(
+        std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
+        std::string_view source_name_alias, std::string_view receiver_identifier,
+        std::string_view target_pointer_type) {
+        if (body_start >= source.size() || !callee.signature || !callee.signature->this_call ||
+            callee.signature->parameters.empty() || receiver_identifier.empty() || target_pointer_type.empty() ||
+            receiver_identifier.size() > 256U || target_pointer_type.size() > 4096U)
+            return false;
+        const auto& receiver_parameter = callee.signature->parameters.front();
+        if (receiver_parameter.name != "this" && receiver_parameter.name != "this_" &&
+            receiver_parameter.name != "this_ptr")
+            return false;
+
+        const auto normalize_name = [](std::string_view value) {
+            while (value.starts_with("::"))
+                value.remove_prefix(2U);
+            std::string normalized{value};
+            for (auto& character : normalized)
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            return normalized;
+        };
+        std::set<std::string, std::less<>> candidate_names;
+        const auto add_name = [&](std::string_view value) {
+            if (value.empty())
+                return;
+            candidate_names.emplace(normalize_name(value));
+            candidate_names.emplace(normalize_name(TypeRendering::source_function_identifier(value)));
+            const auto separator = value.rfind("::");
+            if (separator != std::string_view::npos && separator + 2U < value.size())
+                candidate_names.emplace(normalize_name(value.substr(separator + 2U)));
+        };
+        add_name(callee.name);
+        add_name(source_name_alias);
+        add_name(TypeRendering::source_qualified_function_name(callee.name, callee.namespace_name));
+
+        const auto skip_non_code = [&source](std::size_t offset) {
+            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '/') {
+                const auto line_end = source.find('\n', offset + 2U);
+                return line_end == std::string::npos ? source.size() : line_end + 1U;
+            }
+            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '*') {
+                const auto comment_end = source.find("*/", offset + 2U);
+                return comment_end == std::string::npos ? source.size() : comment_end + 2U;
+            }
+            if (source[offset] == '"' || source[offset] == '\'') {
+                const auto quote = source[offset];
+                if (quote == '"' && offset > 0U && source[offset - 1U] == 'R') {
+                    const auto delimiter_end = source.find('(', offset + 1U);
+                    if (delimiter_end != std::string::npos && delimiter_end - offset <= 18U) {
+                        const auto delimiter = std::string_view{source}.substr(offset + 1U,
+                                                                               delimiter_end - offset - 1U);
+                        const auto terminator = ")" + std::string{delimiter} + "\"";
+                        const auto literal_end = source.find(terminator, delimiter_end + 1U);
+                        return literal_end == std::string::npos ? source.size() : literal_end + terminator.size();
+                    }
+                }
+                auto cursor = offset + 1U;
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                return cursor;
+            }
+            return offset;
+        };
+        const auto first_argument_range = [&](std::size_t opening_parenthesis)
+            -> std::optional<std::pair<std::size_t, std::size_t>> {
+            auto begin = opening_parenthesis + 1U;
+            while (begin < source.size() && std::isspace(static_cast<unsigned char>(source[begin])) != 0)
+                ++begin;
+            if (begin >= source.size() || source[begin] == ')')
+                return std::nullopt;
+            std::size_t parentheses{};
+            std::size_t brackets{};
+            std::size_t braces{};
+            for (auto cursor = begin; cursor < source.size();) {
+                const auto skipped = skip_non_code(cursor);
+                if (skipped != cursor) {
+                    cursor = skipped;
+                    continue;
+                }
+                const auto character = source[cursor];
+                if (parentheses == 0U && brackets == 0U && braces == 0U &&
+                    (character == ',' || character == ')')) {
+                    auto end = cursor;
+                    while (end > begin && std::isspace(static_cast<unsigned char>(source[end - 1U])) != 0)
+                        --end;
+                    return std::pair{begin, end};
+                }
+                switch (character) {
+                    case '(':
+                        ++parentheses;
+                        break;
+                    case ')':
+                        if (parentheses != 0U)
+                            --parentheses;
+                        break;
+                    case '[':
+                        ++brackets;
+                        break;
+                    case ']':
+                        if (brackets != 0U)
+                            --brackets;
+                        break;
+                    case '{':
+                        ++braces;
+                        break;
+                    case '}':
+                        if (braces != 0U)
+                            --braces;
+                        break;
+                    default:
+                        break;
+                }
+                ++cursor;
+            }
+            return std::nullopt;
+        };
+
+        struct Rewrite final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Rewrite> rewrites;
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) != 0 || character == '_';
+        };
+        for (std::size_t cursor = body_start; cursor < source.size();) {
+            const auto skipped = skip_non_code(cursor);
+            if (skipped != cursor) {
+                cursor = skipped;
+                continue;
+            }
+            auto token_cursor = cursor;
+            if (source.compare(cursor, 2U, "::") == 0)
+                token_cursor += 2U;
+            if (token_cursor >= source.size() || !is_identifier_character(source[token_cursor]) ||
+                std::isdigit(static_cast<unsigned char>(source[token_cursor])) != 0) {
+                ++cursor;
+                continue;
+            }
+            while (token_cursor < source.size()) {
+                while (token_cursor < source.size() && is_identifier_character(source[token_cursor]))
+                    ++token_cursor;
+                if (source.compare(token_cursor, 2U, "::") != 0 || token_cursor + 2U >= source.size() ||
+                    !is_identifier_character(source[token_cursor + 2U]))
+                    break;
+                token_cursor += 2U;
+            }
+            const auto token_end = token_cursor;
+            const auto normalized_token = normalize_name(std::string_view{source}.substr(cursor, token_end - cursor));
+            auto call_parenthesis = token_end;
+            while (call_parenthesis < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[call_parenthesis])) != 0)
+                ++call_parenthesis;
+            auto member_prefix_end = cursor;
+            while (member_prefix_end > body_start &&
+                   std::isspace(static_cast<unsigned char>(source[member_prefix_end - 1U])) != 0)
+                --member_prefix_end;
+            const bool member_access = member_prefix_end > body_start &&
+                                       (source[member_prefix_end - 1U] == '.' ||
+                                        source[member_prefix_end - 1U] == '>' ||
+                                        source[member_prefix_end - 1U] == '~');
+            if (!member_access && call_parenthesis < source.size() && source[call_parenthesis] == '(' &&
+                candidate_names.contains(normalized_token)) {
+                if (const auto argument = first_argument_range(call_parenthesis);
+                    argument && std::string_view{source}.substr(argument->first, argument->second - argument->first) ==
+                                    receiver_identifier) {
+                    std::string replacement{"static_cast<"};
+                    replacement.append(target_pointer_type);
+                    replacement += ">(static_cast<void*>(";
+                    replacement.append(receiver_identifier);
+                    replacement += "))";
+                    rewrites.push_back({argument->first, argument->second, std::move(replacement)});
                 }
             }
             cursor = token_end;

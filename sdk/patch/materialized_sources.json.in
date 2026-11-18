@@ -1,12 +1,5 @@
 {
-  "mode": "selected",
+  "mode": "all",
   "includeAllHeaders": true,
-  "pathRules": [
-    { "path": "functions/FUN_140001000/FUN_140001000.cpp", "action": "include" },
-    { "path": "functions/FUN_140001070/FUN_140001070.cpp", "action": "include" },
-    { "path": "functions/FUN_140001090/FUN_140001090.cpp", "action": "include" },
-    { "path": "functions/FUN_140001150/FUN_140001150.cpp", "action": "include" },
-    { "path": "functions/FUN_140001180/FUN_140001180.cpp", "action": "include" },
-    { "path": "functions/FUN_1400011B0/FUN_1400011B0.cpp", "action": "include" }
-  ]
+  "pathRules": []
 }

@@ -41,7 +41,7 @@ enum class _TP_CALLBACK_PRIORITY : ::std::int32_t;
 // <recode-type id="type.pdb.named.15f3b5475a02b78fe55301fa16a42a61bad65ddfd74f34f797c30d3ef10babe0">
 #ifndef RECODE_TYPE_DECL_0578774d489bf6fa
 #define RECODE_TYPE_DECL_0578774d489bf6fa
-// Local signature alias for this structure keeps its vtable layout self-contained.
+// Local signature alias keeps this composite layout self-contained.
 using recode__TP_CALLBACK_ENVIRON_V3_prototype_1 = void_t(*) (void_t *param_1, void_t *param_2);
 
 #pragma pack(push, 1)

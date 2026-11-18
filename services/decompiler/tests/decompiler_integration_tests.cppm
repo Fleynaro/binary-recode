@@ -542,10 +542,1375 @@ TEST(DecompilerLowPcode, EmitsNativeCastsOnlyForRequiredConversionsInCppMode) {
     ASSERT_NE(cast_end, std::string::npos) << cpp_output->result.c_source;
     EXPECT_NE(cpp_output->result.c_source.find("erased = typed_source;"), std::string::npos)
         << cpp_output->result.c_source;
-    EXPECT_NE(cpp_output->result.c_source.find(
-                  "typed_from_record = static_cast<uint8_t *>(static_cast<void *>(record_source));"),
+    EXPECT_NE(cpp_output->result.c_source.find("typed_from_record = (uint8_t *)record_source;"),
               std::string::npos)
         << cpp_output->result.c_source;
+    EXPECT_EQ(cpp_output->result.c_source.find("typed_from_record = static_cast<"), std::string::npos)
+        << cpp_output->result.c_source;
+}
+
+/// Uses literal syntax for immutable GZF `TerminatedCString` symbols omitted from materialized global headers.
+TEST(DecompilerLowPcode, EmitsReadOnlyUntypedCStringSymbolsAsLiterals) {
+    constexpr std::uint64_t entry = 0x40b0;
+    constexpr std::uint64_t callee_entry = 0x40c0;
+    constexpr std::uint64_t string_address = 0x2100;
+    constexpr std::string_view literal = "immutable text";
+
+    AdvancedLowPcodeProgram program{entry};
+    const auto string_value = advanced_unique(0x180, 8);
+    program.add(low_pcode::COPY(string_value, StorageLocation{"data", string_address, 8}));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, string_value}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("TerminatedCString", 0, TypeKind::unknown));
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 advanced_parameters({{"text", "int8_t *", 0x10, 8}}));
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "string_data_symbol";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>(literal.size() + 1);
+    string_symbol.type_name = "TerminatedCString";
+    string_symbol.read_only = true;
+    string_symbol.identity = string_address;
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_text";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}},
+                                       {std::move(string_symbol), std::move(callee_symbol)});
+    std::vector<std::uint8_t> image(0x4000);
+    for (std::size_t index = 0; index < literal.size(); ++index)
+        image[static_cast<std::size_t>(string_address) + index] = static_cast<std::uint8_t>(literal[index]);
+    providers.memory = std::make_shared<SparseMemory>(0, std::move(image));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "read_only_string_global", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("\"immutable text\""), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("string_data_symbol"), std::string::npos) << run->result.c_source;
+}
+
+/// Uses imported string metadata for untyped string storage without reinterpreting read-only binary data.
+TEST(DecompilerLowPcode, EmitsMarkedUntypedStringsWithoutConvertingBinaryData) {
+    constexpr std::uint64_t entry = 0x40b2;
+    constexpr std::uint64_t callee_entry = 0x40c2;
+    constexpr std::uint64_t string_address = 0x2300;
+    constexpr std::uint64_t data_address = 0x2400;
+    constexpr std::string_view literal = "read only bytes";
+
+    AdvancedLowPcodeProgram program{entry};
+    const auto string_value = advanced_unique(0x18c, 8);
+    const auto data_value = advanced_unique(0x190, 8);
+    program.add(low_pcode::COPY(string_value, StorageLocation{"data", string_address, 8}));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, string_value}));
+    program.add(low_pcode::COPY(data_value, StorageLocation{"data", data_address, 8}));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, data_value}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("TerminatedCString", 0, TypeKind::unknown));
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 advanced_parameters({{"text", "int8_t *", 0x10, 8}}));
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "immutable_region_symbol";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>(literal.size() + 1U);
+    string_symbol.type_name = "TerminatedCString";
+    string_symbol.identity = string_address;
+    string_symbol.string_data = true;
+    SymbolDescription binary_data_symbol;
+    binary_data_symbol.address = data_address;
+    binary_data_symbol.name = "untyped_binary_data";
+    binary_data_symbol.kind = SymbolKind::data;
+    binary_data_symbol.size = static_cast<std::uint32_t>(literal.size() + 1U);
+    binary_data_symbol.type_name = "TerminatedCString";
+    binary_data_symbol.identity = data_address;
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_text";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}},
+                                       {std::move(string_symbol), std::move(binary_data_symbol),
+                                        std::move(callee_symbol)});
+    std::vector<std::uint8_t> image(0x4000U);
+    for (std::size_t index = 0; index < literal.size(); ++index) {
+        image[static_cast<std::size_t>(string_address) + index] = static_cast<std::uint8_t>(literal[index]);
+    }
+    image[static_cast<std::size_t>(data_address)] = 1U;
+    providers.memory = std::make_shared<SparseMemory>(
+        0, std::move(image), std::vector<MemoryRangeDescription>{},
+        std::vector<MemoryRangeDescription>{{"data", string_address, literal.size() + 1U},
+                                            {"data", data_address, literal.size() + 1U}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "readonly_range_string", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("\"read only bytes\""), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("immutable_region_symbol"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("untyped_binary_data"), std::string::npos) << run->result.c_source;
+}
+
+/// Keeps explicit imported-string recognition working when PTRSUB renders a named global without a varnode.
+TEST(DecompilerLowPcode, EmitsMarkedUnknownStringFromPtrsubWithoutReinterpretingUnmarkedData) {
+    constexpr std::uint64_t entry = 0x40b4;
+    constexpr std::uint64_t callee_entry = 0x40c4;
+    constexpr std::uint64_t string_address = 0x2500;
+    constexpr std::uint64_t data_address = 0x2600;
+    constexpr std::string_view literal = "wide ptrsub";
+    constexpr std::string_view binary_label = "unknown ptrsub data";
+
+    AdvancedLowPcodeProgram program{entry};
+    const auto string_value = advanced_unique(0x194, 8);
+    const auto data_value = advanced_unique(0x198, 8);
+    program.add(low_pcode::operation(PcodeOpcode::ptrsub, string_value,
+                                     {advanced_const(0), advanced_const(string_address)}));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, string_value}));
+    program.add(low_pcode::operation(PcodeOpcode::ptrsub, data_value,
+                                     {advanced_const(0), advanced_const(data_address)}));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, data_value}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("unicode", 0, TypeKind::unknown));
+    types.push_back(legacy_type("TerminatedCString", 0, TypeKind::unknown));
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 advanced_parameters({{"text", "uint16_t *", 0x10, 8}}));
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "marked_unknown_string";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>((literal.size() + 1U) * 2U);
+    string_symbol.type_name = "unicode";
+    string_symbol.identity = string_address;
+    string_symbol.string_data = true;
+    SymbolDescription binary_symbol;
+    binary_symbol.address = data_address;
+    binary_symbol.name = "unmarked_unknown_data";
+    binary_symbol.kind = SymbolKind::data;
+    binary_symbol.size = static_cast<std::uint32_t>(binary_label.size() + 1U);
+    binary_symbol.type_name = "TerminatedCString";
+    binary_symbol.identity = data_address;
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_wide_text";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}},
+                                       {std::move(string_symbol), std::move(binary_symbol),
+                                        std::move(callee_symbol)});
+    std::vector<std::uint8_t> image(0x4000U);
+    for (std::size_t index = 0; index < literal.size(); ++index)
+        image[static_cast<std::size_t>(string_address) + index * 2U] = static_cast<std::uint8_t>(literal[index]);
+    for (std::size_t index = 0; index < binary_label.size(); ++index)
+        image[static_cast<std::size_t>(data_address) + index] = static_cast<std::uint8_t>(binary_label[index]);
+    providers.memory = std::make_shared<SparseMemory>(
+        0, std::move(image), std::vector<MemoryRangeDescription>{},
+        std::vector<MemoryRangeDescription>{{"data", string_address, (literal.size() + 1U) * 2U},
+                                            {"data", data_address, binary_label.size() + 1U}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "marked_ptrsub_string", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("L\"wide ptrsub\""), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("marked_unknown_string"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("unmarked_unknown_data"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("L\"unknown ptrsub data\""), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses Ghidra's compact C-style cast when a selected string literal must become a mutable or unrelated pointer.
+TEST(DecompilerLowPcode, PreservesCompactCastForMarkedStringPointerArgumentInCppMode) {
+    constexpr std::uint64_t entry = 0x40b5;
+    constexpr std::uint64_t callee_entry = 0x40c5;
+    constexpr std::uint64_t string_address = 0x2700;
+    constexpr std::uint64_t pointer_slot_address = 0x2800;
+    constexpr std::string_view literal = "marked narrow text";
+
+    AdvancedLowPcodeProgram program{entry};
+    const auto string_value = advanced_unique(0x19c, 8);
+    program.add(low_pcode::operation(PcodeOpcode::ptrsub, string_value,
+                                    {advanced_const(0), advanced_const(string_address)}));
+    program.add(low_pcode::STORE(advanced_const(pointer_slot_address, 8), string_value, "data"));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, string_value}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("TerminatedCString", 0, TypeKind::unknown));
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 advanced_parameters({{"text", "int8_t *", 0x10, 8}}));
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "marked_narrow_string";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>(literal.size() + 1U);
+    string_symbol.type_name = "TerminatedCString";
+    string_symbol.identity = string_address;
+    string_symbol.string_data = true;
+    SymbolDescription pointer_slot;
+    pointer_slot.address = pointer_slot_address;
+    pointer_slot.name = "string_pointer_slot";
+    pointer_slot.kind = SymbolKind::data;
+    pointer_slot.size = 8;
+    pointer_slot.type_name = "int8_t *";
+    pointer_slot.identity = pointer_slot_address;
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_narrow_text";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}},
+                                       {std::move(string_symbol), std::move(pointer_slot), std::move(callee_symbol)});
+    std::vector<std::uint8_t> image(0x4000U);
+    for (std::size_t index = 0; index < literal.size(); ++index)
+        image[static_cast<std::size_t>(string_address) + index] = static_cast<std::uint8_t>(literal[index]);
+    providers.memory = std::make_shared<SparseMemory>(
+        0, std::move(image), std::vector<MemoryRangeDescription>{},
+        std::vector<MemoryRangeDescription>{{"data", string_address, literal.size() + 1U}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "marked_string_cast", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const std::string cast_expression = "(int8_t *)\"marked narrow text\"";
+    const auto first_cast = run->result.c_source.find(cast_expression);
+    ASSERT_NE(first_cast, std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find(cast_expression, first_cast + cast_expression.size()), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<int8_t *>("), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<void *>(\"marked narrow text\")"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Infers a read-only GZF `unicode` symbol as a wide literal through a pointer-preserving cast.
+TEST(DecompilerLowPcode, EmitsReadOnlyUntypedUnicodeSymbolsAsLiteralsThroughCasts) {
+    constexpr std::uint64_t entry = 0x40b1;
+    constexpr std::uint64_t callee_entry = 0x40c1;
+    constexpr std::uint64_t string_address = 0x2200;
+    constexpr std::string_view literal = "wide text";
+
+    AdvancedLowPcodeProgram program{entry};
+    const auto string_value = advanced_unique(0x184, 8);
+    const auto typed_string_value = advanced_unique(0x188, 8);
+    program.add(low_pcode::COPY(string_value, StorageLocation{"data", string_address, 8}));
+    program.add(low_pcode::operation(PcodeOpcode::cast, typed_string_value, {string_value}));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, typed_string_value}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("unicode", 0, TypeKind::unknown));
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 advanced_parameters({{"text", "uint16_t *", 0x10, 8}}));
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "wide_string_data_symbol";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>((literal.size() + 1U) * 2U);
+    string_symbol.type_name = "unicode";
+    string_symbol.read_only = true;
+    string_symbol.identity = string_address;
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_wide_text";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}},
+                                       {std::move(string_symbol), std::move(callee_symbol)});
+    std::vector<std::uint8_t> image(0x4000);
+    for (std::size_t index = 0; index < literal.size(); ++index)
+        image[static_cast<std::size_t>(string_address) + index * 2U] = static_cast<std::uint8_t>(literal[index]);
+    providers.memory = std::make_shared<SparseMemory>(0, std::move(image));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "read_only_wide_string_global",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("L\"wide text\""), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("wide_string_data_symbol"), std::string::npos) << run->result.c_source;
+}
+
+/// Ensures a typed pointer local loaded from a declared `void *` object receives a native cast in C++ mode.
+TEST(DecompilerLowPcode, EmitsStaticCastForPointerLoadedFromVoidPointerObjectInCppMode) {
+    constexpr std::uint64_t entry = 0x4053;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::LOAD(advanced_reg(0, 8), advanced_const(0x2020, 8), "data"));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    SymbolDescription opaque_pointer;
+    opaque_pointer.address = 0x2020;
+    opaque_pointer.name = "opaque_pointer";
+    opaque_pointer.kind = SymbolKind::data;
+    opaque_pointer.size = 8;
+    opaque_pointer.type_name = "void *";
+    opaque_pointer.identity = 0x2020;
+    auto providers = advanced_metadata(entry, "uint8_t *", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(opaque_pointer)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "load_void_pointer", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("return static_cast<uint8_t *>(opaque_pointer);"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Recovers the declared pointer field type when a typed result is loaded through a structure member address.
+TEST(DecompilerLowPcode, EmitsStaticCastForPointerLoadedFromVoidPointerFieldInCppMode) {
+    constexpr std::uint64_t entry = 0x4056;
+    constexpr std::uint64_t callee_entry = 0x4066;
+    AdvancedLowPcodeProgram program{entry};
+    const auto field_address = advanced_unique(0x1a0, 8);
+    const Storage typed_local_storage{"registers", 0x18, 8};
+    program.add(low_pcode::PTRSUB(field_address, advanced_reg(0x10, 8), advanced_const(8, 8)));
+    program.add(low_pcode::LOAD(typed_local_storage, field_address, "data"));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, typed_local_storage}));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), typed_local_storage));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    TypeDescription holder;
+    holder.name = "OpaqueHolder";
+    holder.size = 16;
+    holder.declaration = "struct OpaqueHolder { uint64_t reserved; void *opaque; };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"reserved", "uint64_t", 0},
+                     TypeFieldDescription{"opaque", "void *", 8}};
+    types.push_back(std::move(holder));
+    types.push_back(pointer_type("OpaqueHolder *", "OpaqueHolder"));
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 advanced_parameters({{"value", "uint8_t *", 0x10, 8}}));
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_pointer_value";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto typed_local = variable("typed_value", "uint8_t *", typed_local_storage);
+    typed_local.isolated = true;
+    auto providers = advanced_metadata(entry, "uint8_t *", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"holder", "OpaqueHolder *", 0x10, 8}}),
+                                       std::move(types), {{callee_entry, std::move(callee)}},
+                                       {std::move(callee_symbol)}, {{entry, {std::move(typed_local)}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "load_void_pointer_field",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("typed_value = static_cast<uint8_t *>(holder->opaque);"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses a global aggregate's declared pointer-field type when Low P-Code models the whole destination as a copy.
+TEST(DecompilerLowPcode, EmitsStaticCastForPointerCopiedIntoGlobalPointerFieldInCppMode) {
+    constexpr std::uint64_t entry = 0x40a0;
+    constexpr std::uint64_t global_address = 0x2100;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address + 8U, 8U}, advanced_reg(0x10, 8)));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    TypeDescription node;
+    node.name = "SnapshotLinkNode";
+    node.size = 16;
+    node.declaration = "struct SnapshotLinkNode { uint64_t value; SnapshotLinkNode *next; };";
+    node.kind = TypeKind::structure;
+    node.fields = {TypeFieldDescription{"value", "uint64_t", 0},
+                   TypeFieldDescription{"next", "SnapshotLinkNode *", 8}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(node));
+    types.push_back(pointer_type("SnapshotLinkNode *", "SnapshotLinkNode"));
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+
+    SymbolDescription root;
+    root.address = global_address;
+    root.name = "snapshot_retarget_root";
+    root.kind = SymbolKind::data;
+    root.size = 16;
+    root.type_name = "SnapshotLinkNode";
+    root.identity = global_address;
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0, 8}, advanced_parameters({{"source", "void *", 0x10, 8}}),
+        std::move(types), {}, {std::move(root)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "copy_to_global_pointer_field",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "snapshot_retarget_root.next = static_cast<SnapshotLinkNode *>(source);"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint8>(source)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Recovers the sole pointer field when a global wrapper is copied as one pointer-sized value.
+TEST(DecompilerLowPcode, EmitsStaticCastForPointerCopiedIntoSingleFieldGlobalWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40c3;
+    constexpr std::uint64_t global_address = 0x2390;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address, 8}, advanced_reg(0x10, 8)));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(array_type("WrappedObjectPointerArray", "int8_t *", 1, 8));
+    TypeDescription wrapper;
+    wrapper.name = "WrappedObjectPointerSlot";
+    wrapper.size = 8;
+    wrapper.declaration = "struct WrappedObjectPointerSlot { int8_t * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "WrappedObjectPointerArray", 0}};
+    types.push_back(std::move(wrapper));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "wrapped_object_pointer_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8;
+    global.type_name = "WrappedObjectPointerSlot";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"opaque_pointer", "void *", 0x10, 8}}),
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "copy_to_single_field_pointer_wrapper",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "wrapped_object_pointer_slot._value[0] = static_cast<int8_t *>(opaque_pointer);"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses the declared scalar member type when a P-Code STORE writes a full pointer wrapper in C++ mode.
+TEST(DecompilerLowPcode, EmitsStaticCastForPointerStoredIntoSingleFieldGlobalWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40c5;
+    constexpr std::uint64_t global_address = 0x23b0;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::STORE(advanced_const(global_address, 8), advanced_reg(0x10, 8), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(array_type("WrappedPointerArray", "int8_t *", 1, 8));
+    TypeDescription wrapper;
+    wrapper.name = "WrappedPointerSlot";
+    wrapper.size = 8;
+    wrapper.declaration = "struct WrappedPointerSlot { int8_t * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "WrappedPointerArray", 0}};
+    types.push_back(std::move(wrapper));
+
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "stored_pointer_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8;
+    global.type_name = "WrappedPointerSlot";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"opaque_pointer", "void *", 0x10, 8}}),
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_to_single_field_pointer_wrapper",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "stored_pointer_slot._value[0] = static_cast<int8_t *>(opaque_pointer);"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Preserves array rank when deciding whether an array expression needs a C++ object-pointer cast.
+TEST(DecompilerLowPcode, EmitsStaticCastForTwoDimensionalArrayStoredInSingleFieldPointerWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40c7;
+    constexpr std::uint64_t global_address = 0x23d0;
+    constexpr std::uint64_t table_address = 0x24d0;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address, 8}, advanced_const(table_address, 8)));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(array_type("ByteRow", "int8_t", 256, 1));
+    types.push_back(array_type("ByteMatrix", "ByteRow", 1, 256));
+    types.push_back(array_type("WrappedPointerArray", "int8_t *", 1, 8));
+    TypeDescription wrapper;
+    wrapper.name = "WrappedPointerSlot";
+    wrapper.size = 8;
+    wrapper.declaration = "struct WrappedPointerSlot { int8_t * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "WrappedPointerArray", 0}};
+    types.push_back(std::move(wrapper));
+
+    SymbolDescription slot;
+    slot.address = global_address;
+    slot.name = "array_pointer_slot";
+    slot.kind = SymbolKind::data;
+    slot.size = 8;
+    slot.type_name = "WrappedPointerSlot";
+    slot.identity = global_address;
+    SymbolDescription table;
+    table.address = table_address;
+    table.name = "byte_matrix";
+    table.kind = SymbolKind::data;
+    table.size = 256;
+    table.type_name = "ByteMatrix";
+    table.identity = table_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(slot), std::move(table)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "array_decay_to_pointer_wrapper",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "array_pointer_slot._value[0] = static_cast<int8_t *>(static_cast<void *>(byte_matrix));"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Recovers an absolute array source when its P-Code value is represented by a PTRSUB temporary.
+TEST(DecompilerLowPcode, EmitsStaticCastForAbsoluteArrayPtrsubCopiedIntoPointerWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40c9;
+    constexpr std::uint64_t global_address = 0x23e0;
+    constexpr std::uint64_t table_address = 0x24e0;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::PTRSUB(StorageLocation{"data", global_address, 8}, advanced_const(0, 8),
+                                  advanced_const(table_address, 8)));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(array_type("ByteRow", "int8_t", 256, 1));
+    types.push_back(array_type("ByteMatrix", "ByteRow", 1, 256));
+    types.push_back(array_type("WrappedPointerArray", "int8_t *", 1, 8));
+    TypeDescription wrapper;
+    wrapper.name = "WrappedPointerSlot";
+    wrapper.size = 8;
+    wrapper.declaration = "struct WrappedPointerSlot { int8_t * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "WrappedPointerArray", 0}};
+    types.push_back(std::move(wrapper));
+
+    SymbolDescription slot;
+    slot.address = global_address;
+    slot.name = "array_pointer_slot";
+    slot.kind = SymbolKind::data;
+    slot.size = 8;
+    slot.type_name = "WrappedPointerSlot";
+    slot.identity = global_address;
+    SymbolDescription table;
+    table.address = table_address;
+    table.name = "byte_matrix";
+    table.kind = SymbolKind::data;
+    table.size = 256;
+    table.type_name = "ByteMatrix";
+    table.identity = table_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(slot), std::move(table)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "absolute_array_ptrsub_to_pointer_wrapper",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "array_pointer_slot._value[0] = static_cast<int8_t *>(static_cast<void *>(byte_matrix));"),
+              std::string::npos)
+        << run->result.c_source;
+    std::size_t target_cast_count = 0;
+    std::size_t cursor = 0;
+    while ((cursor = run->result.c_source.find("static_cast<int8_t *>", cursor)) != std::string::npos) {
+        ++target_cast_count;
+        ++cursor;
+    }
+    EXPECT_EQ(target_cast_count, 1U) << run->result.c_source;
+}
+
+/// Keeps a pointer field's declared type when the same mapped value is also consumed as an integer.
+TEST(DecompilerLowPcode, PreservesGlobalPointerFieldTypeAcrossIntegerUseInCppMode) {
+    constexpr std::uint64_t entry = 0x40a2;
+    constexpr std::uint64_t global_address = 0x2100;
+    AdvancedLowPcodeProgram program{entry};
+    const StorageLocation field_value{"data", global_address + 8U, 8U};
+    const auto integer_view = advanced_unique(0x188, 8);
+    program.add(low_pcode::COPY(field_value, advanced_reg(0x10, 8)));
+    program.add(low_pcode::INT_XOR(integer_view, field_value, advanced_const(1, 8)));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), integer_view));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    TypeDescription node;
+    node.name = "SnapshotLinkNode";
+    node.size = 16;
+    node.declaration = "struct SnapshotLinkNode { uint64_t value; SnapshotLinkNode *next; };";
+    node.kind = TypeKind::structure;
+    node.fields = {TypeFieldDescription{"value", "uint64_t", 0},
+                   TypeFieldDescription{"next", "SnapshotLinkNode *", 8}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(node));
+    types.push_back(pointer_type("SnapshotLinkNode *", "SnapshotLinkNode"));
+    SymbolDescription root;
+    root.address = global_address;
+    root.name = "snapshot_retarget_root";
+    root.kind = SymbolKind::data;
+    root.size = 16;
+    root.type_name = "SnapshotLinkNode";
+    root.identity = global_address;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"source", "SnapshotLinkNode *", 0x10, 8}}),
+                                       std::move(types), {}, {std::move(root)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "pointer_field_integer_use",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("snapshot_retarget_root.next = source;"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("return reinterpret_cast<uint8>(source) ^ 1;"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps a named pointer-valued global pointer-typed when another use widens its HighType to an integer.
+TEST(DecompilerLowPcode, PreservesDeclaredGlobalPointerTypeAcrossConflictingIntegerUseInCppMode) {
+    constexpr std::uint64_t entry = 0x40a1;
+    constexpr std::uint64_t global_address = 0x2100;
+    constexpr std::uint64_t replacement_address = 0x2120;
+    AdvancedLowPcodeProgram program{entry};
+    const auto loaded_pointer = advanced_unique(0x180, 8);
+    const auto integer_view = advanced_unique(0x188, 8);
+    program.add(low_pcode::LOAD(loaded_pointer, advanced_const(replacement_address, 8), "data"));
+    program.add(low_pcode::INT_XOR(integer_view, loaded_pointer, advanced_const(1, 8)));
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address + 8U, 8U}, loaded_pointer));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), integer_view));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    TypeDescription node;
+    node.name = "SnapshotLinkNode";
+    node.size = 16;
+    node.declaration = "struct SnapshotLinkNode { uint64_t value; SnapshotLinkNode *next; };";
+    node.kind = TypeKind::structure;
+    node.fields = {TypeFieldDescription{"value", "uint64_t", 0},
+                   TypeFieldDescription{"next", "SnapshotLinkNode *", 8}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(node));
+    types.push_back(pointer_type("SnapshotLinkNode *", "SnapshotLinkNode"));
+    SymbolDescription root;
+    root.address = global_address;
+    root.name = "snapshot_retarget_root";
+    root.kind = SymbolKind::data;
+    root.size = 16;
+    root.type_name = "SnapshotLinkNode";
+    root.identity = global_address;
+    SymbolDescription replacement;
+    replacement.address = replacement_address;
+    replacement.name = "snapshot_retarget_replacement";
+    replacement.kind = SymbolKind::data;
+    replacement.size = 8;
+    replacement.type_name = "SnapshotLinkNode *";
+    replacement.identity = replacement_address;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(root), std::move(replacement)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "global_pointer_conflicting_integer_use",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "snapshot_retarget_root.next = snapshot_retarget_replacement;"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("return reinterpret_cast<uint8>(snapshot_retarget_replacement) ^ 1;"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses a named scalar's declared type when another use widens its HighType to a pointer.
+TEST(DecompilerLowPcode, KeepsIntegerSymbolCastsIntegralWithConflictingPointerUseInCppMode) {
+    constexpr std::uint64_t entry = 0x4059;
+    constexpr std::uint64_t global_address = 0x2050;
+    AdvancedLowPcodeProgram program{entry};
+    const auto loaded_value = advanced_unique(0x190, 8);
+    const auto pointer_view = advanced_unique(0x194, 8);
+    const auto narrowed_value = advanced_unique(0x198, 1);
+    program.add(low_pcode::LOAD(loaded_value, advanced_const(global_address, 8), "data"));
+    program.add(low_pcode::operation(PcodeOpcode::cast, pointer_view, {loaded_value}));
+    program.add(low_pcode::operation(PcodeOpcode::cast, narrowed_value, {loaded_value}));
+    program.add(low_pcode::STORE(advanced_const(0x2058, 8), narrowed_value, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), pointer_view));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    SymbolDescription cookie;
+    cookie.address = global_address;
+    cookie.name = "integer_cookie";
+    cookie.kind = SymbolKind::data;
+    cookie.size = 8;
+    cookie.type_name = "uint64_t";
+    cookie.identity = global_address;
+    SymbolDescription narrowed_copy;
+    narrowed_copy.address = 0x2058;
+    narrowed_copy.name = "narrowed_cookie_copy";
+    narrowed_copy.kind = SymbolKind::data;
+    narrowed_copy.size = 1;
+    narrowed_copy.type_name = "uint8_t";
+    narrowed_copy.identity = 0x2058;
+    auto providers = advanced_metadata(entry, "uint8_t *", Storage{"registers", 0, 8}, {},
+                                       advanced_common_types(), {}, {std::move(cookie), std::move(narrowed_copy)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "integer_symbol_with_pointer_use",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("narrowed_cookie_copy = (uint8_t)CONCAT44("), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint8>(integer_cookie)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Retains zero as a null-pointer constant instead of preserving a redundant C-style pointer cast in C++ mode.
+TEST(DecompilerLowPcode, LeavesZeroPointerCastsAsNullPointerConstantsInCppMode) {
+    constexpr std::uint64_t entry = 0x40c1;
+    AdvancedLowPcodeProgram program{entry};
+    const auto null_pointer = advanced_unique(0x1a0, 8);
+    const auto condition = advanced_unique(0x1a8, 1);
+    program.add(low_pcode::operation(PcodeOpcode::cast, null_pointer, {advanced_const(0, 8)}));
+    program.add(low_pcode::INT_NOTEQUAL(condition, advanced_reg(0x10, 8), null_pointer));
+    program.cbranch("non_null", condition);
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(0, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+    program.label("non_null");
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(1, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto providers = advanced_metadata(entry, "uint32", Storage{"registers", 0, 4},
+                                       advanced_parameters({{"pointer_value", "int8_t *", 0x10, 8}}),
+                                       advanced_common_types());
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "null_pointer_comparison", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("pointer_value == 0"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(int8_t *)0"), std::string::npos) << run->result.c_source;
+}
+
+/// Lets a typed null pointer constant initialize a differently typed object-pointer global without a void* cast.
+TEST(DecompilerLowPcode, LeavesNullPointerCastAsNullForObjectPointerGlobalAssignmentInCppMode) {
+    constexpr std::uint64_t entry = 0x40c6;
+    constexpr std::uint64_t global_address = 0x23c0;
+    AdvancedLowPcodeProgram program{entry};
+    const auto casted_null = advanced_unique(0x1c0, 8);
+    program.add(low_pcode::operation(PcodeOpcode::cast, casted_null, {advanced_const(0, 8)}));
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address, 8}, casted_null));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(pointer_type("int8_t **", "int8_t *"));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "null_pointer_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8;
+    global.type_name = "int8_t **";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_null_pointer_store",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("null_pointer_slot = 0;"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<int8_t **>"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(void *)0"), std::string::npos) << run->result.c_source;
+}
+
+/// Keeps a typed null comparison valid when the compared pointer is stored in a one-element global wrapper.
+TEST(DecompilerLowPcode, LeavesNullPointerConstantForWrappedGlobalPointerComparisonInCppMode) {
+    constexpr std::uint64_t entry = 0x40c2;
+    constexpr std::uint64_t global_address = 0x2380;
+    AdvancedLowPcodeProgram program{entry};
+    const auto null_pointer = advanced_unique(0x1a8, 8);
+    const auto condition = advanced_unique(0x1b0, 1);
+    program.add(low_pcode::operation(PcodeOpcode::cast, null_pointer, {advanced_const(0, 8)}));
+    program.add(low_pcode::INT_NOTEQUAL(condition, StorageLocation{"data", global_address, 8}, null_pointer));
+    program.cbranch("non_null", condition);
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(0, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+    program.label("non_null");
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(1, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("uint64_t *", "uint64_t"));
+    types.push_back(array_type("WrappedPointerArray", "int8_t *", 1, 8));
+    TypeDescription wrapper;
+    wrapper.name = "WrappedPointerSlot";
+    wrapper.size = 8;
+    wrapper.declaration = "struct WrappedPointerSlot { int8_t * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "WrappedPointerArray", 0}};
+    types.push_back(std::move(wrapper));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "wrapped_pointer_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8;
+    global.type_name = "WrappedPointerSlot";
+    global.identity = global_address;
+
+    auto providers = advanced_metadata(entry, "uint32", Storage{"registers", 0, 4}, {}, std::move(types), {},
+                                       {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "wrapped_global_null_comparison",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("wrapped_pointer_slot._value[0] == 0"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(int8_t *)0"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(uint64_t *)0"), std::string::npos) << run->result.c_source;
+}
+
+/// Keeps an explicit object-pointer cast compact when comparing unrelated pointers in C++ mode.
+TEST(DecompilerLowPcode, PreservesCompactExplicitCastForUnrelatedObjectPointerComparisonInCppMode) {
+    constexpr std::uint64_t entry = 0x4055;
+    AdvancedLowPcodeProgram program{entry};
+    const auto condition = advanced_unique(0x200, 1);
+    program.add(low_pcode::INT_EQUAL(condition, advanced_reg(0x10, 8), advanced_reg(0x18, 8)));
+    program.cbranch("equal", condition);
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(0, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+    program.label("equal");
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(1, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto providers = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"signed_pointer", "int8_t *", 0x10, 8},
+                             {"unsigned_pointer", "uint8_t *", 0x18, 8}}),
+        advanced_common_types());
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "compare_unrelated_object_pointers",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("(uint8_t *)signed_pointer == unsigned_pointer"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<uint8_t *>"), std::string::npos) << run->result.c_source;
+}
+
+/// Avoids casting an object pointer to void* when C++ already permits comparing it with a void pointer.
+TEST(DecompilerLowPcode, AvoidsRedundantCastForVoidPointerComparisonInCppMode) {
+    constexpr std::uint64_t entry = 0x4058;
+    AdvancedLowPcodeProgram program{entry};
+    const auto condition = advanced_unique(0x208, 1);
+    program.add(low_pcode::INT_EQUAL(condition, advanced_reg(0x10, 8), advanced_reg(0x18, 8)));
+    program.cbranch("equal", condition);
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(0, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+    program.label("equal");
+    program.add(low_pcode::COPY(advanced_reg(0, 4), advanced_const(1, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    auto providers = advanced_metadata(
+        entry, "uint32", Storage{"registers", 0, 4},
+        advanced_parameters({{"opaque_pointer", "void *", 0x10, 8},
+                             {"object_pointer", "uint8_t *", 0x18, 8}}),
+        std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "compare_void_and_object_pointers",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("opaque_pointer == object_pointer"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<void *>(object_pointer)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps an explicit pointer-to-integer cast compact in C++ mode.
+TEST(DecompilerLowPcode, PreservesCompactExplicitPointerToIntegerCastInCppMode) {
+    constexpr std::uint64_t entry = 0x4056;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::STORE(advanced_const(0x2040, 8), advanced_reg(0x10, 8), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    SymbolDescription stored_bits;
+    stored_bits.address = 0x2040;
+    stored_bits.name = "stored_pointer_bits";
+    stored_bits.kind = SymbolKind::data;
+    stored_bits.size = 8;
+    stored_bits.type_name = "uint64_t";
+    stored_bits.identity = 0x2040;
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0, 8},
+        advanced_parameters({{"value", "uint8_t *", 0x10, 8}}),
+        advanced_common_types(), {}, {std::move(stored_bits)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_pointer_bits", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("stored_pointer_bits = (uint64_t)value;"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint64_t>"), std::string::npos) << run->result.c_source;
+}
+
+/// Applies C array decay before converting a stack-array address to an integer in C++ mode.
+TEST(DecompilerLowPcode, ReinterpretsStackArrayDecayWhenReturningPointerBitsAsIntegerInCppMode) {
+    constexpr std::uint64_t entry = 0x40d0;
+    constexpr std::uint64_t array_stack_offset = static_cast<std::uint64_t>(-0x40);
+    AdvancedLowPcodeProgram program{entry};
+    const auto array_address = advanced_unique(0x1c0, 8);
+    program.add(low_pcode::INT_ADD(array_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::COPY(advanced_reg(0, 8), array_address));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(array_type("WordArray", "uint64_t", 4, 8));
+    auto values = variable("values", "WordArray", Storage{"stack", array_stack_offset, 32});
+    values.isolated = true;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8}, {}, std::move(types), {}, {},
+                                       {{entry, {std::move(values)}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "return_array_pointer_bits",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const auto cast = run->result.c_source.find("reinterpret_cast<uint64_t>(");
+    ASSERT_NE(cast, std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("values", cast), std::string::npos) << run->result.c_source;
+}
+
+/// Keeps an integer read from a one-element global array wrapper scalar in C++ mode.
+/// The native C printer renders the sole scalar member as `[0]`; C++ pointer-cast handling must not mistake that
+/// lvalue for the array's address and emit an invalid reinterpret_cast from the integer value.
+TEST(DecompilerLowPcode, KeepsScalarValueFromSingleElementGlobalArrayWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40d1;
+    constexpr std::uint64_t global_address = 0x24a0;
+    AdvancedLowPcodeProgram program{entry};
+    const auto loaded_value = advanced_unique(0x1b0, 4);
+    program.add(low_pcode::COPY(loaded_value, StorageLocation{"data", global_address, 4}));
+    program.add(low_pcode::COPY(advanced_reg(0, 4), loaded_value));
+    program.add(low_pcode::RETURN(advanced_reg(0, 4)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("long", 4, TypeKind::signed_integer));
+    types.push_back(legacy_type("int4", 4, TypeKind::signed_integer));
+    types.push_back(array_type("OneLongCell", "long", 1, 4));
+    TypeDescription wrapper;
+    wrapper.name = "OneLongState";
+    wrapper.size = 4;
+    wrapper.declaration = "struct OneLongState { int32 _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "OneLongCell", 0}};
+    types.push_back(std::move(wrapper));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "scalar_array_state";
+    global.kind = SymbolKind::data;
+    global.size = 4;
+    global.type_name = "OneLongState";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "int4", Storage{"registers", 0, 4}, {}, std::move(types), {},
+                                       {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "read_scalar_array_wrapper",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("scalar_array_state._value[0]"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast"), std::string::npos) << run->result.c_source;
+}
+
+/// Does not wrap an explicit P-Code pointer-to-integer return conversion a second time in C++ mode.
+TEST(DecompilerLowPcode, DoesNotDuplicateExplicitPointerIntegerCastAtReturnInCppMode) {
+    constexpr std::uint64_t entry = 0x40c2;
+    AdvancedLowPcodeProgram program{entry};
+    const auto return_register = advanced_reg(0, 8);
+    program.add(low_pcode::operation(PcodeOpcode::cast, return_register, {advanced_reg(0x10, 8)}));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    auto providers = advanced_metadata(entry, "int64_t", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"pointer_value", "uint8_t *", 0x10, 8}}),
+                                       advanced_common_types());
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "casted_pointer_integer_return",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("return (undefined8)pointer_value;"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(undefined8)(undefined8)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Emits one conversion when a pointer-valued COPY is returned as an integer.
+TEST(DecompilerLowPcode, DoesNotRepeatPointerToIntegerCopyCastAtReturnInCppMode) {
+    constexpr std::uint64_t entry = 0x40c4;
+    constexpr std::uint64_t global_address = 0x23a0;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(advanced_reg(0, 8), StorageLocation{"data", global_address, 8}));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    SymbolDescription heap;
+    heap.address = global_address;
+    heap.name = "opaque_heap_handle";
+    heap.kind = SymbolKind::data;
+    heap.size = 8;
+    heap.type_name = "void *";
+    heap.identity = global_address;
+    auto providers = advanced_metadata(entry, "int64_t", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(heap)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "pointer_integer_copy_return",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const auto first_cast = run->result.c_source.find("reinterpret_cast<");
+    ASSERT_NE(first_cast, std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<", first_cast + 1), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps an explicit narrowing pointer-to-integer cast compact in a call argument.
+TEST(DecompilerLowPcode, PreservesCompactExplicitNarrowPointerIntegerCastInCppMode) {
+    constexpr std::uint64_t entry = 0x4057;
+    constexpr std::uint64_t callee_entry = 0x4068;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt, {Storage{"program", callee_entry, 8}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    const auto caller_parameters = advanced_parameters({{"value", "uint8_t *", 0x10, 8}});
+    const auto callee_parameters = advanced_parameters({{"value", "uint32", 0x10, 4}});
+    const auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt, callee_parameters);
+    std::vector<SymbolDescription> symbols{SymbolDescription{callee_entry, "take_low_pointer_bits", "",
+                                                              SymbolKind::function}};
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, caller_parameters,
+                                       advanced_common_types(), {{callee_entry, callee}}, std::move(symbols));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_pointer_low_bits", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("take_low_pointer_bits((uint32)value)"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<uint32>"), std::string::npos) << run->result.c_source;
+}
+
+/// Preserves direct-call argument order and compact explicit P-Code casts in C++ mode.
+TEST(DecompilerLowPcode, PreservesCallArgumentOrderWithCompactExplicitCasts) {
+    constexpr std::uint64_t entry = 0x4054;
+    constexpr std::uint64_t callee_entry = 0x4064;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt, {Storage{"program", callee_entry, 8}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("uint16_t *", "uint16_t"));
+    const auto caller_parameters = advanced_parameters({{"first", "uint8_t *", 0x10, 8},
+                                                         {"second", "uint8_t *", 0x18, 8},
+                                                         {"third", "uint8_t *", 0x20, 8},
+                                                         {"fourth", "uint8_t *", 0x28, 8}});
+    const auto callee_parameters = advanced_parameters({{"first", "uint8_t *", 0x10, 8},
+                                                         {"second", "uint16_t *", 0x18, 8},
+                                                         {"third", "uint8_t *", 0x20, 8},
+                                                         {"fourth", "uint16_t *", 0x28, 8}});
+    const auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt, callee_parameters);
+    std::vector<SymbolDescription> symbols{SymbolDescription{callee_entry, "typed_pointer_call", "", SymbolKind::function}};
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, caller_parameters,
+                                       std::move(types), {{callee_entry, callee}}, std::move(symbols));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "call_order_with_casts", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const std::regex ordered_call{
+        R"(typed_pointer_call\s*\(\s*first\s*,\s*\(uint16_t \*\)second\s*,\s*third\s*,\s*\(uint16_t \*\)fourth\s*\))"};
+    EXPECT_TRUE(std::regex_search(run->result.c_source, ordered_call)) << run->result.c_source;
+}
+
+/// Applies a native cast after a structure's pointer array field decays to an incompatible pointer return type.
+TEST(DecompilerLowPcode, EmitsStaticCastForArrayDecayToIncompatiblePointerReturnInCppMode) {
+    constexpr std::uint64_t entry = 0x405e;
+    AdvancedLowPcodeProgram program{entry};
+    const auto field_address = advanced_unique(0x130, 8);
+    const Storage return_register{"registers", 0, 8};
+    const Storage holder_parameter{"registers", 0x10, 8};
+    program.add(low_pcode::PTRSUB(field_address, holder_parameter, advanced_const(0, 8)));
+    program.add(low_pcode::COPY(return_register, field_address));
+    program.add(low_pcode::RETURN(return_register));
+
+    auto types = advanced_common_types();
+    types.push_back(array_type("uint8_pointer_array7", "uint8_t *", 7, 8));
+    TypeDescription holder;
+    holder.name = "PointerArrayHolder";
+    holder.size = 56;
+    holder.declaration = "struct PointerArrayHolder { uint8_t *items[7]; };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"items", "uint8_pointer_array7", 0}};
+    types.push_back(std::move(holder));
+    types.push_back(pointer_type("PointerArrayHolder *", "PointerArrayHolder"));
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("void **", "void *"));
+    const auto parameters = advanced_parameters({{"holder", "PointerArrayHolder *", 0x10, 8}});
+    auto providers = advanced_metadata(entry, "void **", return_register, parameters, std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "array_decay_pointer_field_return",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "return static_cast<void **>(static_cast<void *>(holder->items));"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Applies a native cast when an array field decays to an incompatible direct-call pointer parameter.
+TEST(DecompilerLowPcode, EmitsStaticCastForArrayDecayToIncompatibleCallArgumentInCppMode) {
+    constexpr std::uint64_t entry = 0x405d;
+    constexpr std::uint64_t callee_entry = 0x406d;
+    AdvancedLowPcodeProgram program{entry};
+    const auto field_address = advanced_unique(0x140, 8);
+    program.add(low_pcode::PTRSUB(field_address, advanced_reg(0x18, 8), advanced_const(0, 8)));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), field_address));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt, {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(array_type("uint8_pointer_array7", "uint8_t *", 7, 8));
+    TypeDescription holder;
+    holder.name = "PointerArrayHolder";
+    holder.size = 56;
+    holder.declaration = "struct PointerArrayHolder { uint8_t *items[7]; };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"items", "uint8_pointer_array7", 0}};
+    types.push_back(std::move(holder));
+    types.push_back(pointer_type("PointerArrayHolder *", "PointerArrayHolder"));
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("void **", "void *"));
+
+    const auto caller_parameters = advanced_parameters({{"holder", "PointerArrayHolder *", 0x18, 8}});
+    const auto callee_parameters = advanced_parameters({{"values", "void **", 0x10, 8}});
+    const auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt, callee_parameters);
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_pointer_array";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, caller_parameters,
+                                       std::move(types), {{callee_entry, callee}}, {std::move(callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "array_decay_pointer_field_call",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "consume_pointer_array(static_cast<void **>(static_cast<void *>(holder->items)))"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Recovers the declared array field when HighType propagation widens an offset-zero call argument.
+TEST(DecompilerLowPcode, EmitsStaticCastForWidenedZeroOffsetArrayFieldCallArgumentInCppMode) {
+    constexpr std::uint64_t entry = 0x405e;
+    constexpr std::uint64_t callee_entry = 0x406e;
+    AdvancedLowPcodeProgram program{entry};
+    const auto field_address = advanced_unique(0x148, 8);
+    program.add(low_pcode::PTRSUB(field_address, advanced_reg(0x18, 8), advanced_const(0, 8)));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, field_address}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(array_type("uint8_pointer_array7", "uint8_t *", 7, 8));
+    TypeDescription holder;
+    holder.name = "PointerArrayHolder";
+    holder.size = 56;
+    holder.declaration = "struct PointerArrayHolder { uint8_t *items[7]; };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"items", "uint8_pointer_array7", 0}};
+    types.push_back(std::move(holder));
+    types.push_back(pointer_type("PointerArrayHolder *", "PointerArrayHolder"));
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("void **", "void *"));
+
+    const auto caller_parameters = advanced_parameters({{"holder", "PointerArrayHolder *", 0x18, 8}});
+    const auto callee_parameters = advanced_parameters({{"values", "void **", 0x10, 8}});
+    const auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt, callee_parameters);
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_pointer_array";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, caller_parameters,
+                                       std::move(types), {{callee_entry, callee}}, {std::move(callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "widened_zero_offset_array_field_call",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "consume_pointer_array(static_cast<void **>(static_cast<void *>(holder->items))"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Casts a void-pointer call result before returning it as a typed object pointer in C++ mode.
+TEST(DecompilerLowPcode, EmitsStaticCastForIncompatibleObjectPointerCallResultInCppMode) {
+    constexpr std::uint64_t entry = 0x405f;
+    constexpr std::uint64_t callee_entry = 0x406f;
+    AdvancedLowPcodeProgram program{entry};
+    const Storage return_register{"registers", 0, 8};
+    program.add(low_pcode::operation(PcodeOpcode::call, return_register,
+                                     {Storage{"program", callee_entry, 8}}));
+    program.add(low_pcode::RETURN(return_register));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("uint8_t **", "uint8_t *"));
+    const auto callee = make_prototype("generic_lowpcode_cc", "void *", return_register, {});
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "create_opaque_pointer";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "uint8_t **", return_register, {}, std::move(types),
+                                       {{callee_entry, callee}}, {std::move(callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "pointer_call_result_cast",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("return static_cast<uint8_t **>(pvVar1);"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses the declared global type when a direct call result is assigned to a global pointer in C++ mode.
+TEST(DecompilerLowPcode, EmitsStaticCastForOpaqueCallResultAssignedToGlobalPointerInCppMode) {
+    constexpr std::uint64_t entry = 0x4060;
+    constexpr std::uint64_t callee_entry = 0x4070;
+    constexpr std::uint64_t global_address = 0x2080;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::operation(PcodeOpcode::call, advanced_reg(0, 8),
+                                     {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::STORE(advanced_const(global_address, 8), advanced_reg(0, 8), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(pointer_type("uint8_t **", "uint8_t *"));
+    const auto callee = make_prototype("generic_lowpcode_cc", "void *", std::nullopt, {});
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "create_opaque_pointer";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    SymbolDescription global_symbol;
+    global_symbol.address = global_address;
+    global_symbol.name = "typed_global";
+    global_symbol.kind = SymbolKind::data;
+    global_symbol.size = 8;
+    global_symbol.type_name = "uint8_t **";
+    global_symbol.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, callee}},
+                                       {std::move(callee_symbol), std::move(global_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "global_pointer_call_result_cast",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("typed_global = static_cast<uint8_t **>("), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps the direct call and its compact C cast when the decompiler supplies a receiver conversion.
+TEST(DecompilerLowPcode, KeepsDirectCallAndCompactReceiverConversionInCppMode) {
+    constexpr std::uint64_t entry = 0x40a3;
+    constexpr std::uint64_t callee_entry = 0x40b3;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                    {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription base;
+    base.name = "Asset";
+    base.size = 8;
+    base.declaration = "struct Asset { uint64_t vtable; };";
+    base.kind = TypeKind::structure;
+    base.fields = {TypeFieldDescription{"vtable", "uint64_t", 0}};
+    TypeDescription derived;
+    derived.name = "ScriptAsset";
+    derived.size = 16;
+    derived.declaration = "struct ScriptAsset { uint64_t vtable; uint64_t payload; };";
+    derived.kind = TypeKind::structure;
+    derived.fields = {TypeFieldDescription{"vtable", "uint64_t", 0},
+                      TypeFieldDescription{"payload", "uint64_t", 8}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(base));
+    types.push_back(std::move(derived));
+    types.push_back(pointer_type("Asset *", "Asset"));
+    types.push_back(pointer_type("ScriptAsset *", "ScriptAsset"));
+
+    PrototypeParameterDescription caller_this{"this", "ScriptAsset *", Storage{"registers", 0x10, 8}};
+    caller_this.this_pointer = true;
+    PrototypeParameterDescription callee_this{"this", "Asset *", Storage{"registers", 0x10, 8}};
+    callee_this.this_pointer = true;
+    auto callee = make_prototype("__thiscall", "void", std::nullopt, {std::move(callee_this)});
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "_Asset";
+    callee_symbol.namespace_name = "engine::Asset";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8},
+                                       {std::move(caller_this)}, std::move(types),
+                                       {{callee_entry, std::move(callee)}}, {std::move(callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "script_asset_direct_destructor_call",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("engine::Asset::_Asset((Asset *)this);"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<Asset *>"), std::string::npos) << run->result.c_source;
 }
 
 /// Verifies that a user-selected stack-structure type controls native C member selection.
@@ -832,6 +2197,537 @@ TEST(DecompilerLowPcode, AppliesFunctionDefinitionSignatureToIndirectCall) {
     expect_complete_analysis(run->result);
     const std::regex typed_callback_call{R"(\(\*callback\)\s*\(\s*object\s*,\s*index\s*\))"};
     EXPECT_TRUE(std::regex_search(run->result.c_source, typed_callback_call)) << run->result.c_source;
+}
+
+/// Adds a function-pointer type at the indirect call site when imported storage only says void*.
+TEST(DecompilerLowPcode, CastsOpaquePointerBeforeIndirectCallInCppMode) {
+    constexpr std::uint64_t entry = 0x40b1U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(advanced_effect(PcodeOpcode::call_ind, {advanced_reg(0x20U, 8U)}));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0U, 8U}, advanced_parameters({{"callback", "void *", 0x20U, 8U}}),
+        advanced_common_types());
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "opaque_indirect_callback",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<void (*)(void)>"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("callback))();"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Preserves pointer bits when a function pointer participates in integer masking and is then stored as a callback.
+TEST(DecompilerLowPcode, CastsFunctionPointerAroundIntegerBitwiseOperationInCppMode) {
+    constexpr std::uint64_t entry = 0x40b2U;
+    constexpr std::uint64_t slot_address = 0x2310U;
+    AdvancedLowPcodeProgram program{entry};
+    const auto encoded_handler = advanced_unique(0x1d0U, 8U);
+    program.add(low_pcode::INT_XOR(encoded_handler, advanced_reg(0x10U, 8U), advanced_const(0x1234U, 8U)));
+    program.add(low_pcode::COPY(StorageLocation{"data", slot_address, 8U}, encoded_handler));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 8U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+
+    SymbolDescription slot;
+    slot.address = slot_address;
+    slot.name = "callback_slot";
+    slot.kind = SymbolKind::data;
+    slot.size = 8U;
+    slot.type_name = "Handler *";
+    slot.identity = slot_address;
+
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U}}),
+                                       std::move(types), {}, {std::move(slot)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "masked_callback_pointer",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("0x1234"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("callback_slot ="), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<uint8>(handler)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps a declared integer global integral when a function pointer is the other XOR operand.
+TEST(DecompilerLowPcode, KeepsIntegralGlobalOutOfPointerBitwiseCastInCppMode) {
+    constexpr std::uint64_t entry = 0x40b7U;
+    constexpr std::uint64_t global_address = 0x2340U;
+    AdvancedLowPcodeProgram program{entry};
+    const auto mixed_bits = advanced_unique(0x200U, 8U);
+    program.add(low_pcode::INT_XOR(mixed_bits, StorageLocation{"data", global_address, 8U},
+                                   advanced_reg(0x10U, 8U)));
+    program.add(low_pcode::COPY(advanced_reg(0U, 8U), mixed_bits));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    SymbolDescription integer_global;
+    integer_global.address = global_address;
+    integer_global.name = "integer_cookie";
+    integer_global.kind = SymbolKind::data;
+    integer_global.size = 8U;
+    integer_global.type_name = "uint64_t";
+    integer_global.identity = global_address;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U}}),
+                                       std::move(types), {}, {std::move(integer_global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "integer_global_and_function_pointer_xor",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("integer_cookie ^ reinterpret_cast<uint8>(handler)"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint8>(integer_cookie)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Treats a one-element function-pointer array member as its scalar value in integer bitwise operations.
+TEST(DecompilerLowPcode, CastsFunctionTypeValueAroundIntegerBitwiseOperationInCppMode) {
+    constexpr std::uint64_t entry = 0x40b4U;
+    AdvancedLowPcodeProgram program{entry};
+    const auto callback_address = advanced_unique(0x1d0U, 8U);
+    const auto callback_value = advanced_unique(0x1d8U, 8U);
+    const auto handler_bits = advanced_unique(0x1e0U, 8U);
+    program.add(low_pcode::PTRSUB(callback_address, advanced_reg(0x10U, 8U), advanced_const(0U, 8U)));
+    program.add(low_pcode::LOAD(callback_value, callback_address, "data"));
+    program.add(low_pcode::INT_XOR(handler_bits, callback_value, advanced_const(0x1234U, 8U)));
+    program.add(low_pcode::COPY(advanced_reg(0U, 8U), handler_bits));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(array_type("Handler_array", "Handler *", 1U, 8U));
+    TypeDescription holder;
+    holder.name = "CallbackHolder";
+    holder.size = 8U;
+    holder.declaration = "struct CallbackHolder { void_t (*callback[1])(void); };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"callback", "Handler_array", 0U}};
+    types.push_back(std::move(holder));
+    types.push_back(pointer_type("CallbackHolder *", "CallbackHolder"));
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"holder", "CallbackHolder *", 0x10U, 8U}}),
+                                       std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "masked_function_type_value",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<uint8>(holder->callback[0])"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Resolves a first-field function pointer before the same-sized one-field global aggregate in C++ mode.
+TEST(DecompilerLowPcode, CastsFirstFieldOfSingleFieldGlobalFunctionPointerAggregateInCppMode) {
+    constexpr std::uint64_t entry = 0x40b5U;
+    constexpr std::uint64_t global_address = 0x2320U;
+    AdvancedLowPcodeProgram program{entry};
+    const auto handler_bits = advanced_unique(0x1f0U, 8U);
+    program.add(low_pcode::INT_XOR(handler_bits, StorageLocation{"data", global_address, 8U},
+                                   advanced_const(0x1234U, 8U)));
+    program.add(low_pcode::COPY(advanced_reg(0U, 8U), handler_bits));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(array_type("Handler_array", "Handler *", 1U, 8U));
+    TypeDescription holder;
+    holder.name = "CallbackHolder";
+    holder.size = 8U;
+    holder.declaration = "struct CallbackHolder { void_t (*callback[1])(void); };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"callback", "Handler_array", 0U}};
+    types.push_back(std::move(holder));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "callback_holder";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "CallbackHolder";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0U, 8U}, {},
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "masked_global_callback", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<uint8>(callback_holder.callback[0])"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Preserves the compact explicit cast for an opaque pointer stored into a function-pointer global.
+TEST(DecompilerLowPcode, PreservesExplicitOpaqueToFunctionPointerCastInCppMode) {
+    constexpr std::uint64_t entry = 0x40b6U;
+    constexpr std::uint64_t global_address = 0x2330U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::STORE(advanced_const(global_address, 8U), advanced_reg(0x10U, 8U), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "callback_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "Handler *";
+    global.identity = global_address;
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0U, 8U},
+        advanced_parameters({{"opaque_callback", "void *", 0x10U, 8U}}), std::move(types), {},
+        {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_opaque_callback",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("callback_slot = (Handler *)opaque_callback;"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Recovers a function-pointer destination inside a one-element array field of a global wrapper.
+TEST(DecompilerLowPcode, CastsOpaqueValueIntoWrappedFunctionPointerArrayInCppMode) {
+    constexpr std::uint64_t entry = 0x40b9U;
+    constexpr std::uint64_t global_address = 0x2360U;
+    constexpr std::uint64_t store_global_address = 0x2370U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address, 8U}, advanced_reg(0x10U, 8U)));
+    program.add(low_pcode::STORE(advanced_const(store_global_address, 8U), advanced_reg(0x10U, 8U), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(array_type("HandlerArray", "Handler *", 1U, 8U));
+    TypeDescription wrapper;
+    wrapper.name = "HandlerSlot";
+    wrapper.size = 8U;
+    wrapper.declaration = "struct HandlerSlot { Handler * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "HandlerArray", 0U}};
+    types.push_back(std::move(wrapper));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "handler_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "HandlerSlot";
+    global.identity = global_address;
+    SymbolDescription store_global;
+    store_global.address = store_global_address;
+    store_global.name = "handler_store_slot";
+    store_global.kind = SymbolKind::data;
+    store_global.size = 8U;
+    store_global.type_name = "HandlerSlot";
+    store_global.identity = store_global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"opaque_callback", "void *", 0x10U, 8U}}),
+                                       std::move(types), {}, {std::move(global), std::move(store_global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "wrapped_function_pointer_array",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("handler_slot._value[0] = reinterpret_cast<"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("handler_store_slot._value[0] = reinterpret_cast<"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(Handler * [1])"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("handler_slot._value[0] = opaque_callback;"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Adds the required function-pointer conversion only to a one-element callback field after integer bit operations.
+TEST(DecompilerLowPcode, CastsIntegerBitwiseResultIntoFunctionPointerArrayWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40bcU;
+    constexpr std::uint64_t global_address = 0x2390U;
+    AdvancedLowPcodeProgram program{entry};
+    const auto encoded_handler = advanced_unique(0x1d0U, 8U);
+    program.add(low_pcode::INT_XOR(encoded_handler, advanced_reg(0x10U, 8U), advanced_const(0x1234U, 8U)));
+    program.add(low_pcode::COPY(StorageLocation{"data", global_address, 8U}, encoded_handler));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    auto handler_pointer = pointer_type("Handler *", "Handler");
+    handler_pointer.size = 0U; // GZF pointer descriptors rely on the target ABI width during decompilation.
+    types.push_back(std::move(handler_pointer));
+    auto handler_array = array_type("HandlerArray", "Handler *", 1U, 8U);
+    handler_array.size = 0U; // Imported arrays of pointer types can also have no intrinsic size in the archive.
+    types.push_back(std::move(handler_array));
+    TypeDescription wrapper;
+    wrapper.name = "HandlerSlot";
+    wrapper.size = 8U;
+    wrapper.declaration = "struct HandlerSlot { Handler * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "HandlerArray", 0U}};
+    types.push_back(std::move(wrapper));
+
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "handler_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "HandlerSlot";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U}}),
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "encoded_wrapped_callback",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("handler_slot._value[0] = (Handler *)(reinterpret_cast<uint8>(handler)"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<Handler * [1]>"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps the STORE target an lvalue and attaches the required function-pointer conversion to its value.
+TEST(DecompilerLowPcode, CastsFunctionPointerStoreValueWithoutCastingItsTargetInCppMode) {
+    constexpr std::uint64_t entry = 0x40b8U;
+    constexpr std::uint64_t global_address = 0x2350U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::STORE(advanced_const(global_address, 8U), advanced_reg(0x10U, 8U), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(pointer_type("void *", "void"));
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "raw_function_slot";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "void *";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U}}),
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_function_pointer_as_object_pointer",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("raw_function_slot = "), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("raw_function_slot = reinterpret_cast<void *>(handler);"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<void *>(raw_function_slot)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses the pointee type of a named address when deciding whether an indirect STORE value needs conversion.
+TEST(DecompilerLowPcode, DoesNotCastScalarStoreValueToItsAddressPointerTypeInCppMode) {
+    constexpr std::uint64_t entry = 0x40b9U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::STORE(advanced_reg(0x10U, 8U), advanced_reg(0x18U, 4U), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0U, 8U},
+        advanced_parameters({{"destination", "uint32_t *", 0x10U, 8U}, {"value", "uint32", 0x18U, 4U}}),
+        advanced_common_types());
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_through_typed_pointer",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("*destination = value;"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("static_cast<uint32_t *>(value)"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint32_t *>(value)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Uses native reinterpret_cast when C++ stores an integer or object pointer in a function-pointer destination.
+TEST(DecompilerLowPcode, ReinterpretsIntegerAndObjectPointerFunctionPointerStoresInCppMode) {
+    constexpr std::uint64_t entry = 0x40baU;
+    constexpr std::uint64_t opaque_slot_address = 0x2370U;
+    constexpr std::uint64_t integer_slot_address = 0x2380U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::STORE(advanced_const(opaque_slot_address, 8U), advanced_reg(0x10U, 8U), "data"));
+    program.add(low_pcode::STORE(advanced_const(integer_slot_address, 8U), advanced_reg(0x18U, 8U), "data"));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(pointer_type("void *", "void"));
+
+    SymbolDescription opaque_slot;
+    opaque_slot.address = opaque_slot_address;
+    opaque_slot.name = "opaque_slot";
+    opaque_slot.kind = SymbolKind::data;
+    opaque_slot.size = 8U;
+    opaque_slot.type_name = "Handler *";
+    opaque_slot.identity = opaque_slot_address;
+    SymbolDescription integer_slot;
+    integer_slot.address = integer_slot_address;
+    integer_slot.name = "integer_slot";
+    integer_slot.kind = SymbolKind::data;
+    integer_slot.size = 8U;
+    integer_slot.type_name = "Handler *";
+    integer_slot.identity = integer_slot_address;
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0U, 8U},
+        advanced_parameters({{"opaque", "void *", 0x10U, 8U}, {"address_bits", "uint64_t", 0x18U, 8U}}),
+        std::move(types), {}, {std::move(opaque_slot), std::move(integer_slot)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_function_pointer_bits",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("opaque_slot = reinterpret_cast<Handler *>(opaque);"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("integer_slot = (Handler *)address_bits;"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<Handler *>((Handler *)address_bits)"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Preserves Ghidra's explicit function-pointer conversion when an integer-valued user-op result is called indirectly.
+TEST(DecompilerLowPcode, CastsUnspecializedUserOpResultToFunctionPointerInCppMode) {
+    constexpr std::uint64_t entry = 0x40bbU;
+    constexpr std::uint32_t userop_index = 42U;
+    constexpr std::uint64_t handler_slot_register = 0x40U;
+    const auto handler_value = advanced_unique(0x260U, 8U);
+    AdvancedLowPcodeProgram program{entry};
+    program.add(PcodeOp{recode::core::PcodeOpcode::call_other, handler_value,
+                        {advanced_const(userop_index, 8U), advanced_const(0x29U, 8U)}});
+    program.add(low_pcode::COPY(advanced_reg(handler_slot_register, 8U), handler_value));
+    program.add(advanced_effect(recode::core::PcodeOpcode::call_ind,
+                                {advanced_reg(handler_slot_register, 8U)}));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U}, {}, std::move(types), {}, {},
+                                       {{entry, {variable("handler_slot", "Handler *",
+                                                         Storage{"registers", handler_slot_register, 8U})}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "unspecialized_userop_function_pointer",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("pcVar1 = (code *)userop_42(0x29);"),
+              std::string::npos)
+        << run->result.c_source << "\n--- High P-Code ---\n" << run->result.high_pcode;
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<void (*)(void)>(pcVar1)"), std::string::npos)
+        << run->result.c_source << "\n--- High P-Code ---\n" << run->result.high_pcode;
 }
 
 /// Verifies a selected wide type still drives a cast when the native value occupies a narrow return register.
@@ -3034,6 +4930,48 @@ TEST(DecompilerFrontend, RegistersCompilerStackSpaceInExistingScopes) {
     ASSERT_EQ(result.raw_instructions.size(), 3U);
     EXPECT_FALSE(result.high_pcode.empty());
     EXPECT_NE(result.c_source.find("stack_cache_growth"), std::string::npos);
+}
+
+/// Selects a scalar field when a Low P-Code cast reads a full-width union field.
+TEST(DecompilerLowPcode, CastsFromFullWidthUnionMemberInsteadOfUnionObject) {
+    constexpr std::uint64_t entry = 0x40d0;
+    AdvancedLowPcodeProgram program{entry};
+    const auto member_address = advanced_unique(0x300, 8);
+    const auto union_value = advanced_unique(0x308, 4);
+    program.add(low_pcode::PTRSUB(member_address, advanced_reg(0x10, 8), advanced_const(8, 8)));
+    program.add(low_pcode::LOAD(union_value, member_address, "data"));
+    program.add(low_pcode::operation(PcodeOpcode::cast, advanced_reg(0, 4), {union_value}));
+    program.add(low_pcode::RETURN(advanced_reg(0, 4)));
+
+    TypeDescription misc;
+    misc.name = "SectionMisc";
+    misc.size = 4;
+    misc.declaration = "union SectionMisc { uint32_t PhysicalAddress; uint32_t VirtualSize; };";
+    misc.kind = TypeKind::union_type;
+    misc.fields = {TypeFieldDescription{"PhysicalAddress", "uint32", 0},
+                   TypeFieldDescription{"VirtualSize", "uint32", 0}};
+    TypeDescription header;
+    header.name = "SectionHeader";
+    header.size = 16;
+    header.declaration = "struct SectionHeader { uint64_t Name; SectionMisc Misc; uint32_t VirtualAddress; };";
+    header.kind = TypeKind::structure;
+    header.fields = {TypeFieldDescription{"Name", "uint64_t", 0},
+                     TypeFieldDescription{"Misc", "SectionMisc", 8},
+                     TypeFieldDescription{"VirtualAddress", "uint32", 12}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(misc));
+    types.push_back(std::move(header));
+    types.push_back(pointer_type("SectionHeader *", "SectionHeader"));
+    auto providers = advanced_metadata(entry, "int32", Storage{"registers", 0, 4},
+                                       advanced_parameters({{"section", "SectionHeader *", 0x10, 8}}),
+                                       std::move(types));
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "cast_union_member", std::move(providers));
+
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("PhysicalAddress"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(int4)section->Misc"), std::string::npos) << run->result.c_source;
 }
 
 /// Verifies that union/typedef declarations, signedness, explicit composite

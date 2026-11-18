@@ -3150,9 +3150,9 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Decompilation page limit must be from 1 through 2,000"));
         std::scoped_lock lock{mutex_};
-        const std::array<std::string, 4> all_values{
+        const std::array<std::string, 5> all_values{
             project_id_, std::string(after_function_identity), std::string(through_function_identity),
-            std::to_string(limit)};
+            std::string(through_function_identity), std::to_string(limit)};
         const std::array<std::string, 5> pending_values{
             project_id_, std::string(after_function_identity), std::string(through_function_identity),
             std::string(through_function_identity), std::to_string(limit)};

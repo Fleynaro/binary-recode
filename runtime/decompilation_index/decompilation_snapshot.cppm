@@ -676,7 +676,8 @@ public:
                     ++cursor;
                 const auto field_name = std::string_view{source}.substr(field_start, cursor - field_start);
                 const auto* aggregate = unwrap_typedef(current_type);
-                if (aggregate == nullptr || aggregate->kind != core::DataTypeKind::structure)
+                if (aggregate == nullptr || (aggregate->kind != core::DataTypeKind::structure &&
+                                             aggregate->kind != core::DataTypeKind::union_type))
                     break;
                 const core::DataTypeField* selected_field{};
                 for (const auto& field : aggregate->fields) {

@@ -56,6 +56,50 @@ TEST(SourceMaterializationTextRewrite, MapsReservedNativeTypeSpellingsToEmittedN
     EXPECT_NE(text.find("\"__crt_cached_ptd_host_\""), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, MapsHostTypesWithoutLeadingUnderscoresToEmittedAliases) {
+    const std::vector<std::pair<std::string, std::string>> spellings{
+        {"FILE", "::FILE_"},
+        {"SETJMP_FLOAT128", "::SETJMP_FLOAT128_"},
+    };
+    std::string text = "void f() { FILE* stream{}; SETJMP_FLOAT128* state{}; FILE(); "
+                       "/* FILE */ const char* note = \"SETJMP_FLOAT128\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_type_spellings(text, spellings, 4096U));
+    EXPECT_NE(text.find("::FILE_* stream"), std::string::npos) << text;
+    EXPECT_NE(text.find("::SETJMP_FLOAT128_* state"), std::string::npos) << text;
+    EXPECT_NE(text.find("FILE();"), std::string::npos) << text;
+    EXPECT_NE(text.find("/* FILE */"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"SETJMP_FLOAT128\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, DoesNotPrefixAlreadyQualifiedNativeTypesAgain) {
+    const std::vector<std::pair<std::string, std::string>> spellings{
+        {"_EXCEPTION_POINTERS", "::excpt_h::_EXCEPTION_POINTERS_"},
+    };
+    std::string text = "void f() { excpt_h::_EXCEPTION_POINTERS* existing{}; "
+                       "_EXCEPTION_POINTERS* native_name{}; other_h::_EXCEPTION_POINTERS* unrelated{}; "
+                       "::_EXCEPTION_POINTERS* global_scope{}; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_type_spellings(text, spellings, 4096U));
+    EXPECT_NE(text.find("excpt_h::_EXCEPTION_POINTERS_* existing"), std::string::npos) << text;
+    EXPECT_NE(text.find("::excpt_h::_EXCEPTION_POINTERS_* native_name"), std::string::npos) << text;
+    EXPECT_NE(text.find("other_h::_EXCEPTION_POINTERS* unrelated"), std::string::npos) << text;
+    EXPECT_NE(text.find("::excpt_h::_EXCEPTION_POINTERS_* global_scope"), std::string::npos) << text;
+    EXPECT_EQ(text.find("excpt_h::::excpt_h"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, DoesNotRewriteCallableNamesAsNativeTypeAliases) {
+    const std::vector<std::pair<std::string, std::string>> spellings{
+        {"_LocaleUpdate__", "::_LocaleUpdate__"},
+    };
+    std::string text = "void f() { _LocaleUpdate__(); _LocaleUpdate__* value{}; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_type_spellings(text, spellings, 4096U));
+    EXPECT_NE(text.find("{ _LocaleUpdate__();"), std::string::npos) << text;
+    EXPECT_NE(text.find("::_LocaleUpdate__* value"), std::string::npos) << text;
+    EXPECT_EQ(text.find("{ ::_LocaleUpdate__();"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RewritesQualifiedNativeTypeNamespacesToEmittedNamespaces) {
     core::NamespacePathMappingIndex mappings;
     mappings.current_by_original.emplace("__FrameHandler3", "FrameHandler3_ns");
@@ -101,7 +145,7 @@ TEST(SourceMaterializationTextRewrite, QualifiesKnownMsvcEnumValuesOutsideTheSel
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_known_msvc_enum_values(text, 4096U));
     EXPECT_NE(text.find("::__acrt_lock_id::__acrt_locale_lock"), std::string::npos) << text;
-    EXPECT_NE(text.find("::locale_status::uninitialized"), std::string::npos) << text;
+    EXPECT_NE(text.find("::crt_cached_ptd_host_ns::locale_status::uninitialized"), std::string::npos) << text;
     EXPECT_NE(text.find("::_anon_14174AEA::function_id::FlsGetValue_id"), std::string::npos) << text;
     EXPECT_NE(text.find("::AppPolicyProcessTerminationMethod::AppPolicyProcessTerminationMethod_ExitProcess"),
               std::string::npos)
@@ -110,6 +154,69 @@ TEST(SourceMaterializationTextRewrite, QualifiesKnownMsvcEnumValuesOutsideTheSel
     EXPECT_NE(text.find("// __acrt_locale_lock must remain a comment"), std::string::npos) << text;
     EXPECT_NE(text.find("\"FlsGetValue_id\""), std::string::npos) << text;
     EXPECT_NE(text.find("auto lock = ::__acrt_lock_id::__acrt_locale_lock;"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsRecoveredLocaleStatusAssignmentsToTheScopedEnum) {
+    std::string text =
+        "void f() { state._locale_status = locale_changed == 0; "
+        "if (state._locale_status == uninitialized) {} "
+        "// state._locale_status = false;\nconst char* note = \"_locale_status = true;\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_crt_locale_status_assignments(text, 4096U));
+    EXPECT_NE(text.find("state._locale_status = static_cast<::crt_cached_ptd_host_ns::locale_status>(locale_changed == 0);"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("state._locale_status == uninitialized"), std::string::npos) << text;
+    EXPECT_NE(text.find("// state._locale_status = false;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"_locale_status = true;\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RestoresScopedEnumTypeWhenIntegerCastFeedsEnumReturn) {
+    std::string text = "process_end_policy choose() { return (uint4)(value != zero); }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_enum_class_integer_returns(text, "process_end_policy", 4096U));
+    EXPECT_NE(text.find("return static_cast<process_end_policy>((uint4)(value != zero));"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, CastsWideLiteralsAtRecoveredMutableWcsncmpCalls) {
+    std::string text =
+        "int f(wchar_t* name) { return wcsncmp(name, L\"api-ms-\", 7); } "
+        "// wcsncmp(name, L\"ignored\", 7);\nconst char* note = \"wcsncmp(name, L'ignored', 7)\";";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_wcsncmp_wide_literal_arguments(text, 4096U));
+    EXPECT_NE(text.find("wcsncmp(name, const_cast<wchar_t*>(L\"api-ms-\"), 7)"), std::string::npos) << text;
+    EXPECT_NE(text.find("// wcsncmp(name, L\"ignored\", 7);"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"wcsncmp(name, L'ignored', 7)\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RemovesRepeatedNamespaceFromLoweredThisCallFunctionAddresses) {
+    std::string text =
+        "invoke(&__crt_seh_guarded_call_void::\n"
+        "       __crt_seh_guarded_call_void::operator_lambda_hash, value); "
+        "// &name::name::comment;\nconst char* note = \"&name::name::literal\";";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_duplicate_namespace_qualifiers(text, 4096U));
+    EXPECT_NE(text.find("invoke(&__crt_seh_guarded_call_void::\n       operator_lambda_hash, value)"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// &name::name::comment;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"&name::name::literal\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RemovesRepeatedNamespaceFromLoweredThisCallDirectCalls) {
+    std::string text =
+        "void caller() { __crt_seh_guarded_call_void::\n"
+        "  __crt_seh_guarded_call_void::operator_lambda_hash(value); "
+        "// __crt_seh_guarded_call_void::__crt_seh_guarded_call_void::operator_lambda_ignored();\n"
+        "const char* note = \"__crt_seh_guarded_call_void::__crt_seh_guarded_call_void::operator_lambda_ignored()\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_duplicate_namespace_qualifiers(text, 4096U));
+    EXPECT_NE(text.find("__crt_seh_guarded_call_void::\n  operator_lambda_hash(value)"), std::string::npos) << text;
+    EXPECT_NE(text.find("// __crt_seh_guarded_call_void::__crt_seh_guarded_call_void::operator_lambda_ignored();"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("\"__crt_seh_guarded_call_void::__crt_seh_guarded_call_void::operator_lambda_ignored()\""),
+              std::string::npos)
+        << text;
 }
 
 TEST(SourceMaterializationTextRewrite, AdaptsCCharacterStringReturnsToRecoveredPointerType) {
@@ -156,6 +263,20 @@ TEST(SourceMaterializationTextRewrite, RewritesVerifiedImportCallsToDirectFuncti
     EXPECT_EQ(text.find("recode_materialized_import_detail"), std::string::npos) << text;
     EXPECT_NE(text.find("// __imp_WriteFile(fake)"), std::string::npos) << text;
     EXPECT_NE(text.find("\"__imp_WriteFile(fake)\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RebindsImportedSlotInsideRecoveredFunctionPointerCast) {
+    std::string text =
+        "uint8 f() { return (*reinterpret_cast<uint8 (*)(undefined8,undefined8,void_t*)>(__imp_HeapSize))"
+        "(heap, 0, pointer); }";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"HeapSize", "KERNEL32_DLL::HeapSize", "KERNEL32_DLL", "types/libs/kernel32.h"}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("reinterpret_cast<uint8 (*)(undefined8,undefined8,void_t*)>(&KERNEL32_DLL::HeapSize)"),
+              std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("__imp_HeapSize"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, MaterializesHiddenAggregateReturnStorageForValueReturns) {
@@ -205,6 +326,19 @@ TEST(SourceMaterializationTextRewrite, RewritesWiderSubpiecesAsBoundedOffsetRead
     EXPECT_NE(text.find("\"text._18_2_\""), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RewritesSixteenByteVectorLanesAsSubpieceViews) {
+    std::string text =
+        "void f() { vector._16_16_ = lane; vector._0_16_ = lane; auto low_lane = vector._0_16_; "
+        "// ignored._16_16_\n const char* note = \"text._0_16_\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
+    EXPECT_NE(text.find("recode_materialized_subpiece<16U, 16U>(vector) = lane"), std::string::npos) << text;
+    EXPECT_NE(text.find("recode_materialized_subpiece<0U, 16U>(vector) = lane"), std::string::npos) << text;
+    EXPECT_NE(text.find("recode_materialized_subpiece<0U, 16U>(vector)"), std::string::npos) << text;
+    EXPECT_NE(text.find("// ignored._16_16_"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"text._0_16_\""), std::string::npos) << text;
+}
+
 /// Lowers generated fallback members to their byte offset because generated layouts represent gaps as padding arrays.
 TEST(SourceMaterializationTextRewrite, RewritesRawOffsetMembersWithoutTouchingCommentsOrLiterals) {
     std::string text =
@@ -235,6 +369,7 @@ TEST(SourceMaterializationTextRewrite, WrapsFixedUndefinedByteArraysForVectorAss
         "void f() { undefined1 auVar1 [32]; uint8_t bytes[8]; undefined1 (*vector_ptr) [16]; "
         "undefined1 (*array_ptr)[32] = (undefined1 (*)[32])&auVar1; uint8_t (*byte_ptr)[8]; "
         "undefined1 matrix[4][2]; *(undefined8 *)auVar1; *(undefined8 *)*array_ptr; "
+        "auto cookie_bits = reinterpret_cast<uint8>(auVar1); "
         "*(uint4 *)*byte_ptr; "
         "auVar1 = vmovntdq_avx(auVar1); // undefined1 ignored[16];\n"
         "const char* note = \"undefined1 text[16];\"; }";
@@ -247,10 +382,64 @@ TEST(SourceMaterializationTextRewrite, WrapsFixedUndefinedByteArraysForVectorAss
     EXPECT_NE(text.find("(recode_materialized_array<undefined1, 32U>*) auVar1.data()"), std::string::npos) << text;
     EXPECT_NE(text.find("*(undefined8 *) auVar1.data()"), std::string::npos) << text;
     EXPECT_NE(text.find("*(undefined8 *) (*array_ptr).data()"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<uint8>(auVar1.data())"), std::string::npos) << text;
     EXPECT_NE(text.find("*(uint4 *) (*byte_ptr).data()"), std::string::npos) << text;
     EXPECT_NE(text.find("undefined1 matrix[4][2]"), std::string::npos) << text;
     EXPECT_NE(text.find("// undefined1 ignored[16];"), std::string::npos) << text;
     EXPECT_NE(text.find("\"undefined1 text[16];\""), std::string::npos) << text;
+}
+
+/// Moves a non-lvalue integer reinterpret cast onto the pointer value being stored.
+TEST(SourceMaterializationTextRewrite, MovesIntegerReinterpretCastFromAssignmentTargetToValue) {
+    std::string text =
+        "void f(undefined8 slots[2], void_t* value, int index) { "
+        "reinterpret_cast<undefined8>(slots[index]) = value; "
+        "// reinterpret_cast<undefined8>(ignored) = value;\n"
+        "const char* note = \"reinterpret_cast<undefined8>(ignored) = value;\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_integer_casted_assignment_targets(text, 4096U));
+    EXPECT_NE(text.find("slots[index] = reinterpret_cast<undefined8>( value);"), std::string::npos) << text;
+    EXPECT_NE(text.find("// reinterpret_cast<undefined8>(ignored) = value;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"reinterpret_cast<undefined8>(ignored) = value;\""), std::string::npos) << text;
+}
+
+/// Emits one native underlying-type cast when an enum class is used as an array subscript.
+TEST(SourceMaterializationTextRewrite, CastsDeclaredEnumVariablesUsedAsArrayIndices) {
+    std::string text =
+        "void f(array_index index, array_index other) { auto a = table[index]; auto b = table[other + 1]; "
+        "// table[index]\nconst char* note = \"table[index]\"; }";
+    const std::array<std::string, 1> enum_variables{"index"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_enum_class_array_indices(text, enum_variables, 4096U));
+    EXPECT_NE(text.find("table[static_cast<::std::underlying_type_t<decltype(index)>>(index)]"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("table[other + 1]"), std::string::npos) << text;
+    EXPECT_NE(text.find("// table[index]"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"table[index]\""), std::string::npos) << text;
+}
+
+/// Recovers enum-class locals synthesized by decompilation even when the persisted variable map omits them.
+TEST(SourceMaterializationTextRewrite, FindsEnumClassTemporaryDeclarationsForArrayIndexRepair) {
+    std::string text =
+        "void f() {\n"
+        "  _anon_391CF84C::module_id _Var7;\n"
+        "  int4 ordinary_index;\n"
+        "  auto first = table[_Var7];\n"
+        "  auto second = table[ordinary_index];\n"
+        "  // _anon_391CF84C::module_id ignored;\n"
+        "  const char* note = \"_anon_391CF84C::module_id ignored;\";\n"
+        "}\n";
+    const auto enum_variables = source::SourceTextRewriter::collect_declared_variables_of_type(
+        text, [](std::string_view type) { return type == "_anon_391CF84C::module_id"; }, 4096U);
+
+    ASSERT_EQ(enum_variables, (std::vector<std::string>{"_Var7"}));
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_enum_class_array_indices(text, enum_variables, 4096U));
+    EXPECT_NE(text.find("table[static_cast<::std::underlying_type_t<decltype(_Var7)>>(_Var7)]"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("table[ordinary_index]"), std::string::npos) << text;
+    EXPECT_NE(text.find("// _anon_391CF84C::module_id ignored;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"_anon_391CF84C::module_id ignored;\""), std::string::npos) << text;
 }
 
 /// Preserves exact Ghidra float/double bit patterns while ignoring comments and string literals.
@@ -614,6 +803,204 @@ TEST(SourceMaterializationTextRewrite, QualifiesDirectCallsAndPreservesMembersAn
               "void caller() { engine::graphics::draw(); engine::graphics::draw(); obj.draw(); other::draw(); ~draw(); }");
 }
 
+TEST(SourceMaterializationTextRewrite, RetargetsRecoveredLambdaOperatorAddressToItsGeneratedNamespace) {
+    core::FunctionSnapshot callee;
+    callee.name = "operator()";
+    callee.namespace_name = "<lambda_6e4b09c48022b2350581041d5f6b0c4c>";
+    const auto source_name = source::SourceTextRewriter::qualified_function_name(callee);
+    std::string text =
+        "void caller() { recode_call::invoke(&::common_exit::__l2::" + source_name + ", closure); }";
+    const auto body_start = text.find('{') + 1U;
+
+    source::SourceTextRewriter::qualify_namespaced_calls(text, body_start, callee, source_name);
+
+    EXPECT_NE(text.find("&::" + source_name), std::string::npos) << text;
+    EXPECT_EQ(text.find("common_exit::__l2::" + source_name), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RetargetsPersistedSanitizedLambdaOperatorNames) {
+    for (const auto& [operator_name, owner_namespace, lambda_namespace] :
+         std::array{std::tuple{"operator__", "common_exit::__l2", "_lambda_6e4b09c48022b2350581041d5f6b0c4c"},
+                    std::tuple{"operator_", "_execute_onexit_table::__l2",
+                               "_lambda_f03950bc5685219e0bcd2087efbe011e"}}) {
+        core::FunctionSnapshot callee;
+        callee.name = operator_name;
+        callee.namespace_name = lambda_namespace;
+        const auto source_name = source::SourceTextRewriter::qualified_function_name(callee);
+        std::string text = "void caller() { recode_call::invoke(&::" + std::string{owner_namespace} + "::" +
+                           source_name + ", closure); }";
+        const auto body_start = text.find('{') + 1U;
+
+        source::SourceTextRewriter::qualify_namespaced_calls(text, body_start, callee, source_name);
+
+        EXPECT_NE(text.find("&::" + source_name), std::string::npos) << text;
+        EXPECT_EQ(text.find(std::string{owner_namespace} + "::" + source_name), std::string::npos) << text;
+    }
+}
+
+TEST(SourceMaterializationTextRewrite, RetargetsLambdaOperatorAddressesWithoutResolvedCalleeMetadata) {
+    std::string text =
+        "void caller() { recode_call::invoke(&::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__, closure); "
+        "::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__(closure); "
+        "// &::owner::_lambda_fake::operator_;\nconst char* note = \"&::owner::_lambda_fake::operator_\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, text.find('{') + 1U));
+    EXPECT_NE(text.find("invoke(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__(closure)"), std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// &::owner::_lambda_fake::operator_;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"&::owner::_lambda_fake::operator_\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RetargetsAbsoluteLambdaNamesWithoutDuplicatingGlobalScope) {
+    core::FunctionSnapshot callee;
+    callee.name = "operator__";
+    callee.namespace_name = "_lambda_6e4b09c48022b2350581041d5f6b0c4c";
+    std::string text =
+        "void caller() { recode_call::invoke(&common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__, closure); }";
+    const auto body_start = text.find('{') + 1U;
+
+    source::SourceTextRewriter::qualify_namespaced_calls(
+        text, body_start, callee, "::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__");
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, body_start)) << text;
+
+    EXPECT_NE(text.find("invoke(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"), std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("::::"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RetargetsLambdaAddressesAfterRepeatedGlobalQualifiers) {
+    std::string text =
+        "void caller() { recode_call::invoke(&::::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__, closure); }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, text.find('{') + 1U))
+        << text;
+    EXPECT_NE(text.find("invoke(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"), std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("::::"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RetargetsLambdaDirectCallsAfterRepeatedGlobalQualifiers) {
+    std::string text =
+        "void caller() { ::::common_exit::__l2::_lambda_6e4b09bc_::operator__(closure); }";
+
+    EXPECT_TRUE(SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, text.find('{') + 1U)) << text;
+    EXPECT_TRUE(SourceTextRewriter::rewrite_lambda_type_scope_qualifiers(text, 4096U)) << text;
+    EXPECT_NE(text.find("::_lambda_6e4b09bc::operator__(closure)"), std::string::npos) << text;
+    EXPECT_EQ(text.find("::::"), std::string::npos) << text;
+    EXPECT_EQ(text.find("common_exit::__l2"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RewritesLambdaTypeNamesWhenUsedAsMaterializedNamespaceScopes) {
+    std::string text =
+        "common_flush_all::__l2::_lambda_ab61a845afdef5b7c387490eaf3616ee_::unnamed::__l4::"
+        "_lambda_c5860995281e5c4ce005b3de8f5874ee_* value; "
+        "// _lambda_6e4b09c48022b2350581041d5f6b0c4c_::operator__();\n"
+        "const char* note = \"_lambda_6e4b09c48022b2350581041d5f6b0c4c_::operator__()\";";
+
+    EXPECT_TRUE(SourceTextRewriter::rewrite_lambda_type_scope_qualifiers(text, 4096U)) << text;
+    EXPECT_NE(text.find("::_lambda_c5860995281e5c4ce005b3de8f5874ee_"), std::string::npos) << text;
+    EXPECT_NE(text.find("common_flush_all::__l2::_lambda_ab61a845afdef5b7c387490eaf3616ee::unnamed::__l4"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// _lambda_6e4b09c48022b2350581041d5f6b0c4c_::operator__();"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("\"_lambda_6e4b09c48022b2350581041d5f6b0c4c_::operator__()\""), std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsStringLiteralAssignmentsToMutableBytePointersOnly) {
+    std::string text =
+        "void caller() { uint1* bytes; int1* chars; const char* read_only; wchar_t* wide; "
+        "bytes = \"\"; chars = \"text\"; read_only = \"const\"; wide = L\"wide\"; "
+        "// bytes = \"comment\";\nconst char* note = \"bytes = \\\"literal\\\";\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_character_string_literal_pointer_assignments(
+        text, text.find('{') + 1U));
+    EXPECT_NE(text.find("bytes = reinterpret_cast<uint1*>(const_cast<char*>(\"\"))"), std::string::npos) << text;
+    EXPECT_NE(text.find("chars = reinterpret_cast<int1*>(const_cast<char*>(\"text\"))"), std::string::npos) << text;
+    EXPECT_NE(text.find("read_only = \"const\""), std::string::npos) << text;
+    EXPECT_NE(text.find("wide = const_cast<wchar_t*>(L\"wide\")"), std::string::npos) << text;
+    EXPECT_NE(text.find("// bytes = \"comment\";"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"bytes = \\\"literal\\\";\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, AddsNoexceptOnlyToTheRecoveredMsizeBaseDefinition) {
+    std::string text = "uint8 __cdecl _msize_base(void_t* block)\n{ return 0; }\n"
+                       "void caller() { _msize_base(nullptr); }\n"
+                       "const char* note = \"__cdecl _msize_base(void_t*)\";\n";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_host_msize_base_exception_spec(text));
+    EXPECT_NE(text.find("_msize_base(void_t* block) noexcept\n{"), std::string::npos) << text;
+    EXPECT_NE(text.find("_msize_base(nullptr);"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"__cdecl _msize_base(void_t*)\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ValueInitializesOnlyZeroCastsToKnownAggregateTypes) {
+    const std::vector<std::string> aggregate_types{"__crt_stdio_stream_data::__crt_stdio_stream_data_u_0"};
+    std::string text =
+        "void f() { field = (__crt_stdio_stream_data::__crt_stdio_stream_data_u_0)0x0; "
+        "other = (integer_union)1; // field = (union_type)0;\n"
+        "const char* note = \"field = (union_type)0;\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_zero_integer_casts_to_aggregate_types(text, aggregate_types));
+    EXPECT_NE(text.find("field = __crt_stdio_stream_data::__crt_stdio_stream_data_u_0{};"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("other = (integer_union)1;"), std::string::npos) << text;
+    EXPECT_NE(text.find("// field = (union_type)0;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"field = (union_type)0;\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ValueInitializesOnlyDirectZeroAssignmentsToKnownAggregateGlobals) {
+    std::string text = R"(void f() { internal_state = 0; ns::other_state = 0x00UL; object.internal_state = 0;
+                         unlisted_state = 0; internal_state = 1; internal_state == 0;
+                         const char* note = "internal_state = 0;"; })";
+    const std::vector<std::string> aggregate_globals{"internal_state", "ns::other_state"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_zero_assignments_to_aggregate_globals(text, aggregate_globals));
+    EXPECT_NE(text.find("internal_state = {};"), std::string::npos) << text;
+    EXPECT_NE(text.find("ns::other_state = {};"), std::string::npos) << text;
+    EXPECT_NE(text.find("object.internal_state = 0;"), std::string::npos) << text;
+    EXPECT_NE(text.find("unlisted_state = 0;"), std::string::npos) << text;
+    EXPECT_NE(text.find("internal_state = 1;"), std::string::npos) << text;
+    EXPECT_NE(text.find("internal_state == 0;"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"internal_state = 0;\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsStringLiteralsForMutableCharacterPointerParametersOnly) {
+    core::FunctionSnapshot callee;
+    callee.name = "try_get_function_slow";
+    core::FunctionSignature signature;
+    signature.parameters = {
+        core::FunctionParameter{.name = "id", .type = core::DataTypeId{"type.enum"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "name", .type = core::DataTypeId{"type.int1.pointer"}, .ordinal = 1U},
+        core::FunctionParameter{.name = "first", .type = core::DataTypeId{"type.module.pointer"}, .ordinal = 2U},
+        core::FunctionParameter{.name = "second", .type = core::DataTypeId{"type.module.pointer"}, .ordinal = 3U},
+        core::FunctionParameter{.name = "read_only", .type = core::DataTypeId{"type.const_char.pointer"},
+                                .ordinal = 4U},
+    };
+    callee.signature = std::move(signature);
+    const std::vector<std::string> parameter_types{"function_id", "int1*", "module_id*", "module_id*",
+                                                    "const char*"};
+    std::string text =
+        "void caller() { try_get_function_slow(id, \"module\", first, \"module-id\", \"read-only\"); "
+        "other_call(\"unchanged\"); /* try_get_function_slow(id, \"comment\", first); */ }";
+    const auto body_start = text.find('{') + 1U;
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_character_string_literal_arguments(
+        text, body_start, callee, "try_get_function_slow", parameter_types));
+    EXPECT_NE(text.find("reinterpret_cast<int1*>(const_cast<char*>(\"module\"))"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<module_id*>(const_cast<char*>(\"module-id\"))"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find(", \"read-only\")"), std::string::npos) << text;
+    EXPECT_NE(text.find("other_call(\"unchanged\")"), std::string::npos) << text;
+    EXPECT_NE(text.find("/* try_get_function_slow(id, \"comment\", first); */"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsMismatchedDirectCallAritiesAndPreservesOtherText) {
     core::FunctionSnapshot callee;
     callee.name = "FUN_14000132C";
@@ -667,6 +1054,25 @@ TEST(SourceMaterializationTextRewrite, CountsExplicitReceiverForThiscallArity) {
         text, body_start, callee, "operator_lambda"));
     EXPECT_NE(text.find("guarded::operator_lambda(receiver, param_1, param_2, param_3)"), std::string::npos)
         << text;
+    EXPECT_EQ(text.find("recode_call::invoke"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, CountsCallingConventionReceiverWhenThiscallFlagIsMissing) {
+    core::FunctionSnapshot callee;
+    callee.name = "operator__";
+    callee.namespace_name = "_lambda_6e4b09bc";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.calling_convention.name = "__thiscall";
+    // Imports can retain __thiscall while leaving the separate thisCall bit unset. The declaration renderer still
+    // adds a synthetic receiver, so direct-call arity matching must count that argument too.
+    callee.signature = std::move(signature);
+    std::string text = "void caller() { _lambda_6e4b09bc::operator__(closure); }";
+    const auto body_start = text.find('{') + 1U;
+
+    EXPECT_FALSE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body_start, callee, "operator__"));
+    EXPECT_NE(text.find("_lambda_6e4b09bc::operator__(closure)"), std::string::npos) << text;
     EXPECT_EQ(text.find("recode_call::invoke"), std::string::npos) << text;
 }
 
@@ -745,6 +1151,63 @@ TEST(SourceMaterializationTextRewrite, PreservesDirectThiscallCallsWhenSignature
     EXPECT_NE(update_text.find("engine::Entity::update((engine::Entity_*)this_, param_1)"), std::string::npos)
         << update_text;
     EXPECT_EQ(update_text.find("recode_call::invoke"), std::string::npos) << update_text;
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsAggregateReturnStorageWithoutPassingItAsARegularArgument) {
+    core::FunctionSnapshot callee;
+    callee.name = "write_text_ansi_nolock";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.write_result"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "param_2", .type = core::DataTypeId{"type.char_ptr"}, .ordinal = 1U},
+        core::FunctionParameter{.name = "param_3", .type = core::DataTypeId{"type.uint4"}, .ordinal = 2U},
+    };
+    callee.signature = std::move(signature);
+    std::string text =
+        "void caller() { write_result* result; write_result storage; "
+        "result = write_text_ansi_nolock(&storage, fd, buffer, count); }";
+    const auto body_start = text.find('{') + 1U;
+
+    ASSERT_TRUE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body_start, callee, "write_text_ansi_nolock", true));
+    EXPECT_NE(text.find("recode_call::invoke_return_storage(&write_text_ansi_nolock, &storage, fd, buffer, count)"),
+              std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("recode_call::invoke(&write_text_ansi_nolock"), std::string::npos) << text;
+}
+
+/// Adds a native receiver conversion only to a direct call that passes the current `this_` expression.
+TEST(SourceMaterializationTextRewrite, CastsOnlyDirectObjectCallReceiverExpression) {
+    core::FunctionSnapshot callee;
+    callee.name = "_Asset";
+    callee.namespace_name = "engine::Asset";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.this_call = true;
+    signature.parameters = {
+        core::FunctionParameter{.name = "this", .type = core::DataTypeId{"type.asset_ptr"}, .ordinal = 0U},
+    };
+    callee.signature = std::move(signature);
+    std::string text =
+        "void caller() {\n"
+        "  engine::Asset::_Asset(this_);\n"
+        "  object._Asset(this_);\n"
+        "  // engine::Asset::_Asset(this_);\n"
+        "  const char* label = \"engine::Asset::_Asset(this_)\";\n"
+        "  engine::Asset::_Asset(other_);\n"
+        "}";
+    const auto body_start = text.find('{') + 1U;
+
+    EXPECT_TRUE(SourceTextRewriter::rewrite_direct_call_receiver_pointer_cast(
+        text, body_start, callee, "engine::Asset::_Asset", "this_", "engine::Asset_ *"));
+    EXPECT_NE(text.find("engine::Asset::_Asset(static_cast<engine::Asset_ *>(static_cast<void*>(this_)))"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("object._Asset(this_)"), std::string::npos) << text;
+    EXPECT_NE(text.find("// engine::Asset::_Asset(this_);"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"engine::Asset::_Asset(this_)\""), std::string::npos) << text;
+    EXPECT_NE(text.find("engine::Asset::_Asset(other_)"), std::string::npos) << text;
 }
 
 } // namespace recode::services::source_materialization::tests

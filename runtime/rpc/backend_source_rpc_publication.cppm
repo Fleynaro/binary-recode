@@ -113,11 +113,8 @@ BackendSourceRpcService::publish_queued_function_source(const core::FunctionSnap
         const JsonValue* presentation = task_envelope->find("rpcArtifact");
         const JsonValue* presented_source =
             presentation != nullptr && presentation->is_object() ? presentation->find("source") : nullptr;
-        const JsonValue* schema_version =
-            presentation != nullptr && presentation->is_object() ? presentation->find("schemaVersion") : nullptr;
-        const bool has_current_presentation =
-            schema_version != nullptr && schema_version->is_integer() &&
-            schema_version->integer() == GeneratedFunctionArtifact::presentation_schema_version;
+        const bool has_current_presentation = presentation != nullptr &&
+                                              GeneratedFunctionArtifact::has_current_presentation_schema(*presentation);
         const bool has_current_saved_source = presented_source != nullptr && presented_source->is_string() &&
                                               !presented_source->string().empty() && has_current_presentation;
         preparation_span.attribute("recode.source.artifact.has_saved_source", has_saved_source);

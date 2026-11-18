@@ -578,7 +578,7 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Callback that resolves callee header paths through a bounded set-oriented ownership lookup.
     std::function<std::vector<std::filesystem::path>(std::span<const core::FunctionSnapshot>)>
         function_source_relative_paths;
-    /// Callback that resolves the signature and local-variable type headers needed when a function has no own header.
+    /// Callback that resolves signature and committed local-variable headers needed by the implementation unit.
     std::function<std::vector<std::string>(const core::FunctionSnapshot&, std::string_view,
                                            const std::optional<core::FunctionSignature>&)>
         function_type_header_paths;
@@ -1604,9 +1604,18 @@ public:
             context.timings->current_function_header_path_elapsed_us = elapsed_us(stage_started_at);
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
-        if (source_request.own_header_path.empty() && context.function_type_header_paths)
+        if (context.function_type_header_paths)
             source_request.function_type_header_paths =
                 context.function_type_header_paths(function, source_request.source, artifact.signature);
+        if (context.type_source_path) {
+            std::set<std::string, std::less<>> included_type_headers(
+                source_request.function_type_header_paths.begin(), source_request.function_type_header_paths.end());
+            for (const auto& type_id : source_local_type_ids) {
+                const auto path = context.type_source_path(type_id);
+                if (path && included_type_headers.emplace(*path).second)
+                    source_request.function_type_header_paths.push_back(*path);
+            }
+        }
         if (context.timings != nullptr)
             context.timings->function_type_header_paths_elapsed_us = elapsed_us(stage_started_at);
         artifact.callee_dependencies.reserve(callees.size());
@@ -1684,11 +1693,133 @@ public:
             function_source_start =
                 marker_line_end == std::string::npos ? artifact.source.size() : marker_line_end + 1U;
         }
+        if (function.name == "_msize_base")
+            static_cast<void>(context.materialization_service->rewrite_host_msize_base_exception_spec(artifact.source));
         const auto function_body_open = artifact.source.find('{', function_source_start);
         const auto function_body_search_start = function_body_open == std::string::npos
                                                     ? function_declaration_search_start
                                                     : function_body_open + 1U;
         if (function_body_open != std::string::npos) {
+            const auto resolve_typedef = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+                std::set<std::string, std::less<>> visited;
+                auto current_id = std::string{type_id};
+                while (visited.emplace(current_id).second) {
+                    const auto* descriptor = type_descriptor(context, current_id);
+                    if (descriptor == nullptr || descriptor->kind != core::DataTypeKind::typedef_type)
+                        return descriptor;
+                    if (descriptor->element_type.empty())
+                        return nullptr;
+                    current_id = descriptor->element_type;
+                }
+                return nullptr;
+            };
+            const auto object_pointer_target = [&](std::string_view type_id) -> std::optional<std::string> {
+                const auto* pointer = resolve_typedef(type_id);
+                if (pointer == nullptr || pointer->kind != core::DataTypeKind::pointer ||
+                    pointer->element_type.empty())
+                    return std::nullopt;
+                const auto* target = resolve_typedef(pointer->element_type);
+                if (target == nullptr || target->kind != core::DataTypeKind::structure)
+                    return std::nullopt;
+                return target->id;
+            };
+            const auto is_receiver_name = [](std::string_view name) {
+                return name == "this" || name == "this_" || name == "this_ptr";
+            };
+            const core::FunctionParameter* caller_receiver{};
+            if (artifact.signature && artifact.signature->this_call && !artifact.signature->parameters.empty() &&
+                is_receiver_name(artifact.signature->parameters.front().name))
+                caller_receiver = std::addressof(artifact.signature->parameters.front());
+
+            // Restrict cast candidates to the types used by this function instead of scanning every project type.
+            // Ghidra unions are stored as structures; their field byte lengths can understate natural C++ storage,
+            // so layout-overlap checks can miss valid zero-cast repairs. Aggregate value-initialization is valid for
+            // every generated structure/union and makes the C-only integer cast legal C++.
+            std::vector<std::string> pending_type_ids;
+            if (artifact.signature) {
+                pending_type_ids.push_back(artifact.signature->return_type.value());
+                for (const auto& parameter : artifact.signature->parameters)
+                    pending_type_ids.push_back(parameter.type.value());
+            }
+            if (function.signature) {
+                pending_type_ids.push_back(function.signature->return_type.value());
+                for (const auto& parameter : function.signature->parameters)
+                    pending_type_ids.push_back(parameter.type.value());
+            }
+            for (const auto& variable : function.variables)
+                if (!variable.type.empty())
+                    pending_type_ids.push_back(variable.type.value());
+            for (const auto& type_id : source_local_type_ids)
+                pending_type_ids.push_back(type_id);
+            for (const auto& global : artifact.globals)
+                if (!global.type_id.empty())
+                    pending_type_ids.push_back(global.type_id);
+
+            std::set<std::string, std::less<>> local_names;
+            for (const auto& variable : function.variables)
+                if (!variable.name.empty())
+                    local_names.emplace(variable.name);
+            if (artifact.signature)
+                for (const auto& parameter : artifact.signature->parameters)
+                    if (!parameter.name.empty())
+                        local_names.emplace(parameter.name);
+            std::vector<std::string> aggregate_global_spellings;
+            aggregate_global_spellings.reserve(std::min<std::size_t>(artifact.globals.size(), 128U));
+            for (const auto& global : artifact.globals) {
+                if (global.type_id.empty())
+                    continue;
+                const auto* global_type = resolve_typedef(global.type_id);
+                if (global_type == nullptr || (global_type->kind != core::DataTypeKind::structure &&
+                                               global_type->kind != core::DataTypeKind::union_type))
+                    continue;
+                const auto emitted_name = context.materialization_service->source_global_qualified_name(
+                    global.name, global.namespace_name, global.id);
+                if (!emitted_name.empty())
+                    aggregate_global_spellings.push_back(emitted_name);
+                const auto simple_name = context.materialization_service->source_identifier(global.name);
+                if (global.namespace_name == function.namespace_name && !local_names.contains(simple_name))
+                    aggregate_global_spellings.push_back(simple_name);
+            }
+            std::ranges::sort(aggregate_global_spellings);
+            aggregate_global_spellings.erase(
+                std::unique(aggregate_global_spellings.begin(), aggregate_global_spellings.end()),
+                aggregate_global_spellings.end());
+
+            std::set<std::string, std::less<>> visited_type_ids;
+            std::vector<std::string> aggregate_type_spellings;
+            aggregate_type_spellings.reserve(std::min<std::size_t>(pending_type_ids.size(), 256U));
+            for (std::size_t index{}; index < pending_type_ids.size() && visited_type_ids.size() < 4096U; ++index) {
+                const auto& type_id = pending_type_ids[index];
+                if (type_id.empty() || !visited_type_ids.emplace(type_id).second)
+                    continue;
+                const auto* type = type_descriptor(context, type_id);
+                if (type == nullptr)
+                    continue;
+                if (type->kind == core::DataTypeKind::structure ||
+                    type->kind == core::DataTypeKind::union_type) {
+                    const auto spelling = context.type_name ? context.type_name(type->id) : type->name;
+                    if (!spelling.empty())
+                        aggregate_type_spellings.push_back(spelling);
+                    for (const auto& field : type->fields)
+                        pending_type_ids.push_back(field.type_id);
+                } else if (type->kind == core::DataTypeKind::pointer ||
+                           type->kind == core::DataTypeKind::array ||
+                           type->kind == core::DataTypeKind::typedef_type) {
+                    pending_type_ids.push_back(type->element_type);
+                } else if (type->kind == core::DataTypeKind::function_definition && type->function_signature) {
+                    pending_type_ids.push_back(type->function_signature->return_type);
+                    for (const auto& parameter : type->function_signature->parameters)
+                        pending_type_ids.push_back(parameter.type_id);
+                }
+            }
+            static_cast<void>(context.materialization_service->rewrite_zero_integer_casts_to_aggregate_types(
+                artifact.source, aggregate_type_spellings));
+            static_cast<void>(context.materialization_service->rewrite_zero_assignments_to_aggregate_globals(
+                artifact.source, aggregate_global_spellings));
+
+            static_cast<void>(context.materialization_service->rewrite_character_string_literal_pointer_assignments(
+                artifact.source, function_body_open + 1U));
+
             for (const auto& callee : callees) {
                 const auto source_qualified_name = context.source_qualified_function_name
                                                        ? context.source_qualified_function_name(callee)
@@ -1696,9 +1827,49 @@ public:
                 if (source_qualified_name != callee.name)
                     context.materialization_service->qualify_namespaced_calls(artifact.source, function_body_open + 1U,
                                                                               callee, source_qualified_name);
+                if (callee.signature) {
+                    std::vector<std::string> parameter_type_spellings;
+                    parameter_type_spellings.reserve(callee.signature->parameters.size());
+                    for (const auto& parameter : callee.signature->parameters)
+                        parameter_type_spellings.push_back(
+                            context.type_name ? context.type_name(parameter.type.value()) : std::string{});
+                    static_cast<void>(context.materialization_service->rewrite_character_string_literal_arguments(
+                        artifact.source, function_body_open + 1U, callee,
+                        context.function_source_name(callee), parameter_type_spellings));
+                }
+                if (caller_receiver != nullptr && callee.signature && callee.signature->this_call &&
+                    !callee.signature->parameters.empty() &&
+                    is_receiver_name(callee.signature->parameters.front().name)) {
+                    const auto caller_target = object_pointer_target(caller_receiver->type.value());
+                    const auto callee_target = object_pointer_target(callee.signature->parameters.front().type.value());
+                    if (caller_target && callee_target && *caller_target != *callee_target) {
+                        const auto target_pointer_type = context.type_name
+                                                             ? context.type_name(
+                                                                   callee.signature->parameters.front().type.value())
+                                                             : std::string{};
+                        if (!target_pointer_type.empty())
+                            static_cast<void>(context.materialization_service
+                                                  ->rewrite_direct_call_receiver_pointer_cast(
+                                                      artifact.source, function_body_open + 1U, callee,
+                                                      source_qualified_name, "this_", target_pointer_type));
+                    }
+                }
+                const auto* callee_return_type = callee.signature
+                                                     ? resolve_typedef(callee.signature->return_type.value())
+                                                     : nullptr;
+                const bool has_aggregate_return_storage =
+                    callee_return_type != nullptr &&
+                    (callee_return_type->kind == core::DataTypeKind::structure ||
+                     callee_return_type->kind == core::DataTypeKind::union_type);
                 static_cast<void>(context.materialization_service->rewrite_mismatched_direct_call_arities(
-                    artifact.source, function_body_open + 1U, callee, context.function_source_name(callee)));
+                    artifact.source, function_body_open + 1U, callee, context.function_source_name(callee),
+                    has_aggregate_return_storage));
             }
+            // Call qualification above can reintroduce an archive owner namespace on lambda function addresses.
+            // Normalize those after every callee-specific rewrite; lambda operator functions are not always indexed
+            // as direct callees because the generated source passes their addresses to the invoke helper.
+            static_cast<void>(context.materialization_service->rewrite_lambda_operator_address_qualifiers(
+                artifact.source, function_body_open + 1U));
         }
 
         // Source-text reads and queued file publication consume only finalized translation-unit text and ABI. Keep
@@ -2500,6 +2671,7 @@ private:
         if (signature && !signature->return_type.empty()) {
             if (const auto* result_type = type_descriptor(context, signature->return_type.value());
                 result_type != nullptr && result_type->kind != core::DataTypeKind::structure &&
+                result_type->kind != core::DataTypeKind::union_type &&
                 result_type->kind != core::DataTypeKind::typedef_type)
                 return false;
         }

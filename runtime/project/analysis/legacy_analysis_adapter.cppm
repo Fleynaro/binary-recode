@@ -1853,6 +1853,7 @@ public:
                                                    : item.second.namespace_name + "::" + item.second.name;
                         return qualified == base_spelling &&
                                (item.second.kind == core::DataTypeKind::structure ||
+                                item.second.kind == core::DataTypeKind::union_type ||
                                 item.second.kind == core::DataTypeKind::enumeration ||
                                 item.second.kind == core::DataTypeKind::typedef_type);
                     });
@@ -2309,7 +2310,7 @@ public:
             if (record.kind == "struct")
                 kind = core::DataTypeKind::structure;
             else if (record.kind == "union")
-                kind = core::DataTypeKind::structure;
+                kind = core::DataTypeKind::union_type;
             else if (record.kind == "enum")
                 kind = core::DataTypeKind::enumeration;
             else if (record.kind == "typedef")
@@ -2344,7 +2345,8 @@ public:
             if (synthetic_nested_name)
                 type.comment = "PDB nested declaration: " + qualified_name(record);
             const bool has_generated_declaration =
-                ((kind == core::DataTypeKind::structure || kind == core::DataTypeKind::enumeration ||
+                ((kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type ||
+                  kind == core::DataTypeKind::enumeration ||
                   kind == core::DataTypeKind::typedef_type) &&
                  (source_declarable(record) || synthetic_nested_name)) ||
                 kind == core::DataTypeKind::function_definition;
@@ -2427,7 +2429,7 @@ public:
                                                     static_cast<std::uint32_t>(ordinal), {}, {}});
                 }
                 descriptor.function_signature = std::move(signature);
-            } else if (kind == core::DataTypeKind::structure) {
+            } else if (kind == core::DataTypeKind::structure || kind == core::DataTypeKind::union_type) {
                 std::map<std::string, core::DataTypeField> fields_by_name;
                 std::set<std::uint32_t> active_bases;
                 std::function<void(const legacy::PdbTypeRecord&, std::uint32_t)> collect_fields;

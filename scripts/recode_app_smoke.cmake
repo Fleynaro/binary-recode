@@ -6,7 +6,9 @@ endif()
 execute_process(
     COMMAND "${RECODE_APP}"
     INPUT_FILE "${RECODE_APP_SMOKE_STDIN}"
-    TIMEOUT 10
+    # Backend shutdown may flush and stop up to three independent OpenTelemetry providers. Each has a bounded
+    # five-second flush plus five-second shutdown phase, so allow that documented aggregate budget plus startup.
+    TIMEOUT 40
     RESULT_VARIABLE app_result
     OUTPUT_VARIABLE app_output
     ERROR_VARIABLE app_error

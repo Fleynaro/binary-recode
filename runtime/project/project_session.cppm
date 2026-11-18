@@ -412,6 +412,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
         {"signed_integer", core::DataTypeKind::signed_integer}, {"unsigned_integer", core::DataTypeKind::unsigned_integer},
         {"floating_point", core::DataTypeKind::floating_point}, {"pointer", core::DataTypeKind::pointer},
         {"array", core::DataTypeKind::array}, {"structure", core::DataTypeKind::structure},
+        {"union", core::DataTypeKind::union_type},
         {"typedef", core::DataTypeKind::typedef_type},
         {"enumeration", core::DataTypeKind::enumeration}, {"function_definition", core::DataTypeKind::function_definition},
         {"unknown", core::DataTypeKind::unknown}};
@@ -1307,6 +1308,10 @@ struct DecompileAllFunctionsTask final {
     bool page_enqueued{};
     bool force_all{};
     bool function_scan_complete{};
+    /// Cursor for the bounded pass that prepares files for already-current artifacts too.
+    std::string source_layout_cursor;
+    /// Becomes true after every current local function artifact has had its source ownership checked.
+    bool source_layout_scan_complete{};
     recode::core::SourceFileIdentity source_file_cursor;
     std::vector<recode::core::SourceFileIdentity> page_source_files;
     bool source_file_page_enqueued{};
@@ -1556,7 +1561,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     nlohmann::json source_files = nlohmann::json::array();
     for (const auto& identity : task.page_source_files)
         source_files.push_back(identity.id);
-    return nlohmann::json{{"schemaVersion", 2},
+    return nlohmann::json{{"schemaVersion", 3},
                           {"projectRevision", task.project_revision},
                           {"worklistRunId", task.worklist_run_id},
                           {"completedFunctions", task.completed_functions},
@@ -1568,6 +1573,8 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
                           {"pageEnqueued", task.page_enqueued},
                           {"forceAll", task.force_all},
                           {"functionScanComplete", task.function_scan_complete},
+                          {"sourceLayoutCursor", task.source_layout_cursor},
+                          {"sourceLayoutScanComplete", task.source_layout_scan_complete},
                           {"sourceFileCursorId", task.source_file_cursor.id},
                           {"pageSourceFiles", std::move(source_files)},
                           {"sourceFilePageEnqueued", task.source_file_page_enqueued},
@@ -1582,7 +1589,7 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
 [[nodiscard]] std::optional<DecompileAllFunctionsTask> parse_decompile_all_task(std::string_view payload_json) {
     const auto json = nlohmann::json::parse(payload_json, nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 2 ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 3 ||
         !json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned() ||
         !json.contains("worklistRunId") || !json["worklistRunId"].is_number_unsigned() ||
         !json.contains("completedFunctions") || !json["completedFunctions"].is_number_unsigned() ||
@@ -1593,7 +1600,8 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         json["pageFunctions"].size() > maximum_decompile_all_page_size || !json.contains("pageEnqueued") ||
         !json["pageEnqueued"].is_boolean() || !json.contains("forceAll") || !json["forceAll"].is_boolean())
         return std::nullopt;
-    for (const auto name : {"functionScanComplete", "sourceFilePageEnqueued", "sourceFilesComplete"})
+    for (const auto name : {"functionScanComplete", "sourceLayoutScanComplete", "sourceFilePageEnqueued",
+                            "sourceFilesComplete"})
         if (!json.contains(name) || !json[name].is_boolean())
             return std::nullopt;
     for (const auto name : {"completedSourceFiles", "failedSourceFiles"})
@@ -1603,6 +1611,9 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         json["sourceFileCursorId"].get_ref<const std::string&>().size() > 4096U ||
         !json.contains("pageSourceFiles") || !json["pageSourceFiles"].is_array() ||
         json["pageSourceFiles"].size() > maximum_decompile_all_source_file_page_size)
+        return std::nullopt;
+    if (!json.contains("sourceLayoutCursor") || !json["sourceLayoutCursor"].is_string() ||
+        json["sourceLayoutCursor"].get_ref<const std::string&>().size() > 4096U)
         return std::nullopt;
     if (json.contains("signatureArtifactRunCeiling") &&
         (!json["signatureArtifactRunCeiling"].is_number_integer() ||
@@ -1619,6 +1630,8 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
     task.page_enqueued = json["pageEnqueued"].get<bool>();
     task.force_all = json["forceAll"].get<bool>();
     task.function_scan_complete = json["functionScanComplete"].get<bool>();
+    task.source_layout_cursor = json["sourceLayoutCursor"].get<std::string>();
+    task.source_layout_scan_complete = json["sourceLayoutScanComplete"].get<bool>();
     task.source_file_cursor = {json["sourceFileCursorId"].get<std::string>()};
     task.source_file_page_enqueued = json["sourceFilePageEnqueued"].get<bool>();
     task.completed_source_files = json["completedSourceFiles"].get<std::uint64_t>();
@@ -5176,6 +5189,8 @@ private:
             state.page_functions.clear();
             state.page_enqueued = false;
             state.function_scan_complete = false;
+            state.source_layout_cursor.clear();
+            state.source_layout_scan_complete = false;
             state.source_file_cursor = {};
             state.page_source_files.clear();
             state.source_file_page_enqueued = false;
@@ -5377,6 +5392,79 @@ private:
                 return std::unexpected(cleared.error());
             return task_queue::TaskHandlerResult{"all_internal_function_artifacts_complete", false};
         }
+
+        if (!state.source_layout_scan_complete) {
+            telemetry::Span layout_span{"task_queue.decompile_all.source_layout_page",
+                                        telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                        "task_queue"};
+            const auto page = dependency_index_->decompilation_function_page(
+                state.source_layout_cursor, page_limit, true);
+            if (!page)
+                return std::unexpected(page.error());
+            layout_span.attribute("recode.task_queue.page_size",
+                                  static_cast<std::int64_t>(page->functions.size()));
+            if (page->functions.empty()) {
+                state.source_layout_scan_complete = true;
+                layout_span.result("layout_scan_complete");
+                return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+            }
+
+            std::vector<std::string> function_ids;
+            function_ids.reserve(page->functions.size());
+            for (const auto& function : page->functions)
+                function_ids.push_back(function.function_identity);
+
+            GeneratedSourceFunctionLayoutPreparer layout_preparer;
+            {
+                std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                layout_preparer = generated_source_function_layout_preparer_;
+            }
+            auto query = projection_->pinned_snapshot();
+            if (!query || query->current_revision().value != state.project_revision)
+                return yield_decompile_all_task(task, state, std::chrono::milliseconds{100});
+            if (layout_preparer) {
+                constexpr auto layout_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+                for (std::size_t offset{}; offset < function_ids.size(); offset += layout_batch_size) {
+                    if (stop.stop_requested())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::cancelled,
+                            "Project-wide source layout scan stopped during its bounded page"));
+                    const auto count = std::min(layout_batch_size, function_ids.size() - offset);
+                    const auto ids = std::span<const std::string>{function_ids}.subspan(offset, count);
+                    const auto functions = query->function_snapshots_by_identity(ids);
+                    if (!functions)
+                        return std::unexpected(functions.error());
+                    if (functions->size() != ids.size())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "A function changed during the bounded source layout scan"));
+
+                    const auto prepared = layout_preparer(*functions, query->current_revision());
+                    if (!prepared) {
+                        if (prepared.error().code == core::DiagnosticCode::conflict)
+                            return yield_decompile_all_task(task, state, std::chrono::milliseconds{100});
+                        return std::unexpected(prepared.error());
+                    }
+                    state.project_revision = prepared->value;
+                    query = projection_->pinned_snapshot();
+                    if (!query)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Project query is unavailable after source layout scan preparation"));
+                    if (query->current_revision().value != prepared->value)
+                        return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+                }
+            }
+
+            if (const auto staged = stage_function_source_files(task.task_id, state.worklist_run_id, function_ids);
+                !staged)
+                return std::unexpected(staged.error());
+            state.source_layout_cursor = page->functions.back().function_identity;
+            state.source_layout_scan_complete = !page->next_cursor.has_value();
+            layout_span.result("layout_page_staged");
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+        }
+
         if (state.page_source_files.empty()) {
             telemetry::Span source_page_span{"task_queue.decompile_all.source_file_page",
                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,

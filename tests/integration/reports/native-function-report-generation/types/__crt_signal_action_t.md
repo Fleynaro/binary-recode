@@ -37,8 +37,8 @@ struct __crt_signal_action_t;
 // <recode-type id="type.pdb.named.0d04815a735c72179956cfdaf2fe3f18f57ff358a3c3d70c79a383974ef888b9">
 #ifndef RECODE_TYPE_DECL_2bc1dc8d8f279319
 #define RECODE_TYPE_DECL_2bc1dc8d8f279319
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode___crt_signal_action_t_prototype_1 = ::std::uint8_t(*) (int4 param_1);
+// Local signature alias keeps this composite layout self-contained.
+using recode___crt_signal_action_t_prototype_1 = void_t(*) (int4 param_1);
 
 #pragma pack(push, 1)
 struct alignas(4) __crt_signal_action_t {

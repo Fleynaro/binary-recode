@@ -38,8 +38,8 @@ struct _s__ThrowInfo_;
 // <recode-type id="type.pdb.named.f4b9775eb4f9fbaa0675a8f5151d389b6ae1217bf0b656ac5f2e9b216cda819f">
 #ifndef RECODE_TYPE_DECL_c2ec7ed0602b5ea9
 #define RECODE_TYPE_DECL_c2ec7ed0602b5ea9
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__s__ThrowInfo__prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1);
+// Local signature alias keeps this composite layout self-contained.
+using recode__s__ThrowInfo__prototype_1 = void_t(*) (void_t *param_1);
 
 #pragma pack(push, 1)
 struct alignas(4) _s__ThrowInfo_ {

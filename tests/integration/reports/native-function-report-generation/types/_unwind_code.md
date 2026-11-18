@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.eb1d50b2875356c6f518b1c02dd90b136a96dacf50418c8b272c71c132e9ba9e`
 - **Name:** `_UNWIND_CODE`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `2 bytes`
 - **Alignment:** `2 bytes`

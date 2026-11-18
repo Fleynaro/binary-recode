@@ -32,11 +32,13 @@
 struct _onexit_table_t;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.debf85a72e21f92e59281e33bea19af93ad40f892338d1112c07c076496f8211">
 #ifndef RECODE_TYPE_DECL_ad8f8abc25ee04bb
 #define RECODE_TYPE_DECL_ad8f8abc25ee04bb
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__onexit_table_t_prototype_1 = ::std::uint8_t(*) ();
+// Local signature alias keeps this composite layout self-contained.
+using recode__onexit_table_t_prototype_1 = void_t(*) ();
 
 #pragma pack(push, 1)
 struct alignas(1) _onexit_table_t {

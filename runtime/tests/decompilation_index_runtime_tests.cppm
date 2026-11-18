@@ -209,6 +209,40 @@ TEST(RuntimeDependencyIndex, FunctionArtifactAndTaskCompleteWithoutSourcePublica
     EXPECT_TRUE(pending_artifacts->functions.empty());
 }
 
+/// Verifies the explicit all-functions page includes already-current artifacts and keeps its keyset bindings aligned.
+TEST(RuntimeDependencyIndex, DecompilationFunctionPageIncludesAlreadyCurrentArtifacts) {
+    ScopedDependencyIndexDirectory directory{"current-function-page"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:current-function-page");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    ASSERT_TRUE((*index)->set_coverage(5U, 2U, 0U));
+
+    auto [first_artifact, first_dependencies] = make_nested_generation(1U, "field:first", "input:first", 5U);
+    first_artifact.function_identity = "function:alpha";
+    first_dependencies.function_identity = first_artifact.function_identity;
+    auto [second_artifact, second_dependencies] = make_nested_generation(2U, "field:second", "input:second", 5U);
+    second_artifact.function_identity = "function:beta";
+    second_dependencies.function_identity = second_artifact.function_identity;
+    ASSERT_TRUE((*index)->publish(std::move(first_artifact), std::move(first_dependencies)));
+    ASSERT_TRUE((*index)->publish(std::move(second_artifact), std::move(second_dependencies)));
+
+    const auto first_page = (*index)->decompilation_function_page("", 1U, true);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    ASSERT_EQ(first_page->functions.size(), 1U);
+    EXPECT_EQ(first_page->functions.front().function_identity, "function:alpha");
+    ASSERT_TRUE(first_page->next_cursor.has_value());
+    EXPECT_EQ(*first_page->next_cursor, "function:alpha");
+
+    const auto second_page = (*index)->decompilation_function_page(*first_page->next_cursor, 1U, true);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    ASSERT_EQ(second_page->functions.size(), 1U);
+    EXPECT_EQ(second_page->functions.front().function_identity, "function:beta");
+    ASSERT_TRUE(second_page->next_cursor.has_value());
+    const auto exhausted_page = (*index)->decompilation_function_page(*second_page->next_cursor, 1U, true);
+    ASSERT_TRUE(exhausted_page) << (exhausted_page ? "" : exhausted_page.error().message);
+    EXPECT_TRUE(exhausted_page->functions.empty());
+}
+
 /// Verifies a no-code result atomically completes its task and does not re-enter resumable dependency backfill.
 TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameInputs) {
     ScopedDependencyIndexDirectory directory{"no-code-terminal"};

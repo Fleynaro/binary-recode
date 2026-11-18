@@ -177,9 +177,65 @@ TEST(SourceMaterializationTypeRendering, RendersResolvedAndRecursiveTypeGraphs) 
     EXPECT_EQ(source::TypeRendering::display_name("missing", resolve), "missing");
     EXPECT_EQ(source::TypeRendering::wire_kind(core::DataTypeKind::structure), "struct");
     EXPECT_EQ(source::TypeRendering::parse_wire_kind("structure"), core::DataTypeKind::structure);
+    EXPECT_EQ(source::TypeRendering::wire_kind(core::DataTypeKind::union_type), "union");
+    EXPECT_EQ(source::TypeRendering::parse_wire_kind("union"), core::DataTypeKind::union_type);
     EXPECT_EQ(source::TypeRendering::parse_wire_kind("unsupported"), std::nullopt);
     EXPECT_EQ(source::TypeRendering::find_identifier("Player player Player2", "player"), 7U);
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
+}
+
+/// Verifies an imported union remains a named C++ union instead of becoming a structure overlay heuristic.
+TEST(SourceMaterializationTypeRendering, RendersImportedUnionAsAUnionDeclaration) {
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.union-render-uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+
+    core::DataTypeDescriptor int4 = uint4;
+    int4.id = "type.union-render-int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.signed_value = true;
+
+    core::DataTypeDescriptor imported_union;
+    imported_union.id = "ghidra.type.union-render-value";
+    imported_union.name = "ValueUnion";
+    imported_union.kind = core::DataTypeKind::union_type;
+    imported_union.size = 4U;
+    imported_union.alignment = 4U;
+    imported_union.source_archive = "ghidra.gzf";
+    imported_union.fields = {
+        {"field.unsigned", "unsigned_view", uint4.id, 0U, 4U, 0U, 0U, 0U, {}},
+        {"field.signed", "signed_view", int4.id, 0U, 4U, 0U, 0U, 1U, {}},
+    };
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    for (const auto& type : {uint4, int4, imported_union})
+        types.emplace(type.id, type);
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    const std::array declarations{uint4, int4, imported_union};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/ghidra/ValueUnion.h", context);
+
+    EXPECT_NE(header.find("union ValueUnion;"), std::string::npos) << header;
+    EXPECT_NE(header.find("union alignas(4) ValueUnion {"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint4 unsigned_view; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 signed_view; // offset 0"), std::string::npos) << header;
+    EXPECT_EQ(header.find("struct ValueUnion"), std::string::npos) << header;
 }
 
 /// Verifies pointers to aggregate typedefs use a forward-declarable aggregate spelling before the alias appears.
@@ -312,7 +368,7 @@ TEST(SourceMaterializationTypeRendering, PreservesNestedGzfNamespaceForPointerRe
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         declarations, "types/ghidra/nested_fixture.h", context);
     EXPECT_NE(header.find("using vfunction7 = " + std::string{target_namespace} + "::" + target.name +
-                          "* (__thiscall *)(void_t *this_);"),
+                          "* __thiscall (void_t *);"),
               std::string::npos)
         << header;
     EXPECT_EQ(header.find("ClassDataTypes::std::_Func_impl_::std::_Callable"), std::string::npos) << header;
@@ -362,7 +418,7 @@ TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) 
     const auto outer_pointer = source::TypeRendering::source_declaration(outer_function.id, "*", resolve);
     const auto inner_name = source::TypeRendering::source_name(inner_function);
     EXPECT_EQ(inner, "int4 __cdecl (int4)");
-    EXPECT_EQ(outer, inner_name + "* __cdecl (int4 (__cdecl *)(int4))");
+    EXPECT_EQ(outer, "int4 (__cdecl *(__cdecl )( int4 (__cdecl *)(int4)))(int4)");
     EXPECT_EQ(outer_pointer, "int4 (__cdecl *(__cdecl *)( int4 (__cdecl *outer_parameter)(int4)))(int4)");
     EXPECT_EQ(outer_pointer.find(inner_name), std::string::npos) << outer_pointer;
     EXPECT_EQ(outer.find("inner_parameter"), std::string::npos);
@@ -398,9 +454,26 @@ TEST(SourceMaterializationTypeRendering, ResolvesEmittedTypeNameCollisionsAndSan
         host_typedef("type.host.search-compare", "_CoreCrtNonSecureSearchSortCompareFunction");
     const auto invalid_parameter_handler = host_typedef("type.host.invalid-parameter-handler",
                                                         "_invalid_parameter_handler");
+    const auto host_aggregate = [](std::string id, std::string name) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = core::DataTypeKind::structure;
+        return type;
+    };
+    const auto jump_buffer = host_aggregate("type.host.jump-buffer", "_JUMP_BUFFER");
+    const auto setjmp_float = host_aggregate("type.host.setjmp-float", "_SETJMP_FLOAT128");
+    const auto io_buffer = host_aggregate("type.host.io-buffer", "_iobuf");
+    const auto time = host_aggregate("type.host.tm", "tm");
+    const auto file = host_typedef("type.host.file", "FILE");
+    const auto setjmp_float_typedef = host_typedef("type.host.setjmp-float-typedef", "SETJMP_FLOAT128");
+    const auto jump_type = host_typedef("type.host.jump-type", "_JBTYPE");
+    const auto m128 = host_aggregate("type.host.m128i", "__m128i");
+    const auto m256 = host_aggregate("type.host.m256i", "__m256i");
 
     const std::array types{second, natural_suffix, guid, first, ldiv, lldiv, search_compare,
-                           invalid_parameter_handler};
+                           invalid_parameter_handler, jump_buffer, setjmp_float, io_buffer, time, file,
+                           setjmp_float_typedef, jump_type, m128, m256};
     const auto names = source::TypeRendering::index_source_type_names(types);
     EXPECT_FALSE(names.contains(first.id));
     ASSERT_TRUE(names.contains(second.id));
@@ -416,6 +489,15 @@ TEST(SourceMaterializationTypeRendering, ResolvesEmittedTypeNameCollisionsAndSan
     EXPECT_EQ(names.at(search_compare.id), "_CoreCrtNonSecureSearchSortCompareFunction_");
     ASSERT_TRUE(names.contains(invalid_parameter_handler.id));
     EXPECT_EQ(names.at(invalid_parameter_handler.id), "_invalid_parameter_handler_");
+    EXPECT_EQ(names.at(jump_buffer.id), "_JUMP_BUFFER_");
+    EXPECT_EQ(names.at(setjmp_float.id), "_SETJMP_FLOAT128_");
+    EXPECT_EQ(names.at(io_buffer.id), "_iobuf_");
+    EXPECT_EQ(names.at(time.id), "tm_");
+    EXPECT_EQ(names.at(file.id), "FILE_");
+    EXPECT_EQ(names.at(setjmp_float_typedef.id), "SETJMP_FLOAT128_");
+    EXPECT_EQ(names.at(jump_type.id), "_JBTYPE_");
+    EXPECT_EQ(names.at(m128.id), "__m128i_");
+    EXPECT_EQ(names.at(m256.id), "__m256i_");
 }
 
 /// Keeps a project's natural suffix reserved when assigning a source alias for a duplicate emitted type name.
@@ -530,8 +612,14 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
 
     EXPECT_NE(header.find("using float4 = float;"), std::string::npos) << header;
     EXPECT_NE(header.find("using float8 = double;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using ulong = unsigned long;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("using unsigned long ="), std::string::npos) << header;
+    EXPECT_EQ(header.find("using long ="), std::string::npos) << header;
+    EXPECT_NE(header.find("using wchar_t_ = wchar_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("class recode_materialized_subpiece_reference"), std::string::npos) << header;
     EXPECT_NE(header.find("operator=(Result value) noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("Width <= 16U"), std::string::npos) << header;
+    EXPECT_NE(header.find("::std::array<::std::uint8_t, Width>"), std::string::npos) << header;
     EXPECT_NE(header.find("recode_materialized_subpiece(const Value& value) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, ::std::uint8_t low)"),
               std::string::npos)
@@ -539,6 +627,18 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
     EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT71(High high, Low low) noexcept"), std::string::npos)
         << header;
     EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT44(Value value) noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("inline Result* invoke_return_storage(Function function, Result* storage, "),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("using unkint7 = ::std::uint64_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr ::std::uint8_t SUB41(Value value, Offset offset) noexcept"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("requires (::std::is_enum_v<Left> && ::std::is_enum_v<Right>)"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("return static_cast<LeftValue>(left) - static_cast<RightValue>(right);"),
+              std::string::npos)
+        << header;
 }
 
 /// Emits compile-only stubs from the active SLA names and keeps semantic square root support architecture-neutral.
@@ -558,7 +658,8 @@ TEST(SourceMaterializationTypeRendering, EmitsDynamicSleighUserOperationStubsAnd
     EXPECT_NE(header.find("constexpr operator Pointer() noexcept { return reinterpret_cast<Pointer>(values); }"),
               std::string::npos)
         << header;
-    EXPECT_NE(header.find("explicit constexpr operator Value() const noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr operator Value() const noexcept"), std::string::npos) << header;
+    EXPECT_EQ(header.find("explicit constexpr operator Value() const noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("inline auto LOCK(Arguments&&... arguments) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("inline auto UNLOCK(Arguments&&... arguments) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("inline auto vmovntdq_avx(Arguments&&... arguments) noexcept"), std::string::npos)
@@ -616,6 +717,9 @@ TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersI
               "crt_cached_ptd_host_ns");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("__FrameHandler3"), "FrameHandler3_ns");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("type_info"), "type_info_ns");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("fflush"), "fflush_ns");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("_wsetlocale"), "wsetlocale_ns");
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("_putwch"), "putwch_ns");
     EXPECT_EQ(source::TypeRendering::source_namespace_name("std::runtime"), "std_::runtime");
     EXPECT_EQ(source::TypeRendering::source_qualified_name("$global", "engine"), "engine::global");
     EXPECT_EQ(source::TypeRendering::source_identifier("recode_type_namespace_engine"), "recode_type_namespace_engine");
@@ -1185,6 +1289,8 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
 
     EXPECT_EQ(spelling(int4.id), "int4");
     EXPECT_EQ(spelling(ulong64.id), "uint8");
+    EXPECT_EQ(declaration(callback.id, "callback"), "int4 (__cdecl callback)(void_t *, void_t *)");
+    EXPECT_EQ(spelling(callback_pointer.id), "_func___cdecl_int_void_ptr_void_ptr*");
     EXPECT_EQ(declaration(callback_pointer.id, "param_4"), "int4 (__cdecl *param_4)(void_t *, void_t *)");
 
     core::FunctionSnapshot qsort;
@@ -1260,18 +1366,49 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     EXPECT_NE(header.find("using int4 = ::std::int32_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using uint8 = ::std::uint64_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using " + source::TypeRendering::source_name(callback) +
-                          " = int4 (__cdecl *)(void_t *left, void_t *right)"),
+                          " = int4 __cdecl (void_t *, void_t *)"),
               std::string::npos)
         << header;
     EXPECT_NE(header.find("using CallbackAlias = " + source::TypeRendering::source_name(callback) + ";"),
               std::string::npos)
         << header;
-    EXPECT_NE(header.find("using CallbackPointerAlias = " + source::TypeRendering::source_name(callback) + ";"),
+    EXPECT_NE(header.find("using CallbackPointerAlias = " + source::TypeRendering::source_name(callback) + "*;"),
               std::string::npos)
         << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
     EXPECT_EQ(header.find("namespace _func"), std::string::npos) << header;
     EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;
+}
+
+/// Retains Windows' nominal `unsigned long` spelling so imported CRT pointer signatures match the platform ABI.
+TEST(SourceMaterializationTypeRendering, PreservesGzfUnsignedLongAsNativeUnsignedLong) {
+    const core::DataTypeDescriptor ulong_type{.id = "ghidra.type.ulong",
+                                               .name = "ulong",
+                                               .kind = core::DataTypeKind::unsigned_integer,
+                                               .size = 4U,
+                                               .source_archive = "ghidra.gzf"};
+    const core::DataTypeDescriptor ulong_pointer{.id = "ghidra.type.ulong-pointer",
+                                                  .name = "ulong_pointer",
+                                                  .kind = core::DataTypeKind::pointer,
+                                                  .element_type = ulong_type.id,
+                                                  .source_archive = "ghidra.gzf"};
+    const auto resolve = [&ulong_type, &ulong_pointer](std::string_view id)
+        -> std::optional<core::DataTypeDescriptor> {
+        if (id == ulong_type.id)
+            return ulong_type;
+        if (id == ulong_pointer.id)
+            return ulong_pointer;
+        return std::nullopt;
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_name(ulong_type), "unsigned long");
+    EXPECT_EQ(source::TypeRendering::source_spelling(ulong_pointer.id, resolve), "unsigned long*");
+
+    const source::GeneratedSourceTextContext context{};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        std::span{&ulong_type, 1U}, "types/ghidra/_global/part_000.h", context);
+    EXPECT_EQ(header.find("using unsigned long ="), std::string::npos) << header;
+    EXPECT_EQ(header.find("using long ="), std::string::npos) << header;
 }
 
 /// Verifies non-GZF callable aliases retain editable, named parameter declarations.
@@ -1409,7 +1546,7 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     const auto imported_header = source::GeneratedSourceTextBuilder::render_function_header(
         imported_function, "int4 WriteFile(void) { return 0; }", imported_function.signature, context);
     EXPECT_EQ(imported_header.find("#include <stdexcept>"), std::string::npos) << imported_header;
-    EXPECT_NE(imported_header.find("inline int4 __stdcall WriteFile(int4 hFile)"), std::string::npos)
+    EXPECT_NE(imported_header.find("inline int4 __stdcall WriteFile(int4 hFile"), std::string::npos)
         << imported_header;
     EXPECT_NE(imported_header.find("throw \"No implementation for imported API"),
               std::string::npos)
@@ -1903,6 +2040,70 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     EXPECT_EQ(second_header.find("// <recode-type id=\"type.cycle.first\">"), std::string::npos) << second_header;
 }
 
+/// Verifies an omitted imported pointer typedef is expanded to its forward-declarable aggregate target in fields.
+TEST(SourceMaterializationTypeRendering, ExpandsOmittedPointerTypedefInAggregateField) {
+    core::DataTypeDescriptor record;
+    record.id = "ghidra.type.record";
+    record.name = "RecoveredRecord";
+    record.kind = core::DataTypeKind::structure;
+    record.size = 8U;
+    record.alignment = 8U;
+
+    core::DataTypeDescriptor record_pointer;
+    record_pointer.id = "ghidra.type.record-pointer";
+    record_pointer.name = "record_pointer";
+    record_pointer.kind = core::DataTypeKind::pointer;
+    record_pointer.element_type = record.id;
+    record_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor record_alias;
+    record_alias.id = "ghidra.type.record-pointer-alias";
+    record_alias.name = "PRecoveredRecord";
+    record_alias.kind = core::DataTypeKind::typedef_type;
+    record_alias.element_type = record_pointer.id;
+    record_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor holder;
+    holder.id = "ghidra.type.record-holder";
+    holder.name = "RecoveredRecordHolder";
+    holder.kind = core::DataTypeKind::structure;
+    holder.size = 8U;
+    holder.alignment = 8U;
+    holder.fields = {core::DataTypeField{.id = "ghidra.field.record-holder.record",
+                                         .name = "record",
+                                         .type_id = record_alias.id,
+                                         .offset = 0U,
+                                         .length = 8U}};
+
+    const std::vector<core::DataTypeDescriptor> types{record, record_pointer, record_alias, holder};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("source-file.record", "types/record.h", {record.id, record_pointer.id, record_alias.id}),
+        type_source_file("source-file.holder", "types/holder.h", {holder.id}),
+    };
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
+        .omitted_header_dependencies = {{"types/holder.h", {"types/record.h"}}},
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        std::span<const core::DataTypeDescriptor>{&holder, 1U}, "types/holder.h", context);
+    EXPECT_NE(header.find("struct RecoveredRecord;"), std::string::npos) << header;
+    EXPECT_NE(header.find("RecoveredRecord *record;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("std::uint8_t record[8];"), std::string::npos) << header;
+}
+
 /// Reproduces the imported CRT stream/IO-buffer header cycle that must remain compilable in standalone TUs.
 TEST(SourceMaterializationTypeRendering, BreaksImportedCrtStreamAndIoBufferHeaderCycle) {
     core::DataTypeDescriptor io_buffer;
@@ -2034,9 +2235,88 @@ TEST(SourceMaterializationTypeRendering, ExpandsOmittedTypedefInFunctionSignatur
     const std::array function_types{callback};
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         function_types, "types/a_functions.h", context);
-    EXPECT_NE(header.find("using Callback = uint4 (__cdecl *)(void);"), std::string::npos) << header;
+    EXPECT_NE(header.find("using Callback = uint4 __cdecl (void);"), std::string::npos) << header;
     EXPECT_EQ(header.find("T_RESULT(*)"), std::string::npos) << header;
     EXPECT_NE(header.find("#include \"types/builtins.h\""), std::string::npos) << header;
+}
+
+/// Omitted callback-header edges still need declarations for types nested in that callback's signature.
+TEST(SourceMaterializationTypeRendering, ForwardDeclaresEnumUsedByNestedFunctionPointerAcrossOmittedHeader) {
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+
+    core::DataTypeDescriptor diagnostic;
+    diagnostic.id = "type.diagnostic";
+    diagnostic.name = "AppPolicyShowDeveloperDiagnostic";
+    diagnostic.kind = core::DataTypeKind::enumeration;
+    diagnostic.size = 4U;
+    diagnostic.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor diagnostic_pointer;
+    diagnostic_pointer.id = "type.diagnostic-pointer";
+    diagnostic_pointer.kind = core::DataTypeKind::pointer;
+    diagnostic_pointer.element_type = diagnostic.id;
+
+    core::DataTypeDescriptor nested_callback;
+    nested_callback.id = "type.nested-callback";
+    nested_callback.name = "NestedCallback";
+    nested_callback.kind = core::DataTypeKind::function_definition;
+    nested_callback.source_archive = "ghidra.gzf";
+    nested_callback.function_signature = core::DataTypeFunctionSignature{
+        .return_type = int4.id,
+        .parameters = {{.id = "parameter.diagnostic", .name = "diagnostic", .type_id = diagnostic_pointer.id}},
+        .calling_convention = "__cdecl",
+    };
+
+    core::DataTypeDescriptor nested_callback_pointer;
+    nested_callback_pointer.id = "type.nested-callback-pointer";
+    nested_callback_pointer.kind = core::DataTypeKind::pointer;
+    nested_callback_pointer.element_type = nested_callback.id;
+
+    core::DataTypeDescriptor owner;
+    owner.id = "type.owner-callback";
+    owner.name = "OwnerCallback";
+    owner.kind = core::DataTypeKind::function_definition;
+    owner.source_archive = "ghidra.gzf";
+    owner.function_signature = core::DataTypeFunctionSignature{
+        .return_type = nested_callback_pointer.id,
+        .calling_convention = "__cdecl",
+    };
+
+    const std::vector<core::DataTypeDescriptor> all_types{
+        int4, diagnostic, diagnostic_pointer, nested_callback, nested_callback_pointer, owner};
+    const auto resolve = [&all_types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(all_types, id, &core::DataTypeDescriptor::id);
+        return found == all_types.end() ? nullptr : std::addressof(*found);
+    };
+    const std::unordered_map<std::string, std::string> type_paths{
+        {owner.id, "types/owner.h"},
+        {nested_callback.id, "types/callback.h"},
+        {diagnostic.id, "types/diagnostic.h"},
+    };
+    const std::array owner_types{owner};
+    const source::GeneratedSourceTextContext context{
+        .type_source_paths_by_id = type_paths,
+        .omitted_header_dependencies = {{"types/owner.h", {"types/callback.h"}}},
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        owner_types, "types/owner.h", context);
+
+    EXPECT_EQ(header.find("#include \"types/callback.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("enum class AppPolicyShowDeveloperDiagnostic : ::std::uint32_t;"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("AppPolicyShowDeveloperDiagnostic *"), std::string::npos) << header;
 }
 
 /// Verifies an omitted cycle include still leaves simple imported typedef aliases self-contained.
@@ -2346,12 +2626,13 @@ TEST(SourceMaterializationTypeRendering, RendersPrototypeFieldsThroughTheirNamed
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
         declarations, "types/callbacks.h", context);
 
-    EXPECT_NE(header.find("using Callback = int4 (__cdecl *)(int4 value);"), std::string::npos) << header;
+    EXPECT_NE(header.find("using Callback = int4 __cdecl (int4);"), std::string::npos) << header;
     EXPECT_NE(header.find("// Prototype: int4 (__cdecl *callback)(int4)"), std::string::npos) << header;
     EXPECT_NE(header.find("// Prototype: int4 (__cdecl *callback_pointer)(int4)"), std::string::npos) << header;
-    EXPECT_NE(header.find("Callback callback; // offset 0 | Recovered callback"), std::string::npos) << header;
-    EXPECT_NE(header.find("Callback callback_pointer; // offset 8 | No comment"), std::string::npos) << header;
-    EXPECT_EQ(header.find("(__cdecl *callback)(int4);"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 (__cdecl *callback)(int4); // offset 0 | Recovered callback"), std::string::npos)
+        << header;
+    EXPECT_NE(header.find("Callback* callback_pointer; // offset 8 | No comment"), std::string::npos) << header;
+    EXPECT_NE(header.find("(__cdecl *callback)(int4);"), std::string::npos) << header;
 }
 
 /// Verifies a cross-header function prototype is emitted beside its owner without creating an include edge.
@@ -3162,6 +3443,59 @@ TEST(SourceMaterializationTypeRendering, EmitsRootUnionOnlyWhenItCoversAllRootSt
         const auto nested_union = header.find("union {", root_start);
         EXPECT_TRUE(nested_union == std::string::npos || nested_union >= root_end) << header;
     }
+}
+
+/// Keeps the imported LARGE_INTEGER storage layout while supporting its scalar conversions in recovered C code.
+TEST(SourceMaterializationTypeRendering, AddsAbiPreservingScalarConversionsToLargeIntegerUnion) {
+    core::DataTypeDescriptor int8;
+    int8.id = "type.large-integer-int8";
+    int8.name = "int8";
+    int8.kind = core::DataTypeKind::signed_integer;
+    int8.size = 8U;
+    int8.alignment = 8U;
+
+    core::DataTypeDescriptor large_integer;
+    large_integer.id = "type.large-integer";
+    large_integer.name = "_LARGE_INTEGER";
+    large_integer.namespace_name = "winnt_h";
+    large_integer.kind = core::DataTypeKind::structure;
+    large_integer.size = 8U;
+    large_integer.alignment = 8U;
+    large_integer.fields = {core::DataTypeField{.id = "field.large-integer.QuadPart",
+                                                 .name = "QuadPart",
+                                                 .type_id = int8.id,
+                                                 .offset = 0U,
+                                                 .length = 8U},
+                            core::DataTypeField{.id = "field.large-integer.raw",
+                                                 .name = "raw",
+                                                 .type_id = int8.id,
+                                                 .offset = 0U,
+                                                 .length = 8U,
+                                                 .ordinal = 1U}};
+    const std::array types{int8, large_integer};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        std::span<const core::DataTypeDescriptor>{types}.subspan(1U), "types/ghidra/winnt/winnt.h", context);
+
+    EXPECT_NE(header.find("union alignas(8) _LARGE_INTEGER"), std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr _LARGE_INTEGER() noexcept {}"), std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<winnt_h::LONGLONG>(value)) {}"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("constexpr operator winnt_h::LONGLONG() const noexcept { return QuadPart; }"),
+              std::string::npos)
+        << header;
 }
 
 /// Verifies imported bitfield ranges render as named fields without overlapping ordinary-byte union alternatives.

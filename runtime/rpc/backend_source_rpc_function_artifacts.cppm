@@ -56,14 +56,15 @@ namespace {
             auto call = end;
             while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
                 ++call;
-            if (end > cursor + prefix.size()) {
-                bool is_call = call < source.size() && source[call] == '(';
-                if (!is_call && call < source.size() && source[call] == ')') {
-                    ++call;
-                    while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
-                        ++call;
-                    is_call = call < source.size() && source[call] == '(';
-                }
+                if (end > cursor + prefix.size()) {
+                    bool is_call = call < source.size() && source[call] == '(';
+                    if (!is_call && call < source.size() && source[call] == ')') {
+                        while (call < source.size() && source[call] == ')')
+                            ++call;
+                        while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
+                            ++call;
+                        is_call = call < source.size() && source[call] == '(';
+                    }
                 if (is_call) {
                     names.emplace(source.substr(cursor + prefix.size(), end - cursor - prefix.size()));
                     if (names.size() > maximum_names)
@@ -483,10 +484,8 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                     const auto* presented_source = presentation->find("source");
                     if (presented_source == nullptr || !presented_source->is_string())
                         throw RpcError{-32000, "Durable generated-function presentation has no source text"};
-                    const auto* schema_version = presentation->find("schemaVersion");
                     const bool has_current_presentation =
-                        schema_version != nullptr && schema_version->is_integer() &&
-                        schema_version->integer() == GeneratedFunctionArtifact::presentation_schema_version;
+                        GeneratedFunctionArtifact::has_current_presentation_schema(*presentation);
                     if (!force_rebuild_from_durable_input && !presented_source->string().empty() &&
                         has_current_presentation && !has_process_local_overlays) {
                         auto signature = function.signature;
@@ -999,7 +998,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 const core::FunctionSnapshot* match{};
                 bool ambiguous{};
                 for (const auto& candidate : *candidates) {
-                    if (!candidate.external || candidate.name != name || !candidate.signature)
+                    if (!candidate.external || candidate.name != name)
                         continue;
                     if (match != nullptr) {
                         ambiguous = true;
@@ -1022,11 +1021,13 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 const auto library_end = match->namespace_name.find("::");
                 const auto library_name = match->namespace_name.substr(0U, library_end);
                 std::vector<std::string> parameter_type_spellings;
-                parameter_type_spellings.reserve(match->signature->parameters.size());
-                for (const auto& parameter : match->signature->parameters) {
-                    parameter_type_spellings.push_back(
-                        source::GeneratedSourceTextBuilder::render_signature_type_declaration(
-                            parameter.type.value(), {}, function_source_text_context));
+                if (match->signature) {
+                    parameter_type_spellings.reserve(match->signature->parameters.size());
+                    for (const auto& parameter : match->signature->parameters) {
+                        parameter_type_spellings.push_back(
+                            source::GeneratedSourceTextBuilder::render_signature_type_declaration(
+                                parameter.type.value(), {}, function_source_text_context));
+                    }
                 }
                 bindings.push_back({name, function_namespace + "::" + function_name, library_name,
                                     header.generic_string(), std::move(parameter_type_spellings)});
@@ -1096,9 +1097,12 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             return assigned_function_source_relative_paths(query, targets);
         },
         .function_type_header_paths =
-            [this, query, metadata](const auto& target, std::string_view source_text, const auto& signature) {
+            [this, query, metadata, find_function_type_source_path](const auto& target,
+                                                                    std::string_view source_text,
+                                                                    const auto& signature) {
                 const auto header = generated_function_header(target, source_text, signature, query, metadata);
                 std::vector<std::string> paths;
+                std::set<std::string, std::less<>> unique_paths;
                 std::istringstream lines{header};
                 std::string line;
                 while (std::getline(lines, line)) {
@@ -1110,8 +1114,20 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                     const auto path_end =
                         path_start == std::string::npos ? std::string::npos : line.find('"', path_start + 1U);
                     if (path_start != std::string::npos && path_end != std::string::npos &&
-                        path_end > path_start + 1U)
-                        paths.emplace_back(line.substr(path_start + 1U, path_end - path_start - 1U));
+                        path_end > path_start + 1U) {
+                        auto path = line.substr(path_start + 1U, path_end - path_start - 1U);
+                        if (unique_paths.emplace(path).second)
+                            paths.push_back(std::move(path));
+                    }
+                }
+                // A function's own declaration header cannot declare types used only by its local variables.
+                // Pull the owning generated header for each distinct local type into the implementation unit.
+                for (const auto& variable : target.variables) {
+                    if (variable.type.empty())
+                        continue;
+                    const auto path = find_function_type_source_path(variable.type.value());
+                    if (path && unique_paths.emplace(*path).second)
+                        paths.push_back(*path);
                 }
                 return paths;
             },
@@ -1589,6 +1605,20 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         functions_by_id.emplace(function.key.entity.value(), std::addressof(function));
     input.function_artifacts.reserve(file.members.size());
     constexpr std::size_t maximum_implementation_type_roots{8192U};
+    std::vector<std::string> native_callee_function_ids;
+    native_callee_function_ids.reserve(
+        std::min(file.members.size(), maximum_implementation_type_roots));
+    std::unordered_set<std::string> native_callee_function_ids_seen;
+    const auto collect_native_callee_functions = [&](const auto& callees) {
+        for (const auto& callee : callees) {
+            if (callee.function_id.empty() || functions_by_id.contains(callee.function_id) ||
+                !native_callee_function_ids_seen.emplace(callee.function_id).second)
+                continue;
+            if (native_callee_function_ids.size() >= maximum_implementation_type_roots)
+                throw RpcError{-32001, "Native direct callees exceed the 8,192-function source budget."};
+            native_callee_function_ids.push_back(callee.function_id);
+        }
+    };
     std::vector<std::string> native_local_type_ids;
     std::vector<std::string> native_local_type_spellings;
     native_local_type_ids.reserve(std::min(file.members.size(), maximum_implementation_type_roots));
@@ -1622,9 +1652,9 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         // Older durable presentations retain the expanded debugger-local list but predate compact source roots.
         collect_local_type_roots(artifact.high_pcode_local_variables);
     };
-    // When a structure and its methods move to one shared header, an immutable native artifact may still
-    // contain a call include for a callee's former header. The current declaration owner is already in this
-    // implementation's paired header, so suppress those intra-file includes while retaining external callees.
+    // When declarations or a structure move to shared files, an immutable native artifact may retain includes for
+    // their former owners. The current declaration owner is already included for this implementation, so suppress
+    // those stale paths while retaining headers for external callees and types.
     const auto omit_intra_file_callee_includes = [&](std::string_view source_text, const auto& callees,
                                                      const core::FunctionSnapshot& function) {
         std::unordered_set<std::string> omitted_paths;
@@ -1689,6 +1719,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                    "A prepared function artifact is unavailable for implementation output."};
                 const auto& artifact = *prepared->second;
                 collect_native_local_types(artifact);
+                collect_native_callee_functions(artifact.callee_dependencies);
                 input.function_artifacts.push_back(
                     {member.entity_id,
                      omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies,
@@ -1713,6 +1744,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         if (!artifact || artifact->source.empty())
             throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
         collect_native_local_types(*artifact);
+        collect_native_callee_functions(artifact->callee_dependencies);
         input.function_artifacts.push_back(
             {member.entity_id,
              omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies, *function->second),
@@ -1794,6 +1826,27 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         enqueue_type(artifact.signature->return_type.value());
         for (const auto& parameter : artifact.signature->parameters)
             enqueue_type(parameter.type.value());
+    }
+    // Native C bodies can retain a cast spelling from a direct callee's C signature, while its generated header
+    // uses a collision-resolved C++ alias (for example `__crt_locale_pointers` versus `__crt_locale_pointers_`).
+    // Include just the already-recorded direct callees' signature types in the bounded renderer closure so the
+    // existing token-aware source rewrite can adapt that cast to the same spelling as the declaration.
+    constexpr auto callee_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
+    for (std::size_t offset{}; offset < native_callee_function_ids.size(); offset += callee_batch_size) {
+        const auto count = std::min(callee_batch_size, native_callee_function_ids.size() - offset);
+        const auto selected = query->function_snapshots_by_identity(
+            std::span<const std::string>{native_callee_function_ids}.subspan(offset, count));
+        if (!selected)
+            throw RpcError{-32001, "Unable to load direct callee signatures for implementation type rendering: " +
+                                       selected.error().message};
+        // Process one identity batch at a time; do not retain whole callee snapshots just to carry their ABI roots.
+        for (const auto& callee : *selected) {
+            if (!callee.signature)
+                continue;
+            enqueue_type(callee.signature->return_type.value());
+            for (const auto& parameter : callee.signature->parameters)
+                enqueue_type(parameter.type.value());
+        }
     }
     for (const auto& type_id : native_local_type_ids)
         enqueue_type(type_id);

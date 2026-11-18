@@ -4931,6 +4931,160 @@ TEST(DecompilerDatatests, PortedDirectJumpCallReturnPreservesUnknownByteResult) 
     expect_excludes(result.c_source, "goto");
 }
 
+/// Keeps a real x86 tail-branch's explicit Low P-Code cast compact in C++ mode.
+TEST(DecompilerDatatests, PreservesCompactExplicitCastForTailCallWithDifferentObjectThisPointer) {
+    const std::uint64_t entry = 0x485400;
+    const std::uint64_t child = entry + 0x10;
+    std::vector<std::uint8_t> image(0x11, 0x90);
+    write_fixture_bytes(image, 0, {0xe9, 0x0b, 0x00, 0x00, 0x00}); // jmp child
+    write_fixture_bytes(image, 0x10, {0xc3});                    // child: ret
+
+    TypeDescription base;
+    base.name = "Asset";
+    base.size = 8;
+    base.declaration = "struct Asset { uint64_t vtable; };";
+    base.kind = TypeKind::structure;
+    base.fields = {TypeFieldDescription{"vtable", "uint64_t", 0}};
+    TypeDescription derived;
+    derived.name = "ScriptAsset";
+    derived.size = 16;
+    derived.declaration = "struct ScriptAsset { uint64_t vtable; uint64_t payload; };";
+    derived.kind = TypeKind::structure;
+    derived.fields = {TypeFieldDescription{"vtable", "uint64_t", 0},
+                      TypeFieldDescription{"payload", "uint64_t", 8}};
+    std::vector<TypeDescription> types{integer_type("uint64_t", 8, false), std::move(base), std::move(derived),
+                                       pointer_type("Asset *", "Asset"),
+                                       pointer_type("ScriptAsset *", "ScriptAsset")};
+    PrototypeParameterDescription root_this{"this", "ScriptAsset *", Storage{"register", 8, 8}};
+    root_this.this_pointer = true;
+    PrototypeParameterDescription target_this{"this", "Asset *", Storage{"register", 8, 8}};
+    target_this.this_pointer = true;
+    const PrototypeDescription root_prototype =
+        make_prototype("__thiscall", "void", std::nullopt, {std::move(root_this)});
+    const PrototypeDescription target_prototype =
+        make_prototype("__thiscall", "void", std::nullopt, {std::move(target_this)});
+    ProviderContext metadata = make_metadata(
+        {{entry, "script_asset_tail_destructor", "engine::ScriptAsset"},
+         {child, "asset_destructor", "engine::Asset"}},
+        std::move(types), {{entry, root_prototype}, {child, target_prototype}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"asset_destructor", child, child + 1}});
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+    metadata.analysis_options.cpp_features_enabled = true;
+
+    const DecompilationResult result =
+        decompile_embedded(entry, std::move(image), 5, "script_asset_tail_destructor", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "asset_destructor(");
+    expect_contains(result.high_pcode, "Asset * = RCX");
+    expect_contains(result.c_source, "asset_destructor((Asset *)this);");
+    expect_excludes(result.c_source, "reinterpret_cast");
+    expect_excludes(result.c_source, "static_cast<Asset *>");
+}
+
+/// Keeps an explicit receiver cast compact on a tail call from a named receiver without a this flag.
+TEST(DecompilerDatatests, PreservesCompactExplicitCastForTailCallFromNamedReceiverWithoutThisFlag) {
+    const std::uint64_t entry = 0x485500;
+    const std::uint64_t child = entry + 0x10;
+    std::vector<std::uint8_t> image(0x11, 0x90);
+    write_fixture_bytes(image, 0, {0xe9, 0x0b, 0x00, 0x00, 0x00}); // jmp child
+    write_fixture_bytes(image, 0x10, {0xc3});                    // child: ret
+
+    TypeDescription base;
+    base.name = "Asset";
+    base.size = 8;
+    base.declaration = "struct Asset { uint64_t vtable; };";
+    base.kind = TypeKind::structure;
+    base.fields = {TypeFieldDescription{"vtable", "uint64_t", 0}};
+    TypeDescription derived;
+    derived.name = "ScriptAsset";
+    derived.size = 16;
+    derived.declaration = "struct ScriptAsset { uint64_t vtable; uint64_t payload; };";
+    derived.kind = TypeKind::structure;
+    derived.fields = {TypeFieldDescription{"vtable", "uint64_t", 0},
+                      TypeFieldDescription{"payload", "uint64_t", 8}};
+    std::vector<TypeDescription> types{integer_type("uint64_t", 8, false), std::move(base), std::move(derived),
+                                       pointer_type("Asset *", "Asset"),
+                                       pointer_type("ScriptAsset *", "ScriptAsset")};
+    const PrototypeDescription root_prototype = make_prototype(
+        "__fastcall", "void", std::nullopt,
+        {PrototypeParameterDescription{"this", "ScriptAsset *", Storage{"register", 8, 8}}});
+    const PrototypeDescription target_prototype = make_prototype(
+        "__fastcall", "void", std::nullopt,
+        {PrototypeParameterDescription{"this", "Asset *", Storage{"register", 8, 8}}});
+    ProviderContext metadata = make_metadata(
+        {{entry, "script_asset_named_receiver", "engine::ScriptAsset"},
+         {child, "asset_named_receiver", "engine::Asset"}},
+        std::move(types), {{entry, root_prototype}, {child, target_prototype}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"asset_named_receiver", child, child + 1}});
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+    metadata.analysis_options.cpp_features_enabled = true;
+
+    const DecompilationResult result =
+        decompile_embedded(entry, std::move(image), 5, "script_asset_named_receiver", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "asset_named_receiver(");
+    expect_contains(result.c_source, "asset_named_receiver((Asset *)this);");
+    expect_excludes(result.c_source, "reinterpret_cast");
+    expect_excludes(result.c_source, "static_cast<Asset *>");
+}
+
+/// Preserves a compact explicit P-Code cast on an imported ordinary CALL in C++ mode.
+TEST(DecompilerDatatests, PreservesCompactExplicitCastForDirectCallFromNamedReceiverWithoutThisFlag) {
+    const std::uint64_t entry = 0x485600;
+    const std::uint64_t child = entry + 0x10;
+    std::vector<std::uint8_t> image(0x11, 0x90);
+    write_fixture_bytes(image, 0, {0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3}); // call child; ret
+    write_fixture_bytes(image, 0x10, {0xc3});                            // child: ret
+
+    TypeDescription base;
+    base.name = "Asset";
+    base.size = 8;
+    base.declaration = "struct Asset { uint64_t vtable; };";
+    base.kind = TypeKind::structure;
+    base.fields = {TypeFieldDescription{"vtable", "uint64_t", 0}};
+    TypeDescription derived;
+    derived.name = "ScriptAsset";
+    derived.size = 16;
+    derived.declaration = "struct ScriptAsset { uint64_t vtable; uint64_t payload; };";
+    derived.kind = TypeKind::structure;
+    derived.fields = {TypeFieldDescription{"vtable", "uint64_t", 0},
+                      TypeFieldDescription{"payload", "uint64_t", 8}};
+    std::vector<TypeDescription> types{integer_type("uint64_t", 8, false), std::move(base), std::move(derived),
+                                       pointer_type("Asset *", "Asset"),
+                                       pointer_type("ScriptAsset *", "ScriptAsset")};
+    const PrototypeDescription root_prototype = make_prototype(
+        "__thiscall", "void", std::nullopt,
+        {PrototypeParameterDescription{"this", "ScriptAsset *", Storage{"register", 8, 8}}});
+    const PrototypeDescription target_prototype = make_prototype(
+        "__thiscall", "void", std::nullopt,
+        {PrototypeParameterDescription{"this", "Asset *", Storage{"register", 8, 8}}});
+    ProviderContext metadata = make_metadata(
+        {{entry, "script_asset_named_direct_caller", "engine::ScriptAsset"},
+         {child, "asset_named_direct_target", "engine::Asset"}},
+        std::move(types), {{entry, root_prototype}, {child, target_prototype}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"asset_named_direct_target", child, child + 1}});
+    metadata.analysis_options.cpp_features_enabled = true;
+
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), 6, "script_asset_named_direct_caller", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "asset_named_direct_target(");
+    expect_contains(result.c_source, "asset_named_direct_target((Asset *)this);");
+    expect_excludes(result.c_source, "static_cast<Asset *>");
+}
+
 /// Keeps an inferred generated-source ABI on a direct tail wrapper so its CALL_RETURN forwards every argument.
 TEST(DecompilerDatatests, PortedDirectTailThunkPreservesUnstoredForwardedParameters) {
     const std::uint64_t entry = 0x485380;

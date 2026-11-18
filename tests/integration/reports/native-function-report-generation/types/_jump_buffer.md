@@ -50,8 +50,8 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _JUMP_BUFFER;
-struct _SETJMP_FLOAT128;
+struct _JUMP_BUFFER_;
+struct _SETJMP_FLOAT128_;
 
 
 #include "types/builtins.h"
@@ -61,7 +61,7 @@ struct _SETJMP_FLOAT128;
 #ifndef RECODE_TYPE_DECL_fe7e7915d21021ab
 #define RECODE_TYPE_DECL_fe7e7915d21021ab
 #pragma pack(push, 1)
-struct alignas(8) _JUMP_BUFFER {
+struct alignas(8) _JUMP_BUFFER_ {
     uint8 Frame; // offset 0 | No comment
     uint8 Rbx; // offset 8 | No comment
     uint8 Rsp; // offset 16 | No comment
@@ -76,45 +76,45 @@ struct alignas(8) _JUMP_BUFFER {
     uint4 MxCsr; // offset 88 | No comment
     uint2 FpCsr; // offset 92 | No comment
     uint2 Spare; // offset 94 | No comment
-    _SETJMP_FLOAT128 Xmm6; // offset 96 | No comment
-    _SETJMP_FLOAT128 Xmm7; // offset 112 | No comment
-    _SETJMP_FLOAT128 Xmm8; // offset 128 | No comment
-    _SETJMP_FLOAT128 Xmm9; // offset 144 | No comment
-    _SETJMP_FLOAT128 Xmm10; // offset 160 | No comment
-    _SETJMP_FLOAT128 Xmm11; // offset 176 | No comment
-    _SETJMP_FLOAT128 Xmm12; // offset 192 | No comment
-    _SETJMP_FLOAT128 Xmm13; // offset 208 | No comment
-    _SETJMP_FLOAT128 Xmm14; // offset 224 | No comment
-    _SETJMP_FLOAT128 Xmm15; // offset 240 | No comment
+    _SETJMP_FLOAT128_ Xmm6; // offset 96 | No comment
+    _SETJMP_FLOAT128_ Xmm7; // offset 112 | No comment
+    _SETJMP_FLOAT128_ Xmm8; // offset 128 | No comment
+    _SETJMP_FLOAT128_ Xmm9; // offset 144 | No comment
+    _SETJMP_FLOAT128_ Xmm10; // offset 160 | No comment
+    _SETJMP_FLOAT128_ Xmm11; // offset 176 | No comment
+    _SETJMP_FLOAT128_ Xmm12; // offset 192 | No comment
+    _SETJMP_FLOAT128_ Xmm13; // offset 208 | No comment
+    _SETJMP_FLOAT128_ Xmm14; // offset 224 | No comment
+    _SETJMP_FLOAT128_ Xmm15; // offset 240 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_JUMP_BUFFER) == 256, "ReCode type size mismatch: _JUMP_BUFFER");
-static_assert(alignof(_JUMP_BUFFER) == 8, "ReCode type alignment mismatch: _JUMP_BUFFER");
-static_assert(offsetof(_JUMP_BUFFER, Frame) == 0, "ReCode field offset mismatch: Frame");
-static_assert(offsetof(_JUMP_BUFFER, Rbx) == 8, "ReCode field offset mismatch: Rbx");
-static_assert(offsetof(_JUMP_BUFFER, Rsp) == 16, "ReCode field offset mismatch: Rsp");
-static_assert(offsetof(_JUMP_BUFFER, Rbp) == 24, "ReCode field offset mismatch: Rbp");
-static_assert(offsetof(_JUMP_BUFFER, Rsi) == 32, "ReCode field offset mismatch: Rsi");
-static_assert(offsetof(_JUMP_BUFFER, Rdi) == 40, "ReCode field offset mismatch: Rdi");
-static_assert(offsetof(_JUMP_BUFFER, R12) == 48, "ReCode field offset mismatch: R12");
-static_assert(offsetof(_JUMP_BUFFER, R13) == 56, "ReCode field offset mismatch: R13");
-static_assert(offsetof(_JUMP_BUFFER, R14) == 64, "ReCode field offset mismatch: R14");
-static_assert(offsetof(_JUMP_BUFFER, R15) == 72, "ReCode field offset mismatch: R15");
-static_assert(offsetof(_JUMP_BUFFER, Rip) == 80, "ReCode field offset mismatch: Rip");
-static_assert(offsetof(_JUMP_BUFFER, MxCsr) == 88, "ReCode field offset mismatch: MxCsr");
-static_assert(offsetof(_JUMP_BUFFER, FpCsr) == 92, "ReCode field offset mismatch: FpCsr");
-static_assert(offsetof(_JUMP_BUFFER, Spare) == 94, "ReCode field offset mismatch: Spare");
-static_assert(offsetof(_JUMP_BUFFER, Xmm6) == 96, "ReCode field offset mismatch: Xmm6");
-static_assert(offsetof(_JUMP_BUFFER, Xmm7) == 112, "ReCode field offset mismatch: Xmm7");
-static_assert(offsetof(_JUMP_BUFFER, Xmm8) == 128, "ReCode field offset mismatch: Xmm8");
-static_assert(offsetof(_JUMP_BUFFER, Xmm9) == 144, "ReCode field offset mismatch: Xmm9");
-static_assert(offsetof(_JUMP_BUFFER, Xmm10) == 160, "ReCode field offset mismatch: Xmm10");
-static_assert(offsetof(_JUMP_BUFFER, Xmm11) == 176, "ReCode field offset mismatch: Xmm11");
-static_assert(offsetof(_JUMP_BUFFER, Xmm12) == 192, "ReCode field offset mismatch: Xmm12");
-static_assert(offsetof(_JUMP_BUFFER, Xmm13) == 208, "ReCode field offset mismatch: Xmm13");
-static_assert(offsetof(_JUMP_BUFFER, Xmm14) == 224, "ReCode field offset mismatch: Xmm14");
-static_assert(offsetof(_JUMP_BUFFER, Xmm15) == 240, "ReCode field offset mismatch: Xmm15");
+static_assert(sizeof(_JUMP_BUFFER_) == 256, "ReCode type size mismatch: _JUMP_BUFFER_");
+static_assert(alignof(_JUMP_BUFFER_) == 8, "ReCode type alignment mismatch: _JUMP_BUFFER_");
+static_assert(offsetof(_JUMP_BUFFER_, Frame) == 0, "ReCode field offset mismatch: Frame");
+static_assert(offsetof(_JUMP_BUFFER_, Rbx) == 8, "ReCode field offset mismatch: Rbx");
+static_assert(offsetof(_JUMP_BUFFER_, Rsp) == 16, "ReCode field offset mismatch: Rsp");
+static_assert(offsetof(_JUMP_BUFFER_, Rbp) == 24, "ReCode field offset mismatch: Rbp");
+static_assert(offsetof(_JUMP_BUFFER_, Rsi) == 32, "ReCode field offset mismatch: Rsi");
+static_assert(offsetof(_JUMP_BUFFER_, Rdi) == 40, "ReCode field offset mismatch: Rdi");
+static_assert(offsetof(_JUMP_BUFFER_, R12) == 48, "ReCode field offset mismatch: R12");
+static_assert(offsetof(_JUMP_BUFFER_, R13) == 56, "ReCode field offset mismatch: R13");
+static_assert(offsetof(_JUMP_BUFFER_, R14) == 64, "ReCode field offset mismatch: R14");
+static_assert(offsetof(_JUMP_BUFFER_, R15) == 72, "ReCode field offset mismatch: R15");
+static_assert(offsetof(_JUMP_BUFFER_, Rip) == 80, "ReCode field offset mismatch: Rip");
+static_assert(offsetof(_JUMP_BUFFER_, MxCsr) == 88, "ReCode field offset mismatch: MxCsr");
+static_assert(offsetof(_JUMP_BUFFER_, FpCsr) == 92, "ReCode field offset mismatch: FpCsr");
+static_assert(offsetof(_JUMP_BUFFER_, Spare) == 94, "ReCode field offset mismatch: Spare");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm6) == 96, "ReCode field offset mismatch: Xmm6");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm7) == 112, "ReCode field offset mismatch: Xmm7");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm8) == 128, "ReCode field offset mismatch: Xmm8");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm9) == 144, "ReCode field offset mismatch: Xmm9");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm10) == 160, "ReCode field offset mismatch: Xmm10");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm11) == 176, "ReCode field offset mismatch: Xmm11");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm12) == 192, "ReCode field offset mismatch: Xmm12");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm13) == 208, "ReCode field offset mismatch: Xmm13");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm14) == 224, "ReCode field offset mismatch: Xmm14");
+static_assert(offsetof(_JUMP_BUFFER_, Xmm15) == 240, "ReCode field offset mismatch: Xmm15");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

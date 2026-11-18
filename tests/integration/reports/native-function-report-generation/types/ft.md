@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.de152fc3bc10a8878677fd17c44ae633d9ebf7370ef73db7c018c14da142bba4`
 - **Name:** `FT`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`

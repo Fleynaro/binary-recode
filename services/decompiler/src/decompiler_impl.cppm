@@ -6125,6 +6125,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 scope, data_space, symbol.address, symbol.address + static_cast<std::uint64_t>(type->getSize()) - 1U);
         }
         ghidra::Symbol* native_symbol = mapping->getSymbol();
+        if (symbol.string_data)
+            native_symbol->setStringData(true);
         if (native_symbol->getName() != basename)
             ++data_symbol_collision_renamed_count;
         // Read-only float data needs a locked scalar type so constant propagation can turn its bytes into an

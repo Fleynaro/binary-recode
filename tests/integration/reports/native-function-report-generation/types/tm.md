@@ -35,7 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct tm;
+struct tm_;
 
 
 #include "types/builtins.h"
@@ -44,7 +44,7 @@ struct tm;
 #ifndef RECODE_TYPE_DECL_778d2a01830aaae7
 #define RECODE_TYPE_DECL_778d2a01830aaae7
 #pragma pack(push, 1)
-struct alignas(4) tm {
+struct alignas(4) tm_ {
     int4 tm_sec; // offset 0 | No comment
     int4 tm_min; // offset 4 | No comment
     int4 tm_hour; // offset 8 | No comment
@@ -57,17 +57,17 @@ struct alignas(4) tm {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(tm) == 36, "ReCode type size mismatch: tm");
-static_assert(alignof(tm) == 4, "ReCode type alignment mismatch: tm");
-static_assert(offsetof(tm, tm_sec) == 0, "ReCode field offset mismatch: tm_sec");
-static_assert(offsetof(tm, tm_min) == 4, "ReCode field offset mismatch: tm_min");
-static_assert(offsetof(tm, tm_hour) == 8, "ReCode field offset mismatch: tm_hour");
-static_assert(offsetof(tm, tm_mday) == 12, "ReCode field offset mismatch: tm_mday");
-static_assert(offsetof(tm, tm_mon) == 16, "ReCode field offset mismatch: tm_mon");
-static_assert(offsetof(tm, tm_year) == 20, "ReCode field offset mismatch: tm_year");
-static_assert(offsetof(tm, tm_wday) == 24, "ReCode field offset mismatch: tm_wday");
-static_assert(offsetof(tm, tm_yday) == 28, "ReCode field offset mismatch: tm_yday");
-static_assert(offsetof(tm, tm_isdst) == 32, "ReCode field offset mismatch: tm_isdst");
+static_assert(sizeof(tm_) == 36, "ReCode type size mismatch: tm_");
+static_assert(alignof(tm_) == 4, "ReCode type alignment mismatch: tm_");
+static_assert(offsetof(tm_, tm_sec) == 0, "ReCode field offset mismatch: tm_sec");
+static_assert(offsetof(tm_, tm_min) == 4, "ReCode field offset mismatch: tm_min");
+static_assert(offsetof(tm_, tm_hour) == 8, "ReCode field offset mismatch: tm_hour");
+static_assert(offsetof(tm_, tm_mday) == 12, "ReCode field offset mismatch: tm_mday");
+static_assert(offsetof(tm_, tm_mon) == 16, "ReCode field offset mismatch: tm_mon");
+static_assert(offsetof(tm_, tm_year) == 20, "ReCode field offset mismatch: tm_year");
+static_assert(offsetof(tm_, tm_wday) == 24, "ReCode field offset mismatch: tm_wday");
+static_assert(offsetof(tm_, tm_yday) == 28, "ReCode field offset mismatch: tm_yday");
+static_assert(offsetof(tm_, tm_isdst) == 32, "ReCode field offset mismatch: tm_isdst");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

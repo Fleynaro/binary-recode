@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.b5445579a75a7acdb206d56f31dc44d159cf0c3f5a21d0db394c76e641865aca`
 - **Name:** `TPI_t`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
 - **Alignment:** `4 bytes`

@@ -42,8 +42,8 @@ struct _s__CatchableType_;
 // <recode-type id="type.pdb.named.f581a32368e60e49a605d8061694fc2277f9754db2955c567a43dd88664602c0">
 #ifndef RECODE_TYPE_DECL_6f44b4e3615bc8ff
 #define RECODE_TYPE_DECL_6f44b4e3615bc8ff
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__s__CatchableType__prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1);
+// Local signature alias keeps this composite layout self-contained.
+using recode__s__CatchableType__prototype_1 = void_t(*) (void_t *param_1);
 
 #pragma pack(push, 1)
 struct alignas(8) _s__CatchableType_ {

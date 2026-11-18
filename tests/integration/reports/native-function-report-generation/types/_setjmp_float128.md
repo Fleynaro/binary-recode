@@ -27,7 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _SETJMP_FLOAT128;
+struct _SETJMP_FLOAT128_;
 
 
 #include "types/builtins.h"
@@ -36,14 +36,14 @@ struct _SETJMP_FLOAT128;
 #ifndef RECODE_TYPE_DECL_14500b6c57c255ae
 #define RECODE_TYPE_DECL_14500b6c57c255ae
 #pragma pack(push, 1)
-struct alignas(8) _SETJMP_FLOAT128 {
+struct alignas(8) _SETJMP_FLOAT128_ {
     uint8 Part[2]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_SETJMP_FLOAT128) == 16, "ReCode type size mismatch: _SETJMP_FLOAT128");
-static_assert(alignof(_SETJMP_FLOAT128) == 8, "ReCode type alignment mismatch: _SETJMP_FLOAT128");
-static_assert(offsetof(_SETJMP_FLOAT128, Part) == 0, "ReCode field offset mismatch: Part");
+static_assert(sizeof(_SETJMP_FLOAT128_) == 16, "ReCode type size mismatch: _SETJMP_FLOAT128_");
+static_assert(alignof(_SETJMP_FLOAT128_) == 8, "ReCode type alignment mismatch: _SETJMP_FLOAT128_");
+static_assert(offsetof(_SETJMP_FLOAT128_, Part) == 0, "ReCode field offset mismatch: Part");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

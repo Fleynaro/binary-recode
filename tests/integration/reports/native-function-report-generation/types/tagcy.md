@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.8e95e79b5de10941ed09a88611e31fc65f61dd77c06d3e2cb04aa8f2b2b205b0`
 - **Name:** `tagCY`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`

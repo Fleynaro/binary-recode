@@ -39,17 +39,20 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 struct _CONTEXT;
 struct _DISPATCHER_CONTEXT;
+enum class _EXCEPTION_DISPOSITION : ::std::int32_t;
+struct _EXCEPTION_RECORD;
 struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
 struct _UNWIND_HISTORY_TABLE;
 
 
 #include "types/builtins.h"
+#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.c30416af6a59b8d878eb50fc8ab1021afd29cb8c89678edc68b23a53959b9410">
 #ifndef RECODE_TYPE_DECL_07350441215057c9
 #define RECODE_TYPE_DECL_07350441215057c9
-// Local signature alias for this structure keeps its vtable layout self-contained.
-using recode__DISPATCHER_CONTEXT_prototype_1 = ::std::uint8_t(*) (::std::uint8_t param_1, void_t *param_2, _CONTEXT *param_3, void_t *param_4);
+// Local signature alias keeps this composite layout self-contained.
+using recode__DISPATCHER_CONTEXT_prototype_1 = _EXCEPTION_DISPOSITION(*) (_EXCEPTION_RECORD *param_1, void_t *param_2, _CONTEXT *param_3, void_t *param_4);
 
 #pragma pack(push, 1)
 struct alignas(8) _DISPATCHER_CONTEXT {

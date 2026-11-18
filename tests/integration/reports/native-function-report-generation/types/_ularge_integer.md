@@ -5,7 +5,7 @@
 - **Identity:** `type.pdb.named.ec87f6a0d8aacfa1f98f4046c354b921aa516f3c0152378ae8de1885aa05fa3f`
 - **Name:** `_ULARGE_INTEGER`
 - **Namespace:** `Global`
-- **Kind:** `structure`
+- **Kind:** `union`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
 - **Alignment:** `8 bytes`

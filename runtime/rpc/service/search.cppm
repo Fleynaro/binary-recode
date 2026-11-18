@@ -850,6 +850,8 @@ public:
                     return "array";
                 case core::DataTypeKind::structure:
                     return "struct";
+                case core::DataTypeKind::union_type:
+                    return "union";
                 case core::DataTypeKind::enumeration:
                     return "enum";
                 case core::DataTypeKind::typedef_type:

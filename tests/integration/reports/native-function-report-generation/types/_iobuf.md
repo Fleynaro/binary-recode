@@ -27,7 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct _iobuf;
+struct _iobuf_;
 
 
 #include "types/builtins.h"
@@ -36,14 +36,14 @@ struct _iobuf;
 #ifndef RECODE_TYPE_DECL_f94833bb7899ce3c
 #define RECODE_TYPE_DECL_f94833bb7899ce3c
 #pragma pack(push, 1)
-struct alignas(8) _iobuf {
+struct alignas(8) _iobuf_ {
     void_t *_Placeholder; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(_iobuf) == 8, "ReCode type size mismatch: _iobuf");
-static_assert(alignof(_iobuf) == 8, "ReCode type alignment mismatch: _iobuf");
-static_assert(offsetof(_iobuf, _Placeholder) == 0, "ReCode field offset mismatch: _Placeholder");
+static_assert(sizeof(_iobuf_) == 8, "ReCode type size mismatch: _iobuf_");
+static_assert(alignof(_iobuf_) == 8, "ReCode type alignment mismatch: _iobuf_");
+static_assert(offsetof(_iobuf_, _Placeholder) == 0, "ReCode field offset mismatch: _Placeholder");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 
