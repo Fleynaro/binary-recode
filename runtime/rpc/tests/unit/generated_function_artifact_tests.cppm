@@ -269,9 +269,10 @@ namespace {
         // Route every artifact through the real declaration renderer under test.
         .render_function_declaration =
             [&text_context](const core::FunctionSnapshot& target, std::string_view generated_source,
-                            const std::optional<core::FunctionSignature>& signature) {
+                            const std::optional<core::FunctionSignature>& signature, bool has_hidden_return_parameter) {
                 return source::GeneratedSourceTextBuilder::render_function_declaration(target, generated_source,
-                                                                                       signature, text_context);
+                                                                                       signature, text_context,
+                                                                                       has_hidden_return_parameter);
             },
         .type_name = [type_names = std::move(type_names)](std::string_view type_id) {
             const auto found = type_names.find(std::string{type_id});
@@ -635,6 +636,77 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, RewritesNativeFreeFunctionQualificatio
     EXPECT_NE(artifact.source.find("return rehidden;"), std::string::npos) << artifact.source;
 }
 
+/// Preserves the ABI's hidden result pointer as a direct first parameter and uses ordinary direct calls.
+TEST(RuntimeRpcGeneratedFunctionArtifact, EmitsHiddenAggregateReturnStorageAsFirstParameterAndUsesOrdinaryCallAbi) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"hidden-return-abi"}, core::Address{ram, 0x140001080U}};
+    function.name = "GetRangeOfTrysToCheck";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.test.return_pair"};
+    signature.calling_convention.name = "__cdecl";
+    signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.test.map_ptr"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "param_2", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U},
+    };
+    function.signature = signature;
+
+    core::DataTypeDescriptor return_type;
+    return_type.id = "type.test.return_pair";
+    return_type.name = "return_pair";
+    return_type.kind = core::DataTypeKind::structure;
+    return_type.size = 16U;
+    return_type.alignment = 8U;
+    const std::array data_types{return_type};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.has_hidden_return_parameter = true;
+    decompilation.hidden_return_parameter_name = "rethidden";
+    decompilation.c_source =
+        "return_pair __cdecl GetRangeOfTrysToCheck(map_type* param_1, int4 param_2) {\n"
+        "  rethidden->first = param_1;\n"
+        "  rethidden->second = param_2;\n"
+        "  return rethidden;\n"
+        "}\n";
+
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, data_types, nullptr, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::complete, {}, {},
+        {{"type.test.return_pair", "return_pair"}, {"type.test.map_ptr", "map_type*"}});
+
+    EXPECT_NE(artifact.source.find(
+                  "return_pair* __cdecl GetRangeOfTrysToCheck(return_pair* __return_storage_ptr__, "
+                  "type.test.map_ptr param_1, type.int4 param_2)"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("__return_storage_ptr__->first = param_1;"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("return __return_storage_ptr__;"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("__recode_return_storage"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("reinterpret_cast<"), std::string::npos) << artifact.source;
+
+    core::FunctionSnapshot caller;
+    caller.key = core::FunctionKey{core::EntityId{"hidden-return-caller"}, core::Address{ram, 0x1400010A0U}};
+    caller.name = "caller";
+    core::FunctionSignature caller_signature;
+    caller_signature.return_type = core::DataTypeId{"type.void"};
+    caller.signature = caller_signature;
+    core::Decompilation caller_decompilation;
+    caller_decompilation.function = caller.key;
+    caller_decompilation.c_source =
+        "void caller() { return_pair storage; GetRangeOfTrysToCheck(&storage, map, 1); }\n";
+    const std::array callees{function};
+    const auto caller_artifact = build_named_function_artifact(caller, caller_decompilation, data_types, nullptr,
+                                                               {}, {}, callees, {}, {},
+                                                               source::GeneratedFunctionArtifactBuildMode::complete,
+                                                               {}, {},
+                                                               {{"type.test.return_pair", "return_pair"},
+                                                                {"type.test.map_ptr", "map_type*"}});
+    EXPECT_NE(caller_artifact.source.find("GetRangeOfTrysToCheck(&storage, map, 1)"), std::string::npos)
+        << caller_artifact.source;
+    EXPECT_EQ(caller_artifact.source.find("reinterpret_cast<"), std::string::npos) << caller_artifact.source;
+}
+
 /// Queue file publication keeps final source and ABI while avoiding debugger-only graph materialization.
 TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextModeOmitsDebuggerGraphWithoutChangingGeneratedSource) {
     const core::AddressSpaceId ram{"ram"};
@@ -731,14 +803,15 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, NormalizesLambdaOperatorQualifiersInSo
     core::Decompilation decompilation;
     decompilation.function = function.key;
     decompilation.c_source =
-        "void FUN_140001000(void) { ::recode_call::invoke(&::::owner::__l2::"
-        "_lambda_0123456789abcdef::operator__, closure); "
+        "void FUN_140001000(void) { (*reinterpret_cast<void (__cdecl *)(...)>(&::::owner::__l2::"
+        "_lambda_0123456789abcdef::operator__))(closure); "
         "::::common_exit::__l2::_lambda_0123456789abcdef::operator__(closure); }\n";
 
     const auto artifact = build_named_function_artifact(function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
                                                         source::GeneratedFunctionArtifactBuildMode::source_text);
 
-    EXPECT_NE(artifact.source.find("invoke(&::_lambda_0123456789abcdef::operator__, closure)"), std::string::npos)
+    EXPECT_NE(artifact.source.find("reinterpret_cast<void (__cdecl *)(...)>(&::_lambda_0123456789abcdef::operator__)"),
+              std::string::npos)
         << artifact.source;
     EXPECT_NE(artifact.source.find("::_lambda_0123456789abcdef::operator__(closure)"), std::string::npos)
         << artifact.source;
@@ -1214,8 +1287,10 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, RebuildsSourceMapsAndHighPcodeFromDura
     function.key = core::FunctionKey{core::EntityId{"durable-native-function"}, core::Address{ram, 0x140001000U}};
     function.name = "durable_native_function";
     const auto durable_input = object(
-        {{"version", std::int64_t{1}},
+        {{"version", std::int64_t{2}},
          {"cSource", "int FUN_140001000(void) { return 7; }"},
+         {"hasHiddenReturnParameter", false},
+         {"hiddenReturnParameterName", ""},
          {"highPcode", "r0 = COPY r1\nRETURN r0"},
          {"markupNodes", JsonValue::Array{object({{"id", "10"},
                                                   {"element", "statement"},
@@ -1331,6 +1406,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableNativeProvenanceSerializerRound
     native.function = function.key;
     native.read_revision = core::Revision{17U};
     native.status = core::DecompilationStatus::complete;
+    native.has_hidden_return_parameter = true;
+    native.hidden_return_parameter_name = "rethidden";
     native.c_source = "int FUN_140001000(void) { return 1; }";
     native.high_pcode = "r0 = COPY r1";
     core::DecompilationMarkupNode markup;
@@ -1397,6 +1474,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableNativeProvenanceSerializerRound
                                   {"rpcBuildInput", JsonValue::parse(serialized_input)}});
     const auto restored = source::GeneratedFunctionArtifactBuilder::restore_from_durable(function, envelope);
 
+    EXPECT_TRUE(restored.has_hidden_return_parameter);
+    EXPECT_EQ(restored.hidden_return_parameter_name, "rethidden");
     ASSERT_EQ(restored.markup_nodes.size(), 1U);
     EXPECT_EQ(restored.markup_nodes.front().operation_refs, markup.operation_refs);
     ASSERT_EQ(restored.pcode_provenance.size(), 1U);

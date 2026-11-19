@@ -77,7 +77,7 @@ public:
                 type_name = trim(type_name.substr(9U));
             if (!is_identifier(variable_name) || type_name.empty() || type_name.find_first_of("*&[]") !=
                                                                           std::string_view::npos ||
-                !std::invoke(matches_type, type_name))
+                !matches_type(type_name))
                 continue;
             if (std::ranges::find(result, variable_name) == result.end())
                 result.emplace_back(variable_name);
@@ -320,41 +320,90 @@ public:
         return true;
     }
 
-    /// Reifies Ghidra's hidden structure-return pointer when the emitted C++ signature returns the structure by value.
-    /// @param source Native function source using `rethidden->field` and `return rethidden;`.
-    /// @param function_name Function whose body owns the hidden return storage.
-    /// @param return_object_declaration Canonical declaration, for example `result_type __recode_return_storage`.
-    /// @return True when the hidden return object was materialized.
-    [[nodiscard]] static bool materialize_hidden_return_storage(std::string& source,
-                                                                std::string_view function_name,
-                                                                std::string_view return_object_declaration) {
-        if (function_name.empty() || return_object_declaration.empty())
-            return false;
-        const auto function_name_offset = source.find(TypeRendering::source_function_identifier(function_name));
-        if (function_name_offset == std::string::npos)
-            return false;
-        const auto body_open = source.find('{', function_name_offset + function_name.size());
-        if (body_open == std::string::npos)
-            return false;
-        const auto body_close = source.rfind('}');
-        if (body_close == std::string::npos || body_close <= body_open)
-            return false;
-        const std::string_view body{source.data() + body_open + 1U, body_close - body_open - 1U};
-        if (body.find("rethidden->") == std::string_view::npos ||
-            body.find("return rethidden;") == std::string_view::npos ||
-            body.find("__recode_return_storage") != std::string_view::npos)
+    /// Adds the ABI-visible hidden return pointer to a declaration when native prototype recovery identified it.
+    /// @param declaration Canonical declaration whose aggregate result is currently spelled as a value return.
+    /// @param source Function source containing the declaration to update.
+    /// @param function_name Function name used to locate the declaration's parameter list.
+    /// @param has_hidden_return_parameter Whether native ABI recovery identified a hidden return parameter.
+    /// @param hidden_parameter_name Stable source name to expose for the hidden pointer.
+    /// @return True when the declaration was changed to return and accept the explicit storage pointer.
+    [[nodiscard]] static bool add_hidden_return_pointer_parameter(
+        std::string& declaration, std::string_view function_name, bool has_hidden_return_parameter,
+        std::string_view hidden_parameter_name = "__return_storage_ptr__") {
+        if (!has_hidden_return_parameter || function_name.empty() || hidden_parameter_name.empty())
             return false;
 
-        const std::string insertion = "\n  " + std::string{return_object_declaration} +
-                                      "{};\n  auto* rethidden = &__recode_return_storage;";
-        source.insert(body_open + 1U, insertion);
-        std::size_t cursor = body_open + 1U + insertion.size();
-        constexpr std::string_view old_return{"return rethidden;"};
-        constexpr std::string_view new_return{"return *rethidden;"};
-        while ((cursor = source.find(old_return, cursor)) != std::string::npos && cursor < body_close + insertion.size()) {
-            source.replace(cursor, old_return.size(), new_return);
-            cursor += new_return.size();
+        const auto function_token = TypeRendering::source_function_identifier(function_name);
+        const auto name_offset = declaration.rfind(function_token);
+        if (name_offset == std::string::npos)
+            return false;
+        const auto open_parenthesis = declaration.find('(', name_offset + function_token.size());
+        if (open_parenthesis == std::string::npos)
+            return false;
+        std::size_t parameter_close = open_parenthesis;
+        std::size_t parameter_depth{};
+        for (; parameter_close < declaration.size(); ++parameter_close) {
+            if (declaration[parameter_close] == '(')
+                ++parameter_depth;
+            else if (declaration[parameter_close] == ')' && --parameter_depth == 0U)
+                break;
         }
+        if (parameter_close == declaration.size())
+            return false;
+        if (const auto parameters = TypeRendering::parse_source_parameters(
+                std::string_view{declaration}.substr(open_parenthesis + 1U,
+                                                      parameter_close - open_parenthesis - 1U));
+            parameters && std::ranges::any_of(*parameters, [hidden_parameter_name](const auto& parameter) {
+                return parameter.name == hidden_parameter_name || parameter.name == "rethidden";
+            }))
+            return false;
+
+        std::size_t return_type_end = name_offset;
+        while (return_type_end > 0U && std::isspace(static_cast<unsigned char>(declaration[return_type_end - 1U])))
+            --return_type_end;
+        constexpr std::array calling_conventions{std::string_view{"__cdecl"}, std::string_view{"__stdcall"},
+                                                 std::string_view{"__fastcall"}, std::string_view{"__thiscall"},
+                                                 std::string_view{"__vectorcall"}};
+        for (const auto convention : calling_conventions) {
+            if (return_type_end < convention.size() ||
+                std::string_view{declaration}.substr(return_type_end - convention.size(), convention.size()) !=
+                    convention)
+                continue;
+            return_type_end -= convention.size();
+            while (return_type_end > 0U &&
+                   std::isspace(static_cast<unsigned char>(declaration[return_type_end - 1U])))
+                --return_type_end;
+            break;
+        }
+        if (return_type_end == 0U)
+            return false;
+        const bool return_type_is_pointer = declaration[return_type_end - 1U] == '*';
+        const auto return_type_base_end = return_type_end - (return_type_is_pointer ? 1U : 0U);
+        auto return_type_start = return_type_base_end;
+        while (return_type_start > 0U) {
+            const auto character = static_cast<unsigned char>(declaration[return_type_start - 1U]);
+            if (std::isalnum(character) == 0 && declaration[return_type_start - 1U] != '_' &&
+                declaration[return_type_start - 1U] != ':' && declaration[return_type_start - 1U] != '>')
+                break;
+            --return_type_start;
+        }
+        if (return_type_start == return_type_base_end)
+            return false;
+        const std::string return_type =
+            declaration.substr(return_type_start, return_type_base_end - return_type_start);
+
+        if (!return_type_is_pointer)
+            declaration.insert(return_type_end, "*");
+        const auto adjusted_open_parenthesis = open_parenthesis + (return_type_is_pointer ? 1U : 2U);
+        const bool has_existing_parameters = declaration.find_first_not_of(" \t\r\n", adjusted_open_parenthesis) <
+                                             declaration.find(')', adjusted_open_parenthesis);
+        std::string hidden_parameter{return_type};
+        hidden_parameter.push_back('*');
+        hidden_parameter.push_back(' ');
+        hidden_parameter += hidden_parameter_name;
+        if (has_existing_parameters)
+            hidden_parameter += ", ";
+        declaration.insert(adjusted_open_parenthesis, hidden_parameter);
         return true;
     }
 
@@ -2606,12 +2655,11 @@ public:
         return true;
     }
 
-    /// Lowers indirect calls through recovered object pointers to a typed call shim. Ghidra often models
-    /// dynamically-dispatched targets as `void_t*`; C accepts the decompiler's `(*target)(...)` spelling while
-    /// C++ correctly rejects calling an object pointer. Assignment and initialization contexts retain the
-    /// destination's recovered type as the shim result; discarded calls use `void`.
-    [[nodiscard]] static bool rewrite_indirect_unknown_calls(std::string& source,
-                                                              std::size_t maximum_output_bytes) {
+    /// Lowers calls through erased object pointers to an explicit function-pointer cast for C++.
+    /// Known function-pointer parameters are preserved as ordinary direct calls.
+    [[nodiscard]] static bool rewrite_erased_indirect_calls(
+        std::string& source, std::size_t maximum_output_bytes,
+        std::span<const std::string> typed_function_pointer_parameters = {}) {
         if (source.empty() || source.size() > maximum_output_bytes)
             return false;
 
@@ -2772,6 +2820,11 @@ public:
                 ++cursor;
                 continue;
             }
+            if (std::ranges::find(typed_function_pointer_parameters, pointer_name) !=
+                typed_function_pointer_parameters.end()) {
+                cursor = probe;
+                continue;
+            }
             const auto argument_start = probe;
             const auto call_end = find_matching_call_end(probe - 1U);
             if (call_end == std::string::npos) {
@@ -2792,12 +2845,12 @@ public:
                 }
                 result_type = "void";
             }
-            std::string replacement{"recode_call::invoke_unknown<"};
+            std::string replacement{"(*reinterpret_cast<"};
             replacement += result_type;
-            replacement += ">(";
+            replacement += " (*)(...)>(";
             replacement.append(pointer_name);
+            replacement += "))(";
             if (call_end > argument_start) {
-                replacement += ", ";
                 replacement.append(std::string_view{source}.substr(argument_start, call_end - argument_start));
             }
             replacement.push_back(')');
@@ -4311,8 +4364,9 @@ public:
     /// @return True when one or more direct call expressions were adapted.
     [[nodiscard]] static bool rewrite_mismatched_direct_call_arities(
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
-        std::string_view source_name_alias, bool has_aggregate_return_storage = false) {
-        if (body_start >= source.size() || !callee.signature)
+        std::string_view source_name_alias, bool has_aggregate_return_storage = false,
+        std::string_view return_type_spelling = {}, std::string_view source_calling_convention = {}) {
+        if (body_start >= source.size() || !callee.signature || return_type_spelling.empty())
             return false;
 
         const auto normalize_name = [](std::string_view value) {
@@ -4502,7 +4556,7 @@ public:
                                                         supplied_arguments >= expected_arguments;
                     if (supplied_arguments != expected_arguments && !accepted_variadic_call) {
                         // Ghidra can line-break between a class/namespace scope and its call operator. Replace
-                        // that whole qualified expression so the adapter does not leave `Type::` before `::invoke`.
+                        // that whole qualified expression so the adapter does not leave a dangling scope prefix.
                         auto call_expression_start = token_start;
                         auto prefix_cursor = token_start;
                         while (prefix_cursor > body_start) {
@@ -4534,12 +4588,30 @@ public:
                         const bool has_hidden_aggregate_return_argument =
                             has_aggregate_return_storage && supplied_arguments == expected_arguments + 1U &&
                             first_argument < source.size() && source[first_argument] == '&';
-                        std::string replacement{has_hidden_aggregate_return_argument
-                                                    ? "::recode_call::invoke_return_storage(&"
-                                                    : "::recode_call::invoke(&"};
+                        // The caller's first argument is already the ABI return buffer. Keep the ordinary named call;
+                        // the corresponding function declaration exposes this same pointer as its first parameter.
+                        if (has_hidden_aggregate_return_argument) {
+                            cursor = token_end;
+                            continue;
+                        }
+                        auto effective_convention = source_calling_convention;
+                        // MSVC rejects variadic __vectorcall pointers. On x64, all native conventions use the same
+                        // platform ABI and variadic calls use the default convention, matching the former adapter.
+                        if (effective_convention == "__vectorcall")
+                            effective_convention = "__cdecl";
+                        std::string function_pointer_type{return_type_spelling};
+                        if (!effective_convention.empty()) {
+                            function_pointer_type += " (";
+                            function_pointer_type += effective_convention;
+                            function_pointer_type += " *)(...)";
+                        } else {
+                            function_pointer_type += " (*)(...)";
+                        }
+                        std::string replacement{"(*reinterpret_cast<"};
+                        replacement += function_pointer_type;
+                        replacement += ">(&";
                         replacement.append(source, call_expression_start, token_end - call_expression_start);
-                        if (supplied_arguments != 0U)
-                            replacement += ", ";
+                        replacement += "))(";
                         rewrites.push_back({call_expression_start, call_parenthesis + 1U, std::move(replacement)});
                     }
                 }

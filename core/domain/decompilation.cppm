@@ -327,6 +327,11 @@ struct Decompilation {
     std::vector<DecompilationDebugInstructionMapping> debug_instruction_mappings;
     /// Function signature recovered from analysis.
     std::optional<FunctionSignature> recovered_signature;
+    /// Native ABI metadata says the function's result is returned through a first hidden pointer parameter.
+    /// This is kept separate from the logical project signature, whose parameters contain only declared arguments.
+    bool has_hidden_return_parameter{};
+    /// Native name of that hidden parameter, when the decompiler exposes one.
+    std::string hidden_return_parameter_name;
     /// Local variables recovered from analysis.
     std::vector<VariableDescription> recovered_variables;
     /// Switch tables and branch cases recovered for the function.

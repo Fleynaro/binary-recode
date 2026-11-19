@@ -20,26 +20,34 @@ TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes)
     EXPECT_EQ(text.find("type.pdb.primitive.void_pointer"), std::string::npos) << text;
 }
 
-TEST(SourceMaterializationTextRewrite, AdaptsErasedIndirectCallsToTypedVariadicShim) {
+TEST(SourceMaterializationTextRewrite, EmitsInlineCastsForErasedCallsAndPreservesKnownFunctionPointers) {
     std::string text =
-        "void f() {\n"
-        "    void_t* callback;\n"
+        "void f(int4 (__cdecl *typed_callback)(int4)) {\n"
+        "    void_t* erased_callback;\n"
         "    int4 result;\n"
-        "    result = (*callback)(1, nested(2));\n"
-        "    (*callback)();\n"
-        "    int4 initialized = (*callback)(3);\n"
-        "    return (*callback)();\n"
-        "    // (*callback)(4);\n"
-        "    const char* note = \"(*callback)(5)\";\n"
+        "    result = (*erased_callback)(1, nested(2));\n"
+        "    (*erased_callback)();\n"
+        "    int4 initialized = (*erased_callback)(3);\n"
+        "    int4 typed_result = (*typed_callback)(4);\n"
+        "    return (*erased_callback)();\n"
+        "    // (*erased_callback)(5);\n"
+        "    const char* note = \"(*erased_callback)(6)\";\n"
         "}\n";
+    const std::vector<std::string> typed_parameters{"typed_callback"};
 
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_indirect_unknown_calls(text, 4096U));
-    EXPECT_NE(text.find("invoke_unknown<decltype(result)>(callback, 1, nested(2))"), std::string::npos) << text;
-    EXPECT_NE(text.find("invoke_unknown<void>(callback)"), std::string::npos) << text;
-    EXPECT_NE(text.find("invoke_unknown<decltype(initialized)>(callback, 3)"), std::string::npos) << text;
-    EXPECT_NE(text.find("return (*callback)();"), std::string::npos) << text;
-    EXPECT_NE(text.find("// (*callback)(4);"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"(*callback)(5)\""), std::string::npos) << text;
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_erased_indirect_calls(text, 4096U, typed_parameters));
+    EXPECT_NE(text.find("(*reinterpret_cast<decltype(result) (*)(...)>(erased_callback))(1, nested(2))"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("(*reinterpret_cast<void (*)(...)>(erased_callback))()"), std::string::npos) << text;
+    EXPECT_NE(text.find("(*reinterpret_cast<decltype(initialized) (*)(...)>(erased_callback))(3)"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("typed_result = (*typed_callback)(4);"), std::string::npos) << text;
+    EXPECT_NE(text.find("return (*erased_callback)();"), std::string::npos) << text;
+    EXPECT_NE(text.find("// (*erased_callback)(5);"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"(*erased_callback)(6)\""), std::string::npos) << text;
+    EXPECT_EQ(text.find("invoke_unknown"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, MapsReservedNativeTypeSpellingsToEmittedNames) {
@@ -191,12 +199,13 @@ TEST(SourceMaterializationTextRewrite, CastsWideLiteralsAtRecoveredMutableWcsncm
 
 TEST(SourceMaterializationTextRewrite, RemovesRepeatedNamespaceFromLoweredThisCallFunctionAddresses) {
     std::string text =
-        "invoke(&__crt_seh_guarded_call_void::\n"
-        "       __crt_seh_guarded_call_void::operator_lambda_hash, value); "
+        "(*reinterpret_cast<void (__cdecl *)(...)>(&__crt_seh_guarded_call_void::\n"
+        "       __crt_seh_guarded_call_void::operator_lambda_hash))(value); "
         "// &name::name::comment;\nconst char* note = \"&name::name::literal\";";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_duplicate_namespace_qualifiers(text, 4096U));
-    EXPECT_NE(text.find("invoke(&__crt_seh_guarded_call_void::\n       operator_lambda_hash, value)"), std::string::npos)
+    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(&__crt_seh_guarded_call_void::\n       operator_lambda_hash)"),
+              std::string::npos)
         << text;
     EXPECT_NE(text.find("// &name::name::comment;"), std::string::npos) << text;
     EXPECT_NE(text.find("\"&name::name::literal\""), std::string::npos) << text;
@@ -279,21 +288,50 @@ TEST(SourceMaterializationTextRewrite, RebindsImportedSlotInsideRecoveredFunctio
     EXPECT_EQ(text.find("__imp_HeapSize"), std::string::npos) << text;
 }
 
-TEST(SourceMaterializationTextRewrite, MaterializesHiddenAggregateReturnStorageForValueReturns) {
-    std::string text =
-        "result_type __cdecl build_result(int value) {\n"
-        "  rethidden->error_code = value;\n"
-        "  if (value == 0) return rethidden;\n"
-        "  return rethidden;\n"
-        "}\n";
+TEST(SourceMaterializationTextRewrite, AddsHiddenReturnParameterFromRecoveredAbiMetadata) {
+    std::string declaration =
+        "result_type __cdecl build_result(input_type* param_1, int4 param_2)";
 
-    EXPECT_TRUE(source::SourceTextRewriter::materialize_hidden_return_storage(
-        text, "build_result", "result_type __recode_return_storage"));
-    EXPECT_NE(text.find("result_type __recode_return_storage{};\n  auto* rethidden = &__recode_return_storage;"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("if (value == 0) return *rethidden;"), std::string::npos) << text;
-    EXPECT_NE(text.find("return *rethidden;"), std::string::npos) << text;
+    EXPECT_TRUE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
+        declaration, "build_result", true));
+    EXPECT_EQ(declaration,
+              "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1, "
+              "int4 param_2)");
+}
+
+TEST(SourceMaterializationTextRewrite, DoesNotInferHiddenReturnFromBodySpellingWithoutAbiMetadata) {
+    std::string declaration = "result_type __cdecl build_result(input_type* param_1)";
+
+    EXPECT_FALSE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
+        declaration, "build_result", false));
+    EXPECT_EQ(declaration, "result_type __cdecl build_result(input_type* param_1)");
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsPointerReturnTypeWhenAddingMissingHiddenParameter) {
+    std::string declaration = "result_type* __cdecl build_result(input_type* param_1)";
+
+    EXPECT_TRUE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
+        declaration, "build_result", true));
+    EXPECT_EQ(declaration,
+              "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)");
+}
+
+TEST(SourceMaterializationTextRewrite, DoesNotMistakeTypeSpellingForAnExistingHiddenParameter) {
+    std::string declaration = "result_type __cdecl build_result(rethidden_type* param_1)";
+
+    EXPECT_TRUE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
+        declaration, "build_result", true));
+    EXPECT_EQ(declaration,
+              "result_type* __cdecl build_result(result_type* __return_storage_ptr__, rethidden_type* param_1)");
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsAnAlreadyExplicitHiddenReturnParameterUnchanged) {
+    std::string declaration =
+        "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)";
+    EXPECT_FALSE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
+        declaration, "build_result", true));
+    EXPECT_EQ(declaration,
+              "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)");
 }
 
 TEST(SourceMaterializationTextRewrite, RewritesGhidraByteSubpieceAccessesToPortableExtraction) {
@@ -809,7 +847,8 @@ TEST(SourceMaterializationTextRewrite, RetargetsRecoveredLambdaOperatorAddressTo
     callee.namespace_name = "<lambda_6e4b09c48022b2350581041d5f6b0c4c>";
     const auto source_name = source::SourceTextRewriter::qualified_function_name(callee);
     std::string text =
-        "void caller() { recode_call::invoke(&::common_exit::__l2::" + source_name + ", closure); }";
+        "void caller() { (*reinterpret_cast<void (__cdecl *)(...)>(&::common_exit::__l2::" + source_name +
+        "))(closure); }";
     const auto body_start = text.find('{') + 1U;
 
     source::SourceTextRewriter::qualify_namespaced_calls(text, body_start, callee, source_name);
@@ -827,8 +866,8 @@ TEST(SourceMaterializationTextRewrite, RetargetsPersistedSanitizedLambdaOperator
         callee.name = operator_name;
         callee.namespace_name = lambda_namespace;
         const auto source_name = source::SourceTextRewriter::qualified_function_name(callee);
-        std::string text = "void caller() { recode_call::invoke(&::" + std::string{owner_namespace} + "::" +
-                           source_name + ", closure); }";
+        std::string text = "void caller() { (*reinterpret_cast<void (__cdecl *)(...)>(&::" +
+                           std::string{owner_namespace} + "::" + source_name + "))(closure); }";
         const auto body_start = text.find('{') + 1U;
 
         source::SourceTextRewriter::qualify_namespaced_calls(text, body_start, callee, source_name);
@@ -840,12 +879,14 @@ TEST(SourceMaterializationTextRewrite, RetargetsPersistedSanitizedLambdaOperator
 
 TEST(SourceMaterializationTextRewrite, RetargetsLambdaOperatorAddressesWithoutResolvedCalleeMetadata) {
     std::string text =
-        "void caller() { recode_call::invoke(&::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__, closure); "
+        "void caller() { (*reinterpret_cast<void (__cdecl *)(...)>(&::common_exit::__l2::"
+        "_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__))(closure); "
         "::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__(closure); "
         "// &::owner::_lambda_fake::operator_;\nconst char* note = \"&::owner::_lambda_fake::operator_\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, text.find('{') + 1U));
-    EXPECT_NE(text.find("invoke(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"), std::string::npos)
+    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__)"),
+              std::string::npos)
         << text;
     EXPECT_NE(text.find("::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__(closure)"), std::string::npos)
         << text;
@@ -861,25 +902,29 @@ TEST(SourceMaterializationTextRewrite, RetargetsAbsoluteLambdaNamesWithoutDuplic
     callee.name = "operator__";
     callee.namespace_name = "_lambda_6e4b09c48022b2350581041d5f6b0c4c";
     std::string text =
-        "void caller() { recode_call::invoke(&common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__, closure); }";
+        "void caller() { (*reinterpret_cast<void (__cdecl *)(...)>(&common_exit::__l2::"
+        "_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__))(closure); }";
     const auto body_start = text.find('{') + 1U;
 
     source::SourceTextRewriter::qualify_namespaced_calls(
         text, body_start, callee, "::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__");
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, body_start)) << text;
 
-    EXPECT_NE(text.find("invoke(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"), std::string::npos)
+    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__)"),
+              std::string::npos)
         << text;
     EXPECT_EQ(text.find("::::"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, RetargetsLambdaAddressesAfterRepeatedGlobalQualifiers) {
     std::string text =
-        "void caller() { recode_call::invoke(&::::common_exit::__l2::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__, closure); }";
+        "void caller() { (*reinterpret_cast<void (__cdecl *)(...)>(&::::common_exit::__l2::"
+        "_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__))(closure); }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_lambda_operator_address_qualifiers(text, text.find('{') + 1U))
         << text;
-    EXPECT_NE(text.find("invoke(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__"), std::string::npos)
+    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(&::_lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__)"),
+              std::string::npos)
         << text;
     EXPECT_EQ(text.find("::::"), std::string::npos) << text;
 }
@@ -1023,9 +1068,11 @@ TEST(SourceMaterializationTextRewrite, AdaptsMismatchedDirectCallAritiesAndPrese
     const auto body_start = text.find('{') + 1U;
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
-        text, body_start, callee, "FUN_14000132C"));
-    EXPECT_NE(text.find("recode_call::invoke(&FUN_14000132c);"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_call::invoke(&FUN_14000132c, param_1);"),
+        text, body_start, callee, "FUN_14000132C", false, "int4", "__cdecl"));
+    EXPECT_NE(text.find("(*reinterpret_cast<int4 (__cdecl *)(...)>(&FUN_14000132c))();"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("(*reinterpret_cast<int4 (__cdecl *)(...)>(&FUN_14000132c))(param_1);"),
               std::string::npos)
         << text;
     EXPECT_NE(text.find("FUN_14000132c(param_1, param_2);"), std::string::npos) << text;
@@ -1090,11 +1137,12 @@ TEST(SourceMaterializationTextRewrite, AdaptsLineBrokenQualifiedCallsWithoutReta
     std::string text = "void caller() { guarded::\n operator_lambda(receiver, param_1, param_2); }";
     const auto body_start = text.find('{') + 1U;
 
-    EXPECT_TRUE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(text, body_start, callee,
-                                                                           "operator_lambda"));
-    EXPECT_NE(text.find("invoke(&guarded::\n operator_lambda, receiver, param_1, param_2)"), std::string::npos)
+    EXPECT_TRUE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body_start, callee, "operator_lambda", false, "void", "__cdecl"));
+    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(&guarded::\n operator_lambda)"),
+              std::string::npos)
         << text;
-    EXPECT_EQ(text.find("guarded::\n ::recode_call::invoke"), std::string::npos) << text;
+    EXPECT_EQ(text.find("recode_call::invoke"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, PreservesDirectThiscallCallsWhenSignatureAlreadyIncludesReceiver) {
@@ -1153,7 +1201,7 @@ TEST(SourceMaterializationTextRewrite, PreservesDirectThiscallCallsWhenSignature
     EXPECT_EQ(update_text.find("recode_call::invoke"), std::string::npos) << update_text;
 }
 
-TEST(SourceMaterializationTextRewrite, AdaptsAggregateReturnStorageWithoutPassingItAsARegularArgument) {
+TEST(SourceMaterializationTextRewrite, KeepsAggregateReturnStorageAsTheFirstOrdinaryCallArgument) {
     core::FunctionSnapshot callee;
     callee.name = "write_text_ansi_nolock";
     core::FunctionSignature signature;
@@ -1169,12 +1217,11 @@ TEST(SourceMaterializationTextRewrite, AdaptsAggregateReturnStorageWithoutPassin
         "result = write_text_ansi_nolock(&storage, fd, buffer, count); }";
     const auto body_start = text.find('{') + 1U;
 
-    ASSERT_TRUE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
-        text, body_start, callee, "write_text_ansi_nolock", true));
-    EXPECT_NE(text.find("recode_call::invoke_return_storage(&write_text_ansi_nolock, &storage, fd, buffer, count)"),
-              std::string::npos)
-        << text;
-    EXPECT_EQ(text.find("recode_call::invoke(&write_text_ansi_nolock"), std::string::npos) << text;
+    EXPECT_FALSE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, body_start, callee, "write_text_ansi_nolock", true, "write_result", "__cdecl"));
+    EXPECT_NE(text.find("write_text_ansi_nolock(&storage, fd, buffer, count)"), std::string::npos) << text;
+    EXPECT_EQ(text.find("reinterpret_cast<"), std::string::npos) << text;
+    EXPECT_EQ(text.find("recode_call::invoke"), std::string::npos) << text;
 }
 
 /// Adds a native receiver conversion only to a direct call that passes the current `this_` expression.

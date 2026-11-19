@@ -94,8 +94,11 @@ namespace core = recode::core;
         output.push_back(']');
     };
 
-    std::string output{"{\"version\":1,\"cSource\":"};
+    std::string output{"{\"version\":2,\"cSource\":"};
     output += quote_json(decompilation.c_source);
+    output += ",\"hasHiddenReturnParameter\":";
+    output += decompilation.has_hidden_return_parameter ? "true" : "false";
+    output += ",\"hiddenReturnParameterName\":" + quote_json(decompilation.hidden_return_parameter_name);
     output += ",\"highPcode\":" + quote_json(decompilation.high_pcode) + ",\"markupNodes\":[";
     for (std::size_t index = 0; index < decompilation.markup_nodes.size(); ++index) {
         if (index != 0U)

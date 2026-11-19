@@ -2080,7 +2080,16 @@ TEST(DecompilerDatatests, PortedSpecialReturnStorage) {
     const DecompilationResult result = decompile_embedded(entry, bytes, bytes.size(), "special_return", metadata);
 
     expect_complete_analysis(result);
-    expect_contains(result.c_source, "rethidden");
+    const auto function_name = result.c_source.find("special_return");
+    ASSERT_NE(function_name, std::string::npos) << result.c_source;
+    const auto parameter_open = result.c_source.find('(', function_name);
+    ASSERT_NE(parameter_open, std::string::npos) << result.c_source;
+    const auto first_parameter_end = result.c_source.find_first_of(",)", parameter_open + 1U);
+    ASSERT_NE(first_parameter_end, std::string::npos) << result.c_source;
+    EXPECT_NE(result.c_source.substr(parameter_open + 1U, first_parameter_end - parameter_open - 1U)
+                  .find("rethidden"),
+              std::string::npos)
+        << result.c_source;
 }
 
 /// Exercises no-return function metadata so the call site becomes a terminal

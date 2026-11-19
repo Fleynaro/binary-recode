@@ -510,6 +510,44 @@ TEST(ProjectRuntimeTest, ImportedPdbSignatureUsesExactTypeIndicesForPointerAndCa
     EXPECT_EQ(wide_character->second.name, "wchar_t");
 }
 
+/// Verifies a signature-reachable C++ specialization keeps its PDB identity without generating a fake system header.
+TEST(ProjectRuntimeTest, ImportedPdbSignatureRetainsNamedTemplateReturnType) {
+    recode::analyzer::Function imported;
+    imported.signature_committed = true;
+    imported.signature_source = recode::analyzer::SymbolSource::imported;
+    imported.calling_convention = "__cdecl";
+    imported.pdb_signature_type_index = 0x1400U;
+
+    recode::analyzer::PdbTypeRecord procedure;
+    procedure.type_index = 0x1400U;
+    procedure.kind = "procedure";
+    procedure.return_type_index = 0x1401U;
+    recode::analyzer::PdbTypeRecord pair;
+    pair.type_index = 0x1401U;
+    pair.name = "pair<Left, Right>";
+    pair.namespace_name = "std";
+    pair.kind = "struct";
+    pair.size = 16U;
+    const std::array records{procedure, pair};
+    constexpr std::array<std::uint32_t, 1> signature_indexes{0x1400U};
+
+    const auto imported_types = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U, signature_indexes);
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature_by_type_index(
+        imported, records, imported_types.type_ids_by_index, "windows-x64");
+
+    ASSERT_TRUE(converted);
+    const auto pair_id = imported_types.type_ids_by_index.find(pair.type_index);
+    ASSERT_NE(pair_id, imported_types.type_ids_by_index.end());
+    EXPECT_EQ(converted->signature.return_type.value(), pair_id->second);
+    const auto descriptor = imported_types.descriptors.find(pair_id->second);
+    ASSERT_NE(descriptor, imported_types.descriptors.end());
+    EXPECT_EQ(descriptor->second.name, "pair<Left, Right>");
+    EXPECT_EQ(descriptor->second.namespace_name, "std");
+    EXPECT_EQ(descriptor->second.kind, core::DataTypeKind::structure);
+    EXPECT_TRUE(imported_types.generated_source_files.empty());
+}
+
 /// Verifies an anonymous global array root imports its pointer element graph even when no function signature uses it.
 TEST(ProjectRuntimeTest, ImportedPdbGlobalArrayMaterializesItsAnonymousElementTypes) {
     recode::analyzer::PdbTypeRecord pointer;

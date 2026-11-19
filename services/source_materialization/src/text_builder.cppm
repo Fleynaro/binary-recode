@@ -6,6 +6,7 @@ export module recode.services.source_materialization.text_builder;
 import recode.core;
 import recode.core.generated_global_symbol;
 import recode.services.source_materialization.type_rendering;
+import recode.services.source_materialization.source_text_rewriter;
 import std;
 
 export namespace recode::services::source_materialization {
@@ -1828,76 +1829,6 @@ public:
                       "}\n";
         }
         if (relative_path == "types/builtins.h") {
-            result += "\n// Adapts recovered calls whose argument count conflicts with the prototype.\n"
-                      "namespace recode_call {\n"
-                      "template <typename>\n"
-                      "struct function_pointer_traits;\n"
-                      "\n"
-                      "#if defined(_MSC_VER)\n"
-                      "template <typename Return, typename... Parameters>\n"
-                      "struct function_pointer_traits<Return (__cdecl *)(Parameters...)> {\n"
-                      "    using result_type = Return;\n"
-                      "    using variadic_pointer = Return (__cdecl *)(...);\n"
-                      "};\n"
-                      "#if defined(_M_X64)\n"
-                      "template <typename Return, typename... Parameters>\n"
-                      "struct function_pointer_traits<Return (__vectorcall *)(Parameters...)> {\n"
-                      "    using result_type = Return;\n"
-                      // MSVC does not permit variadic functions with __vectorcall; x64 uses the platform's
-                      // default variadic calling convention for the argument-count recovery shim.
-                      "    using variadic_pointer = Return (__cdecl *)(...);\n"
-                      "};\n"
-                      "#else\n"
-                      "template <typename Return, typename... Parameters>\n"
-                      "struct function_pointer_traits<Return (__stdcall *)(Parameters...)> {\n"
-                      "    using result_type = Return;\n"
-                      "    using variadic_pointer = Return (__stdcall *)(...);\n"
-                      "};\n"
-                      "template <typename Return, typename... Parameters>\n"
-                      "struct function_pointer_traits<Return (__fastcall *)(Parameters...)> {\n"
-                      "    using result_type = Return;\n"
-                      "    using variadic_pointer = Return (__fastcall *)(...);\n"
-                      "};\n"
-                      "template <typename Return, typename... Parameters>\n"
-                      "struct function_pointer_traits<Return (__thiscall *)(Parameters...)> {\n"
-                      "    using result_type = Return;\n"
-                      "    using variadic_pointer = Return (__thiscall *)(...);\n"
-                      "};\n"
-                      "#endif\n"
-                      "#else\n"
-                      "template <typename Return, typename... Parameters>\n"
-                      "struct function_pointer_traits<Return (*)(Parameters...)> {\n"
-                      "    using result_type = Return;\n"
-                      "    using variadic_pointer = Return (*)(...);\n"
-                      "};\n"
-                      "#endif\n"
-                      "\n"
-                      "template <typename Function, typename... Arguments>\n"
-                      "inline auto invoke(Function function, Arguments&&... arguments)\n"
-                      "    -> typename function_pointer_traits<Function>::result_type {\n"
-                      "    using Traits = function_pointer_traits<Function>;\n"
-                      "    using VariadicPointer = typename Traits::variadic_pointer;\n"
-                      "    return reinterpret_cast<VariadicPointer>(function)(::std::forward<Arguments>(arguments)...);\n"
-                      "}\n"
-                      "\n// Materializes a recovered hidden structure-return pointer at a C++ value-return call site.\n"
-                      "template <typename Function, typename Result, typename... Arguments>\n"
-                      "inline Result* invoke_return_storage(Function function, Result* storage, Arguments&&... arguments) {\n"
-                      "    *storage = function(::std::forward<Arguments>(arguments)...);\n"
-                      "    return storage;\n"
-                      "}\n"
-                      "\n"
-                      "// Calls recovered indirect targets whose pointer type is unavailable or erased to void*.\n"
-                      "template <typename Result, typename Pointer, typename... Arguments>\n"
-                      "inline Result invoke_unknown(Pointer pointer, Arguments&&... arguments) {\n"
-                      "#if defined(_MSC_VER)\n"
-                      "    using FunctionPointer = Result (__cdecl *)(...);\n"
-                      "#else\n"
-                      "    using FunctionPointer = Result (*)(...);\n"
-                      "#endif\n"
-                      "    return reinterpret_cast<FunctionPointer>(pointer)(::std::forward<Arguments>(arguments)...);\n"
-                      "}\n"
-                      "} // namespace recode_call\n";
-
             // Ghidra's Windows compiler spec uses these short spellings in decompiler C. Keep their LLP64 widths
             // explicit so the generated source does not depend on non-standard aliases from the host SDK.
             static constexpr std::array aliases{
@@ -2468,12 +2399,16 @@ public:
     [[nodiscard]] static std::string
     render_function_declaration(const core::FunctionSnapshot& function, std::string_view source,
                                 const std::optional<core::FunctionSignature>& signature,
-                                const GeneratedSourceTextContext& context) {
+                                const GeneratedSourceTextContext& context,
+                                bool has_hidden_return_parameter = false) {
         const bool use_host_c_linkage = function.namespace_name.empty() &&
                                         function.name.find("::") == std::string::npos &&
                                         !(signature && signature->this_call) &&
                                         TypeRendering::requires_host_c_linkage(function.name);
-        const auto with_host_c_linkage = [use_host_c_linkage](std::string declaration) {
+        const auto with_host_c_linkage = [use_host_c_linkage, &function, has_hidden_return_parameter](
+                                             std::string declaration) {
+            static_cast<void>(SourceTextRewriter::add_hidden_return_pointer_parameter(
+                declaration, function.name, has_hidden_return_parameter));
             if (!use_host_c_linkage)
                 return declaration;
 
@@ -2750,12 +2685,14 @@ public:
     [[nodiscard]] static std::string render_function_definition(const core::FunctionSnapshot& function,
                                                                 std::string_view source,
                                                                 const std::optional<core::FunctionSignature>& signature,
-                                                                const GeneratedSourceTextContext& context) {
+                                                                const GeneratedSourceTextContext& context,
+                                                                bool has_hidden_return_parameter = false) {
         const auto source_start = function_body_start(source);
         const auto open_brace = source.find('{', source_start);
         if (open_brace == std::string_view::npos || open_brace == 0U)
             return {};
-        const auto declaration = render_function_declaration(function, source, signature, context);
+        const auto declaration = render_function_declaration(function, source, signature, context,
+                                                             has_hidden_return_parameter);
         if (declaration.empty())
             return {};
 
@@ -2865,7 +2802,8 @@ public:
     [[nodiscard]] static std::string render_function_header(const core::FunctionSnapshot& function,
                                                             std::string_view source,
                                                             const std::optional<core::FunctionSignature>& signature,
-                                                            const GeneratedSourceTextContext& context) {
+                                                             const GeneratedSourceTextContext& context,
+                                                             bool has_hidden_return_parameter = false) {
         auto type_includes = function_type_header_includes(function, source, signature, context);
         const bool uses_imported_functions = source.find("__imp_") != std::string_view::npos;
         // Every recovered function may use a compiler-spec primitive that is absent from its typed signature, so
@@ -2883,7 +2821,8 @@ public:
         if (!type_includes.empty())
             header.push_back('\n');
 
-        const auto declaration = render_function_declaration(function, source, signature, context);
+        const auto declaration = render_function_declaration(function, source, signature, context,
+                                                             has_hidden_return_parameter);
         // These imported CRT entry points already have platform declarations in the target's C runtime headers.
         // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
         const bool platform_declares_function = function.name == "__doserrno" || function.name == "_msize_base";

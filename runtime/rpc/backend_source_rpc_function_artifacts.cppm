@@ -1051,9 +1051,11 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             return bindings;
         },
         .render_function_declaration =
-            [this, query](const auto& target, std::string_view source_text, const auto& signature) {
+            [this, query](const auto& target, std::string_view source_text, const auto& signature,
+                          bool has_hidden_return_parameter) {
                 return source::GeneratedSourceTextBuilder::render_function_declaration(
-                    target, source_text, signature, generated_source_text_context(query, {}, false));
+                    target, source_text, signature, generated_source_text_context(query, {}, false),
+                    has_hidden_return_parameter);
             },
         .type_name =
             [find_function_type](std::string_view type_id) {
@@ -1727,7 +1729,8 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                      artifact.signature,
                      {},
                      {},
-                     resolved_function_namespace(*function->second)});
+                     resolved_function_namespace(*function->second),
+                     artifact.has_hidden_return_parameter});
                 continue;
             }
         }
@@ -1750,7 +1753,8 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
              omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies, *function->second),
              artifact->signature,
              {}, {},
-             resolved_function_namespace(*function->second)});
+             resolved_function_namespace(*function->second),
+             artifact->has_hidden_return_parameter});
         function_artifact_source_bytes += artifact->source.size();
         for (const auto& callee : artifact->callee_dependencies) {
             if (functions_by_id.contains(callee.function_id) || callee.header_path.empty())

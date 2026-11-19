@@ -172,8 +172,9 @@ struct GeneratedFunctionArtifact final {
     // removes function-local fallback global declarations because globals now live in inline headers; version 19
     // preserves compact local type roots in source-only presentations for implementation include closure; version 20
     // invalidates cached source text after generic C++ post-processing changes so regenerated files use current rules;
-    // version 21 invalidates source generated before thiscall receiver arguments were included in call-arity checks.
-    static constexpr std::int64_t presentation_schema_version{21};
+    // version 21 invalidates source generated before thiscall receiver arguments were included in call-arity checks;
+    // version 22 persists structured hidden-return ABI metadata for declaration and header regeneration.
+    static constexpr std::int64_t presentation_schema_version{22};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.
@@ -191,6 +192,8 @@ struct GeneratedFunctionArtifact final {
     /// Source-text reads and queued file publication may retain only source/ABI/local bindings; graph consumers must
     /// rebuild from durable native provenance when this flag is false.
     bool high_pcode_complete{true};
+    /// Whether native ABI recovery found a hidden first parameter for aggregate return storage.
+    bool has_hidden_return_parameter{};
     /// High-level P-code representation used for debugger inspection.
     std::string high_pcode;
     /// Function signature applied to the function.
@@ -246,7 +249,8 @@ struct GeneratedFunctionArtifact final {
             serialized_locals.emplace(identity, generated_function_artifact_detail::variable_json(variable));
         return JsonValue::Object{
             {"schemaVersion", presentation_schema_version}, {"source", source},
-            {"highPcodeComplete", high_pcode_complete}, {"highPcode", high_pcode},
+            {"highPcodeComplete", high_pcode_complete},
+            {"hasHiddenReturnParameter", has_hidden_return_parameter}, {"highPcode", high_pcode},
             {"highPcodeOperations", high_pcode_operations}, {"highPcodeValues", high_pcode_values},
             {"highPcodeLocalVariables", high_pcode_local_variables}, {"sourceLocalTypes", source_local_types},
             {"localSymbolBindings", std::move(serialized_locals)},
@@ -277,6 +281,11 @@ struct GeneratedFunctionArtifact final {
             artifact.high_pcode_complete = high_pcode_complete->boolean();
         }
         artifact.high_pcode = value.at("highPcode").string();
+        if (const auto* hidden_return = value.find("hasHiddenReturnParameter"); hidden_return != nullptr) {
+            if (!hidden_return->is_boolean())
+                throw std::runtime_error("Generated artifact hidden return flag must be a boolean");
+            artifact.has_hidden_return_parameter = hidden_return->boolean();
+        }
         artifact.signature = std::move(recovered_signature);
         artifact.high_pcode_operations = value.at("highPcodeOperations").array();
         artifact.high_pcode_values = value.at("highPcodeValues").array();

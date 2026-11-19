@@ -1035,7 +1035,7 @@ TEST(SourceMaterializationService, ValueInitializesOmittedArgumentsForImportedAp
         << output->files.front().content;
 }
 
-TEST(SourceMaterializationService, UsesValidVariadicCallingConventionForVectorcallAdapter) {
+TEST(SourceMaterializationService, OmitsCallDispatchHelpersFromBuiltins) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_materialization_input();
     input.file.id = "types.primitives";
@@ -1047,10 +1047,11 @@ TEST(SourceMaterializationService, UsesValidVariadicCallingConventionForVectorca
 
     ASSERT_TRUE(output.has_value()) << output.error().message;
     ASSERT_EQ(output->files.size(), 1U);
-    EXPECT_NE(output->files.front().content.find(
-                  "using variadic_pointer = Return (__cdecl *)(...);"), std::string::npos);
-    EXPECT_EQ(output->files.front().content.find(
-                  "using variadic_pointer = Return (__vectorcall *)(...);"), std::string::npos);
+    EXPECT_EQ(output->files.front().content.find("function_pointer_traits"), std::string::npos);
+    EXPECT_EQ(output->files.front().content.find("invoke_return_storage"), std::string::npos);
+    EXPECT_EQ(output->files.front().content.find("namespace recode_call"), std::string::npos);
+    EXPECT_EQ(output->files.front().content.find("invoke_unknown"), std::string::npos)
+        << output->files.front().content;
 }
 
 TEST(SourceMaterializationService, AdaptsRecoveredCStringReturnToTheCanonicalWritableBytePointer) {

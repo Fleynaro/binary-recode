@@ -819,7 +819,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     enqueue_type(parameter.type.value());
             }
             function_artifact_source_bytes += artifact->source.size();
-            input.function_artifacts.push_back({function.key.entity.value(), artifact->source, artifact->signature});
+            input.function_artifacts.push_back({function.key.entity.value(), artifact->source, artifact->signature,
+                                                {}, {}, {}, artifact->has_hidden_return_parameter});
         }
         function_artifact_span.attribute("recode.source.file.artifact_count",
                                          static_cast<std::int64_t>(input.function_artifacts.size()));

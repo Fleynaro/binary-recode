@@ -1616,8 +1616,8 @@ public:
     /// @param records Indexed PDB nodes that define the procedure return and ordered argument types.
     /// @param type_ids_by_index Canonical type IDs materialized for this procedure's referenced type indexes.
     /// @param compiler_spec_id Target compiler-spec identity retained with the calling convention.
-    /// @return Canonical function signature, or no value when the PDB graph is incomplete or not an ordinary
-    /// procedure; member functions fall through to the spelling-based path to preserve constructor return handling.
+    /// @return Canonical function signature, or no value when the PDB graph is incomplete or the signature requires
+    /// instance-member lowering; static member functions use their exact CodeView result and explicit argument types.
     [[nodiscard]] static std::optional<LegacyImportedSignature>
     import_pdb_signature_by_type_index(const legacy::Function& function,
                                        std::span<const legacy::PdbTypeRecord> records,
@@ -1629,7 +1629,10 @@ public:
         const auto procedure = std::ranges::find_if(records, [&](const legacy::PdbTypeRecord& record) {
             return record.type_index == *function.pdb_signature_type_index;
         });
-        if (procedure == records.end() || procedure->kind != "procedure" || procedure->member_function ||
+        const bool static_member_function = procedure != records.end() && procedure->member_function &&
+                                            procedure->element_type_index == 0U;
+        if (procedure == records.end() || procedure->kind != "procedure" ||
+            (procedure->member_function && !static_member_function) ||
             procedure->return_type_index == 0U || procedure->parameter_type_indices.size() != function.parameters.size())
             return std::nullopt;
         const auto return_type = type_ids_by_index.find(procedure->return_type_index);
@@ -2037,12 +2040,48 @@ public:
         std::map<std::uint32_t, const legacy::PdbTypeRecord*> by_index;
         std::map<std::uint32_t, std::string> id_by_index;
         std::map<std::string, std::uint32_t> preferred_named_index;
-        for (const auto& type : records) {
+        for (const auto& type : records)
             by_index.emplace(type.type_index, &type);
+
+        // A function signature may refer to a named C++ specialization (for example std::pair<T, U>) whose
+        // spelling is intentionally not a C++ identifier. Keep those type identities when reachable from an
+        // imported signature, without turning arbitrary template/library records into generated declarations.
+        std::set<std::string, std::less<>> signature_reachable_named_types;
+        std::set<std::uint32_t> visited_signature_types;
+        std::function<void(std::uint32_t)> remember_signature_type_graph;
+        remember_signature_type_graph = [&](std::uint32_t index) {
+            if (index < 0x1000U || !visited_signature_types.insert(index).second)
+                return;
+            const auto node = by_index.find(index);
+            if (node == by_index.end())
+                return;
+            const auto& type = *node->second;
+            if (!type.name.empty() && valid_namespace(type.namespace_name))
+                signature_reachable_named_types.insert(qualified_name(type));
+            if (type.element_type_index != 0U)
+                remember_signature_type_graph(type.element_type_index);
+            if (type.return_type_index != 0U)
+                remember_signature_type_graph(type.return_type_index);
+            for (const auto parameter_type_index : type.parameter_type_indices)
+                remember_signature_type_graph(parameter_type_index);
+            for (const auto& field : type.fields)
+                remember_signature_type_graph(field.type_index);
+        };
+        for (const auto signature_index : signature_type_indices) {
+            const auto procedure = by_index.find(signature_index);
+            if (procedure == by_index.end() || procedure->second->kind != "procedure")
+                continue;
+            remember_signature_type_graph(procedure->second->return_type_index);
+            for (const auto parameter_type_index : procedure->second->parameter_type_indices)
+                remember_signature_type_graph(parameter_type_index);
+        }
+
+        for (const auto& type : records) {
             const bool nested_aggregate = type.nested && (type.kind == "struct" || type.kind == "union");
-            // Nested CodeView template aggregates such as `cached<int>` are valid layout nodes even though their
-            // source spelling cannot be used as a C++ identifier; retain an identity so containing fields resolve.
-            if (type.name.empty() || (!valid_identifier(type.name) && !nested_aggregate) ||
+            const bool signature_template = signature_reachable_named_types.contains(qualified_name(type));
+            // Nested CodeView aggregates and signature-reachable C++ specializations are valid type nodes even
+            // though their source spelling cannot be used as a C++ identifier.
+            if (type.name.empty() || (!valid_identifier(type.name) && !nested_aggregate && !signature_template) ||
                 !valid_namespace(type.namespace_name))
                 continue;
             const auto full_name = qualified_name(type);

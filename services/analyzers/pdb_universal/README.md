@@ -22,10 +22,15 @@ declarations retain scoped identities. It also imports the explicit
 CodeView `CV_PROCFLAGS.IsNoReturn` bit from procedure records. For ordinary
 procedures, it applies supported
 `LF_PROCEDURE` return types, argument types, calling conventions, and variadic
-state with `imported` signature priority. For `LF_MFUNCTION` methods, it adds
-the hidden receiver from the CodeView `this` pointer type before explicit
-arguments and uses `__thiscall`; for constructors it follows Ghidra by using
-that receiver pointer as the result type even when CodeView stores raw `void`.
+state with `imported` signature priority. For `LF_MFUNCTION` instance methods,
+it adds the hidden receiver from the CodeView `this` pointer type before
+explicit arguments and uses `__thiscall`; for constructors it follows Ghidra
+by using that receiver pointer as the result type even when CodeView stores
+raw `void`. A zero `this` type index denotes a static member function, so its
+CodeView calling convention and explicit arguments are applied without
+inventing a receiver. This supports static CRT methods such as
+`__FrameHandler3::GetRangeOfTrysToCheck`; the decompiler can then add the
+aggregate return's automatic ABI return-storage pointer.
 CodeView does not carry parameter names or recovered machine storage in these
 records, so the analyzer names the receiver `this`, supplies stable `param_N`
 names for explicit arguments, and leaves storage to ABI recovery. Unsupported,

@@ -223,10 +223,11 @@ public:
         std::string& source, const std::vector<std::string>& aggregate_global_spellings) const = 0;
 
     /// Adapts only direct calls whose recovered argument count conflicts with the callee's current prototype.
-    /// The emitted adapter calls the same function address through the source call site's variadic ABI shape.
+    /// The call site uses an explicit function-pointer cast with the recovered return type and ABI.
     [[nodiscard]] virtual bool rewrite_mismatched_direct_call_arities(
         std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
-        std::string_view source_name_alias, bool has_aggregate_return_storage = false) const = 0;
+        std::string_view source_name_alias, bool has_aggregate_return_storage = false,
+        std::string_view return_type_spelling = {}, std::string_view calling_convention = {}) const = 0;
 
     /// Adds a native object-pointer cast to a verified direct thiscall whose receiver types differ.
     /// Runtime calls this only after resolving both receiver descriptors as pointers to distinct structures.

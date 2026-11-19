@@ -8494,6 +8494,18 @@ public:
             decompilation.prototype_assumptions = *prototype_assumptions;
             decompilation.read_revision = request.read_revision;
             decompilation.status = core::DecompilationStatus::complete;
+            decompilation.has_hidden_return_parameter =
+                std::ranges::any_of(result.recovered_prototype.parameters,
+                                    [](const recode::decompiler::RecoveredParameterDescription& parameter) {
+                                        return parameter.hidden_return;
+                                    });
+            if (const auto hidden_parameter = std::ranges::find_if(
+                    result.recovered_prototype.parameters,
+                    [](const recode::decompiler::RecoveredParameterDescription& parameter) {
+                        return parameter.hidden_return;
+                    });
+                hidden_parameter != result.recovered_prototype.parameters.end())
+                decompilation.hidden_return_parameter_name = hidden_parameter->name;
             if (request.include_text)
                 decompilation.c_source = result.c_source;
             decompilation.high_pcode = result.high_pcode;

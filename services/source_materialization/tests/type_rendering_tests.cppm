@@ -47,6 +47,42 @@ TEST(SourceMaterializationTypeRendering, ParsesNestedSourcePrototypeParameters) 
     EXPECT_EQ((*parsed)[3].type_spelling, "uint64");
 }
 
+/// The hidden return ABI comes from native prototype metadata; source-body spelling must not decide the declaration.
+TEST(SourceMaterializationTypeRendering, RendersNativeHiddenReturnAsFirstHeaderAndDefinitionParameter) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"hidden-return-header"}, core::Address{ram, 0x140006550U}};
+    function.name = "GetRangeOfTrysToCheck";
+    const std::string source_text =
+        "return_type __cdecl GetRangeOfTrysToCheck(input_type* param_1) {\n"
+        "  return rethidden;\n"
+        "}\n";
+    const source::GeneratedSourceTextContext context{};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, source_text, std::nullopt, context, true);
+    const auto definition = source::GeneratedSourceTextBuilder::render_function_definition(
+        function, source_text, std::nullopt, context, true);
+
+    EXPECT_NE(header.find("return_type* __cdecl GetRangeOfTrysToCheck(return_type* __return_storage_ptr__, "
+                         "input_type* param_1);"), std::string::npos)
+        << header;
+    EXPECT_NE(definition.find("return_type* __cdecl GetRangeOfTrysToCheck(return_type* __return_storage_ptr__, "
+                             "input_type* param_1)"), std::string::npos)
+        << definition;
+
+    const std::string pointer_return_source =
+        "return_type* __cdecl GetRangeOfTrysToCheck(input_type* param_1) {\n"
+        "  return rethidden;\n"
+        "}\n";
+    const auto pointer_return_header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, pointer_return_source, std::nullopt, context, true);
+    EXPECT_NE(pointer_return_header.find("return_type* __cdecl GetRangeOfTrysToCheck(return_type* "
+                                         "__return_storage_ptr__, input_type* param_1);"),
+              std::string::npos)
+        << pointer_return_header;
+}
+
 /// Verifies empty and void declarations remain empty while malformed nesting is rejected.
 TEST(SourceMaterializationTypeRendering, ParsesEmptyAndVoidSourceParameterListsAndRejectsMalformedNesting) {
     const auto empty = source::TypeRendering::parse_source_parameters("");
@@ -627,9 +663,9 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
     EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT71(High high, Low low) noexcept"), std::string::npos)
         << header;
     EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT44(Value value) noexcept"), std::string::npos) << header;
-    EXPECT_NE(header.find("inline Result* invoke_return_storage(Function function, Result* storage, "),
-              std::string::npos)
-        << header;
+    EXPECT_EQ(header.find("function_pointer_traits"), std::string::npos) << header;
+    EXPECT_EQ(header.find("invoke_return_storage"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_call::invoke"), std::string::npos) << header;
     EXPECT_NE(header.find("using unkint7 = ::std::uint64_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("constexpr ::std::uint8_t SUB41(Value value, Offset offset) noexcept"),
               std::string::npos)

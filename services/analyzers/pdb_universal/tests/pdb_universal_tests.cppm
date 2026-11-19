@@ -248,6 +248,51 @@ TEST(PdbUniversal, ParsesX64MemberFunctionAbiEvidence) {
     EXPECT_EQ(constructor->parameter_types.front(), "unsigned int");
 }
 
+/// Verifies the production PDB's static aggregate-return member keeps its five explicit arguments without a fake this.
+TEST(PdbUniversal, AppliesStaticMemberAggregateReturnFromIntegrationPdb) {
+    const std::filesystem::path pdb_path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH};
+    const auto parsed = recode::pdb::universal::PdbReader::parse(pdb_path);
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    const auto symbol = std::ranges::find_if(parsed->symbols, [](const auto& candidate) {
+        return candidate.function && candidate.name.ends_with("GetRangeOfTrysToCheck");
+    });
+    ASSERT_NE(symbol, parsed->symbols.end());
+    const auto member = parsed->member_function_signature(symbol->type_index);
+    ASSERT_TRUE(member);
+    EXPECT_FALSE(member->has_this_pointer);
+    EXPECT_TRUE(member->this_type.empty());
+    EXPECT_NE(member->return_type.find("std::pair<"), std::string::npos);
+    ASSERT_EQ(member->parameter_types.size(), 5U);
+    EXPECT_NE(member->parameter_types[0].find("TryBlockMap"), std::string::npos);
+    EXPECT_EQ(member->calling_convention, "__cdecl");
+
+    auto executable_path = pdb_path;
+    executable_path.replace_extension(".exe");
+    auto image = pe::PeLoader::load_file(executable_path);
+    ASSERT_TRUE(image) << (image ? "" : image.error().message);
+    const auto entry = procedure_va(*image, *symbol);
+    ASSERT_EQ(entry, 0x140006550ULL);
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().pdb_universal = true;
+    context.options().pdb_path = pdb_path;
+    context.options().pdb_function_rvas = {entry - 0x140000000ULL};
+
+    recode::analyzer::PdbUniversalAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    ASSERT_TRUE(function->signature_committed);
+    EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::imported);
+    EXPECT_EQ(function->return_type, member->return_type);
+    EXPECT_EQ(function->calling_convention, "__cdecl");
+    ASSERT_EQ(function->parameters.size(), 5U);
+    EXPECT_EQ(function->parameters.front().name, "param_1");
+    EXPECT_NE(function->parameters.front().type.find("TryBlockMap"), std::string::npos);
+    EXPECT_EQ(function->parameters.back().name, "param_5");
+}
+
 /// Verifies ordinary exported callbacks keep explicit LF_PROCEDURE ABI data for indirect-call target recovery.
 TEST(PdbUniversal, ParsesX64ProcedureAbiEvidence) {
     const auto parsed =

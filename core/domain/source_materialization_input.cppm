@@ -48,6 +48,8 @@ struct SourceMaterializationFunctionArtifact final {
     /// Namespace already resolved against project-wide C++ symbol collisions by the runtime caller.
     /// Empty requests the materializer to resolve the namespace from the bounded file inputs itself.
     std::string resolved_namespace;
+    /// Native ABI recovery identified an implicit first parameter that points to the result object.
+    bool has_hidden_return_parameter{};
 };
 
 /// One ordered source-only edit applied to a decompiled function before it is published as C++.
@@ -58,8 +60,6 @@ enum class SourceMaterializationFunctionTextEditKind : std::uint8_t {
     namespace_qualified_names,
     /// Replaces one local declaration while retaining the existing initializer.
     local_declaration,
-    /// Materializes Ghidra's elided structure-return storage as a C++ return object.
-    hidden_return_storage,
     /// Reconciles the function definition with a canonical prototype when token spellings differ.
     function_declaration,
     /// Rewrites a project/source name to a valid C++ identifier.
@@ -86,6 +86,8 @@ struct SourceMaterializationFunctionTextEdit final {
 struct SourceMaterializationFunctionTextRewriteRequest final {
     /// Source bytes consumed and returned by this operation.
     std::string source;
+    /// Parameter identifiers already declared with a recovered function-pointer type; their calls stay direct.
+    std::vector<std::string> typed_function_pointer_parameters;
     /// Verified imported calls are rewritten to direct names; unresolved imports remain visible for diagnostics.
     std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
     /// Ordered edits preserve the renderer's source overlay precedence.
@@ -119,6 +121,8 @@ struct SourceMaterializationFunctionSourceRequest final {
     bool member_function{};
     /// Optional signature borrowed only for the duration of the synchronous composition call.
     const FunctionSignature* signature{};
+    /// Parameter identifiers already declared with a recovered function-pointer type; their calls stay direct.
+    std::vector<std::string> typed_function_pointer_parameters;
     /// The function's own public declaration header, empty when no header is currently generated.
     std::string own_header_path;
     /// Verified imported calls are rewritten again at the final translation-unit boundary.

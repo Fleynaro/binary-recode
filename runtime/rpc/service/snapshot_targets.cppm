@@ -469,14 +469,15 @@ snapshot_pdb_call_targets(SnapshotPdbCatalog& catalog, const std::string& module
         });
     };
 
-    // Resolve members first because an ordinary alias at the same RVA cannot express its hidden receiver.
+    // Resolve member records first because ordinary aliases cannot express member identity or a hidden receiver.
     for (const auto& symbol : parsed->symbols) {
         if (call_targets.size() == 16384U)
             break;
         const auto member = parsed->member_function_signature(symbol.type_index);
         if (!member || member->class_type.empty() || member->variadic || member->has_this_adjustment)
             continue;
-        append_target(symbol, member->return_type, member->parameter_types, true, member->this_type);
+        append_target(symbol, member->return_type, member->parameter_types, member->has_this_pointer,
+                      member->this_type);
         if (selected_entry && !call_targets.empty())
             return call_targets;
     }

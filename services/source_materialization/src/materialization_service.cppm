@@ -200,14 +200,6 @@ public:
                                         "Could not find a generated local declaration for " + edit.target,
                                         {}});
                     break;
-                case core::SourceMaterializationFunctionTextEditKind::hidden_return_storage:
-                    if (!add_work(2U))
-                        return work_limit_error();
-                    if (!output_fits_after_single_insertion(edit.replacement.size() + 128U))
-                        return output_limit_error();
-                    static_cast<void>(SourceTextRewriter::materialize_hidden_return_storage(
-                        source, edit.function_name, edit.replacement));
-                    break;
                 case core::SourceMaterializationFunctionTextEditKind::function_declaration:
                     if (!add_work(2U))
                         return work_limit_error();
@@ -275,7 +267,8 @@ public:
         }
         if (!add_work(3U))
             return work_limit_error();
-        static_cast<void>(SourceTextRewriter::rewrite_indirect_unknown_calls(source, request.maximum_output_bytes));
+        static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
+            source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
         if (source.size() > request.maximum_output_bytes)
             return output_limit_error();
         return core::SourceMaterializationFunctionTextRewrite{std::move(source), has_scoped_msvc_global_names};
@@ -311,8 +304,8 @@ public:
         if (!request.imported_function_calls.empty())
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls));
-        static_cast<void>(SourceTextRewriter::rewrite_indirect_unknown_calls(
-            request.source, request.maximum_output_bytes));
+        static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
+            request.source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
         if (request.signature != nullptr && request.signature->parameters.size() > maximum_signature_parameters)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function signature exceeds the source-comment parameter budget",
@@ -688,10 +681,14 @@ public:
     [[nodiscard]] bool rewrite_mismatched_direct_call_arities(std::string& source, std::size_t body_start,
                                                               const core::FunctionSnapshot& callee,
                                                               std::string_view source_name_alias,
-                                                              bool has_aggregate_return_storage) const override {
+                                                              bool has_aggregate_return_storage,
+                                                              std::string_view return_type_spelling,
+                                                              std::string_view calling_convention) const override {
         return SourceTextRewriter::rewrite_mismatched_direct_call_arities(source, body_start, callee,
                                                                           source_name_alias,
-                                                                          has_aggregate_return_storage);
+                                                                          has_aggregate_return_storage,
+                                                                          return_type_spelling,
+                                                                          calling_convention);
     }
 
     /// Casts only the named receiver argument of a verified direct object-method call.
@@ -2225,6 +2222,41 @@ private:
         return {included.begin(), included.end()};
     }
 
+    /// Finds named signature parameters with a recovered callable pointer type.
+    /// Their indirect calls are already valid C++ and must retain their direct spelling.
+    [[nodiscard]] static std::vector<std::string> typed_function_pointer_parameters(
+        const std::optional<core::FunctionSignature>& signature,
+        const GeneratedSourceTextContext& render_context) {
+        std::vector<std::string> names;
+        if (!signature || !render_context.find_type)
+            return names;
+        for (const auto& parameter : signature->parameters) {
+            if (parameter.name.empty())
+                continue;
+            std::set<std::string, std::less<>> visited;
+            auto current_id = parameter.type.value();
+            bool saw_pointer{};
+            while (!current_id.empty() && visited.emplace(current_id).second) {
+                const auto* descriptor = render_context.find_type(current_id);
+                if (descriptor == nullptr)
+                    break;
+                if (descriptor->kind == core::DataTypeKind::pointer) {
+                    saw_pointer = true;
+                    current_id = descriptor->element_type;
+                    continue;
+                }
+                if (descriptor->kind == core::DataTypeKind::typedef_type) {
+                    current_id = descriptor->element_type;
+                    continue;
+                }
+                if (saw_pointer && descriptor->kind == core::DataTypeKind::function_definition)
+                    names.push_back(parameter.name);
+                break;
+            }
+        }
+        return names;
+    }
+
     [[nodiscard]] static core::Result<FunctionRenderResult>
     render_function_header(const core::SourceMaterializationInput& input,
                            const GeneratedSourceTextContext& render_context, std::stop_token stop) {
@@ -2288,7 +2320,10 @@ private:
             const auto source = has_current_artifact ? std::string_view{artifact->second->source}
                                                      : std::string_view{decompilation->second->c_source};
             const auto function_header =
-                GeneratedSourceTextBuilder::render_function_header(mapped_function, source, signature, render_context);
+                GeneratedSourceTextBuilder::render_function_header(
+                    mapped_function, source, signature, render_context,
+                    (has_current_artifact && artifact->second->has_hidden_return_parameter) ||
+                        (has_current_decompilation && decompilation->second->has_hidden_return_parameter));
             append_header_fragment(function_header, member.entity_id, includes, bodies);
             map_functions.push_back(std::move(mapped_function));
         }
@@ -2597,7 +2632,9 @@ private:
             auto definition = artifact != artifacts_by_id.end()
                                   ? std::string{source}
                                   : GeneratedSourceTextBuilder::render_function_definition(mapped_function, source,
-                                                                                           signature, render_context);
+                                                                                           signature, render_context,
+                                                                                           decompilation != decompilations_by_id.end() &&
+                                                                                               decompilation->second->has_hidden_return_parameter);
             if (definition.empty()) {
                 result.native_refresh_entities.push_back(member.entity_id);
                 result.diagnostics.push_back("No complete native C function definition was available for " +
@@ -2734,8 +2771,9 @@ private:
                                 ? std::span<const core::SourceMaterializationImportedFunctionCall>{
                                       artifact->second->imported_function_calls}
                                 : std::span<const core::SourceMaterializationImportedFunctionCall>{}));
-            static_cast<void>(SourceTextRewriter::rewrite_indirect_unknown_calls(
-                definition, maximum_definition_bytes));
+            const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
+            static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
+                definition, maximum_definition_bytes, typed_parameters));
             // Native type-namespace adaptation can rewrite the owner path around lambda call operators after the
             // RPC artifact builder has already normalized them. Reapply the token-aware lambda rule at the final
             // materialization layer so a later type-name rewrite cannot restore an invalid `::::owner::` scope.

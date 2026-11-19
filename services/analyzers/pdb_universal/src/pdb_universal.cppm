@@ -85,6 +85,8 @@ struct PdbMemberFunctionSignature {
     std::string return_type;
     /// Readable hidden receiver spelling from the LF_MFUNCTION this-pointer type index.
     std::string this_type;
+    /// True when LF_MFUNCTION contains a receiver type; false identifies a static member function.
+    bool has_this_pointer{};
     /// Ordered explicit parameter spellings; the LF_MFUNCTION record identifies the hidden receiver separately.
     std::vector<std::string> parameter_types;
     /// CodeView calling-convention spelling; Win64 callers still use the unified x64 register ABI.
@@ -1642,7 +1644,9 @@ member_function_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::
     visiting.clear();
     signature.return_type = describe_type(nodes, *return_index, visiting);
     visiting.clear();
-    signature.this_type = describe_type(nodes, *this_index, visiting);
+    signature.has_this_pointer = *this_index != 0U;
+    if (signature.has_this_pointer)
+        signature.this_type = describe_type(nodes, *this_index, visiting);
     // FunctionMsAttributes decodes bit 1 as an instance constructor and bit 2 as a constructor with virtual bases;
     // Ghidra treats either as a constructor and derives its result from the receiver pointer.
     constexpr std::uint8_t instance_constructor_flag{1U << 1U};
@@ -2025,11 +2029,18 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
 
         if (const auto member = pdb.member_function_signature(symbol.type_index)) {
             // Ghidra maps LF_MFUNCTION's receiver to __thiscall and uses its pointer type as a constructor result.
-            // Adjusted receivers need thunk-specific lowering, so leave those existing signatures untouched.
-            if (!member->has_this_adjustment && has_supported_spelling(member->this_type)) {
-                const auto& return_type = member->constructor ? member->this_type : member->return_type;
-                apply_signature("__thiscall", return_type, member->parameter_types, member->variadic,
-                                member->this_type);
+            // A zero this-type index denotes a static member function: retain its declared convention and explicit
+            // parameters without synthesizing a receiver. Adjusted instance receivers still need thunk-specific
+            // lowering, so leave those signatures untouched.
+            if (!member->has_this_adjustment) {
+                if (member->has_this_pointer && has_supported_spelling(member->this_type)) {
+                    const auto& return_type = member->constructor ? member->this_type : member->return_type;
+                    apply_signature("__thiscall", return_type, member->parameter_types, member->variadic,
+                                    member->this_type);
+                } else if (!member->has_this_pointer && !member->constructor) {
+                    apply_signature(member->calling_convention, member->return_type, member->parameter_types,
+                                    member->variadic);
+                }
             }
         } else if (const auto procedure = pdb.procedure_abi_signature(symbol.type_index)) {
             apply_signature(procedure->calling_convention, procedure->return_type, procedure->parameter_types,

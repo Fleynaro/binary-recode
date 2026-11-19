@@ -960,6 +960,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::optional<std::string> previous_function_cursor;
     std::set<std::string, std::less<>> enumerated_function_ids;
     std::size_t console_output_string_report_count{};
+    bool saw_frame_handler_hidden_return{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
     std::chrono::nanoseconds maximum_function_report_page_duration{};
@@ -997,6 +998,29 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
                 ++console_output_string_report_count;
             }
+            if (function_name == "GetRangeOfTrysToCheck") {
+                const std::string_view markdown = report.at("markdown").string();
+                const auto decompiled_c = markdown.find("## Decompiled C\n");
+                ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
+                const auto source = markdown.substr(decompiled_c);
+                const auto hidden_return = source.find("__return_storage_ptr__");
+                EXPECT_NE(hidden_return, std::string_view::npos) << markdown;
+                const auto first_explicit_parameter =
+                    hidden_return == std::string_view::npos ? std::string_view::npos
+                                                            : source.find("param_1", hidden_return);
+                EXPECT_NE(first_explicit_parameter, std::string_view::npos) << markdown;
+                const auto signature_line_start = hidden_return == std::string_view::npos
+                                                      ? std::string_view::npos
+                                                      : source.rfind('\n', hidden_return);
+                const auto hidden_return_signature =
+                    signature_line_start == std::string_view::npos
+                        ? std::string_view{}
+                        : source.substr(signature_line_start, hidden_return - signature_line_start);
+                EXPECT_NE(hidden_return_signature.find('*'), std::string_view::npos) << markdown;
+                saw_frame_handler_hidden_return = hidden_return != std::string_view::npos &&
+                                                  first_explicit_parameter != std::string_view::npos &&
+                                                  hidden_return_signature.find('*') != std::string_view::npos;
+            }
             all_function_reports.push_back(report);
         }
         if (!page.at("hasMore").boolean())
@@ -1011,6 +1035,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto average_function_report_page_duration = function_report_page_duration / function_report_page_count;
     EXPECT_EQ(console_output_string_report_count, 2U)
         << "Both console-output paths should render their read-only address as L\"CONOUT$\"";
+    EXPECT_TRUE(saw_frame_handler_hidden_return)
+        << "The imported PDB signature for GetRangeOfTrysToCheck must retain its aggregate return and automatic first ABI parameter";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},

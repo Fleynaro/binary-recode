@@ -20,6 +20,7 @@ Ghidra's applicator first establishes data types and then applies main symbols. 
 
 ## Ported Behavior
 
+- `LF_MFUNCTION` records with a zero `this` type index are applied as static member functions: retain their declared CodeView calling convention and explicit parameters, and do not synthesize `this`. The production analyzer fixture's `__FrameHandler3::GetRangeOfTrysToCheck` is such a case; its aggregate result allows decompilation to emit the automatic first return-storage ABI parameter. Ghidra's corresponding signature application is in `AbstractFunctionTypeApplier.java` under `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/`.
 - The native PE loader seeds unwind-table entries as one-byte provider placeholders before analyzer dispatch. After a PDB procedure makes code available at an existing provider entry, the native pass rebuilds that bounded body; `PdbUniversal.RebuildsProviderSeededFunctionBodies` covers this adapter step.
 - The raw PDB parser validates MSF/PDB identity against the loaded PE's RSDS GUID/age or NB10 signature/age before applying records.
 - CodeView aggregate, union, class, enumeration, typedef, modifier, pointer, array, bit-field, and procedure records retain TPI indices and graph edges. Field-list continuation records, base-class offsets, enumerators, and namespace-qualified names are represented explicitly.
