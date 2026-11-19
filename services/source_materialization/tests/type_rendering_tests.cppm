@@ -669,14 +669,21 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
     EXPECT_EQ(header.find("using unsigned long ="), std::string::npos) << header;
     EXPECT_EQ(header.find("using long ="), std::string::npos) << header;
     EXPECT_NE(header.find("using wchar_t_ = wchar_t;"), std::string::npos) << header;
-    EXPECT_NE(header.find("class recode_materialized_subpiece_reference"), std::string::npos) << header;
+    EXPECT_NE(header.find("namespace re {"), std::string::npos) << header;
+    EXPECT_NE(header.find("class subpiece_reference"), std::string::npos) << header;
     EXPECT_NE(header.find("operator=(Result value) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("Width <= 16U"), std::string::npos) << header;
     EXPECT_NE(header.find("::std::array<::std::uint8_t, Width>"), std::string::npos) << header;
-    EXPECT_NE(header.find("recode_materialized_subpiece(const Value& value) noexcept"), std::string::npos) << header;
-    EXPECT_NE(header.find("constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, ::std::uint8_t low)"),
-              std::string::npos)
-        << header;
+    EXPECT_NE(header.find("subpiece(const Value& value) noexcept"), std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr ::std::uint16_t CONCAT11(High high, Low low) noexcept"),
+              std::string::npos) << header;
+    EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT44(High high, Low low) noexcept"),
+              std::string::npos) << header;
+    EXPECT_EQ(header.find("Reconstructs the 64-bit value formed from two 32-bit decompiler operands"),
+              std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_materialized_subpiece"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_materialized_array"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_materialized_"), std::string::npos) << header;
     EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT71(High high, Low low) noexcept"), std::string::npos)
         << header;
     EXPECT_NE(header.find("constexpr ::std::uint64_t CONCAT44(Value value) noexcept"), std::string::npos) << header;
@@ -703,9 +710,11 @@ TEST(SourceMaterializationTypeRendering, EmitsDynamicSleighUserOperationStubsAnd
 
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(types, "types/builtins.h", context);
 
-    EXPECT_NE(header.find("inline auto recode_materialized_sqrt(Value value) noexcept"),
+    EXPECT_NE(header.find("inline auto sqrt(Value value) noexcept"),
               std::string::npos)
         << header;
+    EXPECT_NE(header.find("namespace userop_detail {"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_materialized_"), std::string::npos) << header;
     EXPECT_NE(header.find("operator=(const Element (&source)[SourceExtent]) noexcept"), std::string::npos)
         << header;
     EXPECT_NE(header.find("constexpr operator Pointer() noexcept { return reinterpret_cast<Pointer>(values); }"),

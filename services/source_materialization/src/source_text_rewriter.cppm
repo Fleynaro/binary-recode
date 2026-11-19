@@ -1884,7 +1884,7 @@ public:
                     --*operand_start;
             }
             const auto operand = std::string_view{source}.substr(*operand_start, operand_end - *operand_start);
-            auto expression = "recode_materialized_subpiece<" + std::to_string(offset) + "U, " +
+            auto expression = "re::subpiece<" + std::to_string(offset) + "U, " +
                               std::to_string(width) + "U>(" + std::string{operand} + ")";
             edits.push_back({*operand_start, digit_cursor, std::move(expression)});
             cursor = digit_cursor;
@@ -1921,7 +1921,7 @@ public:
         if (source.size() > maximum_output_bytes)
             return false;
         constexpr std::string_view cast_prefix{"reinterpret_cast<"};
-        constexpr std::string_view proxy_prefix{"recode_materialized_subpiece<"};
+        constexpr std::string_view proxy_prefix{"re::subpiece<"};
         const auto integer_target = [](std::string_view type) {
             while (!type.empty() && std::isspace(static_cast<unsigned char>(type.front())) != 0)
                 type.remove_prefix(1U);
@@ -2340,7 +2340,7 @@ public:
             if (next != ';' && next != '=' && next != ',')
                 return true;
             const auto name = body.substr(name_start, name_end - name_start);
-            const auto replacement = "recode_materialized_array<" + std::string{element_type} + ", " +
+            const auto replacement = "re::array<" + std::string{element_type} + ", " +
                                      std::string{extent_text} + "U>" + (pointer_to_array ? "* " : " ") +
                                      std::string{name};
             edits.push_back({body_start + type_start, body_start + bracket_end, replacement});
@@ -2388,7 +2388,7 @@ public:
                 if (cursor == body.size() || body[cursor++] != ']')
                     return true;
                 edits.push_back({body_start + type_start, body_start + cursor,
-                                 "recode_materialized_array<" + std::string{element_type} + ", " +
+                                 "re::array<" + std::string{element_type} + ", " +
                                      std::string{extent_text} + "U>*"});
                 return true;
             }));
@@ -3313,7 +3313,7 @@ public:
         }));
         if (edits.empty())
             return false;
-        constexpr std::string_view replacement{"recode_materialized_sqrt"};
+        constexpr std::string_view replacement{"re::sqrt"};
         const auto additional_bytes = replacement.size() - std::string_view{"sqrt"}.size();
         if (additional_bytes > 0U &&
             edits.size() > (maximum_output_bytes - std::min(maximum_output_bytes, source.size())) / additional_bytes)

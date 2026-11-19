@@ -373,9 +373,9 @@ TEST(SourceMaterializationTextRewrite, RewritesWiderSubpiecesAsBoundedOffsetRead
         "const char* note = \"text._18_2_\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
-    EXPECT_NE(text.find("recode_materialized_subpiece<0U, 8U>(record.first)"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_subpiece<18U, 2U>(record.child)"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_subpiece<1U, 4U>(values[2])"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::subpiece<0U, 8U>(record.first)"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::subpiece<18U, 2U>(record.child)"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::subpiece<1U, 4U>(values[2])"), std::string::npos) << text;
     EXPECT_NE(text.find("// ignored._0_8_"), std::string::npos) << text;
     EXPECT_NE(text.find("\"text._18_2_\""), std::string::npos) << text;
 }
@@ -390,12 +390,12 @@ TEST(SourceMaterializationTextRewrite, UsesScalarCastForIntegralMaterializedSubp
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_integral_casts_of_materialized_subpieces(text, 4096U));
-    EXPECT_NE(text.find("static_cast<uint8>(recode_materialized_subpiece<0U, 4U>(record))"), std::string::npos)
+    EXPECT_NE(text.find("static_cast<uint8>(re::subpiece<0U, 4U>(record))"), std::string::npos)
         << text;
-    EXPECT_NE(text.find("reinterpret_cast<void_t*>(recode_materialized_subpiece<0U, 4U>(record))"),
+    EXPECT_NE(text.find("reinterpret_cast<void_t*>(re::subpiece<0U, 4U>(record))"),
               std::string::npos)
         << text;
-    EXPECT_NE(text.find("reinterpret_cast<uint8>(recode_materialized_subpiece<0U, 16U>(record))"),
+    EXPECT_NE(text.find("reinterpret_cast<uint8>(re::subpiece<0U, 16U>(record))"),
               std::string::npos)
         << text;
     EXPECT_NE(text.find("// reinterpret_cast<uint8>(ignored._0_4_)"), std::string::npos) << text;
@@ -408,9 +408,9 @@ TEST(SourceMaterializationTextRewrite, RewritesSixteenByteVectorLanesAsSubpieceV
         "// ignored._16_16_\n const char* note = \"text._0_16_\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
-    EXPECT_NE(text.find("recode_materialized_subpiece<16U, 16U>(vector) = lane"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_subpiece<0U, 16U>(vector) = lane"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_subpiece<0U, 16U>(vector)"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::subpiece<16U, 16U>(vector) = lane"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::subpiece<0U, 16U>(vector) = lane"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::subpiece<0U, 16U>(vector)"), std::string::npos) << text;
     EXPECT_NE(text.find("// ignored._16_16_"), std::string::npos) << text;
     EXPECT_NE(text.find("\"text._0_16_\""), std::string::npos) << text;
 }
@@ -477,11 +477,11 @@ TEST(SourceMaterializationTextRewrite, WrapsFixedUndefinedByteArraysForVectorAss
         "const char* note = \"undefined1 text[16];\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
-    EXPECT_NE(text.find("recode_materialized_array<undefined1, 32U> auVar1"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_array<uint8_t, 8U> bytes"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_array<undefined1, 16U>* vector_ptr"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_array<undefined1, 32U>* array_ptr"), std::string::npos) << text;
-    EXPECT_NE(text.find("(recode_materialized_array<undefined1, 32U>*) auVar1.data()"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::array<undefined1, 32U> auVar1"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::array<uint8_t, 8U> bytes"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::array<undefined1, 16U>* vector_ptr"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::array<undefined1, 32U>* array_ptr"), std::string::npos) << text;
+    EXPECT_NE(text.find("(re::array<undefined1, 32U>*) auVar1.data()"), std::string::npos) << text;
     EXPECT_NE(text.find("*(undefined8 *) auVar1.data()"), std::string::npos) << text;
     EXPECT_NE(text.find("*(undefined8 *) (*array_ptr).data()"), std::string::npos) << text;
     EXPECT_NE(text.find("reinterpret_cast<uint8>(auVar1.data())"), std::string::npos) << text;
@@ -565,8 +565,8 @@ TEST(SourceMaterializationTextRewrite, RewritesUnqualifiedSquareRootCalls) {
         "// sqrt(comment)\n const char* s = \"sqrt(literal)\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_unqualified_sqrt_calls(text, 4096U));
-    EXPECT_NE(text.find("recode_materialized_sqrt(x)"), std::string::npos) << text;
-    EXPECT_NE(text.find("recode_materialized_sqrt (y)"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::sqrt(x)"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::sqrt (y)"), std::string::npos) << text;
     EXPECT_NE(text.find("::std::sqrt(z)"), std::string::npos) << text;
     EXPECT_NE(text.find("object.sqrt(w)"), std::string::npos) << text;
     EXPECT_NE(text.find("// sqrt(comment)"), std::string::npos) << text;

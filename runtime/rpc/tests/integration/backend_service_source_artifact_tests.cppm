@@ -558,7 +558,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedPrimitiveHeaderDefinesDecompilerC
     const std::string source{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
     EXPECT_NE(source.find("using code = ::std::uint64_t(...);"), std::string::npos) << source;
     EXPECT_NE(source.find("using uint8 = ::std::uint64_t;"), std::string::npos) << source;
-    EXPECT_NE(source.find("CONCAT44(::std::uint32_t high"), std::string::npos) << source;
+    EXPECT_NE(source.find("CONCAT44(High high, Low low) noexcept"), std::string::npos) << source;
+    EXPECT_EQ(source.find("CONCAT44(::std::uint32_t high"), std::string::npos) << source;
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

@@ -1623,27 +1623,16 @@ public:
             std::ranges::any_of(types, [](const auto& type) { return type.name == "code"; });
         if (relative_path == "types/builtins.h" && !already_declares_code) {
             result += "// Unprototyped decompiler function type used by indirect calls.\n"
-                      "using code = ::std::uint64_t(...);\n"
-                      "\n// Reconstructs the 64-bit value formed from two 32-bit decompiler operands.\n"
-                      "[[nodiscard]] constexpr ::std::uint64_t CONCAT44(::std::uint32_t high, "
-                      "::std::uint32_t low) noexcept {\n"
-                      "    return (static_cast<::std::uint64_t>(high) << 32U) | "
-                      "static_cast<::std::uint64_t>(low);\n"
-                      "}\n"
-                      "\n// Reconstructs the 16-bit value formed from two 8-bit decompiler operands.\n"
-                      "[[nodiscard]] constexpr ::std::uint16_t CONCAT11(::std::uint8_t high, "
-                      "::std::uint8_t low) noexcept {\n"
-                      "    return static_cast<::std::uint16_t>((static_cast<::std::uint16_t>(high) << 8U) | "
-                      "static_cast<::std::uint16_t>(low));\n"
-                      "}\n";
+                      "using code = ::std::uint64_t(...);\n";
         }
         if (relative_path == "types/builtins.h") {
             result += "\n// Ghidra's Windows C printer uses this typedef spelling for the C++ wchar_t builtin.\n"
                       "using wchar_t_ = wchar_t;\n"
                       "using unkint7 = ::std::uint64_t;\n"
-                      "\n// Reads and writes recovered Ghidra subpieces at their little-endian byte offset.\n"
+                      "\nnamespace re {\n"
+                      "// Reads and writes recovered Ghidra subpieces at their little-endian byte offset.\n"
                       "template <::std::size_t Offset, ::std::size_t Width, typename Value>\n"
-                      "class recode_materialized_subpiece_reference {\n"
+                      "class subpiece_reference {\n"
                       "    static_assert(Width > 0U && Width <= 16U);\n"
                       "    static_assert(Offset <= sizeof(Value) && Width <= sizeof(Value) - Offset);\n"
                       "    using ScalarResult = ::std::conditional_t<(Width <= 1U), ::std::uint8_t,\n"
@@ -1651,7 +1640,7 @@ public:
                       "        ::std::conditional_t<(Width <= 4U), ::std::uint32_t, ::std::uint64_t>>>;\n"
                       "    using Result = ::std::conditional_t<(Width <= 8U), ScalarResult, ::std::array<::std::uint8_t, Width>>;\n"
                       "public:\n"
-                      "    explicit recode_materialized_subpiece_reference(Value& value) noexcept : value_(&value) {}\n"
+                      "    explicit subpiece_reference(Value& value) noexcept : value_(&value) {}\n"
                       "    [[nodiscard]] operator Result() const noexcept {\n"
                       "        const auto* bytes = reinterpret_cast<const ::std::uint8_t*>(value_);\n"
                       "        if constexpr (Width > 8U) {\n"
@@ -1665,7 +1654,7 @@ public:
                       "        return static_cast<Result>(bits);\n"
                       "        }\n"
                       "    }\n"
-                      "    recode_materialized_subpiece_reference& operator=(Result value) noexcept {\n"
+                      "    subpiece_reference& operator=(Result value) noexcept {\n"
                       "        auto* bytes = reinterpret_cast<::std::uint8_t*>(value_);\n"
                       "        if constexpr (Width > 8U) {\n"
                       "            for (::std::size_t index = 0; index < Width; ++index) bytes[Offset + index] = value[index];\n"
@@ -1676,12 +1665,12 @@ public:
                       "        }\n"
                       "        return *this;\n"
                       "    }\n"
-                      "    recode_materialized_subpiece_reference& operator=(\n"
-                      "        const recode_materialized_subpiece_reference& other) noexcept {\n"
+                      "    subpiece_reference& operator=(\n"
+                      "        const subpiece_reference& other) noexcept {\n"
                       "        return *this = static_cast<Result>(other);\n"
                       "    }\n"
                       "    template <typename Other>\n"
-                      "    recode_materialized_subpiece_reference& operator=(const Other& other) noexcept {\n"
+                      "    subpiece_reference& operator=(const Other& other) noexcept {\n"
                       "        if constexpr (Width > 8U) {\n"
                       "            const auto* source = [&]() {\n"
                       "                if constexpr (requires { other.data(); }) return reinterpret_cast<const ::std::uint8_t*>(other.data());\n"
@@ -1707,11 +1696,11 @@ public:
                       "    Value* value_;\n"
                       "};\n"
                       "template <::std::size_t Offset, ::std::size_t Width, typename Value>\n"
-                      "[[nodiscard]] inline auto recode_materialized_subpiece(Value& value) noexcept {\n"
-                      "    return recode_materialized_subpiece_reference<Offset, Width, Value>{value};\n"
+                      "[[nodiscard]] inline auto subpiece(Value& value) noexcept {\n"
+                      "    return subpiece_reference<Offset, Width, Value>{value};\n"
                       "}\n"
                       "template <::std::size_t Offset, ::std::size_t Width, typename Value>\n"
-                      "[[nodiscard]] inline auto recode_materialized_subpiece(const Value& value) noexcept {\n"
+                      "[[nodiscard]] inline auto subpiece(const Value& value) noexcept {\n"
                       "    static_assert(Width > 0U && Width <= 16U);\n"
                       "    static_assert(Offset <= sizeof(Value) && Width <= sizeof(Value) - Offset);\n"
                       "    using ScalarResult = ::std::conditional_t<(Width <= 1U), ::std::uint8_t,\n"
@@ -1729,25 +1718,27 @@ public:
                       "        bits |= static_cast<::std::uint64_t>(bytes[Offset + index]) << (index * 8U);\n"
                       "    return static_cast<Result>(bits);\n"
                       "    }\n"
-                      "}\n";
+                      "}\n"
+                      "} // namespace re\n";
             // Decompiler concatenation names encode the byte widths of their high and low operands. Emit a
             // bounded family for every supported result up to 64 bits, plus the one-operand form used by
             // partially recovered p-code expressions.
             for (std::uint32_t high_width = 1U; high_width <= 7U; ++high_width) {
                 for (std::uint32_t low_width = 1U; high_width + low_width <= 8U; ++low_width) {
                     const auto name = "CONCAT" + std::to_string(high_width) + std::to_string(low_width);
-                    if (name != "CONCAT44" && name != "CONCAT11") {
-                        const auto low_bits = low_width * 8U;
-                        const auto high_mask = (std::uint64_t{1} << (high_width * 8U)) - 1U;
-                        const auto low_mask = (std::uint64_t{1} << low_bits) - 1U;
-                        result += "template <typename High, typename Low>\n"
-                                  "[[nodiscard]] constexpr ::std::uint64_t " + name +
-                                  "(High high, Low low) noexcept {\n"
-                                  "    return ((static_cast<::std::uint64_t>(high) & " +
-                                  std::to_string(high_mask) + "ULL) << " + std::to_string(low_bits) +
-                                  "U) | (static_cast<::std::uint64_t>(low) & " + std::to_string(low_mask) +
-                                  "ULL);\n}\n";
-                    }
+                    const auto low_bits = low_width * 8U;
+                    const auto result_size_bits = (high_width + low_width) * 8U;
+                    const auto result_bits = result_size_bits <= 16U ? 16U : result_size_bits <= 32U ? 32U : 64U;
+                    const auto high_mask = (std::uint64_t{1} << (high_width * 8U)) - 1U;
+                    const auto low_mask = (std::uint64_t{1} << low_bits) - 1U;
+                    result += "template <typename High, typename Low>\n"
+                              "[[nodiscard]] constexpr ::std::uint" + std::to_string(result_bits) + "_t " + name +
+                              "(High high, Low low) noexcept {\n"
+                              "    return static_cast<::std::uint" + std::to_string(result_bits) +
+                              "_t>(((static_cast<::std::uint64_t>(high) & " + std::to_string(high_mask) +
+                              "ULL) << " + std::to_string(low_bits) +
+                              "U) | (static_cast<::std::uint64_t>(low) & " + std::to_string(low_mask) +
+                              "ULL));\n}\n";
                     result += "template <typename Value>\n"
                               "[[nodiscard]] constexpr ::std::uint64_t " + name +
                               "(Value value) noexcept { return static_cast<::std::uint64_t>(value); }\n";
@@ -1760,9 +1751,10 @@ public:
                       "    if (byte_offset >= sizeof(Value)) return 0U;\n"
                       "    return static_cast<::std::uint8_t>(static_cast<::std::uint64_t>(value) >> (byte_offset * 8U));\n"
                       "}\n";
-            result += "\n// Layout-compatible wrapper for assignable vector-valued decompiler byte arrays.\n"
+            result += "\nnamespace re {\n"
+                      "// Layout-compatible wrapper for assignable vector-valued decompiler byte arrays.\n"
                       "template <typename Element, ::std::size_t Extent>\n"
-                      "struct recode_materialized_array {\n"
+                      "struct array {\n"
                       "    Element values[Extent];\n"
                       "    [[nodiscard]] constexpr Element& operator[](::std::size_t index) noexcept { return values[index]; }\n"
                       "    [[nodiscard]] constexpr const Element& operator[](::std::size_t index) const noexcept { return values[index]; }\n"
@@ -1775,14 +1767,14 @@ public:
                       "        requires (::std::is_pointer_v<Pointer>)\n"
                       "    constexpr operator Pointer() noexcept { return reinterpret_cast<Pointer>(values); }\n"
                       "    template <::std::size_t SourceExtent>\n"
-                      "    constexpr recode_materialized_array& operator=(const Element (&source)[SourceExtent]) noexcept {\n"
+                      "    constexpr array& operator=(const Element (&source)[SourceExtent]) noexcept {\n"
                       "        for (::std::size_t index = 0; index < Extent && index < SourceExtent; ++index)\n"
                       "            values[index] = source[index];\n"
                       "        return *this;\n"
                       "    }\n"
                       "    template <typename Source>\n"
                       "        requires requires(const Source& source) { source.data(); source.size(); }\n"
-                      "    constexpr recode_materialized_array& operator=(const Source& source) noexcept {\n"
+                      "    constexpr array& operator=(const Source& source) noexcept {\n"
                       "        const auto* source_bytes = reinterpret_cast<const ::std::uint8_t*>(source.data());\n"
                       "        const auto source_size = source.size() * sizeof(*source.data());\n"
                       "        auto* destination_bytes = reinterpret_cast<::std::uint8_t*>(values);\n"
@@ -1808,7 +1800,8 @@ public:
                       "            return static_cast<Value>(bits);\n"
                       "        }\n"
                       "    }\n"
-                      "};\n";
+                      "};\n"
+                      "} // namespace re\n";
             result += "\n// Preserves C-style integer promotion for arithmetic over scoped recovered enums.\n"
                       "template <typename Left, typename Right>\n"
                       "    requires (::std::is_enum_v<Left> && ::std::is_enum_v<Right>)\n"
@@ -1846,12 +1839,13 @@ public:
                 if (!already_declared)
                     result += "using " + std::string{alias} + " = " + std::string{target} + ";\n";
             }
-            result += "\n// P-code square root used by floating-point instruction lifting.\n"
+            result += "\nnamespace re {\n"
+                      "// P-code square root used by floating-point instruction lifting.\n"
                       "template <typename Value>\n"
-                      "[[nodiscard]] inline auto recode_materialized_sqrt(Value value) noexcept\n"
+                      "[[nodiscard]] inline auto sqrt(Value value) noexcept\n"
                       "    -> decltype(::std::sqrt(value)) { return ::std::sqrt(value); }\n"
                       "\n// Compile-only fallbacks for user-defined operations in the active SLEIGH language.\n"
-                      "namespace recode_materialized_userop_detail {\n"
+                      "namespace userop_detail {\n"
                       "template <typename... Arguments>\n"
                       "[[nodiscard]] inline auto fallback(Arguments&&... arguments) noexcept {\n"
                       "    if constexpr (sizeof...(Arguments) == 0U)\n"
@@ -1859,7 +1853,8 @@ public:
                       "    else\n"
                       "        return ::std::get<0>(::std::forward_as_tuple(::std::forward<Arguments>(arguments)...));\n"
                       "}\n"
-                      "} // namespace recode_materialized_userop_detail\n";
+                      "} // namespace userop_detail\n"
+                      "} // namespace re\n";
             const auto is_cpp_identifier = [](std::string_view name) {
                 if (name.empty())
                     return false;
@@ -1880,7 +1875,7 @@ public:
                 result += "template <typename... Arguments>\n"
                           "[[nodiscard]] inline auto " + operation +
                           "(Arguments&&... arguments) noexcept {\n"
-                          "    return recode_materialized_userop_detail::fallback(\n"
+                          "    return re::userop_detail::fallback(\n"
                           "        ::std::forward<Arguments>(arguments)...);\n"
                           "}\n";
             }
