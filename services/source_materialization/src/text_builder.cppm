@@ -2576,8 +2576,12 @@ public:
                     return parameter.name == "this" || parameter.name == "this_ptr" || parameter.name == "this_";
                 });
             const bool add_explicit_this_parameter = uses_this_call && !has_explicit_this_parameter;
-            if (add_explicit_this_parameter)
-                function_declarator += "void_t* this_";
+            if (add_explicit_this_parameter) {
+                const auto receiver_type = constructor_receiver_pointer_type(function, *signature, context);
+                function_declarator += receiver_type
+                                           ? render_signature_type_declaration(*receiver_type, "this_", context)
+                                           : "void_t* this_";
+            }
             for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
                 if (index != 0U || add_explicit_this_parameter)
                     function_declarator += ", ";
@@ -2833,6 +2837,47 @@ public:
     }
 
 private:
+    /// Uses a class-pointer return type as the omitted receiver only for constructor-like ABI signatures.
+    /// Ghidra represents these as ordinary `thiscall` functions whose owner and function names match and whose
+    /// return type points to an aggregate. Other methods keep the existing opaque receiver fallback.
+    /// @param function Canonical function identity, including its owner namespace.
+    /// @param signature Recovered function prototype.
+    /// @param context Type lookup for resolving typedef and pointer layers.
+    /// @return The signature return type for a constructor-like aggregate pointer, otherwise empty.
+    [[nodiscard]] static std::optional<std::string>
+    constructor_receiver_pointer_type(const core::FunctionSnapshot& function,
+                                      const core::FunctionSignature& signature,
+                                      const GeneratedSourceTextContext& context) {
+        if (function.name.empty() || function.namespace_name.empty() || !context.find_type)
+            return std::nullopt;
+        const auto namespace_separator = function.namespace_name.rfind("::");
+        const auto owner_name = namespace_separator == std::string::npos
+                                    ? std::string_view{function.namespace_name}
+                                    : std::string_view{function.namespace_name}.substr(namespace_separator + 2U);
+        if (owner_name != function.name)
+            return std::nullopt;
+
+        std::set<std::string, std::less<>> visited;
+        auto type_id = signature.return_type.value();
+        const core::DataTypeDescriptor* type{};
+        bool pointer_type{};
+        while (!type_id.empty() && visited.emplace(type_id).second) {
+            type = context.find_type(type_id);
+            if (type == nullptr)
+                return std::nullopt;
+            if (type->kind == core::DataTypeKind::pointer)
+                pointer_type = true;
+            if (type->kind == core::DataTypeKind::typedef_type || type->kind == core::DataTypeKind::pointer) {
+                type_id = type->element_type;
+                continue;
+            }
+            break;
+        }
+        if (!pointer_type || type == nullptr || type->kind != core::DataTypeKind::structure)
+            return std::nullopt;
+        return signature.return_type.value();
+    }
+
     /// Distinguishes block-comment continuation lines from pointer declarators that begin with `*`.
     /// @param line One source line visited while walking a wrapped declaration backwards.
     /// @param inside_block_comment State carried from later lines in the declaration.

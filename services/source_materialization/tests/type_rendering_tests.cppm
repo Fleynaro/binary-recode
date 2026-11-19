@@ -1442,6 +1442,64 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;
 }
 
+/// Uses the recovered aggregate-pointer result as the omitted receiver for constructor-like thiscall signatures.
+TEST(SourceMaterializationTypeRendering, TypesImplicitConstructorReceiverFromAggregatePointerReturn) {
+    const core::DataTypeDescriptor locale_update{
+        .id = "ghidra.type.locale-update",
+        .name = "LocaleUpdate",
+        .kind = core::DataTypeKind::structure,
+        .size = 16U,
+        .source_archive = "ghidra.gzf",
+    };
+    const core::DataTypeDescriptor locale_update_pointer{
+        .id = "ghidra.type.locale-update-pointer",
+        .name = "LocaleUpdate_pointer",
+        .kind = core::DataTypeKind::pointer,
+        .element_type = locale_update.id,
+        .source_archive = "ghidra.gzf",
+    };
+    const core::DataTypeDescriptor int4{
+        .id = "type.int4",
+        .name = "int4",
+        .kind = core::DataTypeKind::signed_integer,
+        .size = 4U,
+        .source_archive = "ghidra.gzf",
+    };
+    const std::unordered_map<std::string, core::DataTypeDescriptor> types{
+        {locale_update.id, locale_update}, {locale_update_pointer.id, locale_update_pointer}, {int4.id, int4}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(std::string{id});
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const auto spelling = [&resolve](std::string_view id) {
+        return source::TypeRendering::source_spelling(id, resolve);
+    };
+    const auto declaration = [&resolve](std::string_view id, std::string name) {
+        return source::TypeRendering::source_declaration(id, std::move(name), resolve);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = spelling,
+        .source_type_declaration = declaration,
+    };
+
+    core::FunctionSnapshot constructor;
+    constructor.name = "LocaleUpdate";
+    constructor.namespace_name = "LocaleUpdate";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{locale_update_pointer.id};
+    signature.calling_convention = {"__thiscall", "windows"};
+    signature.parameters = {{"param_1", core::DataTypeId{int4.id}, {}, 0U, false}};
+    const auto constructor_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        constructor, "LocaleUpdate* __thiscall LocaleUpdate(int4 param_1) { }", signature, context);
+    EXPECT_EQ(constructor_declaration, "LocaleUpdate* __thiscall LocaleUpdate(LocaleUpdate* this_, int4 param_1)");
+
+    constructor.name = "update";
+    const auto ordinary_method_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        constructor, "LocaleUpdate* __thiscall update(int4 param_1) { }", signature, context);
+    EXPECT_EQ(ordinary_method_declaration, "LocaleUpdate* __thiscall update(void_t* this_, int4 param_1)");
+}
+
 /// Retains Windows' nominal `unsigned long` spelling so imported CRT pointer signatures match the platform ABI.
 TEST(SourceMaterializationTypeRendering, PreservesGzfUnsignedLongAsNativeUnsignedLong) {
     const core::DataTypeDescriptor ulong_type{.id = "ghidra.type.ulong",

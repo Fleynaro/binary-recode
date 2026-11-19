@@ -5453,7 +5453,49 @@ private:
     [[nodiscard]] std::string receiver_pointer_type_name(const core::FunctionSnapshot& function) const {
         if (function.namespace_name.empty())
             return "void *";
+        if (const auto receiver_type = constructor_receiver_pointer_type_name(function))
+            return *receiver_type;
         return receiver_object_type_name(function) + " *";
+    }
+
+    /// Uses a constructor's aggregate-pointer return descriptor when the owner namespace has no matching class row.
+    /// Imported GZF constructors can store the class datatype under a collision-resolved spelling that differs from
+    /// the namespace. The recovered return type still identifies the receiver exactly, so use it before falling back
+    /// to a namespace lookup that may otherwise synthesize `void *` in the native decompiler.
+    /// @param function Function whose omitted `thiscall` receiver is being reconstructed.
+    /// @return The qualified object-pointer spelling for a constructor-like aggregate result, or no value otherwise.
+    [[nodiscard]] std::optional<std::string>
+    constructor_receiver_pointer_type_name(const core::FunctionSnapshot& function) const {
+        if (!types_ || !function.signature || function.name.empty() || function.namespace_name.empty())
+            return std::nullopt;
+        const auto namespace_separator = function.namespace_name.rfind("::");
+        const auto owner_name = namespace_separator == std::string::npos
+                                    ? std::string_view{function.namespace_name}
+                                    : std::string_view{function.namespace_name}.substr(namespace_separator + 2U);
+        if (owner_name != function.name)
+            return std::nullopt;
+
+        std::set<std::string, std::less<>> visited;
+        auto type_id = function.signature->return_type.value();
+        bool saw_pointer{};
+        std::optional<core::DataTypeDescriptor> type;
+        while (!type_id.empty() && visited.emplace(type_id).second) {
+            type = types_->type_by_id(type_id, query_.get());
+            if (!type)
+                return std::nullopt;
+            if (type->kind == core::DataTypeKind::pointer)
+                saw_pointer = true;
+            if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::typedef_type) {
+                type_id = type->element_type;
+                continue;
+            }
+            break;
+        }
+        if (!saw_pointer || !type || type->kind != core::DataTypeKind::structure)
+            return std::nullopt;
+        if (type->namespace_name.empty())
+            return type->name + " *";
+        return type->namespace_name + "::" + type->name + " *";
     }
 
     /// Resolves an omitted Windows x64 scalar-float parameter to its positional XMM argument register.

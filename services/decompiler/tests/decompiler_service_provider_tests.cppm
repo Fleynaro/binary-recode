@@ -3931,6 +3931,51 @@ TEST(DecompilerServicePrototypeProvider, ResolvesClassDataTypesNamespaceForSynth
     EXPECT_EQ(projected->parameters[1].name, "param_1");
 }
 
+/// Uses the recovered aggregate-pointer result when a constructor's owner namespace has no exact datatype spelling.
+TEST(DecompilerServicePrototypeProvider, TypesConstructorReceiverFromAggregatePointerReturn) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"constructor-this-prototype"}, core::Address{code_space, 0x1000U}};
+    root.name = "_LocaleUpdate";
+    root.namespace_name = "_LocaleUpdate";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"ghidra.type.locale-update-pointer"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U});
+    root.signature = signature;
+
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor aggregate;
+    aggregate.id = "ghidra.type.locale-update";
+    aggregate.name = "_LocaleUpdate_";
+    aggregate.kind = core::DataTypeKind::structure;
+    aggregate.size = 32U;
+    aggregate.alignment = 8U;
+    types->by_id.emplace(aggregate.id, aggregate);
+    core::DataTypeDescriptor pointer;
+    pointer.id = "ghidra.type.locale-update-pointer";
+    pointer.name = "ghidra_type_locale_update_pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = aggregate.id;
+    pointer.size = 8U;
+    pointer.alignment = 8U;
+    types->by_id.emplace(pointer.id, pointer);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
+                                    types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 2U);
+    EXPECT_EQ(projected->parameters[0].name, "this");
+    EXPECT_EQ(projected->parameters[0].type_name, "_LocaleUpdate_ *");
+    EXPECT_TRUE(projected->parameters[0].this_pointer);
+    EXPECT_EQ(projected->parameters[1].name, "param_1");
+    EXPECT_EQ(projected->parameters[1].type_name, "type.int4");
+    EXPECT_FALSE(projected->parameters[1].this_pointer);
+}
+
 /// Associates the Ghidra Windows CFG fixup only with the exact named dispatcher function in an enabled request.
 TEST(DecompilerServicePrototypeProvider, AppliesGuardDispatchFixupToExactWindowsTarget) {
     const core::AddressSpaceId code_space{"ram"};

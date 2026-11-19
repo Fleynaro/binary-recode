@@ -2665,9 +2665,48 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(locale_update_source_file.is_open()) << locale_update_implementation->stringify();
     const std::string locale_update_source{std::istreambuf_iterator<char>{locale_update_source_file},
                                            std::istreambuf_iterator<char>{}};
-    EXPECT_NE(locale_update_source.find("LocaleUpdate_ns::_LocaleUpdate(&iStack_28,0);"), std::string::npos)
+    EXPECT_NE(locale_update_source.find("LocaleUpdate_ns::_LocaleUpdate(&_Stack_28,0);"), std::string::npos)
         << locale_update_source;
     EXPECT_EQ(locale_update_source.find("(__crt_locale_pointers_*)0x0"), std::string::npos) << locale_update_source;
+    const auto locale_update_constructor_id = function_id_for_address("0x140003FD8");
+    static_cast<void>(decompiler_get_when_ready(migration_service, locale_update_constructor_id));
+    static_cast<void>(migration_service.handle(
+        "source/refreshEntity", object({{"entityId", locale_update_constructor_id}})));
+    const auto locale_update_constructor_tree =
+        wait_for_function_source_files(migration_service, locale_update_constructor_id);
+    const auto locale_update_constructor_header = std::ranges::find_if(
+        locale_update_constructor_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "header" &&
+                   source_file_has_member(file, "function", locale_update_constructor_id, "declaration");
+        });
+    ASSERT_NE(locale_update_constructor_header, locale_update_constructor_tree.at("files").array().end())
+        << locale_update_constructor_tree.stringify();
+    std::ifstream locale_update_header_file{locale_update_constructor_header->at("absolutePath").string(),
+                                            std::ios::binary};
+    ASSERT_TRUE(locale_update_header_file.is_open()) << locale_update_constructor_header->stringify();
+    const std::string locale_update_header{std::istreambuf_iterator<char>{locale_update_header_file},
+                                           std::istreambuf_iterator<char>{}};
+    EXPECT_NE(locale_update_header.find(
+                  "_LocaleUpdate__* __thiscall _LocaleUpdate(_LocaleUpdate__* this_,"),
+              std::string::npos)
+        << locale_update_header;
+    EXPECT_EQ(locale_update_header.find("void_t* this_"), std::string::npos) << locale_update_header;
+    const auto locale_update_constructor_source = std::ranges::find_if(
+        locale_update_constructor_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "implementation" &&
+                   source_file_has_member(file, "function", locale_update_constructor_id, "definition");
+        });
+    ASSERT_NE(locale_update_constructor_source, locale_update_constructor_tree.at("files").array().end())
+        << locale_update_constructor_tree.stringify();
+    std::ifstream locale_update_constructor_source_file{locale_update_constructor_source->at("absolutePath").string(),
+                                                        std::ios::binary};
+    ASSERT_TRUE(locale_update_constructor_source_file.is_open()) << locale_update_constructor_source->stringify();
+    const std::string locale_update_constructor_cpp{std::istreambuf_iterator<char>{locale_update_constructor_source_file},
+                                                    std::istreambuf_iterator<char>{}};
+    EXPECT_NE(locale_update_constructor_cpp.find("return this_;"), std::string::npos)
+        << locale_update_constructor_cpp;
+    EXPECT_EQ(locale_update_constructor_cpp.find("static_cast<::_LocaleUpdate__*>(this_)"), std::string::npos)
+        << locale_update_constructor_cpp;
     const auto no_code_function_ids = std::array{
         function_id_for_address("0x14000b400"), function_id_for_address("0x14000b420")};
     EXPECT_EQ(completed_migration_queue.at("counts").at("failed").integer(), 0)
