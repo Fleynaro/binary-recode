@@ -288,6 +288,22 @@ TEST(SourceMaterializationTextRewrite, RebindsImportedSlotInsideRecoveredFunctio
     EXPECT_EQ(text.find("__imp_HeapSize"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, QualifiesVerifiedDirectImportedCallsWithoutChangingArguments) {
+    std::string text =
+        "uint4 f() { auto error = GetLastError(); KERNEL32_DLL::GetTickCount(); "
+        "// GetLastError() is only a comment\n const char* text = \"GetLastError()\"; return error; }";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"GetLastError", "KERNEL32_DLL::GetLastError", "KERNEL32_DLL", "types/libs/kernel32.h",
+         {"WinDef_h::DWORD"}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("auto error = KERNEL32_DLL::GetLastError();"), std::string::npos) << text;
+    EXPECT_NE(text.find("KERNEL32_DLL::GetTickCount();"), std::string::npos) << text;
+    EXPECT_NE(text.find("// GetLastError() is only a comment"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"GetLastError()\""), std::string::npos) << text;
+    EXPECT_EQ(text.find("(WinDef_h::DWORD)("), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AddsHiddenReturnParameterFromRecoveredAbiMetadata) {
     std::string declaration =
         "result_type __cdecl build_result(input_type* param_1, int4 param_2)";
@@ -362,6 +378,28 @@ TEST(SourceMaterializationTextRewrite, RewritesWiderSubpiecesAsBoundedOffsetRead
     EXPECT_NE(text.find("recode_materialized_subpiece<1U, 4U>(values[2])"), std::string::npos) << text;
     EXPECT_NE(text.find("// ignored._0_8_"), std::string::npos) << text;
     EXPECT_NE(text.find("\"text._18_2_\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, UsesScalarCastForIntegralMaterializedSubpieceProxies) {
+    std::string text =
+        "void f() { auto low = reinterpret_cast<uint8>(record._0_4_); "
+        "auto pointer = reinterpret_cast<void_t*>(record._0_4_); "
+        "auto wide = reinterpret_cast<uint8>(record._0_16_); "
+        "// reinterpret_cast<uint8>(ignored._0_4_)\n"
+        "const char* note = \"reinterpret_cast<uint8>(ignored._0_4_)\"; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_integral_casts_of_materialized_subpieces(text, 4096U));
+    EXPECT_NE(text.find("static_cast<uint8>(recode_materialized_subpiece<0U, 4U>(record))"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("reinterpret_cast<void_t*>(recode_materialized_subpiece<0U, 4U>(record))"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("reinterpret_cast<uint8>(recode_materialized_subpiece<0U, 16U>(record))"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// reinterpret_cast<uint8>(ignored._0_4_)"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"reinterpret_cast<uint8>(ignored._0_4_)\""), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, RewritesSixteenByteVectorLanesAsSubpieceViews) {

@@ -5,16 +5,17 @@ import std;
 namespace recode::runtime::rpc::service {
 namespace {
 
-/// Extracts exact IAT identifiers used by one decompiled source buffer without scanning unrelated project symbols.
-/// The resolver is intentionally bounded to the imports visible in this function and ignores non-code text.
-[[nodiscard]] std::vector<std::string> imported_names_in_source(std::string_view source) {
+/// Extracts exact imported API identifiers used by one decompiled source buffer without scanning unrelated project
+/// symbols. Ghidra may print an imported function as a direct named call or as an IAT slot, so recognize both forms.
+/// The resolver is intentionally bounded to calls visible in this function and ignores non-code text.
+[[nodiscard]] std::vector<std::pair<std::string, bool>> imported_names_in_source(std::string_view source) {
     constexpr std::string_view prefix{"__imp_"};
     constexpr std::size_t maximum_names{64U};
     const auto is_identifier = [](char value) {
         const auto character = static_cast<unsigned char>(value);
         return std::isalnum(character) != 0 || value == '_';
     };
-    std::set<std::string, std::less<>> names;
+    std::map<std::string, bool, std::less<>> names;
     for (std::size_t cursor{}; cursor < source.size();) {
         if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
             const auto end = source.find('\n', cursor + 2U);
@@ -48,15 +49,21 @@ namespace {
             }
             continue;
         }
-        if (source.compare(cursor, prefix.size(), prefix) == 0 &&
+        const bool has_import_prefix = source.compare(cursor, prefix.size(), prefix) == 0;
+        if ((has_import_prefix || is_identifier(source[cursor])) &&
             (cursor == 0U || !is_identifier(source[cursor - 1U]))) {
-            auto end = cursor + prefix.size();
+            auto end = cursor + (has_import_prefix ? prefix.size() : 0U);
+            if (!has_import_prefix && std::isalpha(static_cast<unsigned char>(source[cursor])) == 0 &&
+                source[cursor] != '_') {
+                ++cursor;
+                continue;
+            }
             while (end < source.size() && is_identifier(source[end]))
                 ++end;
             auto call = end;
             while (call < source.size() && std::isspace(static_cast<unsigned char>(source[call])) != 0)
                 ++call;
-                if (end > cursor + prefix.size()) {
+                if (end > cursor + (has_import_prefix ? prefix.size() : 0U)) {
                     bool is_call = call < source.size() && source[call] == '(';
                     if (!is_call && call < source.size() && source[call] == ')') {
                         while (call < source.size() && source[call] == ')')
@@ -66,7 +73,19 @@ namespace {
                         is_call = call < source.size() && source[call] == '(';
                     }
                 if (is_call) {
-                    names.emplace(source.substr(cursor + prefix.size(), end - cursor - prefix.size()));
+                    const auto name_start = cursor + (has_import_prefix ? prefix.size() : 0U);
+                    // Already-qualified C++ calls are handled by the ordinary callee qualification path. Here we
+                    // resolve only the raw unqualified spelling emitted for an imported function target.
+                    const bool qualified = !has_import_prefix &&
+                                           ((cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) ||
+                                            (cursor >= 1U && (source[cursor - 1U] == '.' ||
+                                                              source[cursor - 1U] == '>')));
+                    if (!qualified) {
+                        auto [entry, inserted] = names.try_emplace(
+                            std::string{source.substr(name_start, end - name_start)}, has_import_prefix);
+                        if (!inserted)
+                            entry->second = entry->second || has_import_prefix;
+                    }
                     if (names.size() > maximum_names)
                         return {};
                     cursor = end;
@@ -76,7 +95,11 @@ namespace {
         }
         ++cursor;
     }
-    return {names.begin(), names.end()};
+    std::vector<std::pair<std::string, bool>> result;
+    result.reserve(names.size());
+    for (const auto& [name, is_iat] : names)
+        result.emplace_back(name, is_iat);
+    return result;
 }
 
 /// Finds exact data-type name candidates in one bounded set of native HighSymbol type spellings.
@@ -1039,27 +1062,60 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 return function_signature_for_source(target, source_text, query, metadata.get());
             },
         .imported_function_calls = [query, &function_source_text_context](
-                                       const core::FunctionSnapshot&, std::string_view source_text) {
-            const auto names = imported_names_in_source(source_text);
-            if (names.empty())
+                                       const core::FunctionSnapshot&, std::string_view source_text,
+                                       std::span<const core::FunctionSnapshot> called_functions) {
+            const auto imported_names = imported_names_in_source(source_text);
+            if (imported_names.empty())
                 return std::vector<core::SourceMaterializationImportedFunctionCall>{};
+            std::vector<std::string> names;
+            names.reserve(imported_names.size());
+            for (const auto& [name, unused_is_iat] : imported_names) {
+                static_cast<void>(unused_is_iat);
+                names.push_back(name);
+            }
             const auto candidates = query->function_snapshots_by_name(names);
             if (!candidates)
                 return std::vector<core::SourceMaterializationImportedFunctionCall>{};
 
             std::vector<core::SourceMaterializationImportedFunctionCall> bindings;
             bindings.reserve(names.size());
-            for (const auto& name : names) {
+            for (const auto& [name, is_iat] : imported_names) {
                 const core::FunctionSnapshot* match{};
                 bool ambiguous{};
-                for (const auto& candidate : *candidates) {
-                    if (!candidate.external || candidate.name != name)
-                        continue;
-                    if (match != nullptr) {
-                        ambiguous = true;
-                        break;
+                if (is_iat) {
+                    for (const auto& candidate : *candidates) {
+                        if (!candidate.external || candidate.name != name)
+                            continue;
+                        if (match != nullptr) {
+                            ambiguous = true;
+                            break;
+                        }
+                        match = std::addressof(candidate);
                     }
-                    match = std::addressof(candidate);
+                } else {
+                    // Prefer the exact external function already identified by the call graph. Some imported
+                    // APIs are printed as direct calls but omitted from that graph, so fall back to the indexed
+                    // exact-name candidates below. In either path, only one external identity is safe to qualify.
+                    for (const auto& candidate : called_functions) {
+                        if (!candidate.external || candidate.name != name)
+                            continue;
+                        if (match != nullptr) {
+                            ambiguous = true;
+                            break;
+                        }
+                        match = std::addressof(candidate);
+                    }
+                    if (match == nullptr && !ambiguous) {
+                        for (const auto& candidate : *candidates) {
+                            if (!candidate.external || candidate.name != name)
+                                continue;
+                            if (match != nullptr) {
+                                ambiguous = true;
+                                break;
+                            }
+                            match = std::addressof(candidate);
+                        }
+                    }
                 }
                 if (match == nullptr || ambiguous)
                     continue;
@@ -1087,7 +1143,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 bindings.push_back({name, function_namespace + "::" + function_name, library_name,
                                     header.generic_string(), std::move(parameter_type_spellings)});
             }
-            if (!bindings.empty() || !names.empty()) {
+            if (!bindings.empty() || !imported_names.empty()) {
                 std::string names_text;
                 for (const auto& name : names) {
                     if (!names_text.empty())
@@ -1097,7 +1153,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 telemetry::log(
                     bindings.size() == names.size() ? telemetry::Severity::debug : telemetry::Severity::warning,
                     "source", "Resolved imported calls in generated function source",
-                    std::array{telemetry::Field{"recode.import.names", std::move(names_text)},
+                                std::array{telemetry::Field{"recode.import.names", std::move(names_text)},
                                telemetry::Field{"recode.import.candidate_count",
                                                 static_cast<std::int64_t>(candidates->size())},
                                telemetry::Field{"recode.import.binding_count",

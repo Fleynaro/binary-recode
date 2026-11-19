@@ -2900,6 +2900,8 @@ private:
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_raw_subpiece_accesses(
                 definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_integral_casts_of_materialized_subpieces(
+                definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(
                 definition, erased_aggregate_members, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_raw_offset_members(

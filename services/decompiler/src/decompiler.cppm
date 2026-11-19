@@ -178,6 +178,8 @@ struct SymbolDescription {
     /// Stable database identity for this symbol. Equal non-zero identities
     /// share one native Symbol and may have multiple mapped addresses.
     std::uint64_t identity = 0;
+    /// True when the provider's data type comes from a trusted declaration and must survive native type recovery.
+    bool type_is_authoritative = false;
     /// Optional identity of an earlier symbol to which this mapping is an
     /// alias. This permits aliases to use different provider names while
     /// retaining one native variable identity.

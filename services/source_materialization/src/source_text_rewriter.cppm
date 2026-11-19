@@ -1867,6 +1867,138 @@ public:
         return true;
     }
 
+    /// Uses a native scalar cast when an integral reinterpret_cast wraps a materialized subpiece proxy.
+    /// The proxy converts to the selected little-endian integer value; reinterpret_cast cannot invoke that
+    /// conversion operator. Restrict the rewrite to scalar-width proxies and known integer target spellings.
+    [[nodiscard]] static bool rewrite_integral_casts_of_materialized_subpieces(std::string& source,
+                                                                               std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes)
+            return false;
+        constexpr std::string_view cast_prefix{"reinterpret_cast<"};
+        constexpr std::string_view proxy_prefix{"recode_materialized_subpiece<"};
+        const auto integer_target = [](std::string_view type) {
+            while (!type.empty() && std::isspace(static_cast<unsigned char>(type.front())) != 0)
+                type.remove_prefix(1U);
+            while (!type.empty() && std::isspace(static_cast<unsigned char>(type.back())) != 0)
+                type.remove_suffix(1U);
+            if (type.empty() || type.find('*') != std::string_view::npos ||
+                type.find('&') != std::string_view::npos)
+                return false;
+            const auto leaf = type.substr(type.rfind("::") == std::string_view::npos
+                                              ? 0U
+                                              : type.rfind("::") + 2U);
+            return leaf.starts_with("int") || leaf.starts_with("uint") || leaf.starts_with("undefined") ||
+                   leaf.starts_with("long") || leaf.starts_with("ulong") || leaf == "uintptr_t" ||
+                   leaf == "intptr_t" || leaf == "size_t" || leaf == "DWORD64";
+        };
+        const auto skip_space = [&source](std::size_t& position) {
+            while (position < source.size() && std::isspace(static_cast<unsigned char>(source[position])) != 0)
+                ++position;
+        };
+        const auto skip_quoted = [&source](std::size_t& position) {
+            const auto quote = source[position++];
+            while (position < source.size()) {
+                if (source[position] == '\\') {
+                    position = std::min(source.size(), position + 2U);
+                    continue;
+                }
+                if (source[position++] == quote)
+                    break;
+            }
+        };
+        std::vector<std::size_t> edits;
+        for (std::size_t cursor{}; cursor < source.size();) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto end = source.find('\n', cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto end = source.find("*/", cursor + 2U);
+                cursor = end == std::string::npos ? source.size() : end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                skip_quoted(cursor);
+                continue;
+            }
+            if (source.compare(cursor, cast_prefix.size(), cast_prefix) != 0) {
+                ++cursor;
+                continue;
+            }
+
+            const auto cast_start = cursor;
+            const auto target_start = cursor + cast_prefix.size();
+            const auto target_end = source.find('>', target_start);
+            if (target_end == std::string::npos) {
+                cursor = source.size();
+                continue;
+            }
+            const auto target = std::string_view{source}.substr(target_start, target_end - target_start);
+            if (!integer_target(target)) {
+                cursor = target_end + 1U;
+                continue;
+            }
+            std::size_t expression_open = target_end + 1U;
+            skip_space(expression_open);
+            if (expression_open == source.size() || source[expression_open] != '(') {
+                cursor = target_end + 1U;
+                continue;
+            }
+            std::size_t proxy_start = expression_open + 1U;
+            skip_space(proxy_start);
+            if (source.compare(proxy_start, proxy_prefix.size(), proxy_prefix) != 0) {
+                cursor = expression_open + 1U;
+                continue;
+            }
+            const auto template_start = proxy_start + proxy_prefix.size();
+            const auto width_separator = source.find(',', template_start);
+            if (width_separator == std::string::npos) {
+                cursor = template_start;
+                continue;
+            }
+            std::size_t width_start = width_separator + 1U;
+            skip_space(width_start);
+            std::size_t width_end = width_start;
+            while (width_end < source.size() && std::isdigit(static_cast<unsigned char>(source[width_end])) != 0)
+                ++width_end;
+            std::uint64_t width{};
+            const auto [parsed_end, parse_error] = std::from_chars(source.data() + width_start,
+                                                                   source.data() + width_end, width);
+            if (parse_error != std::errc{} || parsed_end != source.data() + width_end || width == 0U || width > 8U) {
+                cursor = width_end;
+                continue;
+            }
+
+            std::size_t position = expression_open;
+            std::size_t depth{};
+            while (position < source.size()) {
+                if (source[position] == '"' || source[position] == '\'') {
+                    skip_quoted(position);
+                    continue;
+                }
+                if (source[position] == '(')
+                    ++depth;
+                else if (source[position] == ')' && --depth == 0U) {
+                    ++position;
+                    break;
+                }
+                ++position;
+            }
+            if (depth != 0U) {
+                cursor = target_end + 1U;
+                continue;
+            }
+            edits.push_back(cast_start);
+            cursor = position;
+        }
+        if (edits.empty())
+            return false;
+        for (auto edit = edits.rbegin(); edit != edits.rend(); ++edit)
+            source.replace(*edit, std::string_view{"reinterpret_cast"}.size(), "static_cast");
+        return true;
+    }
+
     /// Replaces Ghidra's `field_0xN` fallback member with the equivalent byte-offset lvalue.
     /// The generated structure may represent that unmapped region as synthetic padding instead of a named member.
     /// @param source One generated function definition.
@@ -3534,6 +3666,34 @@ public:
                     }
                     changed = true;
                     continue;
+                }
+            }
+            if ((std::isalpha(static_cast<unsigned char>(source[cursor])) != 0 || source[cursor] == '_') &&
+                (cursor == 0U || !is_identifier(source[cursor - 1U]))) {
+                auto name_end = cursor + 1U;
+                while (name_end < source.size() && is_identifier(source[name_end]))
+                    ++name_end;
+                auto call_start = name_end;
+                while (call_start < source.size() && std::isspace(static_cast<unsigned char>(source[call_start])) != 0)
+                    ++call_start;
+                const bool already_qualified =
+                    (cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) ||
+                    (cursor >= 2U && source.compare(cursor - 2U, 2U, "->") == 0) ||
+                    (cursor >= 1U && source[cursor - 1U] == '.');
+                if (!already_qualified && call_start < source.size() && source[call_start] == '(') {
+                    const auto imported_name = std::string_view{source}.substr(cursor, name_end - cursor);
+                    const auto binding = std::ranges::find(
+                        bindings, imported_name,
+                        &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
+                    if (binding != bindings.end() && binding->call_name != imported_name) {
+                        // Directly called imported functions already carry their real prototype in the generated
+                        // per-library project header. Qualify only the callee token; keep the recovered arguments
+                        // and expression unchanged so ordinary C++ type checking remains authoritative.
+                        source.replace(cursor, name_end - cursor, binding->call_name);
+                        cursor += binding->call_name.size();
+                        changed = true;
+                        continue;
+                    }
                 }
             }
             ++cursor;

@@ -3250,6 +3250,7 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     EXPECT_EQ(descriptions.front().name, "renamed_engine_state");
     EXPECT_EQ(descriptions.front().size, 4U);
     EXPECT_TRUE(descriptions.front().type_name.empty());
+    EXPECT_FALSE(descriptions.front().type_is_authoritative);
     EXPECT_EQ(descriptions[1].address, secondary_address.offset);
     EXPECT_EQ(descriptions[1].name, "secondary_fallback_global");
     EXPECT_EQ(descriptions[2].address, named_export.address->offset);
@@ -3269,6 +3270,7 @@ TEST(DecompilerServiceSymbolProvider, PreservesTypedImportedArrayGlobalExtent) {
     global.name = "function_pointers";
     global.kind = core::SymbolKind::data;
     global.primary = true;
+    global.source = core::SymbolSource::import;
     global.data_type = array_type;
 
     ProjectTypeSnapshot data_types;
@@ -3292,6 +3294,7 @@ TEST(DecompilerServiceSymbolProvider, PreservesTypedImportedArrayGlobalExtent) {
     EXPECT_EQ(descriptions.front().name, "function_pointers");
     EXPECT_EQ(descriptions.front().type_name, array_type.value());
     EXPECT_EQ(descriptions.front().size, 32U * sizeof(std::uint64_t));
+    EXPECT_TRUE(descriptions.front().type_is_authoritative);
 }
 
 /// Keeps offcut globals available while excluding unrelated globals from one native request's symbol installation.

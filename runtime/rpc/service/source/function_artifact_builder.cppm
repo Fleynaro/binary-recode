@@ -556,9 +556,9 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         signature_for_source;
-    /// Resolves only the bounded IAT calls present in one source buffer to verified imports and library headers.
-    std::function<std::vector<core::SourceMaterializationImportedFunctionCall>(const core::FunctionSnapshot&,
-                                                                               std::string_view)>
+    /// Resolves bounded imported calls in one source buffer to exact external functions and library headers.
+    std::function<std::vector<core::SourceMaterializationImportedFunctionCall>(
+        const core::FunctionSnapshot&, std::string_view, std::span<const core::FunctionSnapshot>)>
         imported_function_calls;
     /// Callback that rebuilds a source declaration from the current signature and canonical type spellings.
     std::function<std::string(const core::FunctionSnapshot&, std::string_view,
@@ -656,7 +656,8 @@ public:
         artifact.source = result->c_source;
         std::vector<core::SourceMaterializationImportedFunctionCall> imported_function_calls;
         if (context.imported_function_calls)
-            imported_function_calls = context.imported_function_calls(function, artifact.source);
+            imported_function_calls = context.imported_function_calls(
+                function, artifact.source, std::span<const core::FunctionSnapshot>{});
         std::vector<core::SourceMaterializationFunctionTextEdit> initial_source_edits;
         // Long native declarators can wrap the address label onto a line the declaration renderer does not inspect.
         // Replace only the exact generated fallback first so the canonical identity survives any line wrapping.
@@ -1513,7 +1514,7 @@ public:
         // Namespace and symbol edits can expose an IAT token only after the first rewrite pass. Resolve once more
         // against the final body so the composer receives every verified binding and its matching DLL include.
         if (context.imported_function_calls) {
-            auto final_import_bindings = context.imported_function_calls(function, artifact.source);
+            auto final_import_bindings = context.imported_function_calls(function, artifact.source, callees);
             for (auto& binding : final_import_bindings) {
                 const auto existing = std::ranges::find(
                     imported_function_calls, binding.imported_symbol_name,

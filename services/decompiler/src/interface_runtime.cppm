@@ -3522,6 +3522,8 @@ protected:
     Datatype* cppRequiredCastTarget(Datatype* target, const Varnode* source, const PcodeOp* op) const;
     bool cppSourceHasMarkedStringData(const Varnode* source, const PcodeOp* op) const;
     Datatype* cppEffectiveSourceType(const Varnode* source, const PcodeOp* op) const;
+    Datatype* cppSelectedMemberType(const Varnode* address, int4 value_size, const PcodeOp* op,
+                                    const char* use) const;
     Datatype* cppScalarPointerValueType(Datatype* type, int4 value_size, const PcodeOp* op) const;
     void opCppPointerComparison(const OpToken* token, const PcodeOp* op);
     void opCppFunctionPointerBitwise(const OpToken* token, const PcodeOp* op);
@@ -28817,6 +28819,8 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
                 return (Datatype*)0;
             target = address_pointer->getPtrTo();
         }
+        if (Datatype* selected_member = cppSelectedMemberType(address, op->getIn(2)->getSize(), op, "store"))
+            target = selected_member;
         source_value = op->getIn(2);
         source = cppEffectiveSourceType(source_value, op);
     } else if (op->code() == CPUI_LOAD && op->numInput() >= 2 && op->getOut() != (const Varnode*)0) {
@@ -28847,6 +28851,56 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
                                              : cppRequiredCastTarget(target, source);
 }
 
+/// Recovers the exact declared member selected by an address-producing PTRSUB.
+Datatype* PrintC::cppSelectedMemberType(const Varnode* address, int4 value_size, const PcodeOp* op,
+                                        const char* use) const {
+    if (address == (const Varnode*)0 || !address->isWritten() || value_size <= 0)
+        return (Datatype*)0;
+    const PcodeOp* definition = address->getDef();
+    if (definition == (const PcodeOp*)0 || definition->code() != CPUI_PTRSUB || definition->numInput() < 2 ||
+        !definition->getIn(1)->isConstant())
+        return (Datatype*)0;
+
+    Datatype* base_type = definition->getIn(0)->getHighTypeReadFacing(definition);
+    while (base_type != (Datatype*)0 && base_type->getTypedef() != (Datatype*)0)
+        base_type = base_type->getTypedef();
+    const auto* base_pointer = dynamic_cast<const TypePointer*>(base_type);
+    Datatype* aggregate_type = base_pointer == nullptr ? (Datatype*)0 : base_pointer->getPtrTo();
+    while (aggregate_type != (Datatype*)0 && aggregate_type->getTypedef() != (Datatype*)0)
+        aggregate_type = aggregate_type->getTypedef();
+    if (aggregate_type == (Datatype*)0 ||
+        (aggregate_type->getMetatype() != TYPE_STRUCT && aggregate_type->getMetatype() != TYPE_UNION))
+        return (Datatype*)0;
+
+    const uintb raw_offset = definition->getIn(1)->getOffset();
+    if (raw_offset > static_cast<uintb>(std::numeric_limits<int8>::max()))
+        return (Datatype*)0;
+    int8 field_offset = static_cast<int8>(raw_offset);
+    Datatype* field_type = aggregate_type->getSubType(field_offset, &field_offset);
+    while (field_type != (Datatype*)0 && field_type->getTypedef() != (Datatype*)0)
+        field_type = field_type->getTypedef();
+    if (field_type == (Datatype*)0 || field_offset != 0 || field_type->getSize() != value_size)
+        return (Datatype*)0;
+
+    telemetry::Span member_span{"decompiler.cpp.member_type_recovery", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "decompiler"};
+    const Funcdata* function = op == (const PcodeOp*)0 ? nullptr : op->getParent()->getFuncdata();
+    if (function != nullptr) {
+        member_span.attribute("recode.function.address", format_diagnostic_address(function->getAddress()));
+        member_span.attribute("recode.function.id", function->getName());
+    }
+    member_span.attribute("recode.decompiler.address", format_diagnostic_address(op == (const PcodeOp*)0
+                                                                                       ? definition->getAddr()
+                                                                                       : op->getAddr()));
+    member_span.attribute("recode.decompiler.member.address", format_diagnostic_address(definition->getAddr()));
+    member_span.attribute("recode.decompiler.member.use", use == nullptr ? "unknown" : use);
+    member_span.attribute("recode.decompiler.member.offset", static_cast<std::int64_t>(raw_offset));
+    member_span.attribute("recode.decompiler.member.aggregate_type", aggregate_type->getName());
+    member_span.attribute("recode.decompiler.member.type", field_type->getName());
+    member_span.attribute("recode.decompiler.member.size", static_cast<std::int64_t>(field_type->getSize()));
+    return field_type;
+}
+
 /// Uses an exact named symbol's declared type when HighType propagation has widened its read-facing type.
 Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* op) const {
     if (source == (const Varnode*)0)
@@ -28857,6 +28911,44 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
         return type;
     };
     const PcodeOp* definition = source->isWritten() ? source->getDef() : (const PcodeOp*)0;
+    // SUBPIECE is an extraction from an aggregate or array as well as a low-level byte operation. When the
+    // output window exactly matches a declared member, retain that member's scalar type instead of the widened
+    // HighType contributed by another consumer. This keeps integer fields integral at C++ call/store boundaries
+    // and prevents an invalid reinterpret_cast from being inferred from an unrelated pointer use.
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_SUBPIECE && definition->numInput() >= 2 &&
+        definition->getIn(1)->isConstant()) {
+        Datatype* container = resolve_typedef(definition->getIn(0)->getHighTypeReadFacing(definition));
+        if (container != (Datatype*)0 &&
+            (container->getMetatype() == TYPE_ARRAY || container->getMetatype() == TYPE_STRUCT ||
+             container->getMetatype() == TYPE_UNION)) {
+            const uintb raw_offset = definition->getIn(1)->getOffset();
+            if (raw_offset <= static_cast<uintb>(std::numeric_limits<int8>::max())) {
+                int8 member_offset = static_cast<int8>(raw_offset);
+                Datatype* member_type = container->getSubType(member_offset, &member_offset);
+                member_type = resolve_typedef(member_type);
+                if (member_type != (Datatype*)0 && member_offset == 0 && member_type->getSize() == source->getSize()) {
+                    telemetry::Span subpiece_span{"decompiler.cpp.subpiece_member_type_recovery",
+                                                  telemetry::current_operation_id(),
+                                                  telemetry::SpanKind::internal, "decompiler"};
+                    const Funcdata* function = op == (const PcodeOp*)0 ? nullptr : op->getParent()->getFuncdata();
+                    if (function != nullptr) {
+                        subpiece_span.attribute("recode.function.address",
+                                                format_diagnostic_address(function->getAddress()));
+                        subpiece_span.attribute("recode.function.id", function->getName());
+                    }
+                    subpiece_span.attribute("recode.decompiler.address",
+                                            format_diagnostic_address(definition->getAddr()));
+                    subpiece_span.attribute("recode.decompiler.subpiece.offset",
+                                            static_cast<std::int64_t>(raw_offset));
+                    subpiece_span.attribute("recode.decompiler.subpiece.container_type", container->getName());
+                    subpiece_span.attribute("recode.decompiler.subpiece.member_type", member_type->getName());
+                    subpiece_span.attribute("recode.decompiler.subpiece.member_size",
+                                            static_cast<std::int64_t>(member_type->getSize()));
+                    return member_type;
+                }
+            }
+        }
+    }
     // Pointer arithmetic preserves the pointer type of its base. HighType can be widened to an unrelated local
     // declaration (for example, a byte pointer) when the source pointer is an imported global; keep the exact
     // typed base so the destination's C++ conversion decision sees the real source type.
@@ -28872,6 +28964,14 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
         if (copied_type != (Datatype*)0 && copied_type->getSize() == source->getSize()) {
             return copied_type;
         }
+    }
+    // CPUI_INDIRECT is a COPY with a side-effect dependency. The dependency is P-Code bookkeeping, not part of
+    // the value's C++ type; preserve the value type from input 0 when HighType propagation widened the output.
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_INDIRECT && definition->numInput() >= 1 &&
+        definition->getIn(0)->getSize() == source->getSize()) {
+        Datatype* indirect_type = cppEffectiveSourceType(definition->getIn(0), op);
+        if (indirect_type != (Datatype*)0 && indirect_type->getSize() == source->getSize())
+            return indirect_type;
     }
     // Integer bitwise results are address bits, not pointer values. HighType propagation can widen an XOR/AND/OR
     // result to the function-pointer field that receives it, even though the emitted expression is still integral.
@@ -28897,6 +28997,24 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
 
     HighVariable* high = source->getHigh();
     Symbol* high_symbol = high == (HighVariable*)0 ? (Symbol*)0 : high->getSymbol();
+    // A loop-carried MULTIEQUAL can represent the address of a whole stack array even though its pointer-width
+    // varnode has the same symbol offset as the first scalar element. Keep the declared array type for that base
+    // value; indexed element reads have different defining operations and continue to use their scalar type.
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_MULTIEQUAL && high != (HighVariable*)0 &&
+        high->getSymbolOffset() == 0 && source->getSpace() != (AddrSpace*)0 &&
+        source->getSpace()->getType() == IPTR_SPACEBASE) {
+        SymbolEntry* stack_entry = source->getSymbolEntry();
+        if (stack_entry == (SymbolEntry*)0)
+            stack_entry = high->getSymbolEntry();
+        Datatype* declared_type = stack_entry == (SymbolEntry*)0 || stack_entry->getSymbol() == (Symbol*)0
+                                      ? (Datatype*)0
+                                      : resolve_typedef(stack_entry->getSymbol()->getType());
+        const auto* declared_array = dynamic_cast<const TypeArray*>(declared_type);
+        if (stack_entry != (SymbolEntry*)0 && !stack_entry->isDynamic() && declared_array != nullptr &&
+            declared_type->getSize() == stack_entry->getSize() && declared_array->getBase() != (Datatype*)0 &&
+            declared_array->getBase()->getSize() == source->getSize())
+            return declared_type;
+    }
     // Unknown stack objects are emitted as element arrays when their mapped storage spans multiple values.
     // Preserve that effective array type for operations which consume the base object itself (rather than a
     // subpiece), so array decay followed by pointer-to-integer conversion receives the required C++ cast.
@@ -28905,7 +29023,12 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
         SymbolEntry* stack_entry = source->getSymbolEntry();
         if (stack_entry == (SymbolEntry*)0)
             stack_entry = high->getSymbolEntry();
-        if (stack_entry != (SymbolEntry*)0 && !stack_entry->isDynamic() &&
+        Datatype* declared_stack_type = stack_entry == (SymbolEntry*)0 || stack_entry->getSymbol() == (Symbol*)0
+                                            ? (Datatype*)0
+                                            : resolve_typedef(stack_entry->getSymbol()->getType());
+        const bool stack_type_is_unknown = declared_stack_type == (Datatype*)0 ||
+                                           declared_stack_type->getMetatype() == TYPE_UNKNOWN;
+        if (stack_type_is_unknown && stack_entry != (SymbolEntry*)0 && !stack_entry->isDynamic() &&
             stack_entry->getSize() > source->getSize() && source->getSize() > 0 &&
             stack_entry->getSize() % source->getSize() == 0) {
             Datatype* element_type = source->getHighTypeReadFacing(op);
@@ -29009,10 +29132,33 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
             (aggregate_type->getMetatype() == TYPE_ARRAY || aggregate_type->getMetatype() == TYPE_STRUCT ||
              aggregate_type->getMetatype() == TYPE_UNION) &&
             symbol_offset <= aggregate_type->getSize() - source->getSize()) {
-            int8 field_offset = symbol_offset;
-            Datatype* field_type = aggregate_type->getSubType(symbol_offset, &field_offset);
-            if (field_type != (Datatype*)0 && field_offset == 0 && field_type->getSize() == source->getSize())
-                return field_type;
+            // A stack symbol can be an array of structs while the expression is a scalar member nested inside
+            // one array element. Resolve that exact zero-offset path through the declared containers instead of
+            // stopping at the intermediate struct (whose size may match a widened P-Code value). The whole-object
+            // sentinel remains -1, so this descent applies only when the HighVariable identifies a subobject.
+            Datatype* selected_type = aggregate_type;
+            Datatype* exact_type = (Datatype*)0;
+            int8 nested_offset = symbol_offset;
+            for (int4 depth = 0; depth < 16 && selected_type != (Datatype*)0; ++depth) {
+                selected_type = resolve_typedef(selected_type);
+                if (selected_type == (Datatype*)0 ||
+                    (selected_type->getMetatype() != TYPE_ARRAY && selected_type->getMetatype() != TYPE_STRUCT &&
+                     selected_type->getMetatype() != TYPE_UNION))
+                    break;
+                if (selected_type->getSize() == source->getSize())
+                    exact_type = selected_type;
+                if (selected_type->getMetatype() == TYPE_UNION && selected_type->numDepend() != 1)
+                    break;
+                Datatype* nested_type = selected_type->getSubType(nested_offset, &nested_offset);
+                if (nested_type == (Datatype*)0 || nested_offset >= nested_type->getSize() ||
+                    nested_type->getSize() < source->getSize())
+                    break;
+                selected_type = nested_type;
+                if (nested_offset == 0 && resolve_typedef(selected_type)->getSize() == source->getSize())
+                    exact_type = selected_type;
+            }
+            if (exact_type != (Datatype*)0 && exact_type->getSize() == source->getSize())
+                return exact_type;
         }
         // A field at offset zero can have the same width as its containing aggregate (a common single-field
         // wrapper). Prefer that exact field when the HighVariable identifies a subobject; -1 remains the marker
@@ -29039,6 +29185,8 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
         }
     }
     if (definition != (const PcodeOp*)0 && definition->code() == CPUI_LOAD && definition->numInput() >= 2) {
+        if (Datatype* selected_member = cppSelectedMemberType(definition->getIn(1), source->getSize(), op, "load"))
+            return selected_member;
         Datatype* address_type = resolve_typedef(definition->getIn(1)->getHighTypeReadFacing(definition));
         const auto* address_pointer = dynamic_cast<const TypePointer*>(address_type);
         Datatype* loaded_type = address_pointer == nullptr ? (Datatype*)0 : address_pointer->getPtrTo();
@@ -29723,6 +29871,41 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
         const bool integral_target = target_meta == TYPE_INT || target_meta == TYPE_UINT || target_meta == TYPE_BOOL ||
                                      target_meta == TYPE_UNKNOWN || target_meta == TYPE_ENUM_INT ||
                                      target_meta == TYPE_ENUM_UINT;
+        if (integral_target) {
+            telemetry::Span cast_span{"decompiler.cpp.pointer_integer_cast", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "decompiler"};
+            const Funcdata* function = op == (const PcodeOp*)0 ? nullptr : op->getParent()->getFuncdata();
+            if (function != nullptr) {
+                cast_span.attribute("recode.function.address", format_diagnostic_address(function->getAddress()));
+                cast_span.attribute("recode.function.id", function->getName());
+            }
+            cast_span.attribute("recode.decompiler.address",
+                                op == (const PcodeOp*)0 ? string{"unknown"} : format_diagnostic_address(op->getAddr()));
+            cast_span.attribute("recode.decompiler.cpp.cast", "reinterpret_cast");
+            cast_span.attribute("recode.decompiler.cpp.target_type",
+                                target_type == (Datatype*)0 ? string{"unknown"} : target_type->getName());
+            cast_span.attribute("recode.decompiler.cpp.source_type",
+                                source_type == (Datatype*)0 ? string{"unknown"} : source_type->getName());
+            cast_span.attribute("recode.decompiler.cpp.source_bytes", static_cast<std::int64_t>(source->getSize()));
+            cast_span.attribute("recode.decompiler.cpp.source_pointer_bytes",
+                                static_cast<std::int64_t>(source_pointer->getSize()));
+            const PcodeOp* source_definition = source->isWritten() ? source->getDef() : (const PcodeOp*)0;
+            cast_span.attribute("recode.decompiler.cpp.source_definition_opcode",
+                                source_definition == (const PcodeOp*)0
+                                    ? string{"none"}
+                                    : std::to_string(static_cast<unsigned int>(source_definition->code())));
+            HighVariable* source_high = source->getHigh();
+            Symbol* source_symbol = source_high == (HighVariable*)0 ? (Symbol*)0 : source_high->getSymbol();
+            cast_span.attribute("recode.decompiler.cpp.source_symbol",
+                                source_symbol == (Symbol*)0 ? string{"none"} : source_symbol->getName());
+            Datatype* source_symbol_type = source_symbol == (Symbol*)0 ? (Datatype*)0 : source_symbol->getType();
+            cast_span.attribute("recode.decompiler.cpp.source_symbol_type",
+                                source_symbol_type == (Datatype*)0 ? string{"unknown"} : source_symbol_type->getName());
+            cast_span.attribute("recode.decompiler.cpp.source_symbol_offset",
+                                source_high == (HighVariable*)0
+                                    ? static_cast<std::int64_t>(-1)
+                                    : static_cast<std::int64_t>(source_high->getSymbolOffset()));
+        }
         if (integral_target && target_type->getSize() >= source_pointer->getSize()) {
             // MSVC rejects static_cast from an object pointer to an integer, including pointer-width integers.
             // reinterpret_cast is the native C++ operation for preserving the address bits.

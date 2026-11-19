@@ -1988,8 +1988,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     expect_no_function_decompilation_tasks();
 
-    // This caller exercises both imported calls in the screenshot: the source uses normal library names, and the
-    // reverse dependency index resolves the WriteFile FunctionSnapshot at its actual IAT address.
+    // This caller exercises direct imported calls whose decompiler spelling omits the DLL namespace. The generated
+    // source must qualify them to the verified project-owned stubs while preserving their ordinary call syntax.
     const auto write_file_caller = std::ranges::find_if(
         workspace.at("functions").array(), [](const auto& function) {
             return function.at("entry").string() == "0x14000A1BC";
@@ -1998,9 +1998,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto write_file_caller_id = write_file_caller->at("id").string();
     const auto write_file_caller_source = decompiler_get_when_ready(migration_service, write_file_caller_id);
     ASSERT_TRUE(write_file_caller_source.at("source").is_string()) << write_file_caller_source.stringify();
-    EXPECT_NE(write_file_caller_source.at("source").string().find("WriteFile("), std::string::npos)
+    EXPECT_NE(write_file_caller_source.at("source").string().find("KERNEL32_DLL::WriteFile("), std::string::npos)
         << write_file_caller_source.stringify();
-    EXPECT_NE(write_file_caller_source.at("source").string().find("GetLastError("), std::string::npos)
+    EXPECT_NE(write_file_caller_source.at("source").string().find("KERNEL32_DLL::GetLastError("), std::string::npos)
         << write_file_caller_source.stringify();
     EXPECT_EQ(write_file_caller_source.at("source").string().find("__imp_WriteFile"), std::string::npos)
         << write_file_caller_source.stringify();

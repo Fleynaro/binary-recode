@@ -1510,6 +1510,40 @@ TEST(DecompilerLowPcode, ReinterpretsStackArrayDecayWhenReturningPointerBitsAsIn
     EXPECT_NE(run->result.c_source.find("values", cast), std::string::npos) << run->result.c_source;
 }
 
+/// Preserves a stack-array base pointer through a control-flow merge before converting it to an integer.
+TEST(DecompilerLowPcode, ReinterpretsMergedStackArrayBaseAsIntegerInCppMode) {
+    constexpr std::uint64_t entry = 0x40d2;
+    constexpr std::uint64_t array_stack_offset = static_cast<std::uint64_t>(-0x40);
+    AdvancedLowPcodeProgram program{entry};
+    const auto false_address = advanced_unique(0x1d0, 8);
+    const auto true_address = advanced_unique(0x1d8, 8);
+    program.cbranch("true_path", advanced_reg(0x10, 8));
+    program.add(low_pcode::INT_ADD(false_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::COPY(advanced_reg(0x40, 8), false_address));
+    program.branch("join");
+    program.label("true_path");
+    program.add(low_pcode::INT_ADD(true_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::COPY(advanced_reg(0x40, 8), true_address));
+    program.label("join");
+    program.add(low_pcode::COPY(advanced_reg(0, 8), advanced_reg(0x40, 8)));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(array_type("WordArray", "uint64_t", 4, 8));
+    auto values = variable("values", "WordArray", Storage{"stack", array_stack_offset, 32});
+    values.isolated = true;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8}, {}, std::move(types), {}, {},
+                                       {{entry, {std::move(values)}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "merged_array_pointer_bits",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const auto cast = run->result.c_source.find("reinterpret_cast<uint64_t>(");
+    ASSERT_NE(cast, std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("values", cast), std::string::npos) << run->result.c_source;
+}
+
 /// Applies array decay when a stack-array address is stored in an integer field in C++ mode.
 TEST(DecompilerLowPcode, ReinterpretsStackArrayDecayWhenStoredInIntegerFieldInCppMode) {
     constexpr std::uint64_t entry = 0x40cf;
@@ -1592,6 +1626,58 @@ TEST(DecompilerLowPcode, KeepsScalarValueFromSingleElementGlobalArrayWrapperInCp
         << run->result.c_source;
     EXPECT_EQ(run->result.c_source.find("reinterpret_cast"), std::string::npos) << run->result.c_source;
     EXPECT_EQ(run->result.c_source.find("static_cast"), std::string::npos) << run->result.c_source;
+}
+
+/// Preserves the declared scalar member type when SUBPIECE extracts a field from a typed aggregate.
+TEST(DecompilerLowPcode, PreservesScalarMemberTypeAcrossAggregateSubpieceInCppMode) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x40d3;
+    constexpr std::uint64_t callee_entry = 0x40d4;
+    AdvancedLowPcodeProgram program{entry};
+    const auto record_value = advanced_unique(0x1c0, 8);
+    const auto error_code = advanced_unique(0x1c8, 4);
+    program.add(low_pcode::LOAD(record_value, advanced_reg(0x10, 8), "data"));
+    program.add(low_pcode::SUBPIECE(error_code, record_value, advanced_const(0, 8)));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 4), error_code));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription record;
+    record.name = "ErrorRecord";
+    record.size = 8;
+    record.declaration = "struct ErrorRecord { uint32 error_code; uint32 flags; };";
+    record.kind = TypeKind::structure;
+    record.fields = {TypeFieldDescription{"error_code", "uint32", 0}, TypeFieldDescription{"flags", "uint32", 4}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(record));
+    types.push_back(pointer_type("ErrorRecord *", "ErrorRecord"));
+    const auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                       advanced_parameters({{"error_code", "uint32", 0x10, 4}}));
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_error_code";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"record", "ErrorRecord *", 0x10, 8}}),
+                                       std::move(types), {{callee_entry, callee}}, {std::move(callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "aggregate_subpiece_scalar",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("consume_error_code"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast"), std::string::npos) << run->result.c_source;
+    const auto subpiece_span = std::ranges::find(spans.spans(), "decompiler.cpp.subpiece_member_type_recovery",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(subpiece_span, spans.spans().end())
+        << run->result.c_source << "\n--- High P-Code ---\n" << run->result.high_pcode;
+    const auto member_type =
+        std::ranges::find(subpiece_span->attributes, "recode.decompiler.subpiece.member_type", &telemetry::Field::key);
+    ASSERT_NE(member_type, subpiece_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&member_type->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&member_type->value), "uint32");
 }
 
 /// Does not wrap an explicit P-Code pointer-to-integer return conversion a second time in C++ mode.
@@ -1831,6 +1917,155 @@ TEST(DecompilerLowPcode, EmitsStaticCastForWidenedZeroOffsetArrayFieldCallArgume
         << run->result.c_source;
 }
 
+/// Keeps explicit scalar and pointer casts compact when one loaded scalar member feeds both ABI consumers.
+TEST(DecompilerLowPcode, PreservesExplicitMixedUseCastsForScalarAggregateFieldInCppMode) {
+    constexpr std::uint64_t entry = 0x40b4;
+    constexpr std::uint64_t callee_entry = 0x40c4;
+    constexpr std::uint64_t pointer_callee_entry = 0x40c5;
+    constexpr std::uint64_t mutation_callee_entry = 0x40c8;
+    AdvancedLowPcodeProgram program{entry};
+    const auto field_address = advanced_unique(0x1a0, 8);
+    const auto field_value = advanced_unique(0x1a8, 8);
+    program.add(low_pcode::PTRSUB(field_address, advanced_reg(0x18, 8), advanced_const(8, 8)));
+    program.add(low_pcode::LOAD(field_value, field_address, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), advanced_reg(0x18, 8)));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", mutation_callee_entry, 8U}}));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), field_value));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt, {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), field_value));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", pointer_callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription holder;
+    holder.name = "ScalarFieldHolder";
+    holder.size = 16;
+    holder.declaration = "struct ScalarFieldHolder { uint64_t padding; uint64_t value; };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"padding", "uint64_t", 0},
+                     TypeFieldDescription{"value", "uint64_t", 8}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(holder));
+    types.push_back(pointer_type("ScalarFieldHolder *", "ScalarFieldHolder"));
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    const auto caller_parameters = advanced_parameters({{"holder", "ScalarFieldHolder *", 0x18, 8}});
+    const auto callee_parameters = advanced_parameters({{"value", "uint64_t", 0x10, 8}});
+    const auto pointer_callee_parameters = advanced_parameters({{"value", "void *", 0x10, 8}});
+    const auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt, callee_parameters);
+    const auto pointer_callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                               pointer_callee_parameters);
+    const auto mutation_callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                                pointer_callee_parameters);
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_scalar";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    SymbolDescription pointer_callee_symbol;
+    pointer_callee_symbol.address = pointer_callee_entry;
+    pointer_callee_symbol.name = "consume_pointer";
+    pointer_callee_symbol.kind = SymbolKind::function;
+    pointer_callee_symbol.identity = pointer_callee_entry;
+    SymbolDescription mutation_callee_symbol;
+    mutation_callee_symbol.address = mutation_callee_entry;
+    mutation_callee_symbol.name = "touch_storage";
+    mutation_callee_symbol.kind = SymbolKind::function;
+    mutation_callee_symbol.identity = mutation_callee_entry;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, caller_parameters,
+                                       std::move(types), {{callee_entry, callee},
+                                                          {pointer_callee_entry, pointer_callee},
+                                                          {mutation_callee_entry, mutation_callee}},
+                                       {std::move(callee_symbol), std::move(pointer_callee_symbol),
+                                        std::move(mutation_callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "scalar_aggregate_field_call",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("value = (void *)holder->value;"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("consume_scalar((uint64_t)value);"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("consume_pointer(value);"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint64_t>"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// Recovers a scalar nested inside a stack array when HighType propagation widens its call-facing value type.
+TEST(DecompilerLowPcode, RecoversNestedStackScalarTypeForMixedCallConsumersInCppMode) {
+    constexpr std::uint64_t entry = 0x40b5;
+    constexpr std::uint64_t scalar_callee_entry = 0x40c6;
+    constexpr std::uint64_t pointer_callee_entry = 0x40c7;
+    constexpr std::uint64_t stack_offset = static_cast<std::uint64_t>(-0x20);
+    AdvancedLowPcodeProgram program{entry};
+    const auto object_address = advanced_unique(0x1b0, 8);
+    const auto object_value = advanced_unique(0x1b8, 8);
+    const auto scalar_value = advanced_unique(0x1c0, 8);
+    program.add(low_pcode::INT_ADD(object_address, advanced_reg(8), advanced_const(stack_offset)));
+    program.add(low_pcode::LOAD(object_value, object_address, "data"));
+    program.add(low_pcode::SUBPIECE(scalar_value, object_value, advanced_const(0)));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), scalar_value));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", scalar_callee_entry, 8U}}));
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), scalar_value));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", pointer_callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    TypeDescription nested;
+    nested.name = "NestedScalar";
+    nested.size = 8;
+    nested.declaration = "struct NestedScalar { uint64_t value; };";
+    nested.kind = TypeKind::structure;
+    nested.fields = {TypeFieldDescription{"value", "uint64_t", 0}};
+    TypeDescription holder;
+    holder.name = "NestedScalarHolder";
+    holder.size = 8;
+    holder.declaration = "struct NestedScalarHolder { NestedScalar inner; };";
+    holder.kind = TypeKind::structure;
+    holder.fields = {TypeFieldDescription{"inner", "NestedScalar", 0}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(nested));
+    types.push_back(std::move(holder));
+    types.push_back(array_type("NestedScalarHolderArray2", "NestedScalarHolder", 2, 8));
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    const auto scalar_callee_parameters = advanced_parameters({{"value", "uint64_t", 0x10, 8}});
+    const auto pointer_callee_parameters = advanced_parameters({{"value", "void *", 0x10, 8}});
+    const auto scalar_callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                              scalar_callee_parameters);
+    const auto pointer_callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                               pointer_callee_parameters);
+    SymbolDescription scalar_symbol;
+    scalar_symbol.address = scalar_callee_entry;
+    scalar_symbol.name = "consume_scalar";
+    scalar_symbol.kind = SymbolKind::function;
+    scalar_symbol.identity = scalar_callee_entry;
+    SymbolDescription pointer_symbol;
+    pointer_symbol.address = pointer_callee_entry;
+    pointer_symbol.name = "consume_pointer";
+    pointer_symbol.kind = SymbolKind::function;
+    pointer_symbol.identity = pointer_callee_entry;
+    auto local = variable("nested_values", "NestedScalarHolderArray2", Storage{"stack", stack_offset, 16});
+    local.isolated = true;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{scalar_callee_entry, scalar_callee},
+                                        {pointer_callee_entry, pointer_callee}},
+                                       {std::move(scalar_symbol), std::move(pointer_symbol)},
+                                       {{entry, {std::move(local)}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "nested_stack_scalar_mixed_calls",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("consume_scalar("), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find(".inner.value"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint64_t>"), std::string::npos)
+        << run->result.c_source;
+}
+
 /// Casts a void-pointer call result before returning it as a typed object pointer in C++ mode.
 TEST(DecompilerLowPcode, EmitsStaticCastForIncompatibleObjectPointerCallResultInCppMode) {
     constexpr std::uint64_t entry = 0x405f;
@@ -1997,6 +2232,56 @@ TEST(DecompilerLowPcode, AppliesStructureTypeToStackLocal) {
     expect_advanced_low_pcode_report(*run, "DirectLowPcodeTypedStackStructureLocal", "typed_stack_ped",
                                      "A provider-assigned stack structure type selects both named fields in C output.",
                                      {"ped.health", "ped.ammo"});
+}
+
+/// Preserves a typed stack aggregate member as a scalar instead of reinterpreting the whole stack object as an array.
+TEST(DecompilerLowPcode, KeepsTypedStackAggregateMemberScalarAtCallBoundaryInCppMode) {
+    constexpr std::uint64_t entry = 0x4051;
+    constexpr std::uint64_t callee_entry = 0x4151;
+    constexpr std::uint64_t record_stack_offset = static_cast<std::uint64_t>(-0x30);
+    AdvancedLowPcodeProgram program{entry};
+    const auto record_address = advanced_unique(0x130, 8);
+    const auto field_address = advanced_unique(0x138, 8);
+    const auto field_value = advanced_unique(0x140, 4);
+    program.add(low_pcode::INT_ADD(record_address, advanced_reg(8, 8), advanced_const(record_stack_offset, 8)));
+    program.add(low_pcode::PTRSUB(field_address, record_address, advanced_const(0, 8)));
+    program.add(low_pcode::LOAD(field_value, field_address, "data"));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8}, field_value}));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    TypeDescription record_type;
+    record_type.name = "WriteResult";
+    record_type.size = 12;
+    record_type.declaration = "struct WriteResult { uint32 error_code; uint32 char_count; uint32 lf_count; };";
+    record_type.kind = TypeKind::structure;
+    record_type.fields = {TypeFieldDescription{"error_code", "uint32", 0},
+                          TypeFieldDescription{"char_count", "uint32", 4},
+                          TypeFieldDescription{"lf_count", "uint32", 8}};
+    auto types = advanced_common_types();
+    types.push_back(std::move(record_type));
+    auto record = variable("result", "WriteResult", Storage{"stack", record_stack_offset, 12});
+    record.isolated = true;
+
+    auto callee = make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                 {parameter("error_code", "uint32", Storage{"registers", 0x10, 4})});
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "consume_error";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0, 8}, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}}, {std::move(callee_symbol)},
+                                       {{entry, {std::move(record)}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_stack_member_call",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("consume_error(result.error_code,"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint8>(result.error_code)"), std::string::npos)
+        << run->result.c_source;
 }
 
 /// Verifies a stack array's complete provider type reaches indirect element stores before type propagation runs.
@@ -2412,15 +2697,55 @@ TEST(DecompilerSymbolProvider, DoesNotDuplicateNamespaceOnQualifiedDataSymbolNam
     symbol.size = 8U;
     symbol.type_name = "uint64_t";
     symbol.identity = global_address;
+    SymbolDescription function_symbol;
+    function_symbol.address = entry;
+    function_symbol.name = "_bad_exception";
+    function_symbol.namespace_name = "std_::bad_exception";
+    function_symbol.kind = SymbolKind::function;
     auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0U, 8U}, {},
-                                       advanced_common_types(), {}, {std::move(symbol)});
+                                       advanced_common_types(), {},
+                                       {std::move(symbol), std::move(function_symbol)});
 
     const auto run = run_advanced_low_pcode(entry, std::move(program), "qualified_data_symbol",
                                              std::move(providers));
     ASSERT_TRUE(run.has_value());
-    EXPECT_NE(run->result.c_source.find("std_::exception::vftable"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("exception::vftable"), std::string::npos) << run->result.c_source;
     EXPECT_EQ(run->result.c_source.find("exception::std_::exception::vftable"), std::string::npos)
         << run->result.c_source;
+}
+
+/// Keeps a trusted imported global's declared pointer type even when it has no native alias identity.
+TEST(DecompilerSymbolProvider, PreservesTrustedGlobalPointerTypeWithoutIdentity) {
+    constexpr std::uint64_t entry = 0x40b8U;
+    constexpr std::uint64_t global_address = 0x2390U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(advanced_reg(0U, 8U), StorageLocation{"data", global_address, 8U}));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
+
+    TypeDescription stream_data;
+    stream_data.name = "StreamData";
+    stream_data.size = 8U;
+    stream_data.kind = TypeKind::structure;
+    stream_data.declaration = "struct StreamData { uint64_t value; };";
+    auto types = advanced_common_types();
+    types.push_back(std::move(stream_data));
+    types.push_back(pointer_type("StreamData *", "StreamData"));
+    types.push_back(pointer_type("StreamData **", "StreamData *"));
+
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "stream_table";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "StreamData **";
+    global.type_is_authoritative = true;
+    auto providers = advanced_metadata(entry, "StreamData **", Storage{"registers", 0U, 8U}, {},
+                                       std::move(types), {}, {std::move(global)});
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "trusted_global_pointer_type",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("return stream_table;"), std::string::npos) << run->result.c_source;
 }
 
 /// Treats a one-element function-pointer array member as its scalar value in integer bitwise operations.

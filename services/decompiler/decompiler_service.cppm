@@ -3103,6 +3103,13 @@ struct ProjectSymbolCatalogAccess final {
         description.namespace_name = symbol.namespace_name;
         description.kind = recode::decompiler::SymbolKind::data;
         description.space = symbol.address->space.name();
+        // Imported Ghidra/PDB declarations and explicit user types describe the source-level object, so preserve
+        // their full type through native recovery. Analyzer-inferred types remain advisory: native union and
+        // volatile-load analysis may legitimately select a different view for those symbols.
+        description.type_is_authoritative = symbol.data_type.has_value() &&
+                                            (symbol.source == core::SymbolSource::import ||
+                                             symbol.source == core::SymbolSource::pdb ||
+                                             symbol.source == core::SymbolSource::user);
         // A typed symbol gives the native prototype for each reference, but imported GZF symbols can describe only
         // one array element while the matching data object records the complete array. Preserve the larger exact
         // object extent so accesses to interior elements still resolve through the array's canonical name.

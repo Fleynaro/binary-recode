@@ -6011,6 +6011,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             return name;
         return namespace_name + "::" + name;
     };
+    const auto unqualified_symbol_name = [](const std::string& name) {
+        const std::size_t separator = name.rfind("::");
+        return separator == std::string::npos ? name : name.substr(separator + 2U);
+    };
     auto add_function_symbol = [&](std::uint64_t address, const std::string& name, const std::string& namespace_name) {
         if (ghidra::Funcdata* existing = state_->architecture->symboltab->getGlobalScope()->queryFunction(
                 ghidra::Address(code_space, address))) {
@@ -6019,8 +6023,9 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             // analysis state but replace its generated name with the
             // provider-owned symbol, matching the original external-symbol
             // resolution contract used by the decompiler datatests.
-            if (!name.empty() && existing->getSymbol()->getName() != name) {
-                existing->getSymbol()->setProviderInfo(name, existing->getSymbol()->getType());
+            const std::string basename = unqualified_symbol_name(name);
+            if (!basename.empty() && existing->getSymbol()->getName() != basename) {
+                existing->getSymbol()->setProviderInfo(basename, existing->getSymbol()->getType());
             }
             ++function_symbol_reused_count;
             return existing->getSymbol();
@@ -6042,10 +6047,11 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         ++function_symbol_installed_count;
         if (created->getName() != basename)
             ++function_symbol_collision_renamed_count;
-        if (!name.empty() && created->getName() != name) {
+        const std::string provider_basename = unqualified_symbol_name(name);
+        if (!provider_basename.empty() && created->getName() != provider_basename) {
             // Native symbols normalize names containing C++ scopes; retain the
-            // provider spelling so direct and indirect calls print identically.
-            created->setProviderInfo(name, created->getType());
+            // unqualified spelling because the native Scope already carries the namespace path.
+            created->setProviderInfo(provider_basename, created->getType());
         }
         if (qualified_name.find("::") != std::string::npos) {
             // Match `database_ghidra.cc`, `ScopeGhidraNamespace::addMapInternal`:
@@ -6086,6 +6092,29 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             type = detail::resolve_provider_type(state_->context, state_->architecture->types, symbol.type_name,
                                                  state_->type_cache, state_->description.pointer_size,
                                                  &state_->type_declarations);
+            // Imported GZF pointer descriptors can be structurally correct while carrying size zero: unlike a
+            // function ABI, a persisted pointer type is not intrinsically tied to one architecture width. When
+            // installing an address-backed object into this architecture's symbol table, materialize every such
+            // pointer layer at the active ABI width before validating the object's storage extent. Otherwise a
+            // valid typed global is silently replaced by an integer fallback, and later pointer arithmetic loses
+            // the pointee type (for example, a global `T **` becomes an integer-sized scalar).
+            const auto materialize_pointer_width = [&](auto&& self, ghidra::Datatype* candidate,
+                                                       std::uint32_t depth) -> ghidra::Datatype* {
+                if (candidate == nullptr || depth >= 32U || candidate->getMetatype() != ghidra::TYPE_PTR)
+                    return candidate;
+                auto* pointer = dynamic_cast<ghidra::TypePointer*>(candidate);
+                if (pointer == nullptr)
+                    return candidate;
+                ghidra::Datatype* pointed_to = self(self, pointer->getPtrTo(), depth + 1U);
+                const ghidra::int4 expected_size = static_cast<ghidra::int4>(state_->description.pointer_size);
+                if (pointer->getSize() == expected_size && pointed_to == pointer->getPtrTo())
+                    return candidate;
+                const ghidra::uint4 word_size = pointer->getWordSize() == 0U
+                                                    ? state_->architecture->getDefaultDataSpace()->getWordSize()
+                                                    : pointer->getWordSize();
+                return state_->architecture->types->getTypePointer(expected_size, pointed_to, word_size);
+            };
+            type = materialize_pointer_width(materialize_pointer_width, type, 0U);
             if (type == nullptr || type->getSize() <= 0 ||
                 (symbol.size != 0 && type->getSize() != static_cast<ghidra::int4>(symbol.size))) {
                 // One inconsistent PDB layout must not force every function to listing fallback; preserve its
@@ -6141,7 +6170,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         // Read-only float data needs a locked scalar type so constant propagation can turn its bytes into an
         // IEEE value; other identity-free symbols must remain unlocked to preserve native union and volatile-load
         // analysis. Stable provider identities continue to lock their declared type as before.
-        if (identity != 0 || (symbol.read_only && type->getMetatype() == ghidra::TYPE_FLOAT))
+        if (identity != 0 || symbol.type_is_authoritative ||
+            (symbol.read_only && type->getMetatype() == ghidra::TYPE_FLOAT))
             native_symbol->setProviderInfo(native_symbol->getName(), type, identity);
         else
             // Provider names are authoritative even when their types are intentionally unknown; lock only the
