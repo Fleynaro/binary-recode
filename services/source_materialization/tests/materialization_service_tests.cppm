@@ -957,16 +957,33 @@ TEST(SourceMaterializationService, RegeneratesFunctionHeaderFromDurableArtifactW
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
     input.decompilations.clear();
-    input.function_artifacts = {
-        {"function.main", "void update(void)\n{\n    return;\n}\n", std::nullopt},
-    };
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        .function_id = "function.main",
+        .source = "result_type __cdecl update(input_type* param_1)\n{\n    return rethidden;\n}\n",
+        .has_hidden_return_parameter = true,
+    }};
+    core::DataTypeDescriptor return_type;
+    return_type.id = "type.result";
+    return_type.name = "result_type";
+    return_type.kind = core::DataTypeKind::structure;
+    return_type.size = 16U;
+    return_type.alignment = 8U;
+    core::DataTypeDescriptor input_type;
+    input_type.id = "type.input";
+    input_type.name = "input_type";
+    input_type.kind = core::DataTypeKind::structure;
+    input_type.size = 8U;
+    input_type.alignment = 8U;
+    input.types = {return_type, input_type};
 
     const auto output = renderer.materialize(input, {});
 
     ASSERT_TRUE(output.has_value()) << output.error().message;
     ASSERT_EQ(output->files.size(), 1U);
     EXPECT_EQ(output->readiness, core::SourceMaterializationReadiness::current);
-    EXPECT_NE(output->files.front().content.find("void update(void);"), std::string::npos)
+    EXPECT_NE(output->files.front().content.find(
+                  "result_type* __cdecl update(result_type* __return_storage_ptr__, input_type* param_1);"),
+              std::string::npos)
         << output->files.front().content;
     ASSERT_EQ(output->files.front().source_map.size(), 1U);
     EXPECT_EQ(output->files.front().source_map.front().entity_id, "function.main");

@@ -523,6 +523,9 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                 artifact.signature = std::move(signature);
                                 artifact.callee_dependencies = *stored_dependencies;
                                 artifact.high_pcode_complete = false;
+                                if (const auto* hidden_return = presentation->find("hasHiddenReturnParameter");
+                                    hidden_return != nullptr && hidden_return->is_boolean())
+                                    artifact.has_hidden_return_parameter = hidden_return->boolean();
                                 if (const auto* local_variables = presentation->find("highPcodeLocalVariables");
                                     local_variables != nullptr && local_variables->is_array())
                                     artifact.high_pcode_local_variables = local_variables->array();

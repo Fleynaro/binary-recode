@@ -1821,7 +1821,8 @@ private:
                     auto function_snapshot = *function->second;
                     function_snapshot.signature = rendered_signature;
                     header = GeneratedSourceTextBuilder::render_function_header(
-                        function_snapshot, artifact->second->source, rendered_signature, context);
+                        function_snapshot, artifact->second->source, rendered_signature, context,
+                        artifact->second->has_hidden_return_parameter);
                 } else {
                     result.native_refresh_entities.push_back(member.entity_id);
                     continue;

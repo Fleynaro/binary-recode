@@ -1178,6 +1178,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     const core::AddressSpaceId ram{"ram"};
     source::GeneratedFunctionArtifact artifact;
     artifact.source = "int calculate(void) { return 7; }";
+    artifact.has_hidden_return_parameter = true;
     artifact.high_pcode = "RETURN 7";
     artifact.high_pcode_operations.push_back(object({{"sequence", std::int64_t{4}}, {"opcode", "RETURN"}}));
     artifact.high_pcode_values.push_back(object({{"id", std::int64_t{19}}, {"name", "result"}}));
@@ -1233,6 +1234,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     const auto serialize_array = [](const JsonValue::Array& values) { return JsonValue{values}.stringify(); };
 
     EXPECT_EQ(restored.source, artifact.source);
+    EXPECT_TRUE(restored.has_hidden_return_parameter);
     EXPECT_TRUE(restored.high_pcode_complete);
     EXPECT_EQ(restored.high_pcode, artifact.high_pcode);
     EXPECT_EQ(serialize_array(restored.high_pcode_operations), serialize_array(artifact.high_pcode_operations));

@@ -1584,6 +1584,13 @@ private:
                                                            std::string{"function_prototype_recovery_failed"}}});
             }
         }
+        bool has_hidden_return_parameter{};
+        if (project_state_.facade) {
+            const auto artifact = source_rpc_.generated_function_artifact(
+                function, nullptr, nullptr, project_query, nullptr, false, false,
+                source::GeneratedFunctionArtifactBuildMode::source_text);
+            has_hidden_return_parameter = artifact && artifact->has_hidden_return_parameter;
+        }
         span.attribute("recode.function.signature_status",
                        signature ? (function.signature ? "known" : "recovered")
                                  : recovery_failed ? "recovery_failed" : "unknown");
@@ -1604,6 +1611,7 @@ private:
                                               : function.name;
         result.emplace("signature", signature ? function_signature_text(function_name, *signature, type_query)
                                               : function.name);
+        result.emplace("hasHiddenReturnParameter", has_hidden_return_parameter);
         result.emplace("returnType",
                        signature ? source_rpc_.type_name_for_id(signature->return_type.value(), type_query)
                                  : std::string{"unknown"});
