@@ -11,9 +11,105 @@ export namespace recode::services::source_materialization {
 /// Half-open byte range in generated UTF-8 source text.
 using GeneratedTextRange = std::pair<std::size_t, std::size_t>;
 
+/// Describes a by-value aggregate field that had to be emitted as bytes because its type header was omitted from a
+/// cyclic include edge. The original member type remains available, so nested member access can use a typed view.
+struct OmittedAggregateMemberAccess final {
+    std::string root_name;
+    std::string member_name;
+    std::string aggregate_type;
+    bool root_is_pointer{};
+};
+
 /// Provides deterministic lookup and replacement for one local declaration in generated C++ text.
 class SourceTextRewriter final {
 public:
+    /// Restores typed access to nested members of aggregate fields erased to byte storage by header cycle breaking.
+    /// Only occurrences followed by another member access are changed; raw storage reads and unrelated expressions
+    /// remain byte-oriented. The generated cast views the existing object storage and does not add a temporary.
+    [[nodiscard]] static bool rewrite_omitted_aggregate_member_accesses(
+        std::string& source, std::span<const OmittedAggregateMemberAccess> members,
+        std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes || members.empty())
+            return false;
+        struct Edit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        const auto is_identifier = [](char character) {
+            const auto byte = static_cast<unsigned char>(character);
+            return std::isalnum(byte) != 0 || character == '_';
+        };
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            for (const auto& member : members) {
+                if (member.root_name.empty() || member.member_name.empty() || member.aggregate_type.empty() ||
+                    source.compare(start, end - start, member.root_name) != 0)
+                    continue;
+                auto cursor = end;
+                while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                    ++cursor;
+                const auto access = member.root_is_pointer ? std::string_view{"->"} : std::string_view{"."};
+                if (source.compare(cursor, access.size(), access) != 0)
+                    continue;
+                cursor += access.size();
+                while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                    ++cursor;
+                if (source.compare(cursor, member.member_name.size(), member.member_name) != 0)
+                    continue;
+                const auto member_end = cursor + member.member_name.size();
+                if ((cursor != 0U && is_identifier(source[cursor - 1U])) ||
+                    (member_end < source.size() && is_identifier(source[member_end])) ||
+                    (member_end < source.size() && source[member_end] == '['))
+                    continue;
+                auto nested_access = member_end;
+                while (nested_access < source.size() &&
+                       std::isspace(static_cast<unsigned char>(source[nested_access])) != 0)
+                    ++nested_access;
+                while (nested_access < source.size() && source[nested_access] == ')') {
+                    ++nested_access;
+                    while (nested_access < source.size() &&
+                           std::isspace(static_cast<unsigned char>(source[nested_access])) != 0)
+                        ++nested_access;
+                }
+                if (source.compare(nested_access, 2U, "->") != 0 &&
+                    (nested_access >= source.size() || source[nested_access] != '.'))
+                    continue;
+
+                const auto base_end = member_end;
+                const auto base = std::string_view{source}.substr(start, base_end - start);
+                std::string replacement{"(*static_cast<"};
+                replacement += member.aggregate_type;
+                replacement += "*>(static_cast<void*>(&";
+                replacement.append(base);
+                replacement += ")))";
+                edits.push_back({start, base_end, std::move(replacement)});
+                break;
+            }
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::size_t output_size = source.size();
+        for (const auto& edit : edits) {
+            const auto removed = edit.end - edit.start;
+            if (edit.replacement.size() > removed) {
+                const auto growth = edit.replacement.size() - removed;
+                if (growth > maximum_output_bytes - std::min(maximum_output_bytes, output_size))
+                    return false;
+                output_size += growth;
+            } else {
+                output_size -= removed - edit.replacement.size();
+            }
+        }
+        if (output_size > maximum_output_bytes)
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.start > right.start; });
+        for (const auto& edit : edits)
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+        return true;
+    }
+
     /// Collects simple declarations whose type matches a caller-supplied predicate.
     ///
     /// Materialized function bodies can contain enum-class temporaries synthesized after symbol recovery. Those
@@ -1824,18 +1920,21 @@ public:
                 }
                 continue;
             }
-            if (source.compare(cursor, 2U, "->") != 0) {
+            const bool pointer_member = source.compare(cursor, 2U, "->") == 0;
+            const bool object_member = source[cursor] == '.' &&
+                                       (cursor + 1U >= source.size() || source[cursor + 1U] != '.');
+            if (!pointer_member && !object_member) {
                 ++cursor;
                 continue;
             }
 
-            auto member_start = cursor + 2U;
+            auto member_start = cursor + (pointer_member ? 2U : 1U);
             while (member_start < source.size() &&
                    std::isspace(static_cast<unsigned char>(source[member_start])) != 0)
                 ++member_start;
             if (source.compare(member_start, member_prefix.size(), member_prefix) != 0 ||
                 (member_start != 0U && is_identifier_character(static_cast<unsigned char>(source[member_start - 1U])))) {
-                cursor += 2U;
+                cursor += pointer_member ? 2U : 1U;
                 continue;
             }
             auto member_end = member_start + member_prefix.size();
@@ -1843,7 +1942,7 @@ public:
                 ++member_end;
             if (member_end == member_start + member_prefix.size() ||
                 (member_end < source.size() && is_identifier_character(static_cast<unsigned char>(source[member_end])))) {
-                cursor += 2U;
+                cursor += pointer_member ? 2U : 1U;
                 continue;
             }
             const auto member_name = std::string_view{source}.substr(member_start, member_end - member_start);
@@ -1855,9 +1954,35 @@ public:
             while (base_end != 0U && std::isspace(static_cast<unsigned char>(source[base_end - 1U])) != 0)
                 --base_end;
             auto base_start = base_end;
-            while (base_start != 0U &&
-                   is_identifier_character(static_cast<unsigned char>(source[base_start - 1U])))
-                --base_start;
+            // Include the full postfix object for expressions such as `items[index].field_0xN`.
+            // Capturing only the identifier would incorrectly form a byte view at the array's base.
+            while (base_start != 0U) {
+                const auto character = source[base_start - 1U];
+                if (is_identifier_character(static_cast<unsigned char>(character))) {
+                    --base_start;
+                    continue;
+                }
+                if (std::isspace(static_cast<unsigned char>(character)) != 0)
+                    break;
+                if (character == ']' || character == ')') {
+                    const auto open = character == ']' ? '[' : '(';
+                    std::size_t depth{};
+                    auto scan = base_start;
+                    while (scan != 0U) {
+                        const auto candidate = source[--scan];
+                        if (candidate == character)
+                            ++depth;
+                        else if (candidate == open && --depth == 0U) {
+                            base_start = scan;
+                            break;
+                        }
+                    }
+                    if (depth != 0U)
+                        break;
+                    continue;
+                }
+                break;
+            }
             if (base_start == base_end ||
                 (base_start != 0U && is_identifier_character(static_cast<unsigned char>(source[base_start - 1U])))) {
                 cursor = member_end;
@@ -1873,7 +1998,8 @@ public:
                 continue;
             }
             const auto base = std::string_view{source}.substr(base_start, base_end - base_start);
-            const auto replacement = "(*((::std::uint8_t*)(" + std::string{base} + ") + " +
+            const auto base_address = pointer_member ? std::string{base} : "&( " + std::string{base} + ")";
+            const auto replacement = "(*((::std::uint8_t*)(" + base_address + ") + " +
                                      std::to_string(offset) + "U))";
             edits.push_back({base_start, member_end, replacement});
             cursor = member_end;
@@ -4617,6 +4743,191 @@ public:
                 }
             }
             cursor = token_end;
+        }
+        if (rewrites.empty())
+            return false;
+        std::ranges::sort(rewrites, [](const Rewrite& left, const Rewrite& right) {
+            return left.begin > right.begin;
+        });
+        for (const auto& rewrite : rewrites)
+            source.replace(rewrite.begin, rewrite.end - rewrite.begin, rewrite.replacement);
+        return true;
+    }
+
+    /// Reconstructs C's explicit conversion from a pointer value to a one-member aggregate argument.
+    /// @param source Complete generated function translation unit.
+    /// @param body_start First byte after the caller's opening brace.
+    /// @param callee Resolved project function whose current prototype is included in the caller.
+    /// @param source_name_alias Stable generated file name accepted as a decompiler call spelling.
+    /// @param arguments Only aggregate parameters whose sole pointer member is known from recovered type metadata.
+    /// @return True when one or more direct-call arguments were reconstructed.
+    [[nodiscard]] static bool rewrite_direct_call_aggregate_pointer_arguments(
+        std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
+        std::string_view source_name_alias,
+        std::span<const core::contracts::SourceMaterializationAggregatePointerArgument> arguments) {
+        if (body_start >= source.size() || !callee.signature || arguments.empty() || arguments.size() > 64U)
+            return false;
+
+        const auto normalize_name = [](std::string_view value) {
+            while (value.starts_with("::"))
+                value.remove_prefix(2U);
+            std::string normalized{value};
+            for (auto& character : normalized)
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            return normalized;
+        };
+        std::set<std::string, std::less<>> candidate_names;
+        const std::vector<std::string> candidate_spellings{
+            callee.name, std::string{source_name_alias},
+            TypeRendering::source_qualified_function_name(callee.name, callee.namespace_name)};
+        for (const auto& name_storage : candidate_spellings) {
+            const std::string_view name{name_storage};
+            if (name.empty())
+                continue;
+            candidate_names.emplace(normalize_name(name));
+            const auto separator = name.rfind("::");
+            if (separator != std::string_view::npos && separator + 2U < name.size())
+                candidate_names.emplace(normalize_name(name.substr(separator + 2U)));
+        }
+
+        struct Rewrite final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Rewrite> rewrites;
+        const auto is_identifier = [](char value) {
+            const auto character = static_cast<unsigned char>(value);
+            return std::isalnum(character) != 0 || value == '_';
+        };
+        const auto compact_type_spelling = [](std::string_view spelling) {
+            std::string compact;
+            compact.reserve(spelling.size());
+            for (const auto character : spelling)
+                if (std::isspace(static_cast<unsigned char>(character)) == 0)
+                    compact.push_back(character);
+            return compact;
+        };
+        const auto skip_non_code = [&](std::size_t offset) {
+            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '/') {
+                const auto line_end = source.find('\n', offset + 2U);
+                return line_end == std::string::npos ? source.size() : line_end + 1U;
+            }
+            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '*') {
+                const auto comment_end = source.find("*/", offset + 2U);
+                return comment_end == std::string::npos ? source.size() : comment_end + 2U;
+            }
+            if (source[offset] == '"' || source[offset] == '\'') {
+                const char quote = source[offset];
+                for (auto cursor = offset + 1U; cursor < source.size(); ++cursor) {
+                    if (source[cursor] == '\\') {
+                        ++cursor;
+                        continue;
+                    }
+                    if (source[cursor] == quote)
+                        return cursor + 1U;
+                }
+                return source.size();
+            }
+            return offset;
+        };
+        const auto split_arguments = [&](std::size_t opening_parenthesis,
+                                         std::vector<std::pair<std::size_t, std::size_t>>& result,
+                                         std::size_t& closing_parenthesis) {
+            std::size_t argument_start = opening_parenthesis + 1U;
+            std::size_t parentheses{1U};
+            std::size_t brackets{};
+            std::size_t braces{};
+            for (auto cursor = argument_start; cursor < source.size();) {
+                const auto skipped = skip_non_code(cursor);
+                if (skipped != cursor) {
+                    cursor = skipped;
+                    continue;
+                }
+                const char character = source[cursor];
+                if (character == '(') {
+                    ++parentheses;
+                } else if (character == ')') {
+                    if (--parentheses == 0U) {
+                        if (cursor > argument_start || !result.empty())
+                            result.emplace_back(argument_start, cursor);
+                        closing_parenthesis = cursor;
+                        return true;
+                    }
+                } else if (character == '[') {
+                    ++brackets;
+                } else if (character == ']' && brackets != 0U) {
+                    --brackets;
+                } else if (character == '{') {
+                    ++braces;
+                } else if (character == '}' && braces != 0U) {
+                    --braces;
+                } else if (character == ',' && parentheses == 1U && brackets == 0U && braces == 0U) {
+                    result.emplace_back(argument_start, cursor);
+                    argument_start = cursor + 1U;
+                }
+                ++cursor;
+            }
+            return false;
+        };
+
+        for (std::size_t cursor = body_start; cursor < source.size();) {
+            const auto skipped = skip_non_code(cursor);
+            if (skipped != cursor) {
+                cursor = skipped;
+                continue;
+            }
+            if (!is_identifier(source[cursor]) ||
+                (cursor != 0U && (is_identifier(source[cursor - 1U]) || source[cursor - 1U] == ':'))) {
+                ++cursor;
+                continue;
+            }
+            auto token_end = cursor + 1U;
+            while (token_end < source.size() && (is_identifier(source[token_end]) || source[token_end] == ':'))
+                ++token_end;
+            const auto call_name = normalize_name(std::string_view{source}.substr(cursor, token_end - cursor));
+            std::size_t opening_parenthesis = token_end;
+            while (opening_parenthesis < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[opening_parenthesis])) != 0)
+                ++opening_parenthesis;
+            if (!candidate_names.contains(call_name) || opening_parenthesis >= source.size() ||
+                source[opening_parenthesis] != '(') {
+                cursor = token_end;
+                continue;
+            }
+
+            std::vector<std::pair<std::size_t, std::size_t>> call_arguments;
+            std::size_t closing_parenthesis{};
+            if (!split_arguments(opening_parenthesis, call_arguments, closing_parenthesis)) {
+                cursor = token_end;
+                continue;
+            }
+            for (const auto& adaptation : arguments) {
+                if (adaptation.parameter_index >= call_arguments.size() ||
+                    adaptation.aggregate_type_spelling.empty() || adaptation.member_pointer_type_spelling.empty())
+                    continue;
+                const auto [begin, end] = call_arguments[adaptation.parameter_index];
+                auto expression = std::string_view{source}.substr(begin, end - begin);
+                while (!expression.empty() && std::isspace(static_cast<unsigned char>(expression.front())) != 0)
+                    expression.remove_prefix(1U);
+                while (!expression.empty() && std::isspace(static_cast<unsigned char>(expression.back())) != 0)
+                    expression.remove_suffix(1U);
+                const auto compact_expression = compact_type_spelling(expression);
+                const auto compact_member_type = compact_type_spelling(adaptation.member_pointer_type_spelling);
+                const auto cast_type = compact_expression.find(compact_member_type);
+                if (compact_member_type.empty() || cast_type == std::string::npos ||
+                    (expression.find("static_cast<") == std::string_view::npos &&
+                     expression.find("reinterpret_cast<") == std::string_view::npos &&
+                     expression.find("(" + adaptation.member_pointer_type_spelling + ")") ==
+                         std::string_view::npos))
+                    continue;
+                std::string replacement{adaptation.aggregate_type_spelling};
+                replacement += "{";
+                replacement.append(expression);
+                replacement += "}";
+                rewrites.push_back({begin, end, std::move(replacement)});
+            }
+            cursor = closing_parenthesis + 1U;
         }
         if (rewrites.empty())
             return false;

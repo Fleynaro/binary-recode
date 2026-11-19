@@ -4125,11 +4125,12 @@ private:
         result.explicit_layout = has_authoritative_member_layout &&
                                  (source.kind == core::DataTypeKind::structure ||
                                   source.kind == core::DataTypeKind::union_type);
-        // PDB flattening can expose anonymous-union alternatives as overlapping structure members; native TypeStruct
-        // cannot represent that shape without inventing a false field identity for the shared storage.
-        bool has_unrepresentable_overlay = false;
+        // Imported structs can flatten anonymous-union alternatives into overlapping members. Native TypeStruct
+        // cannot represent those alternatives at the same address, but unrelated members remain useful and should
+        // still reach the decompiler (for example, fields following an initial union/bitfield cluster).
+        std::vector<bool> unrepresentable_overlay_fields(source.fields.size(), false);
         if (source.kind == core::DataTypeKind::structure) {
-            for (std::size_t left = 0; left < source.fields.size() && !has_unrepresentable_overlay; ++left) {
+            for (std::size_t left = 0; left < source.fields.size(); ++left) {
                 const auto& left_field = source.fields[left];
                 const std::uint64_t left_end = static_cast<std::uint64_t>(left_field.offset) + left_field.length;
                 for (std::size_t right = left + 1U; right < source.fields.size(); ++right) {
@@ -4149,34 +4150,32 @@ private:
                                                (left_bit_end <= right_field.bit_offset ||
                                                 right_bit_end <= left_field.bit_offset);
                     if (!disjoint_bits) {
-                        has_unrepresentable_overlay = true;
-                        break;
+                        unrepresentable_overlay_fields[left] = true;
+                        unrepresentable_overlay_fields[right] = true;
                     }
                 }
             }
         }
         std::uint32_t ordinary_field_count = 0;
-        if (!has_unrepresentable_overlay) {
-            for (std::size_t field_index = 0U; field_index < source.fields.size(); ++field_index) {
-                const auto& field = source.fields[field_index];
-                // Ghidra uses a final zero-length array at sizeof(struct) for variable-length records such as
-                // RTTI TypeDescriptor::name. It has no bytes inside the descriptor itself, so omit only this exact
-                // flexible-member shape from the native provider while retaining the original field in the project.
-                const bool gzf_flexible_tail = source.source_archive == "ghidra.gzf" &&
-                                               source.kind == core::DataTypeKind::structure &&
-                                               field.length == 0U && field.bit_size == 0U &&
-                                               field.offset == source.size && field_index + 1U == source.fields.size();
-                if (gzf_flexible_tail)
-                    continue;
-                if (field.bit_size != 0) {
-                    result.explicit_bitfield_layout = true;
-                    result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
-                                                field.offset, field.bit_offset, field.length});
-                    continue;
-                }
-                result.fields.push_back({field.name, field.type_id, field.offset});
-                ++ordinary_field_count;
+        for (std::size_t field_index = 0U; field_index < source.fields.size(); ++field_index) {
+            const auto& field = source.fields[field_index];
+            // Ghidra uses a final zero-length array at sizeof(struct) for variable-length records such as
+            // RTTI TypeDescriptor::name. It has no bytes inside the descriptor itself, so omit only this exact
+            // flexible-member shape from the native provider while retaining the original field in the project.
+            const bool gzf_flexible_tail = source.source_archive == "ghidra.gzf" &&
+                                           source.kind == core::DataTypeKind::structure &&
+                                           field.length == 0U && field.bit_size == 0U &&
+                                           field.offset == source.size && field_index + 1U == source.fields.size();
+            if (gzf_flexible_tail || unrepresentable_overlay_fields[field_index])
+                continue;
+            if (field.bit_size != 0) {
+                result.explicit_bitfield_layout = true;
+                result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
+                                            field.offset, field.bit_offset, field.length});
+                continue;
             }
+            result.fields.push_back({field.name, field.type_id, field.offset});
+            ++ordinary_field_count;
         }
         for (const auto& value : source.enum_values)
             result.enum_values.push_back({value.name, value.value});

@@ -15,6 +15,15 @@ import std;
 
 export namespace recode::core::contracts {
 
+/// Describes a direct-call parameter that is a one-member aggregate wrapping an object pointer.
+/// The source rewrite uses aggregate initialization only when the emitted argument already carries this exact
+/// member-pointer spelling, preserving the recovered ABI without inventing a generic call adapter.
+struct SourceMaterializationAggregatePointerArgument final {
+    std::size_t parameter_index{};
+    std::string aggregate_type_spelling;
+    std::string member_pointer_type_spelling;
+};
+
 /// Defines the pure source-materialization boundary used by runtime RPC adapters and background workers.
 class ISourceMaterializationService {
 public:
@@ -228,6 +237,12 @@ public:
         std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
         std::string_view source_name_alias, bool has_aggregate_return_storage = false,
         std::string_view return_type_spelling = {}, std::string_view calling_convention = {}) const = 0;
+
+    /// Reconstructs an explicit one-member aggregate argument when a native C cast was erased from a direct call.
+    [[nodiscard]] virtual bool rewrite_direct_call_aggregate_pointer_arguments(
+        std::string& source, std::size_t body_start, const FunctionSnapshot& callee,
+        std::string_view source_name_alias,
+        std::span<const SourceMaterializationAggregatePointerArgument> arguments) const = 0;
 
     /// Adds a native object-pointer cast to a verified direct thiscall whose receiver types differ.
     /// Runtime calls this only after resolving both receiver descriptors as pointers to distinct structures.

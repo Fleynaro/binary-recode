@@ -691,6 +691,15 @@ public:
                                                                           calling_convention);
     }
 
+    /// Reconstructs one-member aggregate values only at verified direct-call argument boundaries.
+    [[nodiscard]] bool rewrite_direct_call_aggregate_pointer_arguments(
+        std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
+        std::string_view source_name_alias,
+        std::span<const core::contracts::SourceMaterializationAggregatePointerArgument> arguments) const override {
+        return SourceTextRewriter::rewrite_direct_call_aggregate_pointer_arguments(
+            source, body_start, callee, source_name_alias, arguments);
+    }
+
     /// Casts only the named receiver argument of a verified direct object-method call.
     [[nodiscard]] bool rewrite_direct_call_receiver_pointer_cast(
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
@@ -913,6 +922,89 @@ public:
                 const auto name = separator == std::string_view::npos ? spelling : spelling.substr(separator + 2U);
                 if (name.empty())
                     return std::nullopt;
+                const auto owning_path = [&type_source_paths](const core::DataTypeDescriptor* type)
+                    -> std::optional<std::string> {
+                    if (type == nullptr)
+                        return std::nullopt;
+                    const auto path = type_source_paths.find(type->id);
+                    return path == type_source_paths.end() ? std::nullopt
+                                                           : std::optional<std::string>{path->second};
+                };
+                const auto select_exact_owner = [&](auto first, auto last)
+                    -> std::optional<std::string> {
+                    // Imported archives can repeat a global forward-only descriptor in several type groups.
+                    // Prefer the sole complete declaration so an unresolved source spelling still depends on the
+                    // header that owns the actual C++ type. If several complete same-scope types remain, preserve
+                    // the ambiguity rather than selecting an unrelated declaration by iteration order.
+                    std::vector<const core::DataTypeDescriptor*> complete_types;
+                    for (auto candidate = first; candidate != last; ++candidate) {
+                        const auto* type = *candidate;
+                        const bool complete_aggregate =
+                            (type->kind == core::DataTypeKind::structure && !type->fields.empty()) ||
+                            (type->kind == core::DataTypeKind::enumeration && !type->enum_values.empty());
+                        if (!complete_aggregate || !owning_path(type))
+                            continue;
+                        complete_types.push_back(type);
+                    }
+                    if (!complete_types.empty()) {
+                        // Global GZF shards can repeat an equivalent complete imported type also emitted by its
+                        // source module header. Prefer the global shard when those declarations have the same
+                        // recoverable layout; it is the canonical dependency used by neighboring decompiled code.
+                        const auto same_layout = [](const core::DataTypeDescriptor& left,
+                                                    const core::DataTypeDescriptor& right) {
+                            if (left.kind != right.kind || left.size != right.size ||
+                                left.alignment != right.alignment || left.fields.size() != right.fields.size() ||
+                                left.enum_values.size() != right.enum_values.size())
+                                return false;
+                            for (std::size_t index{}; index < left.fields.size(); ++index) {
+                                const auto& a = left.fields[index];
+                                const auto& b = right.fields[index];
+                                if (a.name != b.name || a.offset != b.offset || a.length != b.length ||
+                                    a.bit_offset != b.bit_offset || a.bit_size != b.bit_size ||
+                                    a.ordinal != b.ordinal)
+                                    return false;
+                            }
+                            for (std::size_t index{}; index < left.enum_values.size(); ++index) {
+                                const auto& a = left.enum_values[index];
+                                const auto& b = right.enum_values[index];
+                                if (a.name != b.name || a.value != b.value)
+                                    return false;
+                            }
+                            return true;
+                        };
+                        const auto equivalent = std::ranges::all_of(
+                            complete_types, [&](const auto* candidate) {
+                                return same_layout(*complete_types.front(), *candidate);
+                            });
+                        if (complete_types.size() == 1U || equivalent) {
+                            const core::DataTypeDescriptor* selected = complete_types.front();
+                            std::optional<std::string> selected_global_path;
+                            for (const auto* candidate : complete_types) {
+                                const auto path = owning_path(candidate);
+                                if (!path || !path->starts_with("types/ghidra/_global/part_"))
+                                    continue;
+                                if (selected_global_path)
+                                    return std::nullopt;
+                                selected = candidate;
+                                selected_global_path = path;
+                            }
+                            if (selected_global_path)
+                                return selected_global_path;
+                            return owning_path(selected);
+                        }
+                        return std::nullopt;
+                    }
+
+                    const core::DataTypeDescriptor* sole_file_backed_type = nullptr;
+                    for (auto candidate = first; candidate != last; ++candidate) {
+                        if (!owning_path(*candidate))
+                            continue;
+                        if (sole_file_backed_type != nullptr)
+                            return std::nullopt;
+                        sole_file_backed_type = *candidate;
+                    }
+                    return owning_path(sole_file_backed_type);
+                };
                 const auto exact = std::lower_bound(
                     source_name_types.begin(), source_name_types.end(), std::pair{name, name_space},
                     [](const core::DataTypeDescriptor* type, const auto& key) {
@@ -921,13 +1013,10 @@ public:
                     });
                 if (exact != source_name_types.end() && (*exact)->name == name &&
                     (*exact)->namespace_name == name_space) {
-                    const auto duplicate = std::next(exact);
-                    if (duplicate != source_name_types.end() && (*duplicate)->name == name &&
-                        (*duplicate)->namespace_name == name_space)
-                        return std::nullopt;
-                    const auto path = type_source_paths.find((*exact)->id);
-                    return path == type_source_paths.end() ? std::nullopt
-                                                           : std::optional<std::string>{path->second};
+                    const auto exact_end = std::ranges::find_if(exact, source_name_types.end(), [&](const auto* type) {
+                        return type->name != name || type->namespace_name != name_space;
+                    });
+                    return select_exact_owner(exact, exact_end);
                 }
                 if (!name_space.empty())
                     return std::nullopt;
@@ -2692,6 +2781,70 @@ private:
                 }
                 return false;
             };
+            const auto omitted_aggregate_member_accesses = [&render_context, &find_type_by_identity_or_source_name](
+                                                                std::string_view root_name,
+                                                                std::string_view root_type_id)
+                -> std::vector<OmittedAggregateMemberAccess> {
+                std::vector<OmittedAggregateMemberAccess> result;
+                if (root_name.empty() || root_type_id.empty() || !render_context.find_type_source_path ||
+                    !render_context.source_type_spelling)
+                    return result;
+                const auto resolve_typedef = [&find_type_by_identity_or_source_name](std::string_view identity) {
+                    std::set<std::string> visited;
+                    auto current = std::string{identity};
+                    while (!current.empty() && visited.emplace(current).second) {
+                        const auto* type = find_type_by_identity_or_source_name(current);
+                        if (type == nullptr || type->kind != core::DataTypeKind::typedef_type)
+                            return type;
+                        current = type->element_type;
+                    }
+                    return static_cast<const core::DataTypeDescriptor*>(nullptr);
+                };
+                const auto* root_type = resolve_typedef(root_type_id);
+                if (root_type == nullptr)
+                    return result;
+                const bool root_is_pointer = root_type->kind == core::DataTypeKind::pointer;
+                if (root_is_pointer)
+                    root_type = resolve_typedef(root_type->element_type);
+                if (root_type == nullptr ||
+                    (root_type->kind != core::DataTypeKind::structure &&
+                     root_type->kind != core::DataTypeKind::union_type))
+                    return result;
+                const auto owner_path = render_context.find_type_source_path(root_type->id);
+                if (!owner_path)
+                    return result;
+                const auto omitted = render_context.omitted_header_dependencies.find(*owner_path);
+                if (omitted == render_context.omitted_header_dependencies.end())
+                    return result;
+                const auto emitted_root_name = TypeRendering::source_identifier(root_name);
+                for (const auto& field : root_type->fields) {
+                    if (field.name.empty() || field.type_id.empty())
+                        continue;
+                    const auto* field_type = resolve_typedef(field.type_id);
+                    if (field_type == nullptr ||
+                        (field_type->kind != core::DataTypeKind::structure &&
+                         field_type->kind != core::DataTypeKind::union_type))
+                        continue;
+                    const auto field_path = render_context.find_type_source_path(field_type->id);
+                    if (!field_path || !omitted->second.contains(*field_path))
+                        continue;
+                    result.push_back({.root_name = emitted_root_name,
+                                      .member_name = TypeRendering::source_identifier(field.name),
+                                      .aggregate_type = render_context.source_type_spelling(field.type_id),
+                                      .root_is_pointer = root_is_pointer});
+                }
+                return result;
+            };
+            std::vector<OmittedAggregateMemberAccess> erased_aggregate_members;
+            for (const auto& variable : mapped_function.variables) {
+                const auto additions = omitted_aggregate_member_accesses(variable.name, variable.type.value());
+                erased_aggregate_members.insert(erased_aggregate_members.end(), additions.begin(), additions.end());
+            }
+            if (signature)
+                for (const auto& parameter : signature->parameters) {
+                    const auto additions = omitted_aggregate_member_accesses(parameter.name, parameter.type.value());
+                    erased_aggregate_members.insert(erased_aggregate_members.end(), additions.begin(), additions.end());
+                }
             const auto add_enum_index_variable = [&enum_index_variables, &is_enum_type](std::string_view name,
                                                                                         std::string_view type_id) {
                 if (name.empty() || !is_enum_type(type_id))
@@ -2747,6 +2900,8 @@ private:
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_raw_subpiece_accesses(
                 definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(
+                definition, erased_aggregate_members, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_raw_offset_members(
                 definition, maximum_definition_bytes, declared_member_names));
             static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(

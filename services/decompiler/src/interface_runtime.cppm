@@ -28569,7 +28569,11 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
     Datatype* target = (Datatype*)0;
     Datatype* source = (Datatype*)0;
     const Varnode* source_value = (const Varnode*)0;
-    if (op->code() == CPUI_COPY && op->numInput() == 1 && op->getOut() != (const Varnode*)0) {
+    const bool is_named_bitwise_result = op->getOut() != (const Varnode*)0 &&
+                                         (op->code() == CPUI_INT_XOR || op->code() == CPUI_INT_AND ||
+                                          op->code() == CPUI_INT_OR);
+    if (op->getOut() != (const Varnode*)0 &&
+        ((op->code() == CPUI_COPY && op->numInput() == 1) || is_named_bitwise_result)) {
         target = op->getOut()->getHighTypeDefFacing();
         // A named project object can retain its declared pointee type even when HighVariable type propagation
         // temporarily chooses a wider or otherwise unrelated pointer type for the COPY output.
@@ -28613,8 +28617,107 @@ Datatype* PrintC::cppRequiredCastTarget(const PcodeOp* op) const {
                 }
             }
         }
-        source_value = op->getIn(0);
-        source = cppEffectiveSourceType(source_value, op);
+        if (is_named_bitwise_result) {
+            Datatype* resolved_target = resolve_typedef(target);
+            const bool has_pointer_destination =
+                resolved_target != (Datatype*)0 &&
+                (resolved_target->getMetatype() == TYPE_PTR || resolved_target->getMetatype() == TYPE_CODE);
+            if (!has_pointer_destination) {
+                // Address-tied P-Code outputs can print as a named global member even when HighVariable has no
+                // SymbolEntry. Resolve that exact output address so integer bitwise values stored directly into
+                // callback slots still receive a function-pointer conversion at the destination.
+                const Funcdata* function = op->getParent()->getFuncdata();
+                if (function != (const Funcdata*)0) {
+                    Database* symbols = function->getArch()->symboltab;
+                    const auto recover_pointer_destination = [&](const Address& address) {
+                        MapEntry* mapping = symbols->getGlobalScope()->queryByAddr(address, op->getAddr());
+                        if (mapping == (MapEntry*)0 || mapping->getAddr() != address)
+                            return false;
+                        Datatype* declared_type = mapping->getSymbol()->getType();
+                        Datatype* scalar_value = cppScalarPointerValueType(
+                            declared_type, op->getOut()->getSize(), op);
+                        Datatype* resolved_scalar_value = resolve_typedef(scalar_value);
+                        if (resolved_scalar_value == (Datatype*)0 ||
+                            (resolved_scalar_value->getMetatype() != TYPE_PTR &&
+                             resolved_scalar_value->getMetatype() != TYPE_CODE))
+                            return false;
+                        target = scalar_value;
+                        return true;
+                    };
+
+                    const Address output_address = op->getOut()->getAddr();
+                    bool recovered = recover_pointer_destination(output_address);
+                    // Some P-Code carries a named global through a register-sized HighVariable whose output
+                    // Varnode is in a register, while its MapEntry still records the original RAM storage. Use
+                    // that exact mapped address to recover the destination field's declared callback type.
+                    // This is limited to a real mapped memory address and an exact global-symbol match.
+                    if (!recovered) {
+                        SymbolEntry* output_entry = op->getOut()->getSymbolEntry();
+                        if (output_entry == (SymbolEntry*)0 && op->getOut()->getHigh() != (HighVariable*)0)
+                            output_entry = op->getOut()->getHigh()->getSymbolEntry();
+                        const auto* mapped_entry = dynamic_cast<const MapEntry*>(output_entry);
+                        if (mapped_entry != (const MapEntry*)0)
+                            static_cast<void>(recover_pointer_destination(mapped_entry->getAddr()));
+                        else if (output_entry != (SymbolEntry*)0 && output_entry->isDynamic() &&
+                                 output_entry->getSymbol() != (Symbol*)0) {
+                            // A register-backed DynamicEntry can preserve the named global Symbol while it no
+                            // longer carries the RAM address itself. Follow the symbol's canonical full mapping
+                            // so an encoded callback stored through that register still gets its declared
+                            // function-pointer type at this exact assignment.
+                            SymbolEntry* symbol_mapping = output_entry->getSymbol()->getFirstWholeMap();
+                            const auto* mapped_symbol = dynamic_cast<const MapEntry*>(symbol_mapping);
+                            if (mapped_symbol != (const MapEntry*)0)
+                                static_cast<void>(recover_pointer_destination(mapped_symbol->getAddr()));
+                        }
+                        // Alias tracking can give a register-backed bitwise result a local dynamic symbol whose
+                        // source name is the exact name of the global object being updated. When its local map has
+                        // lost the RAM address, recover the destination only if that name identifies one unique,
+                        // globally mapped pointer-like object. This keeps the cast tied to a real declared global
+                        // and avoids guessing from arbitrary register values.
+                        if (!recovered && output_entry != (SymbolEntry*)0 &&
+                            output_entry->getSymbol() != (Symbol*)0) {
+                            Scope* global_scope = function->getArch()->symboltab->getGlobalScope();
+                            vector<Symbol*> named_symbols;
+                            global_scope->queryByName(output_entry->getSymbol()->getName(), named_symbols);
+                            Symbol* unique_global = (Symbol*)0;
+                            for (Symbol* candidate : named_symbols) {
+                                if (candidate == (Symbol*)0 || candidate->getScope() == (Scope*)0 ||
+                                    !candidate->getScope()->isGlobal() || candidate->getFirstWholeMap() == (SymbolEntry*)0)
+                                    continue;
+                                Datatype* candidate_type = resolve_typedef(candidate->getType());
+                                Datatype* candidate_value = cppScalarPointerValueType(
+                                    candidate_type, op->getOut()->getSize(), op);
+                                Datatype* resolved_candidate_value = resolve_typedef(candidate_value);
+                                if (resolved_candidate_value == (Datatype*)0 ||
+                                    (resolved_candidate_value->getMetatype() != TYPE_PTR &&
+                                     resolved_candidate_value->getMetatype() != TYPE_CODE))
+                                    continue;
+                                if (unique_global != (Symbol*)0) {
+                                    unique_global = (Symbol*)0;
+                                    break;
+                                }
+                                unique_global = candidate;
+                            }
+                            if (unique_global != (Symbol*)0) {
+                                const auto* mapped_global =
+                                    dynamic_cast<const MapEntry*>(unique_global->getFirstWholeMap());
+                                if (mapped_global != (const MapEntry*)0)
+                                    recovered = recover_pointer_destination(mapped_global->getAddr());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (op->code() == CPUI_COPY) {
+            source_value = op->getIn(0);
+            source = cppEffectiveSourceType(source_value, op);
+        } else {
+            // Integer bitwise results can be written directly to a mapped function-pointer object in imported
+            // P-Code, without an intervening COPY or STORE. Use the output's declared destination symbol above,
+            // but its effective integral result type here so the cast stays at that one assignment boundary.
+            source = cppEffectiveSourceType(op->getOut(), op);
+        }
     } else if (op->code() == CPUI_STORE && op->numInput() >= 3) {
         // Prefer a mapped destination symbol: Low P-Code can leave the effective address with an
         // incomplete/unknown pointer type even though the printer resolves the same STORE to a named global.
@@ -28754,12 +28857,30 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
         return type;
     };
     const PcodeOp* definition = source->isWritten() ? source->getDef() : (const PcodeOp*)0;
+    // Pointer arithmetic preserves the pointer type of its base. HighType can be widened to an unrelated local
+    // declaration (for example, a byte pointer) when the source pointer is an imported global; keep the exact
+    // typed base so the destination's C++ conversion decision sees the real source type.
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_PTRADD && definition->numInput() >= 2) {
+        Datatype* base_type = cppEffectiveSourceType(definition->getIn(0), op);
+        Datatype* resolved_base_type = resolve_typedef(base_type);
+        if (resolved_base_type != (Datatype*)0 && resolved_base_type->getMetatype() == TYPE_PTR &&
+            resolved_base_type->getSize() == source->getSize())
+            return base_type;
+    }
     if (definition != (const PcodeOp*)0 && definition->code() == CPUI_COPY && definition->numInput() == 1) {
         Datatype* copied_type = cppEffectiveSourceType(definition->getIn(0), op);
         if (copied_type != (Datatype*)0 && copied_type->getSize() == source->getSize()) {
             return copied_type;
         }
     }
+    // Integer bitwise results are address bits, not pointer values. HighType propagation can widen an XOR/AND/OR
+    // result to the function-pointer field that receives it, even though the emitted expression is still integral.
+    // Recover the operation's true scalar result here so the assignment boundary can emit the required native
+    // pointer reinterpretation instead of relying on an implicit integer-to-function-pointer conversion.
+    if (definition != (const PcodeOp*)0 &&
+        (definition->code() == CPUI_INT_XOR || definition->code() == CPUI_INT_AND ||
+         definition->code() == CPUI_INT_OR))
+        return glb->types->getBase(source->getSize(), TYPE_UINT);
     // An unspecialized CALLOTHER has no declared result type, so its output's HighType can be widened by the
     // typed destination that consumes it. Recover the operation's own result type from its declared output,
     // otherwise treat the result as an integer of the output width before checking for a C++ pointer cast.
@@ -28776,6 +28897,25 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
 
     HighVariable* high = source->getHigh();
     Symbol* high_symbol = high == (HighVariable*)0 ? (Symbol*)0 : high->getSymbol();
+    // Unknown stack objects are emitted as element arrays when their mapped storage spans multiple values.
+    // Preserve that effective array type for operations which consume the base object itself (rather than a
+    // subpiece), so array decay followed by pointer-to-integer conversion receives the required C++ cast.
+    if (high != (HighVariable*)0 && source->getSpace() != (AddrSpace*)0 &&
+        source->getSpace()->getType() == IPTR_SPACEBASE && high->getSymbolOffset() == 0) {
+        SymbolEntry* stack_entry = source->getSymbolEntry();
+        if (stack_entry == (SymbolEntry*)0)
+            stack_entry = high->getSymbolEntry();
+        if (stack_entry != (SymbolEntry*)0 && !stack_entry->isDynamic() &&
+            stack_entry->getSize() > source->getSize() && source->getSize() > 0 &&
+            stack_entry->getSize() % source->getSize() == 0) {
+            Datatype* element_type = source->getHighTypeReadFacing(op);
+            if (element_type == (Datatype*)0 || element_type->getSize() != source->getSize())
+                element_type = glb->types->getBase(source->getSize(), TYPE_UINT);
+            const int4 element_count = stack_entry->getSize() / source->getSize();
+            if (element_count > 1)
+                return glb->types->getTypeArray(element_count, element_type);
+        }
+    }
     const bool high_symbol_is_receiver = high_symbol != (Symbol*)0 &&
                                          (high_symbol->isThisPointer() || high_symbol->getName() == "this");
     if (op != (const PcodeOp*)0) {
@@ -29344,6 +29484,37 @@ void PrintC::opCppFunctionPointerBitwise(const OpToken* token, const PcodeOp* op
     if (!option_cpp_features || op == (const PcodeOp*)0 || op->numInput() != 2) {
         opBinary(token, op);
         return;
+    }
+    // Some native P-Code writes the final integer encoding straight into a named callback slot. The operands
+    // are converted to integers below, but C++ also requires the completed bitwise expression to be converted
+    // back to the destination function pointer. Keep that conversion around the result only when the operation's
+    // own output is mapped to a pointer destination; this avoids changing intermediate bitwise expressions.
+    if (Datatype* output_target = cppRequiredCastTarget(op); output_target != (Datatype*)0) {
+        Datatype* resolved_target = output_target;
+        while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
+            resolved_target = resolved_target->getTypedef();
+        Datatype* output_source = cppEffectiveSourceType(op->getOut(), op);
+        while (output_source != (Datatype*)0 && output_source->getTypedef() != (Datatype*)0)
+            output_source = output_source->getTypedef();
+        const bool pointer_target = resolved_target != (Datatype*)0 &&
+                                    (resolved_target->getMetatype() == TYPE_PTR ||
+                                     resolved_target->getMetatype() == TYPE_CODE);
+        const bool pointer_source = output_source != (Datatype*)0 &&
+                                    (output_source->getMetatype() == TYPE_PTR ||
+                                     output_source->getMetatype() == TYPE_CODE ||
+                                     output_source->getMetatype() == TYPE_ARRAY);
+        if (pointer_target && !pointer_source) {
+            telemetry::Span conversion_span{"decompiler.cpp.bitwise_pointer_store", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "decompiler"};
+            conversion_span.attribute("recode.decompiler.address", format_diagnostic_address(op->getAddr()));
+            conversion_span.attribute("recode.decompiler.cpp.cast", "reinterpret_cast");
+            conversion_span.attribute("recode.decompiler.cpp.target_type", output_target->getName());
+            conversion_span.attribute("recode.decompiler.cpp.source_type",
+                                      output_source == (Datatype*)0 ? string{"unknown"} : output_source->getName());
+            pushCppReinterpretCastStart(output_target, op);
+            opBinary(token, op);
+            return;
+        }
     }
     const auto resolve_typedef = [](Datatype* type) {
         while (type != (Datatype*)0 && type->getTypedef() != (Datatype*)0)
@@ -30090,7 +30261,7 @@ void PrintC::opCall(const PcodeOp* op) {
             ProtoParameter* parameter = i - 1 < argument_prototype->numParams()
                                             ? argument_prototype->getParam(i - 1)
                                             : (ProtoParameter*)0;
-            Datatype* cast_target = (parameter != (ProtoParameter*)0)
+            Datatype* cast_target = parameter != (ProtoParameter*)0
                                         ? cppRequiredCastTarget(parameter->getType(), op->getIn(i), op)
                                         : (Datatype*)0;
             if (cast_target != (Datatype*)0)
@@ -30110,6 +30281,7 @@ void PrintC::opCallind(const PcodeOp* op) {
     if (fc == (FuncCallSpecs*)0)
         throw LowlevelError("Missing indirect function callspec");
     Datatype* indirect_target_cast = (Datatype*)0;
+    const FuncProto* emitted_argument_prototype = fc;
     if (option_cpp_features) {
         Datatype* target_type = cppEffectiveSourceType(op->getIn(0), op);
         while (target_type != (Datatype*)0 && target_type->getTypedef() != (Datatype*)0)
@@ -30149,8 +30321,11 @@ void PrintC::opCallind(const PcodeOp* op) {
             if (missing_result_type)
                 call_signature.outtype = op->getOut()->getType();
             TypeCode* function_type = glb->types->getTypeCode(call_signature);
+            emitted_argument_prototype = function_type->getPrototype();
             indirect_target_cast = glb->types->getTypePointer(
                 glb->types->getSizeOfPointer(), function_type, op->getIn(0)->getSpace()->getWordSize());
+        } else {
+            emitted_argument_prototype = signature_prototype;
         }
     }
     const auto push_indirect_target = [&]() {
@@ -30171,8 +30346,10 @@ void PrintC::opCallind(const PcodeOp* op) {
         for (int4 i = op->numInput() - 1; i >= 1; --i) {
             if (i == skip)
                 continue;
-            ProtoParameter* parameter = i - 1 < fc->numParams() ? fc->getParam(i - 1) : (ProtoParameter*)0;
-            Datatype* cast_target = (parameter != (ProtoParameter*)0)
+            ProtoParameter* parameter = i - 1 < emitted_argument_prototype->numParams()
+                                            ? emitted_argument_prototype->getParam(i - 1)
+                                            : (ProtoParameter*)0;
+            Datatype* cast_target = parameter != (ProtoParameter*)0
                                         ? cppRequiredCastTarget(parameter->getType(), op->getIn(i), op)
                                         : (Datatype*)0;
             if (cast_target != (Datatype*)0)
@@ -30182,8 +30359,9 @@ void PrintC::opCallind(const PcodeOp* op) {
         }
     } else if (count == 1) { // One parameter
         const int4 input_slot = skip == 1 ? 2 : 1;
-        ProtoParameter* parameter = input_slot - 1 < fc->numParams() ? fc->getParam(input_slot - 1)
-                                                                      : (ProtoParameter*)0;
+        ProtoParameter* parameter = input_slot - 1 < emitted_argument_prototype->numParams()
+                                        ? emitted_argument_prototype->getParam(input_slot - 1)
+                                        : (ProtoParameter*)0;
         Datatype* cast_target = parameter != (ProtoParameter*)0
                                     ? cppRequiredCastTarget(parameter->getType(), op->getIn(input_slot), op)
                                     : (Datatype*)0;

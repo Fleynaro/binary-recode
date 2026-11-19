@@ -209,9 +209,10 @@ namespace {
     std::function<std::string(std::string_view)> source_namespace_name = {},
     std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings = {},
     std::map<std::string, std::string> type_names = {},
-    std::map<std::string, std::string> type_source_paths = {}) {
-    const std::vector<core::DataObject> data_objects;
-    const std::vector<core::Symbol> symbols;
+    std::map<std::string, std::string> type_source_paths = {},
+    std::span<const core::Symbol> symbols = {},
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol = {},
+    std::span<const core::DataObject> data_objects = {}) {
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
     const std::map<std::string, std::pair<std::string, std::string>> global_renames;
     const std::map<std::string, std::pair<std::string, std::string>> function_renames;
@@ -252,6 +253,7 @@ namespace {
         .namespace_path_mappings = std::move(namespace_path_mappings),
         .data_objects = data_objects,
         .symbols = symbols,
+        .find_typed_global_symbol = std::move(find_typed_global_symbol),
         .find_data_object = std::move(find_data_object),
         .find_named_global_symbol = std::move(find_named_global_symbol),
         .variable_renames = variable_renames,
@@ -963,6 +965,71 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesProjectSymbolIdentityForKnownGloba
     });
     ASSERT_NE(reference, artifact.entries.end());
     EXPECT_EQ(reference->at("entityId").string(), "Symbols:306");
+}
+
+/// Resolves an interior P-Code address to its typed global owner when the indexed callback is exact-address only.
+TEST(RuntimeRpcGeneratedFunctionArtifact, ResolvesInteriorGlobalReferenceToContainingTypedSymbol) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001100U};
+    constexpr std::uint64_t member_address{global_address + 0x18U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"interior-typed-global"}, core::Address{ram, 0x140001000U}};
+    function.name = "interior_typed_global";
+
+    core::DataTypeDescriptor global_type;
+    global_type.id = "type.test.function_pointer_table";
+    global_type.name = "function_pointer_table";
+    global_type.kind = core::DataTypeKind::array;
+    global_type.size = 0x100U;
+
+    core::Symbol global;
+    global.id = core::EntityId{"Symbols:960"};
+    global.kind = core::SymbolKind::data;
+    global.name = "function_pointers_2";
+    global.address = core::Address{ram, global_address};
+    global.data_type = core::DataTypeId{global_type.id};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001000(void) { (void)function_pointers_2[3]; return; }\n";
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 1U,
+        .space = "ram",
+        .offset = member_address,
+        .size = 8U,
+        .high_variable_name = "function_pointers_2",
+    });
+    decompilation.markup_nodes.push_back(core::DecompilationMarkupNode{
+        .id = 1U,
+        .element = "variable",
+        .content = "function_pointers_2",
+        .selectable = true,
+        .varnode_ref = 1U,
+    });
+    const std::array types{global_type};
+    const std::array symbols{global};
+    const std::array data_objects{core::DataObject{
+        .id = core::EntityId{"DataObjects:960"},
+        .range = core::AddressRange{core::Address{ram, global_address},
+                                    core::Address{ram, global_address + 0xffU}},
+        .type_state = core::FactState::present,
+        .type = core::DataTypeId{global_type.id},
+    }};
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, types, nullptr, {}, {}, {},
+        [global_address](const core::GeneratedGlobalSymbol& selected) -> std::optional<std::string> {
+            EXPECT_EQ(selected.id, "Symbols:960");
+            EXPECT_EQ(selected.address, global_address);
+            return "globals/default.h";
+        }, {}, source::GeneratedFunctionArtifactBuildMode::complete, {}, {}, {}, {}, symbols,
+        [global_address, &global](std::string_view space, std::uint64_t offset) -> const core::Symbol* {
+            return space == "ram" && offset == global_address ? std::addressof(global) : nullptr;
+        }, data_objects);
+
+    ASSERT_EQ(artifact.globals.size(), 1U);
+    EXPECT_EQ(artifact.globals.front().id, "Symbols:960");
+    EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("function_pointers_2[3]"), std::string::npos) << artifact.source;
 }
 
 /// Ensures an unmarked address constant resolves through its project symbol to a namespace and header.

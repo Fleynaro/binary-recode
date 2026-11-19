@@ -758,15 +758,10 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     global_address_offsets.erase(std::unique(global_address_offsets.begin(), global_address_offsets.end()),
                                  global_address_offsets.end());
     std::vector<core::Address> global_addresses;
-    std::vector<core::AddressRange> global_address_ranges;
     global_addresses.reserve(global_address_offsets.size());
-    global_address_ranges.reserve(global_address_offsets.size());
     const core::AddressSpaceId ram_space{"ram"};
-    for (const auto offset : global_address_offsets) {
-        core::Address address{ram_space, offset};
-        global_address_ranges.push_back(core::AddressRange{address, address});
-        global_addresses.push_back(std::move(address));
-    }
+    for (const auto offset : global_address_offsets)
+        global_addresses.emplace_back(ram_space, offset);
     const auto global_address_candidate_count =
         static_cast<std::int64_t>(std::min<std::size_t>(result->varnode_provenance.size(),
                                                         static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
@@ -778,12 +773,65 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                                               global_address_index_started)
             .count());
     const auto global_lookup_started = std::chrono::steady_clock::now();
-    auto selected_data_objects = query->data_objects_starting_at(global_addresses);
+    // P-Code often references a member or array element inside a typed global. Resolve the object that covers each
+    // referenced address, then load the owning symbol at the object's start. Exact-address-only lookup loses the
+    // canonical global identity for these interior references and leaves generated functions without its header.
+    auto selected_data_objects = query->data_objects_covering_addresses(global_addresses);
     if (!selected_data_objects) {
         global_context_span.fail(selected_data_objects.error(), "load_function_data_objects");
         throw RpcError{-32001,
                        "Unable to read function global data objects: " + selected_data_objects.error().message};
     }
+    std::map<std::pair<std::string, std::uint64_t>, std::size_t> data_objects_by_reference_address;
+    std::vector<std::size_t> data_object_order(selected_data_objects->size());
+    std::iota(data_object_order.begin(), data_object_order.end(), 0U);
+    std::ranges::sort(data_object_order, [&](std::size_t left, std::size_t right) {
+        const auto& left_object = (*selected_data_objects)[left];
+        const auto& right_object = (*selected_data_objects)[right];
+        return std::tie(left_object.range.start.space, left_object.range.start.offset,
+                        left_object.range.end.offset, left_object.id) <
+               std::tie(right_object.range.start.space, right_object.range.start.offset,
+                        right_object.range.end.offset, right_object.id);
+    });
+    const auto prefer_larger_object_index = [&](std::size_t left, std::size_t right) {
+        const auto& left_object = (*selected_data_objects)[left];
+        const auto& right_object = (*selected_data_objects)[right];
+        const auto left_size = left_object.range.end.offset - left_object.range.start.offset;
+        const auto right_size = right_object.range.end.offset - right_object.range.start.offset;
+        if (left_size != right_size)
+            return left_size > right_size;
+        return left_object.id > right_object.id;
+    };
+    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(prefer_larger_object_index)> active_objects{
+        prefer_larger_object_index};
+    std::size_t next_object{};
+    for (const auto& address : global_addresses) {
+        while (next_object < data_object_order.size()) {
+            const auto index = data_object_order[next_object];
+            const auto& object = (*selected_data_objects)[index];
+            if (object.range.start.space != address.space || object.range.start.offset > address.offset)
+                break;
+            active_objects.push(index);
+            ++next_object;
+        }
+        while (!active_objects.empty() &&
+               (*selected_data_objects)[active_objects.top()].range.end.offset < address.offset)
+            active_objects.pop();
+        if (!active_objects.empty())
+            data_objects_by_reference_address.try_emplace({address.space.name(), address.offset},
+                                                           active_objects.top());
+    }
+    std::vector<core::Address> global_symbol_addresses = global_addresses;
+    global_symbol_addresses.reserve(global_addresses.size() + selected_data_objects->size());
+    for (const auto& data_object : *selected_data_objects)
+        global_symbol_addresses.push_back(data_object.range.start);
+    std::ranges::sort(global_symbol_addresses);
+    global_symbol_addresses.erase(std::unique(global_symbol_addresses.begin(), global_symbol_addresses.end()),
+                                  global_symbol_addresses.end());
+    std::vector<core::AddressRange> global_address_ranges;
+    global_address_ranges.reserve(global_symbol_addresses.size());
+    for (const auto& address : global_symbol_addresses)
+        global_address_ranges.push_back(core::AddressRange{address, address});
     std::vector<core::Symbol> function_global_symbols;
     for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
         auto selected_symbols = query->symbols_of_kind_in_address_ranges(kind, global_address_ranges);
@@ -799,12 +847,6 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         const auto& symbol = function_global_symbols[index];
         if (symbol.address)
             symbols_by_address[{symbol.address->space.name(), symbol.address->offset}].push_back(index);
-    }
-    std::map<std::pair<std::string, std::uint64_t>, std::size_t> data_objects_by_address;
-    for (std::size_t index{}; index < selected_data_objects->size(); ++index) {
-        const auto& data_object = (*selected_data_objects)[index];
-        data_objects_by_address.try_emplace({data_object.range.start.space.name(), data_object.range.start.offset},
-                                            index);
     }
     global_context_span.attribute("recode.source.function.global_address_count",
                                   static_cast<std::int64_t>(global_addresses.size()));
@@ -904,9 +946,18 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         .data_objects = std::span<const core::DataObject>{*selected_data_objects},
         .symbols = std::span<const core::Symbol>{function_global_symbols},
         .find_data_type = find_function_type,
-        .find_typed_global_symbol = [find_function_type, &function_global_symbols, &symbols_by_address](
+        .find_typed_global_symbol = [find_function_type, &function_global_symbols, &symbols_by_address,
+                                     &data_objects_by_reference_address, &selected_data_objects](
                                         std::string_view space, std::uint64_t offset) -> const core::Symbol* {
-            const auto indexed_address = symbols_by_address.find({std::string{space}, offset});
+            auto indexed_address = symbols_by_address.find({std::string{space}, offset});
+            if (indexed_address == symbols_by_address.end()) {
+                const auto object_address = data_objects_by_reference_address.find({std::string{space}, offset});
+                if (object_address != data_objects_by_reference_address.end()) {
+                    const auto& object = (*selected_data_objects)[object_address->second];
+                    indexed_address = symbols_by_address.find(
+                        {object.range.start.space.name(), object.range.start.offset});
+                }
+            }
             if (indexed_address == symbols_by_address.end())
                 return nullptr;
             const core::Symbol* selected{};
@@ -937,11 +988,12 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             }
             return selected;
         },
-        .find_data_object = [&selected_data_objects, &data_objects_by_address](
+        .find_data_object = [&selected_data_objects, &data_objects_by_reference_address](
                                 std::string_view space, std::uint64_t offset) -> const core::DataObject* {
-            const auto found = data_objects_by_address.find({std::string{space}, offset});
-            return found == data_objects_by_address.end() ? nullptr
-                                                          : std::addressof((*selected_data_objects)[found->second]);
+            const auto found = data_objects_by_reference_address.find({std::string{space}, offset});
+            return found == data_objects_by_reference_address.end()
+                       ? nullptr
+                       : std::addressof((*selected_data_objects)[found->second]);
         },
         .find_named_global_symbol = [&function_global_symbols, &symbols_by_address](
                                         std::string_view space, std::uint64_t offset) -> const core::Symbol* {

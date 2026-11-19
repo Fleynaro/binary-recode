@@ -391,6 +391,32 @@ TEST(SourceMaterializationTextRewrite, RewritesRawOffsetMembersWithoutTouchingCo
     EXPECT_NE(text.find("\"this_ptr->field_0x20\""), std::string::npos) << text;
 }
 
+/// Lowers missing raw-byte members reached through an indexed structure array using the selected element's address.
+TEST(SourceMaterializationTextRewrite, RewritesRawOffsetMembersThroughArrayElementAccess) {
+    std::string text = "void f(Handle* items, uint4 index) { items[index].field_0x3d &= 0xfb; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_offset_members(text, 4096U));
+    EXPECT_NE(text.find("(*((::std::uint8_t*)(&( items[index])) + 61U)) &= 0xfb"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RestoresNestedMembersFromByteBackedAggregateFields) {
+    std::string text =
+        "void f(Ptd* param_1) { (param_1->_setloc_data)._cachein[0] = L'C'; "
+        "auto raw = param_1->_setloc_data; } // param_1->_setloc_data._ignored\n"
+        "const char* note = \"param_1->_setloc_data._ignored\";";
+    const std::array members{source::OmittedAggregateMemberAccess{
+        .root_name = "param_1", .member_name = "_setloc_data", .aggregate_type = "QualifiedLocaleData",
+        .root_is_pointer = true}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(text, members, 4096U));
+    EXPECT_NE(text.find("(*static_cast<QualifiedLocaleData*>(static_cast<void*>(&param_1->_setloc_data)))"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("auto raw = param_1->_setloc_data"), std::string::npos) << text;
+    EXPECT_NE(text.find("// param_1->_setloc_data._ignored"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"param_1->_setloc_data._ignored\""), std::string::npos) << text;
+}
+
 /// Keeps a Ghidra fallback spelling when the selected imported type declares that member.
 TEST(SourceMaterializationTextRewrite, PreservesDeclaredRawOffsetMemberNames) {
     std::string text = "void f(Ped_* param_1) { param_1->field_0x18 = 3; param_1->field_0x20 = 4; }";
@@ -1222,6 +1248,43 @@ TEST(SourceMaterializationTextRewrite, KeepsAggregateReturnStorageAsTheFirstOrdi
     EXPECT_NE(text.find("write_text_ansi_nolock(&storage, fd, buffer, count)"), std::string::npos) << text;
     EXPECT_EQ(text.find("reinterpret_cast<"), std::string::npos) << text;
     EXPECT_EQ(text.find("recode_call::invoke"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ReconstructsPointerWrappedAggregateAtDirectCallBoundary) {
+    core::FunctionSnapshot callee;
+    callee.name = "__acrt_stdio_free_stream";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.stream_wrapper"}, .ordinal = 0U},
+    };
+    callee.signature = std::move(signature);
+    std::string text =
+        "void caller() {\n"
+        "  __acrt_stdio_free_stream(static_cast<__crt_stdio_stream_data_ *>(param_1));\n"
+        "  // __acrt_stdio_free_stream(static_cast<__crt_stdio_stream_data_ *>(param_1));\n"
+        "  const char* text = \"__acrt_stdio_free_stream(static_cast<__crt_stdio_stream_data_ *>(param_1))\";\n"
+        "}";
+    const auto body_start = text.find('{') + 1U;
+    const std::array arguments{
+        core::contracts::SourceMaterializationAggregatePointerArgument{
+            .parameter_index = 0U,
+            .aggregate_type_spelling = "__crt_stdio_stream_",
+            .member_pointer_type_spelling = "__crt_stdio_stream_data_*",
+        },
+    };
+
+    EXPECT_TRUE(SourceTextRewriter::rewrite_direct_call_aggregate_pointer_arguments(
+        text, body_start, callee, "__acrt_stdio_free_stream", arguments));
+    EXPECT_NE(text.find("__acrt_stdio_free_stream(__crt_stdio_stream_{static_cast<__crt_stdio_stream_data_ *>(param_1)})"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("// __acrt_stdio_free_stream(static_cast<__crt_stdio_stream_data_ *>(param_1));"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("\"__acrt_stdio_free_stream(static_cast<__crt_stdio_stream_data_ *>(param_1))\""),
+              std::string::npos)
+        << text;
 }
 
 /// Adds a native receiver conversion only to a direct call that passes the current `this_` expression.

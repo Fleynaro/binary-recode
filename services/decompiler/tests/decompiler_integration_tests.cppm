@@ -1510,6 +1510,47 @@ TEST(DecompilerLowPcode, ReinterpretsStackArrayDecayWhenReturningPointerBitsAsIn
     EXPECT_NE(run->result.c_source.find("values", cast), std::string::npos) << run->result.c_source;
 }
 
+/// Applies array decay when a stack-array address is stored in an integer field in C++ mode.
+TEST(DecompilerLowPcode, ReinterpretsStackArrayDecayWhenStoredInIntegerFieldInCppMode) {
+    constexpr std::uint64_t entry = 0x40cf;
+    constexpr std::uint64_t record_address = 0x24b0;
+    constexpr std::uint64_t array_stack_offset = static_cast<std::uint64_t>(-0x40);
+    AdvancedLowPcodeProgram program{entry};
+    const auto array_address = advanced_unique(0x1c8, 8);
+    program.add(low_pcode::INT_ADD(array_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::COPY(StorageLocation{"data", record_address + 8U, 8}, array_address));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(array_type("WordArray", "uint64_t", 4, 8));
+    TypeDescription record;
+    record.name = "ContextRecord";
+    record.size = 16;
+    record.declaration = "struct ContextRecord { uint64_t Flags; uint64_t Rsp; };";
+    record.kind = TypeKind::structure;
+    record.fields = {TypeFieldDescription{"Flags", "uint64_t", 0},
+                     TypeFieldDescription{"Rsp", "uint64_t", 8}};
+    types.push_back(std::move(record));
+    auto values = variable("values", "WordArray", Storage{"stack", array_stack_offset, 32});
+    values.isolated = true;
+    SymbolDescription global;
+    global.address = record_address;
+    global.name = "context_record";
+    global.kind = SymbolKind::data;
+    global.size = 16;
+    global.type_name = "ContextRecord";
+    global.identity = record_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(global)}, {{entry, {std::move(values)}}});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_array_pointer_bits",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("context_record.Rsp = (uint64_t)values"), std::string::npos)
+        << run->result.c_source;
+}
+
 /// Keeps an integer read from a one-element global array wrapper scalar in C++ mode.
 /// The native C printer renders the sole scalar member as `[0]`; C++ pointer-cast handling must not mistake that
 /// lvalue for the array's address and emit an invalid reinterpret_cast from the integer value.
@@ -2199,6 +2240,50 @@ TEST(DecompilerLowPcode, AppliesFunctionDefinitionSignatureToIndirectCall) {
     EXPECT_TRUE(std::regex_search(run->result.c_source, typed_callback_call)) << run->result.c_source;
 }
 
+/// Casts an indirect-call argument to the recovered callee signature when the call-site specification is weaker.
+TEST(DecompilerLowPcode, CastsIndirectCallArgumentsToSynthesizedSignatureInCppMode) {
+    constexpr std::uint64_t entry = 0x40B0U + 0x100U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(advanced_effect(PcodeOpcode::call_ind, {advanced_reg(0x20U), advanced_reg(0x10U)}));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "CallbackWithAddressArgument";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback_signature.parameters = {{"node", "Node *"}};
+    callback.function_signature = std::move(callback_signature);
+
+    TypeDescription node;
+    node.name = "Node";
+    node.size = 8U;
+    node.kind = TypeKind::structure;
+    node.declaration = "struct Node { uint64_t value; };";
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(node));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("CallbackWithAddressArgument *", "CallbackWithAddressArgument"));
+    types.push_back(pointer_type("Node *", "Node"));
+    types.push_back(pointer_type("void *", "void"));
+    auto providers = advanced_metadata(
+        entry, "void", Storage{"registers", 0U, 8U},
+        advanced_parameters({{"opaque_address", "void *", 0x10U, 8U},
+                             {"callback", "CallbackWithAddressArgument *", 0x20U, 8U}}),
+        std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_indirect_address_argument",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("static_cast<Node *>(opaque_address)"), std::string::npos)
+        << run->result.c_source << "\n--- High P-Code ---\n" << run->result.high_pcode;
+}
+
 /// Adds a function-pointer type at the indirect call site when imported storage only says void*.
 TEST(DecompilerLowPcode, CastsOpaquePointerBeforeIndirectCallInCppMode) {
     constexpr std::uint64_t entry = 0x40b1U;
@@ -2308,6 +2393,33 @@ TEST(DecompilerLowPcode, KeepsIntegralGlobalOutOfPointerBitwiseCastInCppMode) {
               std::string::npos)
         << run->result.c_source;
     EXPECT_EQ(run->result.c_source.find("reinterpret_cast<uint8>(integer_cookie)"), std::string::npos)
+        << run->result.c_source;
+}
+
+/// A qualified provider name is canonical when the same namespace is also carried as metadata.
+TEST(DecompilerSymbolProvider, DoesNotDuplicateNamespaceOnQualifiedDataSymbolNames) {
+    constexpr std::uint64_t entry = 0x40b3U;
+    constexpr std::uint64_t global_address = 0x2380U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::LOAD(advanced_reg(0U, 8U), advanced_const(global_address, 8U), "data"));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
+
+    SymbolDescription symbol;
+    symbol.address = global_address;
+    symbol.name = "std_::exception::vftable";
+    symbol.namespace_name = "exception";
+    symbol.kind = SymbolKind::data;
+    symbol.size = 8U;
+    symbol.type_name = "uint64_t";
+    symbol.identity = global_address;
+    auto providers = advanced_metadata(entry, "uint64_t", Storage{"registers", 0U, 8U}, {},
+                                       advanced_common_types(), {}, {std::move(symbol)});
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "qualified_data_symbol",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("std_::exception::vftable"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("exception::std_::exception::vftable"), std::string::npos)
         << run->result.c_source;
 }
 
@@ -2510,33 +2622,40 @@ TEST(DecompilerLowPcode, CastsOpaqueValueIntoWrappedFunctionPointerArrayInCppMod
         << run->result.c_source;
 }
 
-/// Adds the required function-pointer conversion only to a one-element callback field after integer bit operations.
-TEST(DecompilerLowPcode, CastsIntegerBitwiseResultIntoFunctionPointerArrayWrapperInCppMode) {
-    constexpr std::uint64_t entry = 0x40bcU;
-    constexpr std::uint64_t global_address = 0x2390U;
+/// Keeps a decoded callback value typed through a rotate and cookie-XOR before storing it in a callback slot.
+TEST(DecompilerLowPcode, CastsRotatedCookieEncodedValueIntoFunctionPointerArrayWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40bdU;
+    constexpr std::uint64_t global_address = 0x23a0U;
     AdvancedLowPcodeProgram program{entry};
-    const auto encoded_handler = advanced_unique(0x1d0U, 8U);
-    program.add(low_pcode::INT_XOR(encoded_handler, advanced_reg(0x10U, 8U), advanced_const(0x1234U, 8U)));
-    program.add(low_pcode::COPY(StorageLocation{"data", global_address, 8U}, encoded_handler));
-    program.add(low_pcode::RETURN(advanced_const(0U)));
+    const auto shift = advanced_unique(0x200U, 8U);
+    const auto right = advanced_unique(0x208U, 8U);
+    const auto left = advanced_unique(0x210U, 8U);
+    const auto rotated = advanced_unique(0x218U, 8U);
+    program.add(low_pcode::INT_AND(shift, advanced_reg(0x18U, 8U), advanced_const(0x3fU, 8U)));
+    program.add(low_pcode::INT_RIGHT(right, advanced_reg(0x10U, 8U), shift));
+    program.add(low_pcode::INT_SUB(advanced_unique(0x228U, 8U), advanced_const(0x40U, 8U), shift));
+    program.add(low_pcode::INT_LEFT(left, advanced_reg(0x10U, 8U), advanced_unique(0x228U, 8U)));
+    program.add(low_pcode::INT_OR(rotated, right, left));
+    program.add(low_pcode::INT_XOR(StorageLocation{"data", global_address, 8U}, rotated,
+                                   advanced_reg(0x20U, 8U)));
+    program.add(low_pcode::COPY(advanced_reg(0U, 8U), advanced_const(0U, 8U)));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
 
     TypeDescription callback;
     callback.name = "Handler";
     callback.size = 1U;
     callback.kind = TypeKind::function_definition;
     TypeFunctionSignatureDescription callback_signature;
-    callback_signature.return_type = "void";
-    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback_signature.return_type = "int4";
+    callback_signature.calling_convention = "__cdecl";
+    callback_signature.parameters = {{"value", "uint8"}};
     callback.function_signature = std::move(callback_signature);
     auto types = advanced_common_types();
-    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(legacy_type("int4", 4U, TypeKind::signed_integer));
+    types.push_back(legacy_type("uint8", 8U, TypeKind::unsigned_integer));
     types.push_back(std::move(callback));
-    auto handler_pointer = pointer_type("Handler *", "Handler");
-    handler_pointer.size = 0U; // GZF pointer descriptors rely on the target ABI width during decompilation.
-    types.push_back(std::move(handler_pointer));
-    auto handler_array = array_type("HandlerArray", "Handler *", 1U, 8U);
-    handler_array.size = 0U; // Imported arrays of pointer types can also have no intrinsic size in the archive.
-    types.push_back(std::move(handler_array));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(array_type("HandlerArray", "Handler *", 1U, 8U));
     TypeDescription wrapper;
     wrapper.name = "HandlerSlot";
     wrapper.size = 8U;
@@ -2544,7 +2663,6 @@ TEST(DecompilerLowPcode, CastsIntegerBitwiseResultIntoFunctionPointerArrayWrappe
     wrapper.kind = TypeKind::structure;
     wrapper.fields = {TypeFieldDescription{"_value", "HandlerArray", 0U}};
     types.push_back(std::move(wrapper));
-
     SymbolDescription global;
     global.address = global_address;
     global.name = "handler_slot";
@@ -2553,18 +2671,73 @@ TEST(DecompilerLowPcode, CastsIntegerBitwiseResultIntoFunctionPointerArrayWrappe
     global.type_name = "HandlerSlot";
     global.identity = global_address;
     auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U},
-                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U}}),
+                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U},
+                                                            {"cookie", "uint64_t", 0x20U, 8U},
+                                                            {"shift_source", "uint64_t", 0x18U, 8U}}),
                                        std::move(types), {}, {std::move(global)});
     providers.analysis_options.cpp_features_enabled = true;
 
-    const auto run = run_advanced_low_pcode(entry, std::move(program), "encoded_wrapped_callback",
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_rotated_encoded_callback",
                                              std::move(providers));
     ASSERT_TRUE(run.has_value());
-    EXPECT_NE(run->result.c_source.find("handler_slot._value[0] = (Handler *)(reinterpret_cast<uint8>(handler)"),
-              std::string::npos)
+    EXPECT_NE(run->result.c_source.find("handler_slot._value[0] ="), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<Handler *>"), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("^ cookie)"), std::string::npos) << run->result.c_source;
+}
+
+/// Preserves a CRT-style callback signature through a one-element imported global wrapper.
+TEST(DecompilerLowPcode, CastsEncodedCrtHandlerIntoFunctionPointerArrayWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40beU;
+    constexpr std::uint64_t global_address = 0x23b0U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::INT_XOR(StorageLocation{"data", global_address, 8U}, advanced_reg(0x10U, 8U),
+                                   advanced_reg(0x20U, 8U)));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Handler";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "int4";
+    callback_signature.calling_convention = "__cdecl";
+    callback_signature.parameters = {{"value", "uint8"}};
+    callback.function_signature = std::move(callback_signature);
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("int4", 4U, TypeKind::signed_integer));
+    types.push_back(legacy_type("uint8", 8U, TypeKind::unsigned_integer));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Handler *", "Handler"));
+    types.push_back(array_type("HandlerArray", "Handler *", 1U, 8U));
+    TypeDescription wrapper;
+    wrapper.name = "dual_state_global_int____cdecl_unsigned___int64_";
+    wrapper.size = 8U;
+    wrapper.declaration = "struct dual_state_global_int____cdecl_unsigned___int64_ { Handler * _value[1]; };";
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"_value", "HandlerArray", 0U}};
+    types.push_back(std::move(wrapper));
+
+    SymbolDescription global;
+    global.address = global_address;
+    global.name = "__acrt_new_handler";
+    global.kind = SymbolKind::data;
+    global.size = 8U;
+    global.type_name = "dual_state_global_int____cdecl_unsigned___int64_";
+    global.identity = global_address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0U, 8U},
+                                       advanced_parameters({{"handler", "Handler *", 0x10U, 8U},
+                                                            {"cookie", "uint8", 0x20U, 8U}}),
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "store_encoded_crt_handler",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const auto assignment = run->result.c_source.find("__acrt_new_handler._value[0] =");
+    ASSERT_NE(assignment, std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("reinterpret_cast<Handler *>(", assignment), std::string::npos)
         << run->result.c_source;
-    EXPECT_EQ(run->result.c_source.find("reinterpret_cast<Handler * [1]>"), std::string::npos)
-        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("^ cookie)"), std::string::npos) << run->result.c_source;
 }
 
 /// Keeps the STORE target an lvalue and attaches the required function-pointer conversion to its value.

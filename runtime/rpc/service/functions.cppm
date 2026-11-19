@@ -26,6 +26,90 @@ using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 using recode::runtime::rpc::service::source::TypeRendering;
 
+namespace detail {
+
+/// Extracts ordinary native parameter identifiers, accounting for compiler-managed return storage when present.
+/// @param source Decompiled function text whose declaration and body remain owned by the facade.
+/// @param function_name Canonical function name used to locate the declaration before its parameter list.
+/// @param has_hidden_return_parameter Whether the native declaration begins with compiler-managed return storage.
+/// @return Ordinary parameter names in declaration order, excluding hidden return storage and an empty `void` list.
+[[nodiscard]] std::vector<std::string> source_parameter_names(std::string_view source,
+                                                               std::string_view function_name,
+                                                               bool has_hidden_return_parameter) {
+    auto name_offset = function_name.empty() ? std::string_view::npos : source.find(function_name);
+    auto open = name_offset == std::string_view::npos ? std::string_view::npos
+                                                     : source.find('(', name_offset + function_name.size());
+    if (open == std::string_view::npos)
+        open = source.find('(');
+    if (open == std::string_view::npos)
+        return {};
+
+    std::size_t close = open + 1U;
+    std::size_t depth = 1U;
+    for (; close < source.size() && depth != 0U; ++close) {
+        if (source[close] == '(')
+            ++depth;
+        else if (source[close] == ')')
+            --depth;
+    }
+    if (depth != 0U)
+        return {};
+    --close;
+
+    const auto trim = [](std::string_view value) {
+        const auto start = value.find_first_not_of(" \t\r\n");
+        if (start == std::string_view::npos)
+            return value.substr(value.size());
+        const auto end = value.find_last_not_of(" \t\r\n");
+        return value.substr(start, end - start + 1U);
+    };
+    std::vector<std::string> names;
+    std::size_t parameter_start = open + 1U;
+    std::size_t nested_parentheses = 0U;
+    std::size_t nested_brackets = 0U;
+    const auto append_parameter_name = [&](std::string_view parameter) {
+        parameter = trim(parameter);
+        if (parameter.empty() || parameter == "void" || parameter == "...")
+            return;
+        auto end = parameter.size();
+        while (end > 0U && std::isspace(static_cast<unsigned char>(parameter[end - 1U])))
+            --end;
+        auto start = end;
+        while (start > 0U) {
+            const auto character = static_cast<unsigned char>(parameter[start - 1U]);
+            if (std::isalnum(character) == 0 && parameter[start - 1U] != '_')
+                break;
+            --start;
+        }
+        if (start == end)
+            return;
+        const auto candidate = parameter.substr(start, end - start);
+        if (!std::isalpha(static_cast<unsigned char>(candidate.front())) && candidate.front() != '_')
+            return;
+        names.emplace_back(candidate);
+    };
+    for (std::size_t cursor = open + 1U; cursor < close; ++cursor) {
+        if (source[cursor] == '(')
+            ++nested_parentheses;
+        else if (source[cursor] == ')' && nested_parentheses != 0U)
+            --nested_parentheses;
+        else if (source[cursor] == '[')
+            ++nested_brackets;
+        else if (source[cursor] == ']' && nested_brackets != 0U)
+            --nested_brackets;
+        else if (source[cursor] == ',' && nested_parentheses == 0U && nested_brackets == 0U) {
+            append_parameter_name(source.substr(parameter_start, cursor - parameter_start));
+            parameter_start = cursor + 1U;
+        }
+    }
+    append_parameter_name(source.substr(parameter_start, close - parameter_start));
+    if (has_hidden_return_parameter && !names.empty())
+        names.erase(names.begin());
+    return names;
+}
+
+} // namespace detail
+
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
 /// for the lifetime of the per-request service; the project facade keeps shared ownership of the active project.
@@ -1030,7 +1114,8 @@ public:
                 if (!previous_signature)
                     previous_signature = context_.recover_signature(function, generated->source);
                 // An analyzed signature can use PDB names while its body retains native param_N identifiers.
-                native_source_parameter_names = source_parameter_names(generated->source, function.name);
+                native_source_parameter_names = detail::source_parameter_names(
+                    generated->source, function.name, generated->has_hidden_return_parameter);
             }
         }
         std::vector<std::string> native_parameter_names;
@@ -2603,88 +2688,6 @@ private:
             rendered.markdown += lines[index];
         }
         return rendered;
-    }
-
-    /// Extracts native parameter identifiers from one decompiler declaration for prototype-to-body overlays.
-    /// @param source Decompiled function text whose declaration and body remain owned by the facade.
-    /// @param function_name Canonical function name used to locate the declaration before its parameter list.
-    /// @return Parameter names in declaration order, excluding the special empty `void` parameter list.
-    [[nodiscard]] static std::vector<std::string> source_parameter_names(std::string_view source,
-                                                                          std::string_view function_name) {
-        auto name_offset = function_name.empty() ? std::string_view::npos : source.find(function_name);
-        auto open = name_offset == std::string_view::npos ? std::string_view::npos
-                                                         : source.find('(', name_offset + function_name.size());
-        if (open == std::string_view::npos)
-            open = source.find('(');
-        if (open == std::string_view::npos)
-            return {};
-
-        std::size_t close = open + 1U;
-        std::size_t depth = 1U;
-        for (; close < source.size() && depth != 0U; ++close) {
-            if (source[close] == '(')
-                ++depth;
-            else if (source[close] == ')')
-                --depth;
-        }
-        if (depth != 0U)
-            return {};
-        --close;
-
-        /// Removes only surrounding declaration whitespace before extracting one identifier.
-        /// @param value One native C parameter declaration or subrange.
-        /// @return The same view without leading or trailing ASCII whitespace.
-        const auto trim = [](std::string_view value) {
-            const auto start = value.find_first_not_of(" \t\r\n");
-            if (start == std::string_view::npos)
-                return value.substr(value.size());
-            const auto end = value.find_last_not_of(" \t\r\n");
-            return value.substr(start, end - start + 1U);
-        };
-        std::vector<std::string> names;
-        std::size_t parameter_start = open + 1U;
-        std::size_t nested_parentheses = 0U;
-        std::size_t nested_brackets = 0U;
-        /// Appends the final ordinary identifier from one comma-delimited parameter declaration.
-        /// @param parameter Parameter declaration text with nested function/array commas already isolated.
-        /// @return No value; unidentifiable declarations are skipped so only exact source names become overlays.
-        const auto append_parameter_name = [&](std::string_view parameter) {
-            parameter = trim(parameter);
-            if (parameter.empty() || parameter == "void" || parameter == "...")
-                return;
-            auto end = parameter.size();
-            while (end > 0U && std::isspace(static_cast<unsigned char>(parameter[end - 1U])))
-                --end;
-            auto start = end;
-            while (start > 0U) {
-                const auto character = static_cast<unsigned char>(parameter[start - 1U]);
-                if (std::isalnum(character) == 0 && parameter[start - 1U] != '_')
-                    break;
-                --start;
-            }
-            if (start == end)
-                return;
-            const auto candidate = parameter.substr(start, end - start);
-            if (!std::isalpha(static_cast<unsigned char>(candidate.front())) && candidate.front() != '_')
-                return;
-            names.emplace_back(candidate);
-        };
-        for (std::size_t cursor = open + 1U; cursor < close; ++cursor) {
-            if (source[cursor] == '(')
-                ++nested_parentheses;
-            else if (source[cursor] == ')' && nested_parentheses != 0U)
-                --nested_parentheses;
-            else if (source[cursor] == '[')
-                ++nested_brackets;
-            else if (source[cursor] == ']' && nested_brackets != 0U)
-                --nested_brackets;
-            else if (source[cursor] == ',' && nested_parentheses == 0U && nested_brackets == 0U) {
-                append_parameter_name(source.substr(parameter_start, cursor - parameter_start));
-                parameter_start = cursor + 1U;
-            }
-        }
-        append_parameter_name(source.substr(parameter_start, close - parameter_start));
-        return names;
     }
 
     /// Encodes arbitrary UTF-8 filter bytes as lowercase hexadecimal for an unambiguous opaque cursor.

@@ -1836,6 +1836,42 @@ public:
                     for (const auto& parameter : callee.signature->parameters)
                         parameter_type_spellings.push_back(
                             context.type_name ? context.type_name(parameter.type.value()) : std::string{});
+
+                    std::vector<core::contracts::SourceMaterializationAggregatePointerArgument>
+                        aggregate_pointer_arguments;
+                    for (std::size_t parameter_index{};
+                         parameter_index < callee.signature->parameters.size(); ++parameter_index) {
+                        const auto* aggregate = resolve_typedef(
+                            callee.signature->parameters[parameter_index].type.value());
+                        if (aggregate == nullptr ||
+                            (aggregate->kind != core::DataTypeKind::structure &&
+                             aggregate->kind != core::DataTypeKind::union_type) ||
+                            aggregate->fields.size() != 1U || aggregate->fields.front().offset != 0U ||
+                            aggregate->fields.front().bit_size != 0U)
+                            continue;
+                        const auto* member_pointer = resolve_typedef(aggregate->fields.front().type_id);
+                        if (member_pointer == nullptr || member_pointer->kind != core::DataTypeKind::pointer ||
+                            member_pointer->element_type.empty() || aggregate->size == 0U ||
+                            (member_pointer->size != 0U && member_pointer->size > aggregate->size))
+                            continue;
+                        const auto* pointee = resolve_typedef(member_pointer->element_type);
+                        if (pointee == nullptr || pointee->kind == core::DataTypeKind::function_definition)
+                            continue;
+                        const auto aggregate_spelling = context.type_name
+                                                            ? context.type_name(
+                                                                  callee.signature->parameters[parameter_index]
+                                                                      .type.value())
+                                                            : std::string{};
+                        const auto member_pointer_spelling =
+                            context.type_name ? context.type_name(aggregate->fields.front().type_id) : std::string{};
+                        if (!aggregate_spelling.empty() && !member_pointer_spelling.empty())
+                            aggregate_pointer_arguments.push_back(
+                                {parameter_index, aggregate_spelling, member_pointer_spelling});
+                    }
+                    static_cast<void>(context.materialization_service
+                                          ->rewrite_direct_call_aggregate_pointer_arguments(
+                                              artifact.source, function_body_open + 1U, callee,
+                                              context.function_source_name(callee), aggregate_pointer_arguments));
                     static_cast<void>(context.materialization_service->rewrite_character_string_literal_arguments(
                         artifact.source, function_body_open + 1U, callee,
                         context.function_source_name(callee), parameter_type_spellings));
@@ -2635,8 +2671,10 @@ private:
     /// @return A typed project data symbol containing the reference, with deterministic alias selection.
     [[nodiscard]] static const core::Symbol* typed_global_symbol_for(
         const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
-        if (context.find_typed_global_symbol)
-            return context.find_typed_global_symbol(space, offset);
+        if (context.find_typed_global_symbol) {
+            if (const auto* symbol = context.find_typed_global_symbol(space, offset))
+                return symbol;
+        }
         const core::Symbol* selected{};
         std::uint32_t selected_size = std::numeric_limits<std::uint32_t>::max();
         for (const auto& symbol : context.symbols) {

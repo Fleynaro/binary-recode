@@ -9,6 +9,7 @@ export module recode.runtime.rpc.tests.function_listing;
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.service.backend_state;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.protocol.error;
@@ -26,6 +27,22 @@ namespace rpc_service = recode::runtime::rpc::service;
 namespace telemetry = recode::observability::telemetry;
 
 namespace {
+
+/// Removes the compiler-managed sret argument before native parameter names are matched to editable ordinals.
+TEST(RuntimeRpcFunction, SourceParameterNamesExcludeHiddenReturnStorage) {
+    constexpr std::string_view source{
+        "pair * GetRangeOfTrysToCheck(pair *__return_storage_ptr__, TryBlockMap *param_1, int4 param_2, "
+        "_xDISPATCHER_CONTEXT *param_3, _s_FuncInfo *param_4, int4 param_5) { return __return_storage_ptr__; }"};
+
+    const auto ordinary_names = rpc_service::detail::source_parameter_names(
+        source, "GetRangeOfTrysToCheck", true);
+    const auto names_without_hidden_return = rpc_service::detail::source_parameter_names(
+        source, "GetRangeOfTrysToCheck", false);
+
+    EXPECT_EQ(ordinary_names, (std::vector<std::string>{"param_1", "param_2", "param_3", "param_4", "param_5"}));
+    EXPECT_EQ(names_without_hidden_return,
+              (std::vector<std::string>{"__return_storage_ptr__", "param_1", "param_2", "param_3", "param_4", "param_5"}));
+}
 
 /// Confirms function entry lookup binary-searches the canonical ordered vector and preserves duplicate-entry order.
 TEST(RuntimeRpcBackendState, FunctionEntryLookupUsesStableSortedVector) {

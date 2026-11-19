@@ -2826,9 +2826,6 @@ public:
         // These imported CRT entry points already have platform declarations in the target's C runtime headers.
         // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
         const bool platform_declares_function = function.name == "__doserrno" || function.name == "_msize_base";
-        if (!platform_declares_function && declaration.find("_EXCEPTION_POINTERS*") != std::string::npos &&
-            std::ranges::find(type_includes, "types/ghidra/_root/composite_data_types.h") == type_includes.end())
-            header += "struct _EXCEPTION_POINTERS;\n\n";
         const bool member_function = signature && signature->this_call;
         const auto qualified_function_name = TypeRendering::source_qualified_function_name(
             function.name, function.namespace_name, context.source_namespace_name);

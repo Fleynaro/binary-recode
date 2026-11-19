@@ -6003,6 +6003,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             });
         return found == enumerated_symbols.end() ? nullptr : &*found;
     };
+    const auto qualified_symbol_name = [](const std::string& name, const std::string& namespace_name) {
+        // Provider records may carry a fully scoped source spelling in `name` while also preserving the
+        // namespace that owns it. Parsing that qualified name as-is avoids creating paths such as
+        // `exception::std_::exception::vftable` from the valid `std_::exception::vftable` spelling.
+        if (name.find("::") != std::string::npos || namespace_name.empty())
+            return name;
+        return namespace_name + "::" + name;
+    };
     auto add_function_symbol = [&](std::uint64_t address, const std::string& name, const std::string& namespace_name) {
         if (ghidra::Funcdata* existing = state_->architecture->symboltab->getGlobalScope()->queryFunction(
                 ghidra::Address(code_space, address))) {
@@ -6019,9 +6027,9 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
         ghidra::Scope* scope = state_->architecture->symboltab->getGlobalScope();
         std::string basename = name;
-        if (!namespace_name.empty()) {
-            scope = state_->architecture->symboltab->findCreateScopeFromSymbolName(namespace_name + "::" + name,
-                                                                                   basename, scope);
+        const auto qualified_name = qualified_symbol_name(name, namespace_name);
+        if (qualified_name.find("::") != std::string::npos) {
+            scope = state_->architecture->symboltab->findCreateScopeFromSymbolName(qualified_name, basename, scope);
         }
         ghidra::FunctionSymbol* created = scope->addFunction(ghidra::Address(code_space, address), basename);
         if (created == nullptr) {
@@ -6039,7 +6047,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             // provider spelling so direct and indirect calls print identically.
             created->setProviderInfo(name, created->getType());
         }
-        if (!namespace_name.empty()) {
+        if (qualified_name.find("::") != std::string::npos) {
             // Match `database_ghidra.cc`, `ScopeGhidraNamespace::addMapInternal`:
             // namespace-owned function mappings participate in address lookup.
             state_->architecture->symboltab->addRange(scope, code_space, address, address);
@@ -6095,9 +6103,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
         ghidra::Scope* scope = state_->architecture->symboltab->getGlobalScope();
         std::string basename = symbol.name;
-        if (!symbol.namespace_name.empty()) {
+        const auto qualified_name = qualified_symbol_name(symbol.name, symbol.namespace_name);
+        if (qualified_name.find("::") != std::string::npos) {
             scope = state_->architecture->symboltab->findCreateScopeFromSymbolName(
-                symbol.namespace_name + "::" + symbol.name, basename, scope);
+                qualified_name, basename, scope);
         }
         const std::uint64_t identity = symbol.alias_identity != 0 ? symbol.alias_identity : symbol.identity;
         ghidra::MapEntry* mapping = nullptr;
@@ -6117,7 +6126,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         if (mapping == nullptr) {
             throw std::runtime_error("Native symbol database rejected provider data symbol: " + symbol.name);
         }
-        if (!symbol.namespace_name.empty()) {
+        if (qualified_name.find("::") != std::string::npos) {
             // Native Ghidra's `ScopeGhidraNamespace::addMapInternal` adds the
             // mapped range to a namespace so address-based symbol resolution
             // can discover it without flattening the qualified name.

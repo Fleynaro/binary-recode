@@ -323,6 +323,62 @@ TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeAndDem
     EXPECT_EQ(header.find("namespace __FrameHandler3"), std::string::npos) << header;
 }
 
+/// Resolves an unqualified global pointer type to its complete declaration when GZF repeats forward-only descriptors.
+TEST(SourceMaterializationService, FunctionHeaderUsesCompleteGlobalTypeForAmbiguousImportedPointerSpelling) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    auto& function = input.functions.front();
+    function.name = "filt0";
+    function.namespace_name = "`__FrameHandler3::CxxCallCatchBlock'::__l1";
+    function.namespace_id = core::NamespaceId{"namespace.frame-handler-filter"};
+    input.decompilations.front().c_source = "void filt0(_EXCEPTION_POINTERS* param_1) { return; }\n";
+    input.function_artifacts.front().source = input.decompilations.front().c_source;
+
+    core::DataTypeDescriptor forward;
+    forward.id = "type.exception-pointers.forward";
+    forward.name = "_EXCEPTION_POINTERS";
+    forward.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor definition;
+    definition.id = "type.exception-pointers.definition";
+    definition.name = "_EXCEPTION_POINTERS";
+    definition.kind = core::DataTypeKind::structure;
+    definition.size = 16U;
+    definition.alignment = 8U;
+    definition.fields = {core::DataTypeField{.id = "field.exception-pointers.record",
+                                             .name = "ExceptionRecord",
+                                             .type_id = "type.opaque-pointer",
+                                             .offset = 0U,
+                                             .length = 8U,
+                                             .ordinal = 0U},
+                         core::DataTypeField{.id = "field.exception-pointers.context",
+                                             .name = "ContextRecord",
+                                             .type_id = "type.opaque-pointer",
+                                             .offset = 8U,
+                                             .length = 8U,
+                                             .ordinal = 1U}};
+    auto module_definition = definition;
+    module_definition.id = "type.exception-pointers.module-definition";
+    const std::array forward_ids{forward.id};
+    const std::array definition_ids{definition.id};
+    input.types = {forward, definition, module_definition};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.exception-pointers.forward", "types/ghidra/_global/part_000.h", forward_ids),
+        type_source_file("types.exception-pointers.definition", "types/ghidra/_global/part_002.h", definition_ids),
+        type_source_file("types.exception-pointers.module-definition", "types/ghidra/excpt/excpt.h",
+                         std::array<std::string, 1>{module_definition.id}),
+    };
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("#include \"types/ghidra/_global/part_002.h\""), std::string::npos) << header;
+    EXPECT_EQ(header.find("struct _EXCEPTION_POINTERS;"), std::string::npos) << header;
+    EXPECT_NE(header.find("void filt0(_EXCEPTION_POINTERS* param_1);"), std::string::npos) << header;
+}
+
 TEST(SourceMaterializationService, RendersTypeDeclarationsInGenericFileWithStableMapsDigestAndIncludeIdentity) {
     const service::SourceMaterializationService renderer;
     const auto input = make_type_materialization_input();

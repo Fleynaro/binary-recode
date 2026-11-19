@@ -4515,8 +4515,8 @@ TEST(DecompilerServiceTypeProvider, ResolvesSyntheticPrimitivePointerWithoutWhit
     EXPECT_EQ(projected->element_type, "int8");
 }
 
-/// Prevents flattened PDB union alternatives from invalidating prototypes that merely point at the containing type.
-TEST(DecompilerServiceTypeProvider, KeepsOverlappingPdbAggregateOpaqueForNativeLayout) {
+/// Omits unsupported overlapping alternatives while retaining independent fields at later byte offsets.
+TEST(DecompilerServiceTypeProvider, KeepsNonOverlappingFieldsAfterPdbAggregateOverlay) {
     auto types = std::make_shared<ProjectTypeSnapshot>();
     core::DataTypeDescriptor context_type;
     context_type.id = "type.test.context";
@@ -4538,8 +4538,40 @@ TEST(DecompilerServiceTypeProvider, KeepsOverlappingPdbAggregateOpaqueForNativeL
     EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::structure);
     EXPECT_EQ(projected->size, 32U);
     EXPECT_TRUE(projected->explicit_layout);
-    EXPECT_TRUE(projected->fields.empty());
+    ASSERT_EQ(projected->fields.size(), 1U);
+    EXPECT_EQ(projected->fields.front().name, "Tail");
+    EXPECT_EQ(projected->fields.front().offset, 16U);
     EXPECT_TRUE(projected->bitfields.empty());
+}
+
+/// Keeps GZF fields such as nTryBlocks available after an overlapping initial union/bitfield region.
+TEST(DecompilerServiceTypeProvider, RetainsGzfMembersFollowingAnUnrepresentableOverlay) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor function_info;
+    function_info.id = "type.test.function_info";
+    function_info.name = "_s_FuncInfo";
+    function_info.kind = core::DataTypeKind::structure;
+    function_info.size = 40U;
+    function_info.alignment = 8U;
+    function_info.source_archive = "ghidra.gzf";
+    function_info.fields = {{"type.test.function_info.magic", "magicNumber", "type.uint4", 0U, 4U},
+                            {"type.test.function_info.flags", "bbtFlags", "type.uint1", 3U, 1U},
+                            {"type.test.function_info.max_state", "maxState", "type.uint4", 4U, 4U},
+                            {"type.test.function_info.try_blocks", "nTryBlocks", "type.uint4", 12U, 4U},
+                            {"type.test.function_info.try_map", "dispTryBlockMap", "type.int4", 16U, 4U}};
+    types->by_id.emplace(function_info.id, function_info);
+
+    QueryTypeProvider provider{types, {}};
+    const auto projected = provider.type_named(function_info.id);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->fields.size(), 3U);
+    EXPECT_EQ(projected->fields[0].name, "maxState");
+    EXPECT_EQ(projected->fields[0].offset, 4U);
+    EXPECT_EQ(projected->fields[1].name, "nTryBlocks");
+    EXPECT_EQ(projected->fields[1].offset, 12U);
+    EXPECT_EQ(projected->fields[2].name, "dispTryBlockMap");
+    EXPECT_EQ(projected->fields[2].offset, 16U);
 }
 
 /// Retains declared CodeView field offsets and aggregate size for a PDB structure with reduced tail alignment.
