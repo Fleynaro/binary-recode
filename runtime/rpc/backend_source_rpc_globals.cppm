@@ -838,6 +838,41 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         function_dependency_span.result("skipped_declaration_file");
         function_dependency_span.end();
 
+        // Recovered signatures can retain a native pointer spelling instead of a descriptor ID. Seed the
+        // file-local type closure from the same pointee spelling used by the header renderer. Exact namespace
+        // lookup keeps a same-named type in another namespace from becoming a dependency of this declaration.
+        std::vector<core::contracts::ProjectModelDataTypeNameOwnerCandidate> native_pointees;
+        std::set<std::string> seen_pointees;
+        const auto enqueue_pointee = [&](std::string_view pointee) {
+            if (!seen_pointees.emplace(pointee).second)
+                return;
+            const auto separator = pointee.rfind("::");
+            native_pointees.push_back({
+                std::string{separator == std::string_view::npos ? pointee : pointee.substr(separator + 2U)},
+                separator == std::string_view::npos ? std::string{} : std::string{pointee.substr(0U, separator)},
+            });
+        };
+        for (const auto& id : pending_type_ids)
+            if (const auto pointee = TypeRendering::native_pointer_pointee_name(id))
+                enqueue_pointee(*pointee);
+        for (const auto& artifact : input.function_artifacts)
+            if (!artifact.signature)
+                for (const auto& pointee : source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(
+                         artifact.source))
+                    enqueue_pointee(pointee);
+        constexpr auto pointee_batch_size = core::contracts::maximum_project_model_type_name_owner_lookup_count;
+        for (std::size_t offset{}; offset < native_pointees.size(); offset += pointee_batch_size) {
+            const auto count = std::min(pointee_batch_size, native_pointees.size() - offset);
+            const auto owners = query->data_type_name_owners_checked(
+                std::span<const core::contracts::ProjectModelDataTypeNameOwnerCandidate>{native_pointees}
+                    .subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve native pointer types for the generated header: " +
+                                           owners.error().message};
+            for (const auto& owner : *owners)
+                enqueue_type(owner.type_id);
+        }
+
         telemetry::Span dependency_span{"source.header_file.type_dependency_prefetch",
                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
         std::size_t batch_count{};
@@ -1498,6 +1533,16 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                 for (const auto& size : *sizes)
                     result.emplace_back(size.type_id, size.size);
                 return result;
+            },
+            .lookup_function_entries = [query](std::span<const core::Address> addresses) {
+                const auto functions = query->function_prototypes_at(addresses);
+                if (!functions)
+                    return core::Result<std::vector<core::Address>>{std::unexpected(functions.error())};
+                std::vector<core::Address> entries;
+                entries.reserve(functions->size());
+                for (const auto& function : *functions)
+                    entries.push_back(function.entry);
+                return core::Result<std::vector<core::Address>>{std::move(entries)};
             },
         });
     if (!resolved)

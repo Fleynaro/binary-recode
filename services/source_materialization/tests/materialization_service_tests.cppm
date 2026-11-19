@@ -1462,6 +1462,7 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
     input.function_artifacts = {
         {"function.main",
          "#include \"functions/main.h\"\n#include \"functions/obsolete/old.h\"\n"
+         "#include \"classes/initial/EntityMethods.h\"\n"
          "#include \"types/player.h\"\n"
          "namespace game {\nvoid update() { return; }\n} // namespace game\n",
          std::nullopt},
@@ -1476,6 +1477,8 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
         core::GeneratedSourceFile{"globals.default", "globals/default.h", core::GeneratedSourceFileKind::header},
         core::GeneratedSourceFile{"functions.main.header", "functions/main.h", core::GeneratedSourceFileKind::header},
         core::GeneratedSourceFile{"functions.reset.header", "functions/reset.h", core::GeneratedSourceFileKind::header},
+        core::GeneratedSourceFile{"classes.grouped.methods", "classes/grouped/EntityMethods.h",
+                                  core::GeneratedSourceFileKind::header},
     };
     input.include_source_map = false;
 
@@ -1488,6 +1491,8 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
     EXPECT_NE(content.find("#include \"globals/default.h\""), std::string::npos);
     EXPECT_NE(content.find("#include \"functions/main.h\""), std::string::npos);
     EXPECT_EQ(content.find("functions/obsolete/old.h"), std::string::npos);
+    EXPECT_EQ(content.find("classes/initial/EntityMethods.h"), std::string::npos);
+    EXPECT_NE(content.find("classes/grouped/EntityMethods.h"), std::string::npos);
     EXPECT_EQ(content.find("#include \"functions/game.h\""), std::string::npos);
     EXPECT_EQ(content.find("namespace game {\nnamespace game {"), std::string::npos);
     EXPECT_LT(content.find("// <recode-function id=\"function.main\">"),

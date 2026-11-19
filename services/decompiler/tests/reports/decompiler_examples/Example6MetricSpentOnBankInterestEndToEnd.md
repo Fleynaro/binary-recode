@@ -283,7 +283,7 @@ Basic Block 0 0x000140a6d120-0x000140a6d1e1
 0x000140a6d1ba:74:	u0x0000d200:1(0x000140a6d1ba:74) = #0x0:1
 0x000140a6d1ba:75:	*(ram,u0x00009d00(free)) = u0x0000d200:1(free)
 0x000140a6d1bf:76:	RSP(0x000140a6d1bf:76) = RSP(free) - #0x8
-0x000140a6d1bf:77:	call frage::fwEvent::~fwEvent(free)
+0x000140a6d1bf:77:	call f~fwEvent(free)
 0x000140a6d1c4:78:	u0x00009d00(0x000140a6d1c4:78) = #0x60 + RSP(free)
 0x000140a6d1c4:79:	RCX(0x000140a6d1c4:79) = u0x00009d00(free)
 0x000140a6d1c9:7a:	RSP(0x000140a6d1c9:7a) = RSP(free) - #0x8
@@ -1194,7 +1194,7 @@ xunknown8 = fFUN_14015dcec(free) (consumed=0xffffffffffffffff) (internal=<native
 xunknown8 = fFUN_14015dd88(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x6f)
 xunknown8 = fFUN_14132745c(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x5b)
 xunknown8 = fFUN_1413290b8(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x146)
-xunknown8 = frage::fwEvent::~fwEvent(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x13c)
+xunknown8 = f~fwEvent(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x13c)
 xunknown8 = i0x000140a6d140:22(free) (consumed=0x0) (internal=<native-object-address>) (create=0x1cb)
 xunknown8 = i0x000140a6d140:22(free) (consumed=0x0) (internal=<native-object-address>) (create=0x1dd)
 xunknown8 = i0x000140a6d140:22(free) (consumed=0x0) (internal=<native-object-address>) (create=0x36e)
@@ -1365,7 +1365,7 @@ xunknown8 = fFUN_14015dcec(free) (consumed=0xffffffffffffffff) (internal=<native
 xunknown8 = fFUN_14015dd88(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x6f)
 xunknown8 = fFUN_14132745c(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x5b)
 xunknown8 = fFUN_1413290b8(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x146)
-xunknown8 = frage::fwEvent::~fwEvent(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x13c)
+xunknown8 = f~fwEvent(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x13c)
 xunknown8 = i0x000140a6d140:22(free) (consumed=0x0) (internal=<native-object-address>) (create=0x1cb)
 xunknown8 = i0x000140a6d140:22(free) (consumed=0x0) (internal=<native-object-address>) (create=0x1dd)
 xunknown8 = i0x000140a6d140:22(free) (consumed=0x0) (internal=<native-object-address>) (create=0x36e)
@@ -1398,32 +1398,32 @@ xunknown8 = i0x000140a6d1bf:77(free) (consumed=0x0) (internal=<native-object-add
 
 | Machine address | Instruction length | P-Code operation IDs | C markup node IDs |
 | --- | ---: | --- | --- |
-| `0x0000000140a6d118` | 2 bytes | 3 | 87, 89, 91 |
-| `0x0000000140a6d11a` | 6 bytes | 9 | 83 |
-| `0x0000000140a6d132` | 3 bytes | 28 | 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111 |
-| `0x0000000140a6d135` | 5 bytes | 349 | 126, 127, 128, 129, 130, 131, 132, 133, 134, 135 |
-| `0x0000000140a6d140` | 5 bytes | 34, 169, 175, 297, 350 | 115, 116, 117, 118, 119, 120, 121, 122, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135 |
-| `0x0000000140a6d145` | 5 bytes | 35 | 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162 |
-| `0x0000000140a6d14a` | 5 bytes | 38, 170, 176, 295, 351 | 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162 |
-| `0x0000000140a6d14f` | 8 bytes | 39 | 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189 |
-| `0x0000000140a6d157` | 5 bytes | 42, 171, 177, 292, 352 | 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189 |
-| `0x0000000140a6d15c` | 8 bytes | 43, 48, 353 | 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218 |
-| `0x0000000140a6d164` | 5 bytes | 58, 60 | 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233 |
-| `0x0000000140a6d169` | 5 bytes | 61, 63 | 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248 |
-| `0x0000000140a6d16e` | 5 bytes | 64, 69, 354 | 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277 |
-| `0x0000000140a6d173` | 8 bytes | 79, 81, 355 | 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306 |
-| `0x0000000140a6d188` | 5 bytes | 94, 96, 356 | 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335 |
-| `0x0000000140a6d18d` | 8 bytes | 97 | 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370 |
-| `0x0000000140a6d198` | 5 bytes | 100, 102, 357 | 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370 |
-| `0x0000000140a6d19d` | 5 bytes | 103 | 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405 |
-| `0x0000000140a6d1a5` | 5 bytes | 106, 108, 358 | 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405 |
-| `0x0000000140a6d1aa` | 8 bytes | 109, 111, 359 | 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434 |
-| `0x0000000140a6d1b2` | 8 bytes | 112, 114 | 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449 |
-| `0x0000000140a6d1ba` | 5 bytes | 115, 117 | 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464 |
-| `0x0000000140a6d1bf` | 5 bytes | 119, 178 | 468, 469, 470, 471, 472, 473 |
-| `0x0000000140a6d1c4` | 5 bytes | 120 | 477, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500 |
-| `0x0000000140a6d1c9` | 5 bytes | 123, 360 | 477, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500 |
-| `0x0000000140a6d1e2` | 1 bytes | 139 | 507, 508 |
+| `0x0000000140a6d118` | 2 bytes | 3 | 91, 93, 95 |
+| `0x0000000140a6d11a` | 6 bytes | 9 | 87 |
+| `0x0000000140a6d132` | 3 bytes | 28 | 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115 |
+| `0x0000000140a6d135` | 5 bytes | 349 | 130, 131, 132, 133, 134, 135, 136, 137, 138, 139 |
+| `0x0000000140a6d140` | 5 bytes | 34, 169, 175, 297, 350 | 119, 120, 121, 122, 123, 124, 125, 126, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139 |
+| `0x0000000140a6d145` | 5 bytes | 35 | 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166 |
+| `0x0000000140a6d14a` | 5 bytes | 38, 170, 176, 295, 351 | 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166 |
+| `0x0000000140a6d14f` | 8 bytes | 39 | 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193 |
+| `0x0000000140a6d157` | 5 bytes | 42, 171, 177, 292, 352 | 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193 |
+| `0x0000000140a6d15c` | 8 bytes | 43, 48, 353 | 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222 |
+| `0x0000000140a6d164` | 5 bytes | 58, 60 | 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237 |
+| `0x0000000140a6d169` | 5 bytes | 61, 63 | 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252 |
+| `0x0000000140a6d16e` | 5 bytes | 64, 69, 354 | 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281 |
+| `0x0000000140a6d173` | 8 bytes | 79, 81, 355 | 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310 |
+| `0x0000000140a6d188` | 5 bytes | 94, 96, 356 | 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339 |
+| `0x0000000140a6d18d` | 8 bytes | 97 | 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374 |
+| `0x0000000140a6d198` | 5 bytes | 100, 102, 357 | 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374 |
+| `0x0000000140a6d19d` | 5 bytes | 103 | 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409 |
+| `0x0000000140a6d1a5` | 5 bytes | 106, 108, 358 | 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409 |
+| `0x0000000140a6d1aa` | 8 bytes | 109, 111, 359 | 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438 |
+| `0x0000000140a6d1b2` | 8 bytes | 112, 114 | 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453 |
+| `0x0000000140a6d1ba` | 5 bytes | 115, 117 | 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468 |
+| `0x0000000140a6d1bf` | 5 bytes | 119, 178 | 472, 473, 474, 475, 476, 477, 478, 479, 480, 481, 482, 483, 484, 485 |
+| `0x0000000140a6d1c4` | 5 bytes | 120 | 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512 |
+| `0x0000000140a6d1c9` | 5 bytes | 123, 360 | 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512 |
+| `0x0000000140a6d1e2` | 1 bytes | 139 | 519, 520 |
 
 #### Debug instruction-to-C anchors
 
@@ -1431,48 +1431,48 @@ These debugger-oriented mappings associate each instruction with one source-line
 
 | Machine address | Instruction length | C markup anchor | Mapping kind |
 | --- | ---: | ---: | --- |
-| `0x0000000140a6d118` | 2 bytes | 98 | data flow |
-| `0x0000000140a6d11a` | 6 bytes | 83 | semantic |
-| `0x0000000140a6d120` | 5 bytes | 98 | data flow |
-| `0x0000000140a6d125` | 5 bytes | 115 | data flow |
-| `0x0000000140a6d12a` | 1 bytes | 115 | data flow |
-| `0x0000000140a6d12b` | 7 bytes | 115 | data flow |
-| `0x0000000140a6d132` | 3 bytes | 98 | semantic |
-| `0x0000000140a6d135` | 5 bytes | 126 | semantic |
-| `0x0000000140a6d13a` | 3 bytes | 438 | coverage |
-| `0x0000000140a6d13d` | 3 bytes | 438 | data flow |
-| `0x0000000140a6d140` | 5 bytes | 115 | semantic |
-| `0x0000000140a6d145` | 5 bytes | 139 | semantic |
-| `0x0000000140a6d14a` | 5 bytes | 139 | semantic |
-| `0x0000000140a6d14f` | 8 bytes | 166 | semantic |
-| `0x0000000140a6d157` | 5 bytes | 166 | semantic |
-| `0x0000000140a6d15c` | 8 bytes | 193 | semantic |
-| `0x0000000140a6d164` | 5 bytes | 222 | semantic |
-| `0x0000000140a6d169` | 5 bytes | 237 | semantic |
-| `0x0000000140a6d16e` | 5 bytes | 252 | semantic |
-| `0x0000000140a6d173` | 8 bytes | 281 | semantic |
-| `0x0000000140a6d17b` | 7 bytes | 409 | coverage |
-| `0x0000000140a6d182` | 3 bytes | 409 | data flow |
-| `0x0000000140a6d185` | 3 bytes | 409 | coverage |
-| `0x0000000140a6d188` | 5 bytes | 310 | semantic |
-| `0x0000000140a6d18d` | 8 bytes | 339 | semantic |
-| `0x0000000140a6d195` | 3 bytes | 339 | coverage |
-| `0x0000000140a6d198` | 5 bytes | 339 | semantic |
-| `0x0000000140a6d19d` | 5 bytes | 374 | semantic |
-| `0x0000000140a6d1a2` | 3 bytes | 438 | data flow |
-| `0x0000000140a6d1a5` | 5 bytes | 374 | semantic |
-| `0x0000000140a6d1aa` | 8 bytes | 409 | semantic |
-| `0x0000000140a6d1b2` | 8 bytes | 438 | semantic |
-| `0x0000000140a6d1ba` | 5 bytes | 453 | semantic |
-| `0x0000000140a6d1bf` | 5 bytes | 468 | semantic |
-| `0x0000000140a6d1c4` | 5 bytes | 477 | semantic |
-| `0x0000000140a6d1c9` | 5 bytes | 477 | semantic |
-| `0x0000000140a6d1ce` | 8 bytes | 477 | data flow |
-| `0x0000000140a6d1d6` | 4 bytes | 409 | data flow |
-| `0x0000000140a6d1da` | 4 bytes | 409 | coverage |
-| `0x0000000140a6d1de` | 3 bytes | 477 | data flow |
-| `0x0000000140a6d1e1` | 1 bytes | 477 | data flow |
-| `0x0000000140a6d1e2` | 1 bytes | 507 | semantic |
+| `0x0000000140a6d118` | 2 bytes | 102 | data flow |
+| `0x0000000140a6d11a` | 6 bytes | 87 | semantic |
+| `0x0000000140a6d120` | 5 bytes | 102 | data flow |
+| `0x0000000140a6d125` | 5 bytes | 119 | data flow |
+| `0x0000000140a6d12a` | 1 bytes | 119 | data flow |
+| `0x0000000140a6d12b` | 7 bytes | 119 | data flow |
+| `0x0000000140a6d132` | 3 bytes | 102 | semantic |
+| `0x0000000140a6d135` | 5 bytes | 130 | semantic |
+| `0x0000000140a6d13a` | 3 bytes | 442 | coverage |
+| `0x0000000140a6d13d` | 3 bytes | 442 | data flow |
+| `0x0000000140a6d140` | 5 bytes | 119 | semantic |
+| `0x0000000140a6d145` | 5 bytes | 143 | semantic |
+| `0x0000000140a6d14a` | 5 bytes | 143 | semantic |
+| `0x0000000140a6d14f` | 8 bytes | 170 | semantic |
+| `0x0000000140a6d157` | 5 bytes | 170 | semantic |
+| `0x0000000140a6d15c` | 8 bytes | 197 | semantic |
+| `0x0000000140a6d164` | 5 bytes | 226 | semantic |
+| `0x0000000140a6d169` | 5 bytes | 241 | semantic |
+| `0x0000000140a6d16e` | 5 bytes | 256 | semantic |
+| `0x0000000140a6d173` | 8 bytes | 285 | semantic |
+| `0x0000000140a6d17b` | 7 bytes | 413 | coverage |
+| `0x0000000140a6d182` | 3 bytes | 413 | data flow |
+| `0x0000000140a6d185` | 3 bytes | 413 | coverage |
+| `0x0000000140a6d188` | 5 bytes | 314 | semantic |
+| `0x0000000140a6d18d` | 8 bytes | 343 | semantic |
+| `0x0000000140a6d195` | 3 bytes | 343 | coverage |
+| `0x0000000140a6d198` | 5 bytes | 343 | semantic |
+| `0x0000000140a6d19d` | 5 bytes | 378 | semantic |
+| `0x0000000140a6d1a2` | 3 bytes | 442 | data flow |
+| `0x0000000140a6d1a5` | 5 bytes | 378 | semantic |
+| `0x0000000140a6d1aa` | 8 bytes | 413 | semantic |
+| `0x0000000140a6d1b2` | 8 bytes | 442 | semantic |
+| `0x0000000140a6d1ba` | 5 bytes | 457 | semantic |
+| `0x0000000140a6d1bf` | 5 bytes | 472 | semantic |
+| `0x0000000140a6d1c4` | 5 bytes | 489 | semantic |
+| `0x0000000140a6d1c9` | 5 bytes | 489 | semantic |
+| `0x0000000140a6d1ce` | 8 bytes | 489 | data flow |
+| `0x0000000140a6d1d6` | 4 bytes | 413 | data flow |
+| `0x0000000140a6d1da` | 4 bytes | 413 | coverage |
+| `0x0000000140a6d1de` | 3 bytes | 489 | data flow |
+| `0x0000000140a6d1e1` | 1 bytes | 489 | data flow |
+| `0x0000000140a6d1e2` | 1 bytes | 519 | semantic |
 
 #### Clang markup nodes
 
@@ -1489,510 +1489,522 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 8 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 9 | 3 | _none_ | syntax | __fastcall | yes | _none_ |  | _none_ |  | _none_ |
 | 10 | 3 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 11 | 3 | _none_ | funcname | MetricSpentOnBankInterest::MetricSpentOnBankInterest_Constructor_or_Destructor | yes | _none_ |  | _none_ |  | _none_ |
-| 12 | 3 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 13 | 3 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
+| 11 | 3 | _none_ | syntax | MetricSpentOnBankInterest | yes | _none_ |  | _none_ |  | _none_ |
+| 12 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 13 | 3 | _none_ | syntax | :: | yes | _none_ |  | _none_ |  | _none_ |
 | 14 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 15 | 3 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 16 | 15 | _none_ | type | int | yes | _none_ |  | _none_ |  | _none_ |
-| 17 | 15 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 18 | 15 | _none_ | variable | param_1 | yes | _none_ |  | _none_ |  | _none_ |
-| 19 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 20 | 3 | _none_ | syntax | , | yes | _none_ |  | _none_ |  | _none_ |
-| 21 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 22 | 3 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 23 | 22 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
-| 24 | 22 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 25 | 22 | _none_ | variable | param_2 | yes | _none_ |  | _none_ |  | _none_ |
-| 26 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 27 | 3 | _none_ | syntax | , | yes | _none_ |  | _none_ |  | _none_ |
-| 28 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 29 | 3 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 30 | 29 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
-| 31 | 29 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 32 | 29 | _none_ | variable | param_3 | yes | _none_ |  | _none_ |  | _none_ |
-| 33 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 34 | 3 | _none_ | syntax | ) | yes | _none_ |  | _none_ |  | _none_ |
-| 35 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 36 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 37 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 38 | 0 | _none_ | syntax | { | yes | _none_ |  | _none_ |  | _none_ |
+| 15 | 3 | _none_ | funcname | MetricSpentOnBankInterest_Constructor_or_Destructor | yes | _none_ |  | _none_ |  | _none_ |
+| 16 | 3 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 17 | 3 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
+| 18 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 19 | 3 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 20 | 19 | _none_ | type | int | yes | _none_ |  | _none_ |  | _none_ |
+| 21 | 19 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 22 | 19 | _none_ | variable | param_1 | yes | _none_ |  | _none_ |  | _none_ |
+| 23 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 24 | 3 | _none_ | syntax | , | yes | _none_ |  | _none_ |  | _none_ |
+| 25 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 26 | 3 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 27 | 26 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
+| 28 | 26 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 29 | 26 | _none_ | variable | param_2 | yes | _none_ |  | _none_ |  | _none_ |
+| 30 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 31 | 3 | _none_ | syntax | , | yes | _none_ |  | _none_ |  | _none_ |
+| 32 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 33 | 3 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 34 | 33 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
+| 35 | 33 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 36 | 33 | _none_ | variable | param_3 | yes | _none_ |  | _none_ |  | _none_ |
+| 37 | 3 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 38 | 3 | _none_ | syntax | ) | yes | _none_ |  | _none_ |  | _none_ |
 | 39 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 40 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 41 | 40 | _none_ | type | int8 | yes | _none_ |  | _none_ |  | _none_ |
-| 42 | 40 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 43 | 40 | _none_ | variable | iVar1 | yes | _none_ |  | _none_ |  | _none_ |
-| 44 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 45 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 46 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 47 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 48 | 47 | _none_ | type | BADSPACEBASE | yes | _none_ |  | _none_ |  | _none_ |
-| 49 | 47 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 50 | 47 | _none_ | op | * | yes | _none_ |  | _none_ |  | _none_ |
-| 51 | 47 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 52 | 47 | _none_ | variable | in_RSP | yes | _none_ |  | _none_ |  | _none_ |
-| 53 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 54 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 55 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 56 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 57 | 56 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
-| 58 | 56 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 59 | 56 | _none_ | op | * | yes | _none_ |  | _none_ |  | _none_ |
-| 60 | 56 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 61 | 56 | _none_ | variable | pxVar2 | yes | _none_ |  | _none_ |  | _none_ |
-| 62 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 63 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 64 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 65 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 66 | 65 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
-| 67 | 65 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 68 | 65 | _none_ | variable | local_e8 | yes | _none_ |  | _none_ |  | _none_ |
-| 69 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 70 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 71 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 72 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
-| 73 | 72 | _none_ | type | undefined8 | yes | _none_ |  | _none_ |  | _none_ |
-| 74 | 72 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 75 | 72 | _none_ | variable | local_28 | yes | _none_ |  | _none_ |  | _none_ |
-| 76 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 77 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 78 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 79 | 0 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
-| 80 | 79 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
-| 81 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 82 | 80 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 83 | 80 | 83 | op | if | yes | 9 | 9 | _none_ |  | `0x0000000140a6d11a` |
-| 84 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 85 | 80 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
-| 86 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 87 | 80 | _none_ | variable | -1 | yes | 3 | 3 | 1038 |  | `0x0000000140a6d118` |
-| 88 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 89 | 80 | _none_ | op | < | yes | 3 | 3 | _none_ |  | `0x0000000140a6d118` |
-| 90 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 91 | 80 | _none_ | variable | param_1 | yes | 3 | 3 | 383 |  | `0x0000000140a6d118` |
-| 92 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 93 | 80 | _none_ | syntax | ) | yes | _none_ |  | _none_ |  | _none_ |
-| 94 | 80 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 95 | 80 | _none_ | syntax | { | yes | _none_ |  | _none_ |  | _none_ |
-| 96 | 80 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
-| 97 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 98 | 96 | 98 | statement |  | no | 28 | 28 | _none_ |  | `0x0000000140a6d132` |
-| 99 | 98 | 98 | variable | iVar1 | yes | 28 | 28 | 76 |  | `0x0000000140a6d132` |
-| 100 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 101 | 98 | 98 | op | = | yes | 28 | 28 | _none_ |  | `0x0000000140a6d132` |
-| 102 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 103 | 98 | 98 | syntax | ( | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 104 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 105 | 98 | 98 | type | int8 | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 106 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 107 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 108 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 109 | 98 | 98 | syntax | ) | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 110 | 98 | 98 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
-| 111 | 98 | 98 | variable | param_1 | yes | 28 | 28 | 383 |  | `0x0000000140a6d132` |
-| 112 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 113 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 114 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 115 | 96 | 115 | statement |  | no | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
-| 116 | 115 | 115 | variable | pxVar2 | yes | 350 | 350 | 87 |  | `0x0000000140a6d140` |
-| 117 | 115 | 115 | syntax |  | yes | _none_ | 350 | _none_ |  | `0x0000000140a6d140` |
-| 118 | 115 | 115 | op | = | yes | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
-| 119 | 115 | 115 | syntax |  | yes | _none_ | 350 | _none_ |  | `0x0000000140a6d140` |
-| 120 | 115 | 115 | op | & | yes | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
-| 121 | 115 | 115 | syntax |  | yes | _none_ | 350 | _none_ |  | `0x0000000140a6d140` |
-| 122 | 115 | 115 | variable | local_e8 | yes | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
-| 123 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 124 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 125 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 126 | 96 | 126 | statement |  | no | 34 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 127 | 126 | 126 | funcname | FUN_14132745c | yes | 34 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 128 | 126 | 126 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 129 | 126 | 126 | syntax | ( | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 130 | 126 | 126 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 131 | 126 | 126 | op | & | yes | 349 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 132 | 126 | 126 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 133 | 126 | 126 | variable | local_28 | yes | 349 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 134 | 126 | 126 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 135 | 126 | 126 | syntax | ) | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
-| 136 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 137 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 138 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 139 | 96 | 139 | statement |  | no | 38 | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 140 | 139 | 139 | funcname | FUN_14015dcec | yes | 38 | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 141 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 142 | 139 | 139 | syntax | ( | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 143 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 144 | 139 | 139 | syntax | ( | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 145 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 146 | 139 | 139 | type | undefined1 * | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 147 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 148 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 149 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 150 | 139 | 139 | syntax | ) | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 151 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 152 | 139 | 139 | syntax | ( | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 153 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 154 | 139 | 139 | variable | pxVar2 | yes | 35 | 35, 38 | 476 |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 155 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 156 | 139 | 139 | op | + | yes | 35 | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 157 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 158 | 139 | 139 | variable | 0x80 | yes | 35 | 35, 38 | 816 |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 159 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 160 | 139 | 139 | syntax | ) | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 161 | 139 | 139 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 162 | 139 | 139 | syntax | ) | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
-| 163 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 164 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 165 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 166 | 96 | 166 | statement |  | no | 42 | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 167 | 166 | 166 | funcname | FUN_14015dd88 | yes | 42 | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 168 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 169 | 166 | 166 | syntax | ( | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 170 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 171 | 166 | 166 | syntax | ( | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 172 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 173 | 166 | 166 | type | undefined1 * | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 174 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 175 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 176 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 177 | 166 | 166 | syntax | ) | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 178 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 179 | 166 | 166 | syntax | ( | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 180 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 181 | 166 | 166 | variable | pxVar2 | yes | 39 | 39, 42 | 479 |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 182 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 183 | 166 | 166 | op | + | yes | 39 | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 184 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 185 | 166 | 166 | variable | 0xb8 | yes | 39 | 39, 42 | 821 |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 186 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 187 | 166 | 166 | syntax | ) | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 188 | 166 | 166 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 189 | 166 | 166 | syntax | ) | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
-| 190 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 191 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 192 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 193 | 96 | 193 | statement |  | no | 48 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 194 | 193 | 193 | op | * | yes | 48 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 195 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 196 | 193 | 193 | syntax | ( | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 197 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 198 | 193 | 193 | type | undefined4 | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 199 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 200 | 193 | 193 | op | * | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 201 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 202 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 203 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 204 | 193 | 193 | syntax | ) | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 205 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 206 | 193 | 193 | syntax | ( | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 207 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 208 | 193 | 193 | variable | pxVar2 | yes | 43 | 43, 48 | 482 |  | `0x0000000140a6d15c` |
-| 209 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 210 | 193 | 193 | op | + | yes | 43 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 211 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 212 | 193 | 193 | variable | 0x118 | yes | 43 | 43, 48 | 826 |  | `0x0000000140a6d15c` |
-| 213 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 214 | 193 | 193 | syntax | ) | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 215 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 216 | 193 | 193 | op | = | yes | 48 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 217 | 193 | 193 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
-| 218 | 193 | 193 | variable | 0 | yes | 48 | 43, 48 | 828 |  | `0x0000000140a6d15c` |
-| 219 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 220 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 221 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 222 | 96 | 222 | statement |  | no | 60 | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 223 | 222 | 222 | variable | pxVar2 | yes | 58 | 58, 60 | 482 |  | `0x0000000140a6d164` |
-| 224 | 222 | 222 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 225 | 222 | 222 | syntax | [ | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 226 | 222 | 222 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 227 | 222 | 222 | variable | 0x58 | yes | 58 | 58, 60 | 829 |  | `0x0000000140a6d164` |
-| 228 | 222 | 222 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 229 | 222 | 222 | syntax | ] | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 230 | 222 | 222 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 231 | 222 | 222 | op | = | yes | 60 | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 232 | 222 | 222 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
-| 233 | 222 | 222 | variable | 0 | yes | 60 | 58, 60 | 830 |  | `0x0000000140a6d164` |
-| 234 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 235 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 236 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 237 | 96 | 237 | statement |  | no | 63 | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 238 | 237 | 237 | variable | pxVar2 | yes | 61 | 61, 63 | 482 |  | `0x0000000140a6d169` |
-| 239 | 237 | 237 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 240 | 237 | 237 | syntax | [ | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 241 | 237 | 237 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 242 | 237 | 237 | variable | 0x50 | yes | 61 | 61, 63 | 831 |  | `0x0000000140a6d169` |
-| 243 | 237 | 237 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 244 | 237 | 237 | syntax | ] | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 245 | 237 | 237 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 246 | 237 | 237 | op | = | yes | 63 | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 247 | 237 | 237 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
-| 248 | 237 | 237 | variable | 0 | yes | 63 | 61, 63 | 832 |  | `0x0000000140a6d169` |
-| 249 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 250 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 251 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 252 | 96 | 252 | statement |  | no | 69 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 253 | 252 | 252 | op | * | yes | 69 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 254 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 255 | 252 | 252 | syntax | ( | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 256 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 257 | 252 | 252 | type | undefined4 | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 258 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 259 | 252 | 252 | op | * | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 260 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 261 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 262 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 263 | 252 | 252 | syntax | ) | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 264 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 265 | 252 | 252 | syntax | ( | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 266 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 267 | 252 | 252 | variable | pxVar2 | yes | 64 | 64, 69 | 482 |  | `0x0000000140a6d16e` |
-| 268 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 269 | 252 | 252 | op | + | yes | 64 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 270 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 271 | 252 | 252 | variable | 0x48 | yes | 64 | 64, 69 | 833 |  | `0x0000000140a6d16e` |
-| 272 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 273 | 252 | 252 | syntax | ) | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 274 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 275 | 252 | 252 | op | = | yes | 69 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 276 | 252 | 252 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
-| 277 | 252 | 252 | variable | 0xffffffff | yes | 69 | 64, 69 | 835 |  | `0x0000000140a6d16e` |
-| 278 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 279 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 280 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 281 | 96 | 281 | statement |  | no | 81 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 282 | 281 | 281 | op | * | yes | 81 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 283 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 284 | 281 | 281 | syntax | ( | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 285 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 286 | 281 | 281 | type | undefined4 | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 287 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 288 | 281 | 281 | op | * | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 289 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 290 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 291 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 292 | 281 | 281 | syntax | ) | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 293 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 294 | 281 | 281 | syntax | ( | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 295 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 296 | 281 | 281 | variable | pxVar2 | yes | 79 | 79, 81 | 482 |  | `0x0000000140a6d173` |
-| 297 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 298 | 281 | 281 | op | + | yes | 79 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 299 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 300 | 281 | 281 | variable | 0x40 | yes | 79 | 79, 81 | 836 |  | `0x0000000140a6d173` |
-| 301 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 302 | 281 | 281 | syntax | ) | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 303 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 304 | 281 | 281 | op | = | yes | 81 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 305 | 281 | 281 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
-| 306 | 281 | 281 | variable | 0xbba125b | yes | 81 | 79, 81 | 837 |  | `0x0000000140a6d173` |
-| 307 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 308 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 309 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 310 | 96 | 310 | statement |  | no | 96 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 311 | 310 | 310 | op | * | yes | 96 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 312 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 313 | 310 | 310 | syntax | ( | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 314 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 315 | 310 | 310 | type | undefined8 | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 316 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 317 | 310 | 310 | op | * | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 318 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 319 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 320 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 321 | 310 | 310 | syntax | ) | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 322 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 323 | 310 | 310 | syntax | ( | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 324 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 325 | 310 | 310 | variable | pxVar2 | yes | 94 | 94, 96 | 482 |  | `0x0000000140a6d188` |
-| 326 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 327 | 310 | 310 | op | + | yes | 94 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 328 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 329 | 310 | 310 | variable | 0x68 | yes | 94 | 94, 96 | 839 |  | `0x0000000140a6d188` |
-| 330 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 331 | 310 | 310 | syntax | ) | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 332 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 333 | 310 | 310 | op | = | yes | 96 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 334 | 310 | 310 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
-| 335 | 310 | 310 | variable | 0x1418f10b8 | yes | 96 | 94, 96 | 840 |  | `0x0000000140a6d188` |
-| 336 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 337 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 338 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 339 | 96 | 339 | statement |  | no | 102 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 340 | 339 | 339 | op | * | yes | 102 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 341 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 342 | 339 | 339 | syntax | ( | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 343 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 344 | 339 | 339 | type | undefined1 | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 345 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 346 | 339 | 339 | op | * | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 347 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 348 | 339 | 339 | op | * | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 349 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 350 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 351 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 352 | 339 | 339 | syntax | ) | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 353 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 354 | 339 | 339 | syntax | ( | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 355 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 356 | 339 | 339 | variable | pxVar2 | yes | 100 | 97, 100, 102 | 482 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 357 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 358 | 339 | 339 | op | + | yes | 100 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 359 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 360 | 339 | 339 | variable | 0x38 | yes | 100 | 97, 100, 102 | 842 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 361 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 362 | 339 | 339 | syntax | ) | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 363 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 364 | 339 | 339 | op | = | yes | 102 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 365 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 366 | 339 | 339 | variable | pxVar2 | yes | 97 | 97, 100, 102 | 482 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 367 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 368 | 339 | 339 | op | + | yes | 97 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 369 | 339 | 339 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 370 | 339 | 339 | variable | 0x118 | yes | 97 | 97, 100, 102 | 841 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
-| 371 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 372 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 373 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 374 | 96 | 374 | statement |  | no | 108 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 375 | 374 | 374 | op | * | yes | 108 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 376 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 377 | 374 | 374 | syntax | ( | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 378 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 379 | 374 | 374 | type | undefined1 | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 380 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 381 | 374 | 374 | op | * | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 382 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 383 | 374 | 374 | op | * | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 384 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 385 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 386 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 387 | 374 | 374 | syntax | ) | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 388 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 389 | 374 | 374 | syntax | ( | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 390 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 391 | 374 | 374 | variable | pxVar2 | yes | 106 | 103, 106, 108 | 482 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 392 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 393 | 374 | 374 | op | + | yes | 106 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 394 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 395 | 374 | 374 | variable | 0x30 | yes | 106 | 103, 106, 108 | 844 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 396 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 397 | 374 | 374 | syntax | ) | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 398 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 399 | 374 | 374 | op | = | yes | 108 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 400 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 401 | 374 | 374 | variable | pxVar2 | yes | 103 | 103, 106, 108 | 482 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 402 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 403 | 374 | 374 | op | + | yes | 103 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 404 | 374 | 374 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 405 | 374 | 374 | variable | 0x68 | yes | 103 | 103, 106, 108 | 843 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
-| 406 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 407 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 408 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 409 | 96 | 409 | statement |  | no | 111 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 410 | 409 | 409 | op | * | yes | 111 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 411 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 412 | 409 | 409 | syntax | ( | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 413 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 414 | 409 | 409 | type | int8 | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 415 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 416 | 409 | 409 | op | * | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 417 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 418 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 419 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 420 | 409 | 409 | syntax | ) | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 421 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 422 | 409 | 409 | syntax | ( | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 423 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 424 | 409 | 409 | variable | pxVar2 | yes | 109 | 109, 111 | 482 |  | `0x0000000140a6d1aa` |
-| 425 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 426 | 409 | 409 | op | + | yes | 109 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 427 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 428 | 409 | 409 | variable | 0xe8 | yes | 109 | 109, 111 | 845 |  | `0x0000000140a6d1aa` |
-| 429 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 430 | 409 | 409 | syntax | ) | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 431 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 432 | 409 | 409 | op | = | yes | 111 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 433 | 409 | 409 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
-| 434 | 409 | 409 | variable | iVar1 | yes | 111 | 109, 111 | 464 |  | `0x0000000140a6d1aa` |
-| 435 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 436 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 437 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 438 | 96 | 438 | statement |  | no | 114 | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 439 | 438 | 438 | variable | pxVar2 | yes | 112 | 112, 114 | 482 |  | `0x0000000140a6d1b2` |
-| 440 | 438 | 438 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 441 | 438 | 438 | syntax | [ | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 442 | 438 | 438 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 443 | 438 | 438 | variable | 0xf8 | yes | 112 | 112, 114 | 846 |  | `0x0000000140a6d1b2` |
-| 444 | 438 | 438 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 445 | 438 | 438 | syntax | ] | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 446 | 438 | 438 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 447 | 438 | 438 | op | = | yes | 114 | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 448 | 438 | 438 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
-| 449 | 438 | 438 | variable | param_2 | yes | 114 | 112, 114 | 849 |  | `0x0000000140a6d1b2` |
-| 450 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 451 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 452 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 453 | 96 | 453 | statement |  | no | 117 | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 454 | 453 | 453 | variable | pxVar2 | yes | 115 | 115, 117 | 482 |  | `0x0000000140a6d1ba` |
-| 455 | 453 | 453 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 456 | 453 | 453 | syntax | [ | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 457 | 453 | 453 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 458 | 453 | 453 | variable | 0x28 | yes | 115 | 115, 117 | 851 |  | `0x0000000140a6d1ba` |
-| 459 | 453 | 453 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 460 | 453 | 453 | syntax | ] | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 461 | 453 | 453 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 462 | 453 | 453 | op | = | yes | 117 | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 463 | 453 | 453 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
-| 464 | 453 | 453 | variable | 0 | yes | 117 | 115, 117 | 852 |  | `0x0000000140a6d1ba` |
-| 465 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 466 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 467 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 468 | 96 | 468 | statement |  | no | 119 | 119 | _none_ |  | `0x0000000140a6d1bf` |
-| 469 | 468 | 468 | funcname | rage::fwEvent::~fwEvent | yes | 119 | 119 | _none_ |  | `0x0000000140a6d1bf` |
-| 470 | 468 | 468 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
-| 471 | 468 | 468 | syntax | ( | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
-| 472 | 468 | 468 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
-| 473 | 468 | 468 | syntax | ) | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
-| 474 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 475 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 476 | 96 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 477 | 96 | 477 | statement |  | no | 123 | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 478 | 477 | 477 | funcname | FUN_1413290b8 | yes | 123 | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 479 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 480 | 477 | 477 | syntax | ( | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 481 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 482 | 477 | 477 | syntax | ( | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 483 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 484 | 477 | 477 | type | MetricSpentOnBankInterest_vftable * | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 485 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 486 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 487 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 488 | 477 | 477 | syntax | ) | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 489 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 490 | 477 | 477 | syntax | ( | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 491 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 492 | 477 | 477 | variable | pxVar2 | yes | 120 | 120, 123 | 485 |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 493 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 494 | 477 | 477 | op | + | yes | 120 | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 495 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 496 | 477 | 477 | variable | 0x68 | yes | 120 | 120, 123 | 859 |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 497 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 498 | 477 | 477 | syntax | ) | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 499 | 477 | 477 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 500 | 477 | 477 | syntax | ) | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
-| 501 | 96 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 502 | 96 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 503 | 80 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 504 | 80 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
-| 505 | 79 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
-| 506 | 505 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 507 | 505 | 507 | statement |  | no | 139 | 139 | _none_ |  | `0x0000000140a6d1e2` |
-| 508 | 507 | 507 | op | return | yes | 139 | 139 | _none_ |  | `0x0000000140a6d1e2` |
-| 509 | 505 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
-| 510 | 505 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
-| 511 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 512 | 0 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
-| 513 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
-| 514 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 40 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 41 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 42 | 0 | _none_ | syntax | { | yes | _none_ |  | _none_ |  | _none_ |
+| 43 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 44 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 45 | 44 | _none_ | type | int8 | yes | _none_ |  | _none_ |  | _none_ |
+| 46 | 44 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 47 | 44 | _none_ | variable | iVar1 | yes | _none_ |  | _none_ |  | _none_ |
+| 48 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 49 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 50 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 51 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 52 | 51 | _none_ | type | BADSPACEBASE | yes | _none_ |  | _none_ |  | _none_ |
+| 53 | 51 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 54 | 51 | _none_ | op | * | yes | _none_ |  | _none_ |  | _none_ |
+| 55 | 51 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 56 | 51 | _none_ | variable | in_RSP | yes | _none_ |  | _none_ |  | _none_ |
+| 57 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 58 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 59 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 60 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 61 | 60 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
+| 62 | 60 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 63 | 60 | _none_ | op | * | yes | _none_ |  | _none_ |  | _none_ |
+| 64 | 60 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 65 | 60 | _none_ | variable | pxVar2 | yes | _none_ |  | _none_ |  | _none_ |
+| 66 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 67 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 68 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 69 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 70 | 69 | _none_ | type | undefined1 | yes | _none_ |  | _none_ |  | _none_ |
+| 71 | 69 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 72 | 69 | _none_ | variable | local_e8 | yes | _none_ |  | _none_ |  | _none_ |
+| 73 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 74 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 75 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 76 | 0 | _none_ | vardecl |  | no | _none_ |  | _none_ |  | _none_ |
+| 77 | 76 | _none_ | type | undefined8 | yes | _none_ |  | _none_ |  | _none_ |
+| 78 | 76 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 79 | 76 | _none_ | variable | local_28 | yes | _none_ |  | _none_ |  | _none_ |
+| 80 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 81 | 0 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 82 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 83 | 0 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
+| 84 | 83 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
+| 85 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 86 | 84 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 87 | 84 | 87 | op | if | yes | 9 | 9 | _none_ |  | `0x0000000140a6d11a` |
+| 88 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 89 | 84 | _none_ | syntax | ( | yes | _none_ |  | _none_ |  | _none_ |
+| 90 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 91 | 84 | _none_ | variable | -1 | yes | 3 | 3 | 1038 |  | `0x0000000140a6d118` |
+| 92 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 93 | 84 | _none_ | op | < | yes | 3 | 3 | _none_ |  | `0x0000000140a6d118` |
+| 94 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 95 | 84 | _none_ | variable | param_1 | yes | 3 | 3 | 383 |  | `0x0000000140a6d118` |
+| 96 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 97 | 84 | _none_ | syntax | ) | yes | _none_ |  | _none_ |  | _none_ |
+| 98 | 84 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 99 | 84 | _none_ | syntax | { | yes | _none_ |  | _none_ |  | _none_ |
+| 100 | 84 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
+| 101 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 102 | 100 | 102 | statement |  | no | 28 | 28 | _none_ |  | `0x0000000140a6d132` |
+| 103 | 102 | 102 | variable | iVar1 | yes | 28 | 28 | 76 |  | `0x0000000140a6d132` |
+| 104 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 105 | 102 | 102 | op | = | yes | 28 | 28 | _none_ |  | `0x0000000140a6d132` |
+| 106 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 107 | 102 | 102 | syntax | ( | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 108 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 109 | 102 | 102 | type | int8 | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 110 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 111 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 112 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 113 | 102 | 102 | syntax | ) | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 114 | 102 | 102 | syntax |  | yes | _none_ | 28 | _none_ |  | `0x0000000140a6d132` |
+| 115 | 102 | 102 | variable | param_1 | yes | 28 | 28 | 383 |  | `0x0000000140a6d132` |
+| 116 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 117 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 118 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 119 | 100 | 119 | statement |  | no | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
+| 120 | 119 | 119 | variable | pxVar2 | yes | 350 | 350 | 87 |  | `0x0000000140a6d140` |
+| 121 | 119 | 119 | syntax |  | yes | _none_ | 350 | _none_ |  | `0x0000000140a6d140` |
+| 122 | 119 | 119 | op | = | yes | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
+| 123 | 119 | 119 | syntax |  | yes | _none_ | 350 | _none_ |  | `0x0000000140a6d140` |
+| 124 | 119 | 119 | op | & | yes | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
+| 125 | 119 | 119 | syntax |  | yes | _none_ | 350 | _none_ |  | `0x0000000140a6d140` |
+| 126 | 119 | 119 | variable | local_e8 | yes | 350 | 350 | _none_ |  | `0x0000000140a6d140` |
+| 127 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 128 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 129 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 130 | 100 | 130 | statement |  | no | 34 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 131 | 130 | 130 | funcname | FUN_14132745c | yes | 34 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 132 | 130 | 130 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 133 | 130 | 130 | syntax | ( | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 134 | 130 | 130 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 135 | 130 | 130 | op | & | yes | 349 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 136 | 130 | 130 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 137 | 130 | 130 | variable | local_28 | yes | 349 | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 138 | 130 | 130 | syntax |  | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 139 | 130 | 130 | syntax | ) | yes | _none_ | 34, 349 | _none_ |  | `0x0000000140a6d135`, `0x0000000140a6d140` |
+| 140 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 141 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 142 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 143 | 100 | 143 | statement |  | no | 38 | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 144 | 143 | 143 | funcname | FUN_14015dcec | yes | 38 | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 145 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 146 | 143 | 143 | syntax | ( | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 147 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 148 | 143 | 143 | syntax | ( | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 149 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 150 | 143 | 143 | type | undefined1 * | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 151 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 152 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 153 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 154 | 143 | 143 | syntax | ) | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 155 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 156 | 143 | 143 | syntax | ( | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 157 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 158 | 143 | 143 | variable | pxVar2 | yes | 35 | 35, 38 | 476 |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 159 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 160 | 143 | 143 | op | + | yes | 35 | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 161 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 162 | 143 | 143 | variable | 0x80 | yes | 35 | 35, 38 | 816 |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 163 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 164 | 143 | 143 | syntax | ) | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 165 | 143 | 143 | syntax |  | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 166 | 143 | 143 | syntax | ) | yes | _none_ | 35, 38 | _none_ |  | `0x0000000140a6d145`, `0x0000000140a6d14a` |
+| 167 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 168 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 169 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 170 | 100 | 170 | statement |  | no | 42 | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 171 | 170 | 170 | funcname | FUN_14015dd88 | yes | 42 | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 172 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 173 | 170 | 170 | syntax | ( | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 174 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 175 | 170 | 170 | syntax | ( | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 176 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 177 | 170 | 170 | type | undefined1 * | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 178 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 179 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 180 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 181 | 170 | 170 | syntax | ) | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 182 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 183 | 170 | 170 | syntax | ( | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 184 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 185 | 170 | 170 | variable | pxVar2 | yes | 39 | 39, 42 | 479 |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 186 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 187 | 170 | 170 | op | + | yes | 39 | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 188 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 189 | 170 | 170 | variable | 0xb8 | yes | 39 | 39, 42 | 821 |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 190 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 191 | 170 | 170 | syntax | ) | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 192 | 170 | 170 | syntax |  | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 193 | 170 | 170 | syntax | ) | yes | _none_ | 39, 42 | _none_ |  | `0x0000000140a6d14f`, `0x0000000140a6d157` |
+| 194 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 195 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 196 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 197 | 100 | 197 | statement |  | no | 48 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 198 | 197 | 197 | op | * | yes | 48 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 199 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 200 | 197 | 197 | syntax | ( | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 201 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 202 | 197 | 197 | type | undefined4 | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 203 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 204 | 197 | 197 | op | * | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 205 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 206 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 207 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 208 | 197 | 197 | syntax | ) | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 209 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 210 | 197 | 197 | syntax | ( | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 211 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 212 | 197 | 197 | variable | pxVar2 | yes | 43 | 43, 48 | 482 |  | `0x0000000140a6d15c` |
+| 213 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 214 | 197 | 197 | op | + | yes | 43 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 215 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 216 | 197 | 197 | variable | 0x118 | yes | 43 | 43, 48 | 826 |  | `0x0000000140a6d15c` |
+| 217 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 218 | 197 | 197 | syntax | ) | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 219 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 220 | 197 | 197 | op | = | yes | 48 | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 221 | 197 | 197 | syntax |  | yes | _none_ | 43, 48 | _none_ |  | `0x0000000140a6d15c` |
+| 222 | 197 | 197 | variable | 0 | yes | 48 | 43, 48 | 828 |  | `0x0000000140a6d15c` |
+| 223 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 224 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 225 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 226 | 100 | 226 | statement |  | no | 60 | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 227 | 226 | 226 | variable | pxVar2 | yes | 58 | 58, 60 | 482 |  | `0x0000000140a6d164` |
+| 228 | 226 | 226 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 229 | 226 | 226 | syntax | [ | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 230 | 226 | 226 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 231 | 226 | 226 | variable | 0x58 | yes | 58 | 58, 60 | 829 |  | `0x0000000140a6d164` |
+| 232 | 226 | 226 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 233 | 226 | 226 | syntax | ] | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 234 | 226 | 226 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 235 | 226 | 226 | op | = | yes | 60 | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 236 | 226 | 226 | syntax |  | yes | _none_ | 58, 60 | _none_ |  | `0x0000000140a6d164` |
+| 237 | 226 | 226 | variable | 0 | yes | 60 | 58, 60 | 830 |  | `0x0000000140a6d164` |
+| 238 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 239 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 240 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 241 | 100 | 241 | statement |  | no | 63 | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 242 | 241 | 241 | variable | pxVar2 | yes | 61 | 61, 63 | 482 |  | `0x0000000140a6d169` |
+| 243 | 241 | 241 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 244 | 241 | 241 | syntax | [ | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 245 | 241 | 241 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 246 | 241 | 241 | variable | 0x50 | yes | 61 | 61, 63 | 831 |  | `0x0000000140a6d169` |
+| 247 | 241 | 241 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 248 | 241 | 241 | syntax | ] | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 249 | 241 | 241 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 250 | 241 | 241 | op | = | yes | 63 | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 251 | 241 | 241 | syntax |  | yes | _none_ | 61, 63 | _none_ |  | `0x0000000140a6d169` |
+| 252 | 241 | 241 | variable | 0 | yes | 63 | 61, 63 | 832 |  | `0x0000000140a6d169` |
+| 253 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 254 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 255 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 256 | 100 | 256 | statement |  | no | 69 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 257 | 256 | 256 | op | * | yes | 69 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 258 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 259 | 256 | 256 | syntax | ( | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 260 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 261 | 256 | 256 | type | undefined4 | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 262 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 263 | 256 | 256 | op | * | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 264 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 265 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 266 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 267 | 256 | 256 | syntax | ) | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 268 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 269 | 256 | 256 | syntax | ( | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 270 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 271 | 256 | 256 | variable | pxVar2 | yes | 64 | 64, 69 | 482 |  | `0x0000000140a6d16e` |
+| 272 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 273 | 256 | 256 | op | + | yes | 64 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 274 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 275 | 256 | 256 | variable | 0x48 | yes | 64 | 64, 69 | 833 |  | `0x0000000140a6d16e` |
+| 276 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 277 | 256 | 256 | syntax | ) | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 278 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 279 | 256 | 256 | op | = | yes | 69 | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 280 | 256 | 256 | syntax |  | yes | _none_ | 64, 69 | _none_ |  | `0x0000000140a6d16e` |
+| 281 | 256 | 256 | variable | 0xffffffff | yes | 69 | 64, 69 | 835 |  | `0x0000000140a6d16e` |
+| 282 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 283 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 284 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 285 | 100 | 285 | statement |  | no | 81 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 286 | 285 | 285 | op | * | yes | 81 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 287 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 288 | 285 | 285 | syntax | ( | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 289 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 290 | 285 | 285 | type | undefined4 | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 291 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 292 | 285 | 285 | op | * | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 293 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 294 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 295 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 296 | 285 | 285 | syntax | ) | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 297 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 298 | 285 | 285 | syntax | ( | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 299 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 300 | 285 | 285 | variable | pxVar2 | yes | 79 | 79, 81 | 482 |  | `0x0000000140a6d173` |
+| 301 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 302 | 285 | 285 | op | + | yes | 79 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 303 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 304 | 285 | 285 | variable | 0x40 | yes | 79 | 79, 81 | 836 |  | `0x0000000140a6d173` |
+| 305 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 306 | 285 | 285 | syntax | ) | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 307 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 308 | 285 | 285 | op | = | yes | 81 | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 309 | 285 | 285 | syntax |  | yes | _none_ | 79, 81 | _none_ |  | `0x0000000140a6d173` |
+| 310 | 285 | 285 | variable | 0xbba125b | yes | 81 | 79, 81 | 837 |  | `0x0000000140a6d173` |
+| 311 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 312 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 313 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 314 | 100 | 314 | statement |  | no | 96 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 315 | 314 | 314 | op | * | yes | 96 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 316 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 317 | 314 | 314 | syntax | ( | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 318 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 319 | 314 | 314 | type | undefined8 | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 320 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 321 | 314 | 314 | op | * | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 322 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 323 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 324 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 325 | 314 | 314 | syntax | ) | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 326 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 327 | 314 | 314 | syntax | ( | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 328 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 329 | 314 | 314 | variable | pxVar2 | yes | 94 | 94, 96 | 482 |  | `0x0000000140a6d188` |
+| 330 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 331 | 314 | 314 | op | + | yes | 94 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 332 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 333 | 314 | 314 | variable | 0x68 | yes | 94 | 94, 96 | 839 |  | `0x0000000140a6d188` |
+| 334 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 335 | 314 | 314 | syntax | ) | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 336 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 337 | 314 | 314 | op | = | yes | 96 | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 338 | 314 | 314 | syntax |  | yes | _none_ | 94, 96 | _none_ |  | `0x0000000140a6d188` |
+| 339 | 314 | 314 | variable | 0x1418f10b8 | yes | 96 | 94, 96 | 840 |  | `0x0000000140a6d188` |
+| 340 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 341 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 342 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 343 | 100 | 343 | statement |  | no | 102 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 344 | 343 | 343 | op | * | yes | 102 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 345 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 346 | 343 | 343 | syntax | ( | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 347 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 348 | 343 | 343 | type | undefined1 | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 349 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 350 | 343 | 343 | op | * | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 351 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 352 | 343 | 343 | op | * | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 353 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 354 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 355 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 356 | 343 | 343 | syntax | ) | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 357 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 358 | 343 | 343 | syntax | ( | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 359 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 360 | 343 | 343 | variable | pxVar2 | yes | 100 | 97, 100, 102 | 482 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 361 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 362 | 343 | 343 | op | + | yes | 100 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 363 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 364 | 343 | 343 | variable | 0x38 | yes | 100 | 97, 100, 102 | 842 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 365 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 366 | 343 | 343 | syntax | ) | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 367 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 368 | 343 | 343 | op | = | yes | 102 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 369 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 370 | 343 | 343 | variable | pxVar2 | yes | 97 | 97, 100, 102 | 482 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 371 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 372 | 343 | 343 | op | + | yes | 97 | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 373 | 343 | 343 | syntax |  | yes | _none_ | 97, 100, 102 | _none_ |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 374 | 343 | 343 | variable | 0x118 | yes | 97 | 97, 100, 102 | 841 |  | `0x0000000140a6d18d`, `0x0000000140a6d198` |
+| 375 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 376 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 377 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 378 | 100 | 378 | statement |  | no | 108 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 379 | 378 | 378 | op | * | yes | 108 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 380 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 381 | 378 | 378 | syntax | ( | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 382 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 383 | 378 | 378 | type | undefined1 | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 384 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 385 | 378 | 378 | op | * | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 386 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 387 | 378 | 378 | op | * | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 388 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 389 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 390 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 391 | 378 | 378 | syntax | ) | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 392 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 393 | 378 | 378 | syntax | ( | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 394 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 395 | 378 | 378 | variable | pxVar2 | yes | 106 | 103, 106, 108 | 482 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 396 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 397 | 378 | 378 | op | + | yes | 106 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 398 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 399 | 378 | 378 | variable | 0x30 | yes | 106 | 103, 106, 108 | 844 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 400 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 401 | 378 | 378 | syntax | ) | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 402 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 403 | 378 | 378 | op | = | yes | 108 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 404 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 405 | 378 | 378 | variable | pxVar2 | yes | 103 | 103, 106, 108 | 482 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 406 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 407 | 378 | 378 | op | + | yes | 103 | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 408 | 378 | 378 | syntax |  | yes | _none_ | 103, 106, 108 | _none_ |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 409 | 378 | 378 | variable | 0x68 | yes | 103 | 103, 106, 108 | 843 |  | `0x0000000140a6d19d`, `0x0000000140a6d1a5` |
+| 410 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 411 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 412 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 413 | 100 | 413 | statement |  | no | 111 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 414 | 413 | 413 | op | * | yes | 111 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 415 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 416 | 413 | 413 | syntax | ( | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 417 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 418 | 413 | 413 | type | int8 | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 419 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 420 | 413 | 413 | op | * | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 421 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 422 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 423 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 424 | 413 | 413 | syntax | ) | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 425 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 426 | 413 | 413 | syntax | ( | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 427 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 428 | 413 | 413 | variable | pxVar2 | yes | 109 | 109, 111 | 482 |  | `0x0000000140a6d1aa` |
+| 429 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 430 | 413 | 413 | op | + | yes | 109 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 431 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 432 | 413 | 413 | variable | 0xe8 | yes | 109 | 109, 111 | 845 |  | `0x0000000140a6d1aa` |
+| 433 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 434 | 413 | 413 | syntax | ) | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 435 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 436 | 413 | 413 | op | = | yes | 111 | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 437 | 413 | 413 | syntax |  | yes | _none_ | 109, 111 | _none_ |  | `0x0000000140a6d1aa` |
+| 438 | 413 | 413 | variable | iVar1 | yes | 111 | 109, 111 | 464 |  | `0x0000000140a6d1aa` |
+| 439 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 440 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 441 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 442 | 100 | 442 | statement |  | no | 114 | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 443 | 442 | 442 | variable | pxVar2 | yes | 112 | 112, 114 | 482 |  | `0x0000000140a6d1b2` |
+| 444 | 442 | 442 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 445 | 442 | 442 | syntax | [ | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 446 | 442 | 442 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 447 | 442 | 442 | variable | 0xf8 | yes | 112 | 112, 114 | 846 |  | `0x0000000140a6d1b2` |
+| 448 | 442 | 442 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 449 | 442 | 442 | syntax | ] | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 450 | 442 | 442 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 451 | 442 | 442 | op | = | yes | 114 | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 452 | 442 | 442 | syntax |  | yes | _none_ | 112, 114 | _none_ |  | `0x0000000140a6d1b2` |
+| 453 | 442 | 442 | variable | param_2 | yes | 114 | 112, 114 | 849 |  | `0x0000000140a6d1b2` |
+| 454 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 455 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 456 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 457 | 100 | 457 | statement |  | no | 117 | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 458 | 457 | 457 | variable | pxVar2 | yes | 115 | 115, 117 | 482 |  | `0x0000000140a6d1ba` |
+| 459 | 457 | 457 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 460 | 457 | 457 | syntax | [ | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 461 | 457 | 457 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 462 | 457 | 457 | variable | 0x28 | yes | 115 | 115, 117 | 851 |  | `0x0000000140a6d1ba` |
+| 463 | 457 | 457 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 464 | 457 | 457 | syntax | ] | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 465 | 457 | 457 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 466 | 457 | 457 | op | = | yes | 117 | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 467 | 457 | 457 | syntax |  | yes | _none_ | 115, 117 | _none_ |  | `0x0000000140a6d1ba` |
+| 468 | 457 | 457 | variable | 0 | yes | 117 | 115, 117 | 852 |  | `0x0000000140a6d1ba` |
+| 469 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 470 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 471 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 472 | 100 | 472 | statement |  | no | 119 | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 473 | 472 | 472 | syntax | rage | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 474 | 472 | 472 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 475 | 472 | 472 | op | :: | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 476 | 472 | 472 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 477 | 472 | 472 | syntax | fwEvent | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 478 | 472 | 472 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 479 | 472 | 472 | op | :: | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 480 | 472 | 472 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 481 | 472 | 472 | funcname | ~fwEvent | yes | 119 | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 482 | 472 | 472 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 483 | 472 | 472 | syntax | ( | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 484 | 472 | 472 | syntax |  | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 485 | 472 | 472 | syntax | ) | yes | _none_ | 119 | _none_ |  | `0x0000000140a6d1bf` |
+| 486 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 487 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 488 | 100 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 489 | 100 | 489 | statement |  | no | 123 | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 490 | 489 | 489 | funcname | FUN_1413290b8 | yes | 123 | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 491 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 492 | 489 | 489 | syntax | ( | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 493 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 494 | 489 | 489 | syntax | ( | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 495 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 496 | 489 | 489 | type | MetricSpentOnBankInterest_vftable * | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 497 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 498 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 499 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 500 | 489 | 489 | syntax | ) | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 501 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 502 | 489 | 489 | syntax | ( | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 503 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 504 | 489 | 489 | variable | pxVar2 | yes | 120 | 120, 123 | 485 |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 505 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 506 | 489 | 489 | op | + | yes | 120 | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 507 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 508 | 489 | 489 | variable | 0x68 | yes | 120 | 120, 123 | 859 |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 509 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 510 | 489 | 489 | syntax | ) | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 511 | 489 | 489 | syntax |  | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 512 | 489 | 489 | syntax | ) | yes | _none_ | 120, 123 | _none_ |  | `0x0000000140a6d1c4`, `0x0000000140a6d1c9` |
+| 513 | 100 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 514 | 100 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 515 | 84 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 516 | 84 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
+| 517 | 83 | _none_ | block |  | no | _none_ |  | _none_ |  | _none_ |
+| 518 | 517 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 519 | 517 | 519 | statement |  | no | 139 | 139 | _none_ |  | `0x0000000140a6d1e2` |
+| 520 | 519 | 519 | op | return | yes | 139 | 139 | _none_ |  | `0x0000000140a6d1e2` |
+| 521 | 517 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
+| 522 | 517 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
+| 523 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 524 | 0 | _none_ | syntax | } | yes | _none_ |  | _none_ |  | _none_ |
+| 525 | 0 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
+| 526 | 0 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 
 #### Raw Clang markup
 
@@ -2010,9 +2022,13 @@ These debugger-oriented mappings associate each instruction with one source-line
     <syntax> </syntax>
     <syntax color="0x0">__fastcall</syntax>
     <break indent="0"/>
-    <funcname color="0x3">MetricSpentOnBankInterest::MetricSpentOnBankInterest_Constructor_or_Destructor</funcname>
+    <syntax color="0x7">MetricSpentOnBankInterest</syntax>
+    <syntax></syntax>
+    <syntax>::</syntax>
+    <syntax></syntax>
+    <funcname color="0x3">MetricSpentOnBankInterest_Constructor_or_Destructor</funcname>
     <break indent="10"/>
-    <syntax open="150">(</syntax>
+    <syntax open="152">(</syntax>
     <syntax></syntax>
     <vardecl symref="0x4000000000000000">
       <type color="0x2" id="0xc00000fe2e3c3bdf">int</type>
@@ -2036,7 +2052,7 @@ These debugger-oriented mappings associate each instruction with one source-line
       <variable color="0x6">param_3</variable>
     </vardecl>
     <syntax></syntax>
-    <syntax close="150">)</syntax>
+    <syntax close="152">)</syntax>
   </funcproto>
   <break indent="0"/>
   <syntax></syntax>
@@ -2093,7 +2109,7 @@ These debugger-oriented mappings associate each instruction with one source-line
       <break indent="2"/>
       <op color="0x0" opref="0x9">if</op>
       <syntax> </syntax>
-      <syntax open="172">(</syntax>
+      <syntax open="174">(</syntax>
       <syntax></syntax>
       <variable color="0x5" varref="0x40e" opref="0x3">-1</variable>
       <syntax> </syntax>
@@ -2101,7 +2117,7 @@ These debugger-oriented mappings associate each instruction with one source-line
       <syntax> </syntax>
       <variable color="0x6" varref="0x17f" opref="0x3">param_1</variable>
       <syntax></syntax>
-      <syntax close="172">)</syntax>
+      <syntax close="174">)</syntax>
       <syntax> </syntax>
       <syntax>{</syntax>
       <block blockref="1">
@@ -2111,13 +2127,13 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <op opref="0x1c">=</op>
           <syntax> </syntax>
-          <syntax open="179">(</syntax>
+          <syntax open="181">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xc000fe2ec2902193">int8</type>
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="179">)</syntax>
+          <syntax close="181">)</syntax>
           <syntax></syntax>
           <variable color="0x6" varref="0x17f" opref="0x1c">param_1</variable>
         </statement>
@@ -2139,13 +2155,13 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x22">
           <funcname color="0x3" opref="0x22">FUN_14132745c</funcname>
           <syntax></syntax>
-          <syntax open="186">(</syntax>
+          <syntax open="188">(</syntax>
           <syntax></syntax>
           <op opref="0x15d">&amp;</op>
           <syntax></syntax>
           <variable color="0x4" opref="0x15d">local_28</variable>
           <syntax></syntax>
-          <syntax close="186">)</syntax>
+          <syntax close="188">)</syntax>
         </statement>
         <syntax></syntax>
         <syntax>;</syntax>
@@ -2153,17 +2169,17 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x26">
           <funcname color="0x3" opref="0x26">FUN_14015dcec</funcname>
           <syntax></syntax>
-          <syntax open="190">(</syntax>
-          <syntax></syntax>
           <syntax open="192">(</syntax>
+          <syntax></syntax>
+          <syntax open="194">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xe66a92387aa32f8f">undefined1 *</type>
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="192">)</syntax>
+          <syntax close="194">)</syntax>
           <syntax></syntax>
-          <syntax open="194">(</syntax>
+          <syntax open="196">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1dc" opref="0x23">pxVar2</variable>
           <syntax> </syntax>
@@ -2171,9 +2187,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x330" opref="0x23">0x80</variable>
           <syntax></syntax>
-          <syntax close="194">)</syntax>
+          <syntax close="196">)</syntax>
           <syntax></syntax>
-          <syntax close="190">)</syntax>
+          <syntax close="192">)</syntax>
         </statement>
         <syntax></syntax>
         <syntax>;</syntax>
@@ -2181,17 +2197,17 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x2a">
           <funcname color="0x3" opref="0x2a">FUN_14015dd88</funcname>
           <syntax></syntax>
-          <syntax open="197">(</syntax>
-          <syntax></syntax>
           <syntax open="199">(</syntax>
+          <syntax></syntax>
+          <syntax open="201">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xe66a92387aa32f8f">undefined1 *</type>
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="199">)</syntax>
+          <syntax close="201">)</syntax>
           <syntax></syntax>
-          <syntax open="201">(</syntax>
+          <syntax open="203">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1df" opref="0x27">pxVar2</variable>
           <syntax> </syntax>
@@ -2199,9 +2215,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x335" opref="0x27">0xb8</variable>
           <syntax></syntax>
-          <syntax close="201">)</syntax>
+          <syntax close="203">)</syntax>
           <syntax></syntax>
-          <syntax close="197">)</syntax>
+          <syntax close="199">)</syntax>
         </statement>
         <syntax></syntax>
         <syntax>;</syntax>
@@ -2209,7 +2225,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x30">
           <op opref="0x30">*</op>
           <syntax></syntax>
-          <syntax open="206">(</syntax>
+          <syntax open="208">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xf56e6b6d6e221707">undefined4</type>
           <syntax> </syntax>
@@ -2217,9 +2233,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="206">)</syntax>
+          <syntax close="208">)</syntax>
           <syntax></syntax>
-          <syntax open="209">(</syntax>
+          <syntax open="211">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x2b">pxVar2</variable>
           <syntax> </syntax>
@@ -2227,7 +2243,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x33a" opref="0x2b">0x118</variable>
           <syntax></syntax>
-          <syntax close="209">)</syntax>
+          <syntax close="211">)</syntax>
           <syntax> </syntax>
           <op opref="0x30">=</op>
           <syntax> </syntax>
@@ -2239,11 +2255,11 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x3c">
           <variable color="0x4" varref="0x1e2" opref="0x3a">pxVar2</variable>
           <syntax></syntax>
-          <syntax open="213">[</syntax>
+          <syntax open="215">[</syntax>
           <syntax></syntax>
           <variable color="0x5" varref="0x33d" opref="0x3a">0x58</variable>
           <syntax></syntax>
-          <syntax close="213">]</syntax>
+          <syntax close="215">]</syntax>
           <syntax> </syntax>
           <op opref="0x3c">=</op>
           <syntax> </syntax>
@@ -2255,11 +2271,11 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x3f">
           <variable color="0x4" varref="0x1e2" opref="0x3d">pxVar2</variable>
           <syntax></syntax>
-          <syntax open="217">[</syntax>
+          <syntax open="219">[</syntax>
           <syntax></syntax>
           <variable color="0x5" varref="0x33f" opref="0x3d">0x50</variable>
           <syntax></syntax>
-          <syntax close="217">]</syntax>
+          <syntax close="219">]</syntax>
           <syntax> </syntax>
           <op opref="0x3f">=</op>
           <syntax> </syntax>
@@ -2271,7 +2287,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x45">
           <op opref="0x45">*</op>
           <syntax></syntax>
-          <syntax open="222">(</syntax>
+          <syntax open="224">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xf56e6b6d6e221707">undefined4</type>
           <syntax> </syntax>
@@ -2279,9 +2295,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="222">)</syntax>
+          <syntax close="224">)</syntax>
           <syntax></syntax>
-          <syntax open="225">(</syntax>
+          <syntax open="227">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x40">pxVar2</variable>
           <syntax> </syntax>
@@ -2289,7 +2305,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x341" opref="0x40">0x48</variable>
           <syntax></syntax>
-          <syntax close="225">)</syntax>
+          <syntax close="227">)</syntax>
           <syntax> </syntax>
           <op opref="0x45">=</op>
           <syntax> </syntax>
@@ -2301,7 +2317,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x51">
           <op opref="0x51">*</op>
           <syntax></syntax>
-          <syntax open="230">(</syntax>
+          <syntax open="232">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xf56e6b6d6e221707">undefined4</type>
           <syntax> </syntax>
@@ -2309,9 +2325,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="230">)</syntax>
+          <syntax close="232">)</syntax>
           <syntax></syntax>
-          <syntax open="233">(</syntax>
+          <syntax open="235">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x4f">pxVar2</variable>
           <syntax> </syntax>
@@ -2319,7 +2335,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x344" opref="0x4f">0x40</variable>
           <syntax></syntax>
-          <syntax close="233">)</syntax>
+          <syntax close="235">)</syntax>
           <syntax> </syntax>
           <op opref="0x51">=</op>
           <syntax> </syntax>
@@ -2331,7 +2347,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x60">
           <op opref="0x60">*</op>
           <syntax></syntax>
-          <syntax open="238">(</syntax>
+          <syntax open="240">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xf56e6b6d6e22171b">undefined8</type>
           <syntax> </syntax>
@@ -2339,9 +2355,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="238">)</syntax>
+          <syntax close="240">)</syntax>
           <syntax></syntax>
-          <syntax open="241">(</syntax>
+          <syntax open="243">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x5e">pxVar2</variable>
           <syntax> </syntax>
@@ -2349,7 +2365,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x347" opref="0x5e">0x68</variable>
           <syntax></syntax>
-          <syntax close="241">)</syntax>
+          <syntax close="243">)</syntax>
           <syntax> </syntax>
           <op opref="0x60">=</op>
           <syntax> </syntax>
@@ -2361,7 +2377,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x66">
           <op opref="0x66">*</op>
           <syntax></syntax>
-          <syntax open="246">(</syntax>
+          <syntax open="248">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xf56e6b6d9089e9a9">undefined1</type>
           <syntax> </syntax>
@@ -2371,9 +2387,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="246">)</syntax>
+          <syntax close="248">)</syntax>
           <syntax></syntax>
-          <syntax open="250">(</syntax>
+          <syntax open="252">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x64">pxVar2</variable>
           <syntax> </syntax>
@@ -2381,7 +2397,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x34a" opref="0x64">0x38</variable>
           <syntax></syntax>
-          <syntax close="250">)</syntax>
+          <syntax close="252">)</syntax>
           <syntax> </syntax>
           <op opref="0x66">=</op>
           <syntax> </syntax>
@@ -2397,7 +2413,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x6c">
           <op opref="0x6c">*</op>
           <syntax></syntax>
-          <syntax open="256">(</syntax>
+          <syntax open="258">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xf56e6b6d9089e9a9">undefined1</type>
           <syntax> </syntax>
@@ -2407,9 +2423,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="256">)</syntax>
+          <syntax close="258">)</syntax>
           <syntax></syntax>
-          <syntax open="260">(</syntax>
+          <syntax open="262">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x6a">pxVar2</variable>
           <syntax> </syntax>
@@ -2417,7 +2433,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x34c" opref="0x6a">0x30</variable>
           <syntax></syntax>
-          <syntax close="260">)</syntax>
+          <syntax close="262">)</syntax>
           <syntax> </syntax>
           <op opref="0x6c">=</op>
           <syntax> </syntax>
@@ -2433,7 +2449,7 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x6f">
           <op opref="0x6f">*</op>
           <syntax></syntax>
-          <syntax open="266">(</syntax>
+          <syntax open="268">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xc000fe2ec2902193">int8</type>
           <syntax> </syntax>
@@ -2441,9 +2457,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="266">)</syntax>
+          <syntax close="268">)</syntax>
           <syntax></syntax>
-          <syntax open="269">(</syntax>
+          <syntax open="271">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e2" opref="0x6d">pxVar2</variable>
           <syntax> </syntax>
@@ -2451,7 +2467,7 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x34d" opref="0x6d">0xe8</variable>
           <syntax></syntax>
-          <syntax close="269">)</syntax>
+          <syntax close="271">)</syntax>
           <syntax> </syntax>
           <op opref="0x6f">=</op>
           <syntax> </syntax>
@@ -2463,11 +2479,11 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x72">
           <variable color="0x4" varref="0x1e2" opref="0x70">pxVar2</variable>
           <syntax></syntax>
-          <syntax open="273">[</syntax>
+          <syntax open="275">[</syntax>
           <syntax></syntax>
           <variable color="0x5" varref="0x34e" opref="0x70">0xf8</variable>
           <syntax></syntax>
-          <syntax close="273">]</syntax>
+          <syntax close="275">]</syntax>
           <syntax> </syntax>
           <op opref="0x72">=</op>
           <syntax> </syntax>
@@ -2479,11 +2495,11 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x75">
           <variable color="0x4" varref="0x1e2" opref="0x73">pxVar2</variable>
           <syntax></syntax>
-          <syntax open="277">[</syntax>
+          <syntax open="279">[</syntax>
           <syntax></syntax>
           <variable color="0x5" varref="0x353" opref="0x73">0x28</variable>
           <syntax></syntax>
-          <syntax close="277">]</syntax>
+          <syntax close="279">]</syntax>
           <syntax> </syntax>
           <op opref="0x75">=</op>
           <syntax> </syntax>
@@ -2493,11 +2509,19 @@ These debugger-oriented mappings associate each instruction with one source-line
         <syntax>;</syntax>
         <break indent="4"/>
         <statement opref="0x77">
-          <funcname color="0x3" opref="0x77">rage::fwEvent::~fwEvent</funcname>
+          <syntax color="0x7">rage</syntax>
           <syntax></syntax>
-          <syntax open="280">(</syntax>
+          <op>::</op>
           <syntax></syntax>
-          <syntax close="280">)</syntax>
+          <syntax color="0x7">fwEvent</syntax>
+          <syntax></syntax>
+          <op>::</op>
+          <syntax></syntax>
+          <funcname color="0x3" opref="0x77">~fwEvent</funcname>
+          <syntax></syntax>
+          <syntax open="284">(</syntax>
+          <syntax></syntax>
+          <syntax close="284">)</syntax>
         </statement>
         <syntax></syntax>
         <syntax>;</syntax>
@@ -2505,17 +2529,17 @@ These debugger-oriented mappings associate each instruction with one source-line
         <statement opref="0x7b">
           <funcname color="0x3" opref="0x7b">FUN_1413290b8</funcname>
           <syntax></syntax>
-          <syntax open="283">(</syntax>
+          <syntax open="287">(</syntax>
           <syntax></syntax>
-          <syntax open="285">(</syntax>
+          <syntax open="289">(</syntax>
           <syntax></syntax>
           <type color="0x2" id="0xc2db9e60936e0d9f">MetricSpentOnBankInterest_vftable *</type>
           <syntax></syntax>
           <syntax></syntax>
           <syntax></syntax>
-          <syntax close="285">)</syntax>
+          <syntax close="289">)</syntax>
           <syntax></syntax>
-          <syntax open="287">(</syntax>
+          <syntax open="291">(</syntax>
           <syntax></syntax>
           <variable color="0x4" varref="0x1e5" opref="0x78">pxVar2</variable>
           <syntax> </syntax>
@@ -2523,9 +2547,9 @@ These debugger-oriented mappings associate each instruction with one source-line
           <syntax> </syntax>
           <variable color="0x5" varref="0x35b" opref="0x78">0x68</variable>
           <syntax></syntax>
-          <syntax close="287">)</syntax>
+          <syntax close="291">)</syntax>
           <syntax></syntax>
-          <syntax close="283">)</syntax>
+          <syntax close="287">)</syntax>
         </statement>
         <syntax></syntax>
         <syntax>;</syntax>

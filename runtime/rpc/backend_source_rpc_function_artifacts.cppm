@@ -931,14 +931,26 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     std::vector<core::Address> pcode_call_targets;
     constexpr std::size_t maximum_pcode_call_targets{32'768U};
     std::set<core::Address> unique_pcode_call_targets;
-    for (const auto& operation : result->pcode_provenance) {
-        if (unique_pcode_call_targets.size() >= maximum_pcode_call_targets)
-            break;
-        if ((operation.opcode != "CALL" && operation.opcode != "CALLIND") || !operation.call_target_address ||
-            !operation.call_target_space)
-            continue;
-        unique_pcode_call_targets.emplace(
-            core::Address{core::AddressSpaceId{*operation.call_target_space}, *operation.call_target_address});
+    if (result->pcode_provenance.empty() && durable_envelope) {
+        // Source-text restoration deliberately skips the full debugger graph. Retain just the bounded, already
+        // persisted call-target addresses so API/import resolution still uses the decompiler's exact IAT evidence.
+        for (const auto& target : durable_pcode_call_targets(*durable_envelope)) {
+            if (unique_pcode_call_targets.size() >= maximum_pcode_call_targets)
+                break;
+            unique_pcode_call_targets.emplace(target);
+        }
+    } else {
+        for (const auto& operation : result->pcode_provenance) {
+            if (unique_pcode_call_targets.size() >= maximum_pcode_call_targets)
+                break;
+            if ((operation.opcode != "CALL" && operation.opcode != "CALLIND" && operation.opcode != "call" &&
+                 operation.opcode != "callind") ||
+                !operation.call_target_address ||
+                !operation.call_target_space)
+                continue;
+            unique_pcode_call_targets.emplace(
+                core::Address{core::AddressSpaceId{*operation.call_target_space}, *operation.call_target_address});
+        }
     }
     pcode_call_targets.assign(unique_pcode_call_targets.begin(), unique_pcode_call_targets.end());
     // Keep the artifact builder's mutable name maps local to this function. A bounded prefix snapshot is enough
@@ -1061,61 +1073,33 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             [this, query, metadata](const auto& target, std::string_view source_text) {
                 return function_signature_for_source(target, source_text, query, metadata.get());
             },
-        .imported_function_calls = [query, &function_source_text_context](
+        .imported_function_calls = [&function_source_text_context](
                                        const core::FunctionSnapshot&, std::string_view source_text,
                                        std::span<const core::FunctionSnapshot> called_functions) {
             const auto imported_names = imported_names_in_source(source_text);
             if (imported_names.empty())
                 return std::vector<core::SourceMaterializationImportedFunctionCall>{};
-            std::vector<std::string> names;
-            names.reserve(imported_names.size());
-            for (const auto& [name, unused_is_iat] : imported_names) {
-                static_cast<void>(unused_is_iat);
-                names.push_back(name);
-            }
-            const auto candidates = query->function_snapshots_by_name(names);
-            if (!candidates)
-                return std::vector<core::SourceMaterializationImportedFunctionCall>{};
+
+            // `called_functions` contains only snapshots reached through exact call-target addresses. The source
+            // token is used to associate the already-resolved snapshot with its printed spelling; no project entity
+            // lookup is performed by name.
 
             std::vector<core::SourceMaterializationImportedFunctionCall> bindings;
-            bindings.reserve(names.size());
+            bindings.reserve(imported_names.size());
             for (const auto& [name, is_iat] : imported_names) {
                 const core::FunctionSnapshot* match{};
                 bool ambiguous{};
-                if (is_iat) {
-                    for (const auto& candidate : *candidates) {
-                        if (!candidate.external || candidate.name != name)
-                            continue;
-                        if (match != nullptr) {
-                            ambiguous = true;
-                            break;
-                        }
-                        match = std::addressof(candidate);
+                static_cast<void>(is_iat);
+                // Entity lookup already happened by exact address in called_functions; this name comparison only
+                // finds which source token should be rewritten.
+                for (const auto& candidate : called_functions) {
+                    if (!candidate.external || candidate.name != name)
+                        continue;
+                    if (match != nullptr) {
+                        ambiguous = true;
+                        break;
                     }
-                } else {
-                    // Prefer the exact external function already identified by the call graph. Some imported
-                    // APIs are printed as direct calls but omitted from that graph, so fall back to the indexed
-                    // exact-name candidates below. In either path, only one external identity is safe to qualify.
-                    for (const auto& candidate : called_functions) {
-                        if (!candidate.external || candidate.name != name)
-                            continue;
-                        if (match != nullptr) {
-                            ambiguous = true;
-                            break;
-                        }
-                        match = std::addressof(candidate);
-                    }
-                    if (match == nullptr && !ambiguous) {
-                        for (const auto& candidate : *candidates) {
-                            if (!candidate.external || candidate.name != name)
-                                continue;
-                            if (match != nullptr) {
-                                ambiguous = true;
-                                break;
-                            }
-                            match = std::addressof(candidate);
-                        }
-                    }
+                    match = std::addressof(candidate);
                 }
                 if (match == nullptr || ambiguous)
                     continue;
@@ -1144,18 +1128,14 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                     header.generic_string(), std::move(parameter_type_spellings)});
             }
             if (!bindings.empty() || !imported_names.empty()) {
-                std::string names_text;
-                for (const auto& name : names) {
-                    if (!names_text.empty())
-                        names_text.push_back(',');
-                    names_text += name;
-                }
                 telemetry::log(
-                    bindings.size() == names.size() ? telemetry::Severity::debug : telemetry::Severity::warning,
+                    bindings.size() == imported_names.size() ? telemetry::Severity::debug
+                                                              : telemetry::Severity::warning,
                     "source", "Resolved imported calls in generated function source",
-                                std::array{telemetry::Field{"recode.import.names", std::move(names_text)},
-                               telemetry::Field{"recode.import.candidate_count",
-                                                static_cast<std::int64_t>(candidates->size())},
+                               std::array{telemetry::Field{"recode.import.source_call_count",
+                                                            static_cast<std::int64_t>(imported_names.size())},
+                               telemetry::Field{"recode.import.address_candidate_count",
+                                                static_cast<std::int64_t>(called_functions.size())},
                                telemetry::Field{"recode.import.binding_count",
                                                 static_cast<std::int64_t>(bindings.size())}});
             }

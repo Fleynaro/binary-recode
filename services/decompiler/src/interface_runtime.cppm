@@ -3522,6 +3522,7 @@ protected:
     Datatype* cppRequiredCastTarget(Datatype* target, const Varnode* source, const PcodeOp* op) const;
     bool cppSourceHasMarkedStringData(const Varnode* source, const PcodeOp* op) const;
     Datatype* cppEffectiveSourceType(const Varnode* source, const PcodeOp* op) const;
+    static Datatype* cppSingleScalarStorageType(Datatype* type, int4 value_size);
     Datatype* cppSelectedMemberType(const Varnode* address, int4 value_size, const PcodeOp* op,
                                     const char* use) const;
     Datatype* cppScalarPointerValueType(Datatype* type, int4 value_size, const PcodeOp* op) const;
@@ -28902,6 +28903,48 @@ Datatype* PrintC::cppSelectedMemberType(const Varnode* address, int4 value_size,
 }
 
 /// Uses an exact named symbol's declared type when HighType propagation has widened its read-facing type.
+Datatype* PrintC::cppSingleScalarStorageType(Datatype* type, int4 value_size) {
+    // A byte-for-byte CAST can expose a scalar stored in a one-member struct or one-element array.
+    // Require the whole access to fit each layer and the leaf exactly. Padding and alternative members
+    // do not define a unique scalar projection.
+    for (int4 depth = 0; depth < 16 && type != nullptr; ++depth) {
+        while (type->getTypedef() != nullptr)
+            type = type->getTypedef();
+        if (value_size <= 0 || type->getSize() != value_size)
+            return nullptr;
+        switch (type->getMetatype()) {
+            case TYPE_STRUCT: {
+                if (type->numDepend() != 1)
+                    return nullptr;
+                int8 offset = 0;
+                type = type->getSubType(0, &offset);
+                if (offset != 0)
+                    return nullptr;
+                break;
+            }
+            case TYPE_ARRAY: {
+                const auto* array = static_cast<const TypeArray*>(type);
+                if (array->numElements() != 1)
+                    return nullptr;
+                type = array->getBase();
+                break;
+            }
+            case TYPE_INT:
+            case TYPE_UINT:
+            case TYPE_UNKNOWN:
+            case TYPE_BOOL:
+            case TYPE_FLOAT:
+            case TYPE_PTR:
+            case TYPE_ENUM_INT:
+            case TYPE_ENUM_UINT:
+                return type;
+            default:
+                return nullptr;
+        }
+    }
+    return nullptr;
+}
+
 Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* op) const {
     if (source == (const Varnode*)0)
         return (Datatype*)0;
@@ -28911,6 +28954,15 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
         return type;
     };
     const PcodeOp* definition = source->isWritten() ? source->getDef() : (const PcodeOp*)0;
+    if (source->isImplied() && definition != nullptr && definition->code() == CPUI_CAST) {
+        Datatype* storage_type = resolve_typedef(source->getHighTypeDefFacing());
+        if (storage_type != nullptr &&
+            (storage_type->getMetatype() == TYPE_ARRAY || storage_type->getMetatype() == TYPE_STRUCT)) {
+            if (Datatype* scalar = cppSingleScalarStorageType(storage_type, source->getSize());
+                scalar != nullptr && scalar->getMetatype() != TYPE_PTR)
+                return scalar;
+        }
+    }
     // SUBPIECE is an extraction from an aggregate or array as well as a low-level byte operation. When the
     // output window exactly matches a declared member, retain that member's scalar type instead of the widened
     // HighType contributed by another consumer. This keeps integer fields integral at C++ call/store boundaries
@@ -28997,24 +29049,6 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
 
     HighVariable* high = source->getHigh();
     Symbol* high_symbol = high == (HighVariable*)0 ? (Symbol*)0 : high->getSymbol();
-    // A loop-carried MULTIEQUAL can represent the address of a whole stack array even though its pointer-width
-    // varnode has the same symbol offset as the first scalar element. Keep the declared array type for that base
-    // value; indexed element reads have different defining operations and continue to use their scalar type.
-    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_MULTIEQUAL && high != (HighVariable*)0 &&
-        high->getSymbolOffset() == 0 && source->getSpace() != (AddrSpace*)0 &&
-        source->getSpace()->getType() == IPTR_SPACEBASE) {
-        SymbolEntry* stack_entry = source->getSymbolEntry();
-        if (stack_entry == (SymbolEntry*)0)
-            stack_entry = high->getSymbolEntry();
-        Datatype* declared_type = stack_entry == (SymbolEntry*)0 || stack_entry->getSymbol() == (Symbol*)0
-                                      ? (Datatype*)0
-                                      : resolve_typedef(stack_entry->getSymbol()->getType());
-        const auto* declared_array = dynamic_cast<const TypeArray*>(declared_type);
-        if (stack_entry != (SymbolEntry*)0 && !stack_entry->isDynamic() && declared_array != nullptr &&
-            declared_type->getSize() == stack_entry->getSize() && declared_array->getBase() != (Datatype*)0 &&
-            declared_array->getBase()->getSize() == source->getSize())
-            return declared_type;
-    }
     // Unknown stack objects are emitted as element arrays when their mapped storage spans multiple values.
     // Preserve that effective array type for operations which consume the base object itself (rather than a
     // subpiece), so array decay followed by pointer-to-integer conversion receives the required C++ cast.
@@ -30116,6 +30150,29 @@ void PrintC::opFunc(const PcodeOp* op) {
 /// \param op is the given PcodeOp
 void PrintC::opTypeCast(const PcodeOp* op) {
     Datatype* dt = op->getOut()->getHighTypeDefFacing();
+    if (option_cpp_features && op->getIn(0)->getSize() == op->getOut()->getSize()) {
+        Datatype* storage_type = dt;
+        while (storage_type != nullptr && storage_type->getTypedef() != nullptr)
+            storage_type = storage_type->getTypedef();
+        if (storage_type != nullptr &&
+            (storage_type->getMetatype() == TYPE_ARRAY || storage_type->getMetatype() == TYPE_STRUCT)) {
+            // The existing pointer cast planner handles array decay and distinguishes object and function
+            // pointers. Use this path only for scalar representations it does not already handle.
+            if (Datatype* scalar = cppSingleScalarStorageType(storage_type, op->getOut()->getSize());
+                scalar != nullptr && scalar->getMetatype() != TYPE_PTR) {
+                Datatype* source_type = cppSingleScalarStorageType(cppEffectiveSourceType(op->getIn(0), op),
+                                                                   op->getIn(0)->getSize());
+                if (source_type != nullptr) {
+                    if (!option_nocasts && scalar->compare(*source_type, 10) != 0) {
+                        pushOp(&typecast, op);
+                        pushType(scalar);
+                    }
+                    pushVn(op->getIn(0), op, mods);
+                    return;
+                }
+            }
+        }
+    }
     if (option_cpp_features && op->getIn(0)->isConstant() && op->getIn(0)->getOffset() == 0) {
         Datatype* target_type = dt;
         while (target_type != (Datatype*)0 && target_type->getTypedef() != (Datatype*)0)
@@ -32149,6 +32206,8 @@ void PrintC::pushPartialSymbol(const Symbol* sym, int4 off, int4 sz, const Varno
     // byte-range member would produce invalid source such as `value._0_4_` for an integer local.
     // pushSymbolDetail uses slot -1 for the LHS and a non-negative operand ordinal for reads.
     const bool is_definition = slot < 0;
+    const bool project_cast_storage = option_cpp_features && off == 0 && op->code() == CPUI_CAST &&
+                                      cppSingleScalarStorageType(ct, sz) != nullptr;
     const type_metatype metatype = ct->getMetatype();
     if (is_definition && off == 0 && sz > 0 && sz < ct->getSize() &&
         (metatype == TYPE_INT || metatype == TYPE_UINT || metatype == TYPE_UNKNOWN)) {
@@ -32158,12 +32217,14 @@ void PrintC::pushPartialSymbol(const Symbol* sym, int4 off, int4 sz, const Varno
 
     while (ct != (Datatype*)0) {
         if (off == 0) {
-            if (sz == 0 || (sz == ct->getSize() && (!ct->needsResolution() || ct->getMetatype() == TYPE_PTR)))
+            if (sz == 0 || (sz == ct->getSize() && (!ct->needsResolution() || ct->getMetatype() == TYPE_PTR) &&
+                            (!project_cast_storage || (ct->getMetatype() != TYPE_STRUCT &&
+                                                      ct->getMetatype() != TYPE_ARRAY))))
                 break;
         }
         bool succeeded = false;
         if (ct->getMetatype() == TYPE_STRUCT) {
-            if (ct->needsResolution() && ct->getSize() == sz) {
+            if (!project_cast_storage && ct->needsResolution() && ct->getSize() == sz) {
                 Datatype* outtype = ct->findResolve(op, slot);
                 if (outtype == ct)
                     break; // Turns out we don't resolve to the field

@@ -1606,7 +1606,7 @@
         "bindings": [
           {
             "id": "callee.46144.arg.0",
-            "typeId": "type.int8",
+            "typeId": "type.uint8",
             "value": {
               "kind": "bytes",
               "hex": "ff85e8b6f6740000"
@@ -1784,5 +1784,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-6dff432b790d4753.schema.json"
+  "schemaPath": "schemas/recording-schema-070e5286e6055b18.schema.json"
 }

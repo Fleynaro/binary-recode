@@ -28,6 +28,8 @@ The provider contract's [`ConstantFormatDescription`](decompiler.cppm) supports 
 which is applied by [`decompiler_impl.cppm`](decompiler_impl.cppm) before native dynamic-symbol formatting.
 
 `AnalysisOptions::cpp_features_enabled` is an opt-in printer mode, defaulting to `false`. When enabled, [`interface_runtime.cppm`](interface_runtime.cppm) uses the native C expression/type printers to render `static_cast` for C++-invalid object-pointer conversions, including explicit P-Code casts. It does not add helper templates or rewrite assignment text after decompilation. The project runtime opts in when it constructs its decompiler service; direct decompiler users remain in the default-off C mode unless they request the flag.
+In C++ mode, the printer can project a same-width P-Code cast onto a sole scalar member of a structure or a one-element array. It requires the member to occupy the complete cast storage at each level. Whole aggregate copies remain governed by native field resolution. Array elements selected after a control-flow merge retain their element type, and address expressions retain ordinary array decay.
+
 The x86 long-double and forced integer-format coverage is implemented in
 [`../tests/decompiler_datatests.cppm`](../tests/decompiler_datatests.cppm).
 

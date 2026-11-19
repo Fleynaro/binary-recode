@@ -96,6 +96,9 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     EXPECT_NE(target_text.find("functions/*.h"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("ReCodeMaterializedHeaders"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("EXCLUDE_FROM_ALL TRUE"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("MSVC_RUNTIME_LIBRARY"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("/FORCE:MULTIPLE"), std::string::npos) << target_text;
     EXPECT_EQ(target_text.find("RECODE_MATERIALIZED_TOOLCHAIN_GLOBALS"), std::string::npos) << target_text;
     EXPECT_EQ(target_text.find("materialized-global-storage"), std::string::npos) << target_text;
     EXPECT_EQ(target_text.find("toolchain_global"), std::string::npos) << target_text;

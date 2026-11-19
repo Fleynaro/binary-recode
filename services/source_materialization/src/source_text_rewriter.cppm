@@ -695,7 +695,7 @@ public:
     /// The sizing pass runs before output allocation; the second pass builds the result in one linear append pass.
     [[nodiscard]] static std::optional<std::string> replace_identifier_bounded(
         std::string source, std::string_view old_name, std::string_view new_name,
-        std::size_t maximum_output_bytes) {
+        std::size_t maximum_output_bytes, bool resolved_global = false) {
         if (source.size() > maximum_output_bytes)
             return std::nullopt;
         if (old_name.empty() || old_name == new_name)
@@ -703,20 +703,67 @@ public:
 
         const std::string stable_old_name{old_name};
         const std::string stable_new_name{new_name};
+        const auto visit_matches = [&](auto&& visitor) {
+            return for_each_identifier_match(source, stable_old_name, [&](std::size_t start, std::size_t end) {
+                if (resolved_global) {
+                    const std::string_view code{source};
+                    if (code.substr(end).starts_with("::"))
+                        return true; // A namespace component is not a data reference.
+                    const auto token_start = start;
+                    while (start >= 2U && code.substr(start - 2U, 2U) == "::") {
+                        start -= 2U;
+                        while (start > 0U &&
+                               (std::isalnum(static_cast<unsigned char>(source[start - 1U])) != 0 ||
+                                source[start - 1U] == '_'))
+                            --start;
+                    }
+                    if (start > 0U && (source[start - 1U] == '.' ||
+                                      (start >= 2U && code.substr(start - 2U, 2U) == "->")))
+                        return true;
+                    auto current = code.substr(start, end - start);
+                    auto canonical = std::string_view{stable_new_name};
+                    const bool rooted = current.starts_with("::");
+                    if (rooted) {
+                        current.remove_prefix(2U);
+                        start += 2U; // Keep an existing root qualifier.
+                        if (canonical.starts_with("::"))
+                            start -= 2U;
+                    }
+                    if (canonical.starts_with("::"))
+                        canonical.remove_prefix(2U);
+                    const auto current_separator = current.rfind("::");
+                    if (start < token_start && current_separator != std::string_view::npos) {
+                        const auto canonical_separator = canonical.rfind("::");
+                        if (canonical_separator == std::string_view::npos)
+                            return true;
+                        const auto current_scope = current.substr(0U, current_separator);
+                        const auto canonical_scope = canonical.substr(0U, canonical_separator);
+                        if (canonical_scope != current_scope) {
+                            if (rooted || canonical_scope.size() <= current_scope.size() ||
+                                !canonical_scope.ends_with(current_scope) ||
+                                !canonical_scope.substr(0U, canonical_scope.size() - current_scope.size()).ends_with("::"))
+                                return true;
+                        }
+                    }
+                }
+                return visitor(start, end);
+            });
+        };
         std::size_t output_size = source.size();
         bool has_matches{};
         bool exceeds_output_budget{};
-        static_cast<void>(for_each_identifier_match(source, stable_old_name, [&](std::size_t, std::size_t) {
+        static_cast<void>(visit_matches([&](std::size_t start, std::size_t end) {
             has_matches = true;
-            if (stable_new_name.size() >= stable_old_name.size()) {
-                const auto growth = stable_new_name.size() - stable_old_name.size();
+            const auto replaced_size = end - start;
+            if (stable_new_name.size() >= replaced_size) {
+                const auto growth = stable_new_name.size() - replaced_size;
                 if (growth > maximum_output_bytes - output_size) {
                     exceeds_output_budget = true;
                     return false;
                 }
                 output_size += growth;
             } else {
-                output_size -= stable_old_name.size() - stable_new_name.size();
+                output_size -= replaced_size - stable_new_name.size();
             }
             return true;
         }));
@@ -728,8 +775,7 @@ public:
         std::string rewritten;
         rewritten.reserve(output_size);
         std::size_t copied_until{};
-        const bool completed = for_each_identifier_match(source, stable_old_name, [&](std::size_t start,
-                                                                                      std::size_t end) {
+        const bool completed = visit_matches([&](std::size_t start, std::size_t end) {
             rewritten.append(source, copied_until, start - copied_until);
             rewritten.append(stable_new_name);
             copied_until = end;
@@ -4032,7 +4078,9 @@ public:
     }
 
     /// Restores the C call-site conversion when a string literal flows to a mutable character pointer.
-    /// C++ makes narrow and wide literals const, so the byte representation is cast only at a matched parameter.
+    /// Callers provide a target spelling only for a mutable object pointer after resolving its typedefs. The
+    /// expression rewrite is restricted to string-literal arguments, where C++ cannot perform the conversion that
+    /// Ghidra may express with a C-style pointer cast; all non-literal arguments are preserved.
     [[nodiscard]] static bool rewrite_character_string_literal_arguments(
         std::string& source, std::size_t body_start, const core::FunctionSnapshot& callee,
         std::string_view source_name_alias, const std::vector<std::string>& parameter_type_spellings) {
@@ -4219,15 +4267,17 @@ public:
                 const auto literal_wide = skip_literal_sequence(argument);
                 if (!literal_wide)
                     continue;
-                const bool target_wide = *target_type == "wchar_t" || *target_type == "wchar_t_";
+                auto target_base = std::string_view{*target_type};
+                const auto target_separator = target_base.rfind("::");
+                if (target_separator != std::string_view::npos)
+                    target_base.remove_prefix(target_separator + 2U);
+                const bool target_wide = target_base == "wchar_t" || target_base == "wchar_t_";
                 std::string replacement;
                 if (*literal_wide && target_wide)
-                    replacement = "const_cast<wchar_t*>(" + std::string{argument} + ")";
-                else if (!*literal_wide && (*target_type == "char" || *target_type == "signedchar" ||
-                                            *target_type == "int1"))
-                    replacement = "reinterpret_cast<" + *target_type + "*>(const_cast<char*>(" +
-                                  std::string{argument} + "))";
-                else if (!*literal_wide && (*target_type == "unsignedchar" || *target_type == "uint1"))
+                    replacement = "const_cast<" + *target_type + "*>(" + std::string{argument} + ")";
+                else if (!*literal_wide && target_base == "char")
+                    replacement = "const_cast<char*>(" + std::string{argument} + ")";
+                else if (!*literal_wide && (target_base == "signedchar" || target_base == "int1"))
                     replacement = "reinterpret_cast<" + *target_type + "*>(const_cast<char*>(" +
                                   std::string{argument} + "))";
                 else if (*literal_wide)

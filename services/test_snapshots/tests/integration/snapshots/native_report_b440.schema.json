@@ -324,9 +324,9 @@
         {
           "id": "callee.36176.arg.0",
           "role": "argument",
-          "typeId": "type.undefined8",
+          "typeId": "type.uint8",
           "width": 8,
-          "encoding": "address_or_bytes",
+          "encoding": "bytes",
           "location": {
             "kind": "register",
             "register": "rcx",

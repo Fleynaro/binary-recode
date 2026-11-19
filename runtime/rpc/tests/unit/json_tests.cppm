@@ -26,6 +26,17 @@ TEST(JsonValueTests, MutableFindProvidesAnExistingMemberForNestedResponseRemappi
     EXPECT_EQ(response.find("missing"), nullptr);
 }
 
+/// Verifies a required-member failure identifies the missing JSON key instead of exposing map implementation text.
+TEST(JsonValueTests, MissingRequiredMemberNamesTheMissingKey) {
+    const JsonValue response{JsonValue::Object{{"present", true}}};
+    try {
+        static_cast<void>(response.at("missing"));
+        FAIL() << "A required member lookup must throw when the key is absent";
+    } catch (const std::out_of_range& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("missing"), std::string_view::npos);
+    }
+}
+
 /// Verifies migration payload validation accepts one complete object while avoiding construction of a result DOM.
 /// Valid nested JSON must remain valid, but arrays, scalars, malformed objects, and trailing documents are rejected.
 TEST(JsonValueTests, ValidatesObjectDocumentsWithoutAcceptingOtherRootsOrTrailingText) {

@@ -642,7 +642,7 @@
         {
           "id": "callee.46144.arg.0",
           "role": "argument",
-          "typeId": "type.int8",
+          "typeId": "type.uint8",
           "width": 8,
           "encoding": "bytes",
           "location": {

@@ -116,4 +116,37 @@ TEST(GlobalSymbolResolver, RejectsExpandedLookupBudgetsBeforeCallingTheProvider)
     EXPECT_FALSE(invoked);
 }
 
+TEST(GlobalSymbolResolver, OmitsCodeLabelsThatAliasExactFunctionEntries) {
+    const std::vector<std::string> requested{"label.function-entry", "label.data-address"};
+    std::size_t function_lookup_count{};
+    SourceMaterializationService service;
+    const auto resolved = service.resolve_global_symbol_identities(
+        {.requested_ids = requested,
+         .lookup_by_identity = [](std::span<const std::string> ids) -> core::Result<std::vector<core::Symbol>> {
+             EXPECT_EQ(ids.size(), 2U);
+             return std::vector<core::Symbol>{
+                 symbol("label.function-entry", "code_alias", core::SymbolKind::label, 0x1400U, {}),
+                 symbol("label.data-address", "data_label", core::SymbolKind::label, 0x2400U, {}),
+             };
+         },
+         .lookup_by_address = [](core::SymbolKind, std::span<const core::AddressRange>)
+             -> core::Result<std::vector<core::Symbol>> { return std::vector<core::Symbol>{}; },
+         .lookup_type_sizes = [](std::span<const std::string>)
+             -> core::Result<std::vector<std::pair<std::string, std::uint64_t>>> {
+             return std::vector<std::pair<std::string, std::uint64_t>>{};
+         },
+         .lookup_function_entries = [&function_lookup_count](std::span<const core::Address> addresses)
+             -> core::Result<std::vector<core::Address>> {
+             ++function_lookup_count;
+             EXPECT_EQ(addresses.size(), 2U);
+             return std::vector<core::Address>{core::Address{core::AddressSpaceId{"ram"}, 0x1400U}};
+         }});
+
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(function_lookup_count, 1U);
+    EXPECT_FALSE(resolved->symbols.contains("label.function-entry"));
+    ASSERT_TRUE(resolved->symbols.contains("label.data-address"));
+    EXPECT_EQ(resolved->symbols.at("label.data-address").name, "data_label");
+}
+
 } // namespace recode::services::source_materialization::tests

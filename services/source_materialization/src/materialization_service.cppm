@@ -162,13 +162,15 @@ public:
         };
         for (const auto& edit : request.edits) {
             switch (edit.kind) {
-                case core::SourceMaterializationFunctionTextEditKind::identifier: {
+                case core::SourceMaterializationFunctionTextEditKind::identifier:
+                case core::SourceMaterializationFunctionTextEditKind::global_reference: {
                     if (edit.target == edit.replacement)
                         break;
                     if (!add_work(3U))
                         return work_limit_error();
                     auto rewritten = SourceTextRewriter::replace_identifier_bounded(
-                        std::move(source), edit.target, edit.replacement, request.maximum_output_bytes);
+                        std::move(source), edit.target, edit.replacement, request.maximum_output_bytes,
+                        edit.kind == core::SourceMaterializationFunctionTextEditKind::global_reference);
                     if (!rewritten)
                         return output_limit_error();
                     source = std::move(*rewritten);
@@ -2528,6 +2530,12 @@ private:
         }
 
         const auto collect_source_includes = [&](std::string_view source, std::string_view current_path) {
+            std::unordered_set<std::string> current_dependency_header_names;
+            for (const auto& dependency : input.dependency_files) {
+                if (dependency.relative_path.ends_with(".h"))
+                    current_dependency_header_names.emplace(
+                        std::filesystem::path{dependency.relative_path}.filename().generic_string());
+            }
             std::istringstream lines{std::string{source}};
             std::string line;
             while (std::getline(lines, line)) {
@@ -2551,6 +2559,16 @@ private:
                     if (include_path.starts_with("functions/") && include_path.ends_with(".h") &&
                         !current_function_header_paths.contains(include_path))
                         continue; // The prepared artifact may still name a function's former standalone header.
+                    const auto path = std::filesystem::path{include_path};
+                    if ((include_path.starts_with("classes/") || include_path.starts_with("types/") ||
+                         include_path.starts_with("globals/")) && include_path.ends_with(".h") &&
+                        current_dependency_header_names.contains(path.filename().generic_string()) &&
+                        std::none_of(input.dependency_files.begin(), input.dependency_files.end(),
+                                     [&](const auto& dependency) {
+                                         return std::filesystem::path{dependency.relative_path}.generic_string() ==
+                                                include_path;
+                                     }))
+                        continue; // Grouping can move a generated header while a prepared body retains its old path.
                 }
                 includes.emplace(directive);
             }

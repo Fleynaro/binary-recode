@@ -1988,6 +1988,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     expect_no_function_decompilation_tasks();
 
+    // The native filter signature can carry a pointer spelling without a canonical wrapper identity. The
+    // declared pointee has a project-owned header even though the header's own type closure starts empty.
+    constexpr std::string_view filter_id{"FUN_14000B840"};
+    static_cast<void>(decompiler_get_when_ready(migration_service, filter_id));
+    static_cast<void>(migration_service.handle("source/refreshEntity", object({{"entityId", std::string{filter_id}}})));
+    static_cast<void>(wait_for_function_source_files(migration_service, filter_id));
+    std::ifstream filter_header{generated_root / "functions/FUN_14000B840/FUN_14000B840.h", std::ios::binary};
+    ASSERT_TRUE(filter_header.is_open());
+    const std::string filter_header_text{std::istreambuf_iterator<char>{filter_header},
+                                         std::istreambuf_iterator<char>{}};
+    EXPECT_NE(filter_header_text.find("#include \"types/ghidra/_global/part_002.h\""), std::string::npos)
+        << filter_header_text;
+    EXPECT_NE(filter_header_text.find("filt0(_EXCEPTION_POINTERS*"), std::string::npos) << filter_header_text;
+
     // This caller exercises direct imported calls whose decompiler spelling omits the DLL namespace. The generated
     // source must qualify them to the verified project-owned stubs while preserving their ordinary call syntax.
     const auto write_file_caller = std::ranges::find_if(
@@ -1998,8 +2012,56 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto write_file_caller_id = write_file_caller->at("id").string();
     const auto write_file_caller_source = decompiler_get_when_ready(migration_service, write_file_caller_id);
     ASSERT_TRUE(write_file_caller_source.at("source").is_string()) << write_file_caller_source.stringify();
-    EXPECT_NE(write_file_caller_source.at("source").string().find("KERNEL32_DLL::WriteFile("), std::string::npos)
-        << write_file_caller_source.stringify();
+    const auto write_file_caller_pcode = checked_migration_rpc(
+        "WriteFile caller High-Pcode", "highPcode/get", object({{"functionId", write_file_caller_id}}));
+    const auto has_write_file_iat_call = std::ranges::any_of(
+        write_file_caller_pcode.at("operations").array(), [](const auto& operation) {
+            const auto* target_space = operation.find("callTargetSpace");
+            const auto* target_address = operation.find("callTargetAddress");
+            return (operation.at("opcode").string() == "CALL" || operation.at("opcode").string() == "CALLIND" ||
+                    operation.at("opcode").string() == "call" || operation.at("opcode").string() == "callind") &&
+                   target_space != nullptr && target_space->is_string() && target_space->string() == "ram" &&
+                   target_address != nullptr && target_address->is_string() &&
+                   target_address->string() == "5368758688";
+        });
+    std::string call_target_diagnostics;
+    for (const auto& operation : write_file_caller_pcode.at("operations").array()) {
+        const auto opcode = operation.at("opcode").string();
+        if (opcode != "CALL" && opcode != "CALLIND" && opcode != "call" && opcode != "callind")
+            continue;
+        call_target_diagnostics += operation.stringify();
+        for (const auto& input : operation.at("inputs").array()) {
+            const auto value = std::ranges::find_if(write_file_caller_pcode.at("values").array(), [&](const auto& row) {
+                return row.at("id").string() == input.string();
+            });
+            if (value != write_file_caller_pcode.at("values").array().end())
+                call_target_diagnostics += "\ninput=" + value->stringify();
+        }
+        call_target_diagnostics.push_back('\n');
+    }
+    ASSERT_TRUE(has_write_file_iat_call) << call_target_diagnostics;
+    std::string imported_call_resolution_diagnostics;
+    for (const auto& log : migration_logs.logs()) {
+        if (log.message != "Resolved imported calls in generated function source")
+            continue;
+        imported_call_resolution_diagnostics += log.component + ":" + log.message;
+        for (const auto& field : log.fields) {
+            imported_call_resolution_diagnostics += " " + field.key + "=";
+            if (const auto* value = std::get_if<std::string>(&field.value); value != nullptr)
+                imported_call_resolution_diagnostics += *value;
+            else if (const auto* value = std::get_if<std::int64_t>(&field.value); value != nullptr)
+                imported_call_resolution_diagnostics += std::to_string(*value);
+        }
+        imported_call_resolution_diagnostics.push_back('\n');
+    }
+    const auto& write_file_source_text = write_file_caller_source.at("source").string();
+    const auto write_file_token = write_file_source_text.find("WriteFile");
+    const auto write_file_excerpt = write_file_token == std::string::npos
+                                        ? std::string{"<no WriteFile token in generated source>"}
+                                        : write_file_source_text.substr(
+                                              write_file_token > 100U ? write_file_token - 100U : 0U, 240U);
+    EXPECT_NE(write_file_source_text.find("KERNEL32_DLL::WriteFile("), std::string::npos)
+        << imported_call_resolution_diagnostics << write_file_excerpt;
     EXPECT_NE(write_file_caller_source.at("source").string().find("KERNEL32_DLL::GetLastError("), std::string::npos)
         << write_file_caller_source.stringify();
     EXPECT_EQ(write_file_caller_source.at("source").string().find("__imp_WriteFile"), std::string::npos)

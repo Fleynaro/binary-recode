@@ -68,6 +68,8 @@ enum class SourceMaterializationFunctionTextEditKind : std::uint8_t {
     function_identifier,
     /// Sanitizes scoped MSVC/Ghidra global spellings in the source buffer.
     scoped_msvc_global_names,
+    /// Replaces the native spelling of a resolved global, including a compatible existing namespace suffix.
+    global_reference,
 };
 
 /// Carries all text needed for one ordered source edit; unused fields remain empty.
@@ -562,6 +564,8 @@ struct SourceMaterializationGlobalSymbolIdentityResolutionRequest final {
     /// Returns sizes only for selected type identities, keeping this lookup smaller than descriptor hydration.
     std::function<Result<std::vector<std::pair<std::string, std::uint64_t>>>(std::span<const std::string>)>
         lookup_type_sizes;
+    /// Resolves exact function entries so code labels are not emitted as address-backed data declarations.
+    std::function<Result<std::vector<Address>>(std::span<const Address>)> lookup_function_entries;
     /// Maximum requested identities retained by one resolution operation.
     std::size_t maximum_requested_ids{4096U};
     /// Maximum synthetic addresses sent to one indexed address lookup.

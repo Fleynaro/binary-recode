@@ -1624,8 +1624,45 @@ TEST(DecompilerLowPcode, KeepsScalarValueFromSingleElementGlobalArrayWrapperInCp
     ASSERT_TRUE(run.has_value());
     EXPECT_NE(run->result.c_source.find("scalar_array_state._value[0]"), std::string::npos)
         << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(OneLongState)"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(long [1])"), std::string::npos) << run->result.c_source;
     EXPECT_EQ(run->result.c_source.find("reinterpret_cast"), std::string::npos) << run->result.c_source;
     EXPECT_EQ(run->result.c_source.find("static_cast"), std::string::npos) << run->result.c_source;
+}
+
+/// A native scalar store and read use the sole element, even when its type aliases differ from the ABI types.
+TEST(DecompilerLowPcode, StoresScalarInSingleElementGlobalArrayWrapperInCppMode) {
+    constexpr std::uint64_t entry = 0x40d5;
+    constexpr std::uint64_t address = 0x24a0;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(StorageLocation{"data", address, 4}, advanced_reg(0x10, 4)));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("long", 4, TypeKind::signed_integer));
+    types.push_back(array_type("SingleSample", "long", 1, 4));
+    TypeDescription wrapper;
+    wrapper.name = "SampleBuffer";
+    wrapper.size = 4;
+    wrapper.kind = TypeKind::structure;
+    wrapper.fields = {TypeFieldDescription{"entries", "SingleSample", 0}};
+    types.push_back(std::move(wrapper));
+    SymbolDescription global;
+    global.address = address;
+    global.name = "sample_buffer";
+    global.kind = SymbolKind::data;
+    global.size = 4;
+    global.type_name = "SampleBuffer";
+    global.identity = address;
+    auto providers = advanced_metadata(entry, "void", Storage{"registers", 0, 8},
+                                       advanced_parameters({{"value", "uint32_t", 0x10, 4}}),
+                                       std::move(types), {}, {std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "write_sample", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("sample_buffer.entries[0] ="), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("(SampleBuffer)"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("[1])"), std::string::npos) << run->result.c_source;
 }
 
 /// Preserves the declared scalar member type when SUBPIECE extracts a field from a typed aggregate.

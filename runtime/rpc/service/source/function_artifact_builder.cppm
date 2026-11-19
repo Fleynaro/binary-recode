@@ -1185,6 +1185,11 @@ public:
                 {"inputs", std::move(inputs)},
                 {"output",
                  operation.output_varnode ? JsonValue{high_pcode_value_id(*operation.output_varnode)} : JsonValue{}},
+                {"callTargetSpace", operation.call_target_space ? JsonValue{*operation.call_target_space}
+                                                                  : JsonValue{}},
+                {"callTargetAddress", operation.call_target_address
+                                          ? JsonValue{std::to_string(*operation.call_target_address)}
+                                          : JsonValue{}},
                 {"display", std::move(projected_operation.display)},
                 {"clangNodeIds", std::move(clang_nodes)},
                 {"parentBlock",
@@ -1462,13 +1467,13 @@ public:
             const auto rendered_name = global_names_by_markup.find(node.id);
             if (rendered_name == global_names_by_markup.end() || rendered_name->second == node.content)
                 continue;
-            final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
+            final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
                                           node.content, rendered_name->second, {}});
         }
         for (const auto& [native_name, qualified_name] : global_names_by_native_name) {
             if (qualified_name == native_name || markup_global_names.contains(native_name))
                 continue;
-            final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
+            final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
                                           native_name, qualified_name, {}});
         }
 
@@ -1834,9 +1839,36 @@ public:
                 if (callee.signature) {
                     std::vector<std::string> parameter_type_spellings;
                     parameter_type_spellings.reserve(callee.signature->parameters.size());
-                    for (const auto& parameter : callee.signature->parameters)
-                        parameter_type_spellings.push_back(
-                            context.type_name ? context.type_name(parameter.type.value()) : std::string{});
+                    for (const auto& parameter : callee.signature->parameters) {
+                        // Resolve each parameter through typedefs so the rewriter sees the real pointer target.
+                        // It edits only literal arguments that C++ cannot convert to that target; ordinary pointer
+                        // arguments and non-pointer parameters stay untouched.
+                        const auto declared_spelling = context.type_name
+                                                           ? context.type_name(parameter.type.value())
+                                                           : std::string{};
+                        if (declared_spelling.find("const") != std::string::npos) {
+                            parameter_type_spellings.emplace_back();
+                            continue;
+                        }
+                        const auto* pointer = resolve_typedef(parameter.type.value());
+                        if (pointer == nullptr || pointer->kind != core::DataTypeKind::pointer ||
+                            pointer->element_type.empty()) {
+                            parameter_type_spellings.emplace_back();
+                            continue;
+                        }
+                        const auto* pointee = resolve_typedef(pointer->element_type);
+                        if (pointee == nullptr || pointee->kind == core::DataTypeKind::function_definition) {
+                            parameter_type_spellings.emplace_back();
+                            continue;
+                        }
+                        const auto pointee_spelling = context.type_name ? context.type_name(pointee->id)
+                                                                         : pointee->name;
+                        if (pointee_spelling.empty()) {
+                            parameter_type_spellings.emplace_back();
+                            continue;
+                        }
+                        parameter_type_spellings.push_back(pointee_spelling + "*");
+                    }
 
                     std::vector<core::contracts::SourceMaterializationAggregatePointerArgument>
                         aggregate_pointer_arguments;

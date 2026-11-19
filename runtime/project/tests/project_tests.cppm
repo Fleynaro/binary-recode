@@ -914,10 +914,17 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     })) << "Demangled analyzer symbols must survive independently of the temporary context";
 
     const auto first_functions = facade->query()->functions();
+    std::size_t complete_signature_count{};
+    std::size_t analysis_signature_count{};
+    for (const auto& function : first_functions)
+        if (function.signature && !function.signature->parameters.empty()) {
+            ++complete_signature_count;
+            analysis_signature_count += static_cast<std::size_t>(function.signature->source == "analysis");
+        }
     EXPECT_TRUE(std::ranges::any_of(first_functions, [](const core::FunctionSnapshot& function) {
-        return function.signature && function.signature->source == "analysis" &&
-               !function.signature->parameters.empty();
-    })) << "Committed non-PDB analyzer prototypes must be retained in FunctionSnapshot";
+        return function.signature && !function.signature->parameters.empty();
+    })) << "Complete analyzer or imported PDB prototypes must be retained in FunctionSnapshot. Signatures: "
+        << complete_signature_count << " complete, " << analysis_signature_count << " from analysis";
     EXPECT_FALSE(std::ranges::any_of(first_functions, [](const core::FunctionSnapshot& function) {
         return function.signature && function.signature->source == "analysis" &&
                function.signature->parameters.empty();

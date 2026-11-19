@@ -2143,6 +2143,45 @@ public:
         return result;
     }
 
+    /// Returns the declaration text before the first body brace, skipping the generated preamble.
+    [[nodiscard]] static std::string_view native_function_declaration_text(std::string_view source) {
+        const auto source_start = function_body_start(source);
+        const auto brace = source.find('{', source_start);
+        return source.substr(source_start, brace == std::string_view::npos ? std::string_view::npos
+                                                                           : brace - source_start);
+    }
+
+    /// Collects simple pointee names from the native prototype, without inspecting any body expressions.
+    [[nodiscard]] static std::set<std::string> native_function_pointer_pointee_names(std::string_view source) {
+        const auto declaration = native_function_declaration_text(source);
+        std::set<std::string> names;
+        for (auto pointer = declaration.find('*'); pointer != std::string_view::npos;
+             pointer = declaration.find('*', pointer + 1U)) {
+            auto type_end = pointer;
+            while (type_end > 0U && std::isspace(static_cast<unsigned char>(declaration[type_end - 1U])) != 0)
+                --type_end;
+            auto type_begin = type_end;
+            while (type_begin > 0U) {
+                const auto character = static_cast<unsigned char>(declaration[type_begin - 1U]);
+                if (std::isalnum(character) != 0 || character == '_') {
+                    --type_begin;
+                    continue;
+                }
+                if (character == ':' && type_begin >= 2U && declaration[type_begin - 2U] == ':') {
+                    type_begin -= 2U;
+                    continue;
+                }
+                break;
+            }
+            if (type_begin == type_end)
+                continue;
+            if (const auto name = TypeRendering::native_pointer_pointee_name(
+                    declaration.substr(type_begin, pointer - type_begin + 1U)))
+                names.emplace(*name);
+        }
+        return names;
+    }
+
     /// Resolves canonical function and declaration types to generated header dependencies.
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
@@ -2156,11 +2195,7 @@ public:
             !context.find_type_source_path && !context.find_type_source_path_by_source_name)
             return {};
 
-        const auto source_start = function_body_start(source);
-        const auto source_open_brace = source.find('{', source_start);
-        const auto source_declaration =
-            source.substr(source_start, source_open_brace == std::string_view::npos ? std::string_view::npos
-                                                                                    : source_open_brace - source_start);
+        const auto source_declaration = native_function_declaration_text(source);
         std::set<std::string> referenced_types;
         const auto& effective_signature = signature ? signature : function.signature;
         if (effective_signature) {
@@ -2196,59 +2231,6 @@ public:
 
         const auto& source_files = context.generated_source_files;
         std::set<std::string> include_paths;
-        /// Extracts a simple pointee spelling from an unresolved native pointer identity such as
-        /// `_EXCEPTION_POINTERS*`. These IDs can survive when the analyzer's signature lacks a canonical type ID.
-        const auto unresolved_pointer_pointee_name = [](std::string_view type_id) -> std::optional<std::string> {
-            const auto trim = [](std::string_view value) {
-                const auto first = value.find_first_not_of(" \t\r\n");
-                if (first == std::string_view::npos)
-                    return std::string_view{};
-                const auto last = value.find_last_not_of(" \t\r\n");
-                return value.substr(first, last - first + 1U);
-            };
-            auto spelling = trim(type_id);
-            bool pointer{};
-            while (!spelling.empty() && spelling.back() == '*') {
-                pointer = true;
-                spelling.remove_suffix(1U);
-                spelling = trim(spelling);
-            }
-            if (!pointer)
-                return std::nullopt;
-
-            for (const auto qualifier : {std::string_view{"const "}, std::string_view{"volatile "},
-                                         std::string_view{"struct "}, std::string_view{"class "},
-                                         std::string_view{"union "}}) {
-                if (spelling.starts_with(qualifier)) {
-                    spelling = trim(spelling.substr(qualifier.size()));
-                    break;
-                }
-            }
-            if (spelling.empty())
-                return std::nullopt;
-
-            bool expect_identifier = true;
-            for (std::size_t index{}; index < spelling.size(); ++index) {
-                const auto value = static_cast<unsigned char>(spelling[index]);
-                const bool identifier_character = std::isalnum(value) != 0 || spelling[index] == '_';
-                if (identifier_character) {
-                    if (expect_identifier && std::isdigit(value) != 0)
-                        return std::nullopt;
-                    expect_identifier = false;
-                    continue;
-                }
-                if (spelling[index] == ':' && index + 1U < spelling.size() && spelling[index + 1U] == ':' &&
-                    !expect_identifier) {
-                    ++index;
-                    expect_identifier = true;
-                    continue;
-                }
-                return std::nullopt;
-            }
-            if (expect_identifier)
-                return std::nullopt;
-            return std::string{spelling};
-        };
         /// Matches a primitive alias as a complete C++ identifier, not as part of a longer name.
         /// Checks exact identifier tokens before deciding whether a primitive alias is used in a declaration.
         const auto contains_identifier = [](std::string_view text, std::string_view identifier) {
@@ -2283,7 +2265,7 @@ public:
             }
             if (!type) {
                 if (context.find_type_source_path_by_source_name) {
-                    const auto pointee_name = unresolved_pointer_pointee_name(referenced_id);
+                    const auto pointee_name = TypeRendering::native_pointer_pointee_name(referenced_id);
                     if (pointee_name) {
                         if (const auto path = context.find_type_source_path_by_source_name(*pointee_name))
                             include_paths.insert(std::filesystem::path{*path}.generic_string());
@@ -2299,40 +2281,11 @@ public:
                 include_paths.insert(std::filesystem::path(*path).generic_string());
         }
 
-        // Imported function prototypes can retain a source spelling that has no stable type ID, even when the
-        // function snapshot contains other typed parameters. Scan only pointer declarators in the bounded prototype
-        // as a final include fallback so an unresolved pointee still gets its owning header.
-        if (context.find_type_source_path_by_source_name) {
-            std::set<std::string> checked_pointer_names;
-            for (auto pointer = source_declaration.find('*'); pointer != std::string_view::npos;
-                 pointer = source_declaration.find('*', pointer + 1U)) {
-                auto type_end = pointer;
-                while (type_end > 0U && std::isspace(static_cast<unsigned char>(source_declaration[type_end - 1U])) != 0)
-                    --type_end;
-                auto type_begin = type_end;
-                while (type_begin > 0U) {
-                    const auto character = source_declaration[type_begin - 1U];
-                    const auto value = static_cast<unsigned char>(character);
-                    if (std::isalnum(value) != 0 || character == '_') {
-                        --type_begin;
-                        continue;
-                    }
-                    if (character == ':' && type_begin >= 2U && source_declaration[type_begin - 2U] == ':') {
-                        type_begin -= 2U;
-                        continue;
-                    }
-                    break;
-                }
-                if (type_begin == type_end)
-                    continue;
-                const auto pointer_spelling = source_declaration.substr(type_begin, pointer - type_begin + 1U);
-                const auto pointee_name = unresolved_pointer_pointee_name(pointer_spelling);
-                if (!pointee_name || !checked_pointer_names.emplace(*pointee_name).second)
-                    continue;
-                if (const auto path = context.find_type_source_path_by_source_name(*pointee_name))
+        // A native declaration can carry useful type spellings even without a full recovered signature.
+        if (context.find_type_source_path_by_source_name)
+            for (const auto& pointee_name : native_function_pointer_pointee_names(source))
+                if (const auto path = context.find_type_source_path_by_source_name(pointee_name))
                     include_paths.insert(std::filesystem::path{*path}.generic_string());
-            }
-        }
 
         const auto primitive_file =
             std::ranges::find(source_files, "generated-source:types/builtins.h", &core::GeneratedSourceFile::id);

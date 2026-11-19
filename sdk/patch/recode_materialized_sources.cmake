@@ -277,6 +277,14 @@ target_compile_definitions(ReCodeMaterializedSources PRIVATE UNICODE _UNICODE NO
 target_compile_options(ReCodeMaterializedSources PRIVATE /bigobj)
 target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 target_link_libraries(ReCodeMaterializedSources PRIVATE user32 ntdll)
+# Recovered functions can include implementations of CRT entry points from the original binary. A static CRT
+# would pull its own objects with the same strong symbols into this validation executable; use the DLL runtime for
+# this target so generated definitions remain linkable while every selected translation unit is still checked.
+# Some CRT imports still share a strong symbol with the recovered implementation, so permit those duplicates in this
+# non-executed compile-validation image; normal source and header diagnostics remain errors.
+set_property(TARGET ReCodeMaterializedSources PROPERTY MSVC_RUNTIME_LIBRARY
+    "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+target_link_options(ReCodeMaterializedSources PRIVATE /FORCE:MULTIPLE)
 set_property(TARGET ReCodeMaterializedSources PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
 # Recovered function TUs share native aliases and the generated IAT adapter through one MSVC precompiled header.

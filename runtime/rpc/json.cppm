@@ -117,13 +117,21 @@ public:
     /// Returns a required object member and throws when it is absent.
     /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] const JsonValue& at(std::string_view key) const {
-        return object().at(std::string(key));
+        const auto& values = object();
+        const auto found = values.find(key);
+        if (found == values.end())
+            throw std::out_of_range(std::format("JSON object member '{}' is missing", key));
+        return found->second;
     }
 
     /// Returns a mutable required object member and throws when it is absent.
     /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] JsonValue& at(std::string_view key) {
-        return object().at(std::string(key));
+        auto& values = object();
+        const auto found = values.find(key);
+        if (found == values.end())
+            throw std::out_of_range(std::format("JSON object member '{}' is missing", key));
+        return found->second;
     }
 
     /// Returns an optional object member without changing the object.

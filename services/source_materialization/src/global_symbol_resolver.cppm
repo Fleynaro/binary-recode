@@ -98,6 +98,36 @@ public:
             }
         }
 
+        // A label at an exact function entry is a code alias, not a global object. Keeping it in the generated
+        // global header can declare a variable with the same C++ identifier as the function definition. Resolve
+        // only the selected labels, in bounded batches, and leave data symbols untouched.
+        if (request.lookup_function_entries) {
+            std::vector<core::Address> label_addresses;
+            for (const auto& [id, symbol] : selected_symbols) {
+                static_cast<void>(id);
+                if (symbol.kind != core::SymbolKind::label || !symbol.address)
+                    continue;
+                if (std::ranges::find(label_addresses, *symbol.address) == label_addresses.end())
+                    label_addresses.push_back(*symbol.address);
+            }
+            std::set<std::pair<std::string, std::uint64_t>> function_entries;
+            constexpr std::size_t function_lookup_batch_size{64U};
+            for (std::size_t offset{}; offset < label_addresses.size(); offset += function_lookup_batch_size) {
+                const auto count = std::min(function_lookup_batch_size, label_addresses.size() - offset);
+                const auto functions = request.lookup_function_entries(
+                    std::span<const core::Address>{label_addresses}.subspan(offset, count));
+                if (!functions)
+                    return std::unexpected(functions.error());
+                for (const auto& function : *functions)
+                    function_entries.emplace(function.space.name(), function.offset);
+            }
+            std::erase_if(selected_symbols, [&](const auto& entry) {
+                const auto& symbol = entry.second;
+                return symbol.kind == core::SymbolKind::label && symbol.address &&
+                       function_entries.contains({symbol.address->space.name(), symbol.address->offset});
+            });
+        }
+
         std::vector<std::string> type_ids;
         std::unordered_set<std::string> unique_type_ids;
         for (const auto& [id, symbol] : selected_symbols) {

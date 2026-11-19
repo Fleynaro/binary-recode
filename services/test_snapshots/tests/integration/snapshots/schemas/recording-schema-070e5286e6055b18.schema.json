@@ -1,0 +1,2110 @@
+{
+  "format": "recode.snapshot_recording_schema",
+  "version": 1,
+  "target": {
+    "key": "FUN_140002200",
+    "identity": {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 8704
+    },
+    "enterSchemaId": "target.enter",
+    "leaveSchemaId": "target.leave"
+  },
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "__cdecl",
+    "stackPointerRegister": "rsp"
+  },
+  "limits": {
+    "defaultArrayElements": 20,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumCalls": 4096,
+    "maximumPathSteps": 64
+  },
+  "schemas": [
+    {
+      "id": "target.call.55.after_call",
+      "fingerprint": "high-pcode-call-result-v1",
+      "phase": "after_call",
+      "objects": [
+        {
+          "id": "target.call.55.memory.0",
+          "base": {
+            "root": {
+              "kind": "register",
+              "register": "rax"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [],
+      "cells": [
+        {
+          "id": "target.call.55.memory.0.cell.0",
+          "objectId": "target.call.55.memory.0",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.11004.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [],
+      "bindings": [],
+      "cells": []
+    },
+    {
+      "id": "callee.11004.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "callee.11004.result",
+          "role": "result",
+          "typeId": "type.int8",
+          "width": 8,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rax",
+            "registerByteOffset": 0
+          }
+        }
+      ],
+      "cells": []
+    },
+    {
+      "id": "callee.10620.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [],
+      "bindings": [
+        {
+          "id": "callee.10620.arg.0",
+          "role": "argument",
+          "typeId": "undefined4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "callee.10620.arg.1",
+          "role": "argument",
+          "typeId": "undefined4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        },
+        {
+          "id": "callee.10620.arg.2",
+          "role": "argument",
+          "typeId": "undefined4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "r8",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 2
+        },
+        {
+          "id": "callee.10620.arg.3",
+          "role": "argument",
+          "typeId": "undefined4",
+          "width": 4,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "r9",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 3
+        }
+      ],
+      "cells": []
+    },
+    {
+      "id": "callee.10620.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [],
+      "bindings": [],
+      "cells": []
+    },
+    {
+      "id": "callee.11040.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [
+        {
+          "id": "callee.11040.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 49632
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [],
+      "cells": [
+        {
+          "id": "callee.11040.global_memory.0.cell.0",
+          "objectId": "callee.11040.global_memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.11040.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [
+        {
+          "id": "callee.11040.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.11040.enter",
+              "objectId": "callee.11040.global_memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [],
+      "cells": [
+        {
+          "id": "callee.11040.global_memory.0.cell.0",
+          "objectId": "callee.11040.global_memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.23680.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [
+        {
+          "id": "callee.23680.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 110656
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 80
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.1",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 110728
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 80
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.2",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96240
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.3",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96248
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.4",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96256
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.5",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 99716
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 1
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "callee.23680.arg.0",
+          "role": "argument",
+          "typeId": "undefined8",
+          "width": 8,
+          "encoding": "address_or_bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "callee.23680.arg.1",
+          "role": "argument",
+          "typeId": "undefined1",
+          "width": 1,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        },
+        {
+          "id": "callee.23680.arg.2",
+          "role": "argument",
+          "typeId": "undefined8",
+          "width": 8,
+          "encoding": "address_or_bytes",
+          "location": {
+            "kind": "register",
+            "register": "r8",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 2
+        }
+      ],
+      "cells": [
+        {
+          "id": "callee.23680.global_memory.0.cell.0",
+          "objectId": "callee.23680.global_memory.0",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": false
+        },
+        {
+          "id": "callee.23680.global_memory.1.cell.0",
+          "objectId": "callee.23680.global_memory.1",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": false
+        },
+        {
+          "id": "callee.23680.global_memory.2.cell.0",
+          "objectId": "callee.23680.global_memory.2",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.3.cell.0",
+          "objectId": "callee.23680.global_memory.3",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.4.cell.0",
+          "objectId": "callee.23680.global_memory.4",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.5.cell.0",
+          "objectId": "callee.23680.global_memory.5",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.23680.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [
+        {
+          "id": "callee.23680.global_memory.2",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.23680.enter",
+              "objectId": "callee.23680.global_memory.2"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.3",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.23680.enter",
+              "objectId": "callee.23680.global_memory.3"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.4",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.23680.enter",
+              "objectId": "callee.23680.global_memory.4"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.5",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.23680.enter",
+              "objectId": "callee.23680.global_memory.5"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 1
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [],
+      "cells": [
+        {
+          "id": "callee.23680.global_memory.2.cell.0",
+          "objectId": "callee.23680.global_memory.2",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.3.cell.0",
+          "objectId": "callee.23680.global_memory.3",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.4.cell.0",
+          "objectId": "callee.23680.global_memory.4",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.5.cell.0",
+          "objectId": "callee.23680.global_memory.5",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.46144.enter",
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "phase": "before_call",
+      "objects": [
+        {
+          "id": "callee.46144.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96224
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "callee.46144.arg.0",
+          "role": "argument",
+          "typeId": "type.uint8",
+          "width": 8,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        }
+      ],
+      "cells": [
+        {
+          "id": "callee.46144.global_memory.0.cell.0",
+          "objectId": "callee.46144.global_memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "callee.46144.leave",
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "phase": "after_call",
+      "objects": [
+        {
+          "id": "callee.46144.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.46144.enter",
+              "objectId": "callee.46144.global_memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [],
+      "cells": [
+        {
+          "id": "callee.46144.global_memory.0.cell.0",
+          "objectId": "callee.46144.global_memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "target.enter",
+      "fingerprint": "high-pcode-enter-v1",
+      "phase": "target_enter",
+      "objects": [
+        {
+          "id": "target.memory.0",
+          "base": {
+            "root": {
+              "kind": "register",
+              "register": "rcx"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 20
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.1",
+          "base": {
+            "root": {
+              "kind": "register",
+              "register": "rsp"
+            },
+            "steps": [
+              {
+                "kind": "add_offset",
+                "offset": -1080
+              }
+            ]
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 656
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.2",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 110656
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 80
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.3",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 110728
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 80
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.4",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 49632
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.5",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96224
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.6",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96240
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.7",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96248
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.8",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 96256
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.9",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 99716
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 1
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [
+        {
+          "id": "target.arg.0",
+          "role": "argument",
+          "typeId": "type.pdb.primitive.void_pointer",
+          "width": 8,
+          "encoding": "address_or_bytes",
+          "location": {
+            "kind": "register",
+            "register": "rcx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 0
+        },
+        {
+          "id": "target.arg.1",
+          "role": "argument",
+          "typeId": "type.uint8",
+          "width": 8,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "rdx",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 1
+        },
+        {
+          "id": "target.arg.2",
+          "role": "argument",
+          "typeId": "type.uint8",
+          "width": 8,
+          "encoding": "bytes",
+          "location": {
+            "kind": "register",
+            "register": "r8",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 2
+        },
+        {
+          "id": "target.arg.3",
+          "role": "argument",
+          "typeId": "type.pdb.node.4232",
+          "width": 8,
+          "encoding": "code_pointer",
+          "location": {
+            "kind": "register",
+            "register": "r9",
+            "registerByteOffset": 0
+          },
+          "argumentIndex": 3
+        }
+      ],
+      "cells": [
+        {
+          "id": "target.memory.0.cell.0",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.1",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.2",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.3",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.4",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.5",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.6",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.7",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.8",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.9",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.10",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.11",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.12",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.13",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.0",
+          "objectId": "target.memory.1",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.1",
+          "objectId": "target.memory.1",
+          "offset": 496,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.2",
+          "objectId": "target.memory.1",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.3",
+          "objectId": "target.memory.1",
+          "offset": 496,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.2.cell.0",
+          "objectId": "target.memory.2",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.3.cell.0",
+          "objectId": "target.memory.3",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.4.cell.0",
+          "objectId": "target.memory.4",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.5.cell.0",
+          "objectId": "target.memory.5",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.6.cell.0",
+          "objectId": "target.memory.6",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.7.cell.0",
+          "objectId": "target.memory.7",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.8.cell.0",
+          "objectId": "target.memory.8",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        },
+        {
+          "id": "target.memory.9.cell.0",
+          "objectId": "target.memory.9",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
+    },
+    {
+      "id": "target.leave",
+      "fingerprint": "high-pcode-leave-v1",
+      "phase": "target_leave",
+      "objects": [
+        {
+          "id": "target.memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 20
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.1",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.1"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 656
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.2",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.2"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 80
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.3",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.3"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 80
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.4",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.4"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.5",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.5"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.6",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.6"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.7",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.7"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.8",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.8"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.9",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.9"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 1
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
+      "bindings": [],
+      "cells": [
+        {
+          "id": "target.memory.0.cell.0",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.1",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.2",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.3",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.4",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.5",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.6",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.7",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.8",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.9",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.10",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.11",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.12",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.0.cell.13",
+          "objectId": "target.memory.0",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.0",
+          "objectId": "target.memory.1",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.1",
+          "objectId": "target.memory.1",
+          "offset": 496,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.2",
+          "objectId": "target.memory.1",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.1.cell.3",
+          "objectId": "target.memory.1",
+          "offset": 496,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.2.cell.0",
+          "objectId": "target.memory.2",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.3.cell.0",
+          "objectId": "target.memory.3",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "configured",
+            "maximumCount": 20
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.4.cell.0",
+          "objectId": "target.memory.4",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.5.cell.0",
+          "objectId": "target.memory.5",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.6.cell.0",
+          "objectId": "target.memory.6",
+          "offset": 0,
+          "elementWidth": 4,
+          "stride": 4,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.7.cell.0",
+          "objectId": "target.memory.7",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.8.cell.0",
+          "objectId": "target.memory.8",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.9.cell.0",
+          "objectId": "target.memory.9",
+          "offset": 0,
+          "elementWidth": 1,
+          "stride": 1,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
+    }
+  ],
+  "callSites": [
+    {
+      "id": "call.55",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8759
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8764
+      },
+      "calleeKey": "callee.11004",
+      "mode": "mock",
+      "postCallSchemaId": "target.call.55.after_call"
+    },
+    {
+      "id": "call.66",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8770
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8775
+      },
+      "calleeKey": "callee.10620",
+      "mode": "mock"
+    },
+    {
+      "id": "call.89",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8793
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8798
+      },
+      "calleeKey": "callee.11040",
+      "mode": "mock"
+    },
+    {
+      "id": "call.107",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8811
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8816
+      },
+      "calleeKey": "callee.23680",
+      "mode": "mock"
+    },
+    {
+      "id": "call.128",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8832
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8837
+      },
+      "calleeKey": "callee.23680",
+      "mode": "mock"
+    },
+    {
+      "id": "call.246",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8950
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 8953
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.373",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9077
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9080
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.433",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9137
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9140
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.494",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9198
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9201
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.579",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9283
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9286
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.606",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9310
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9313
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.630",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9334
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9337
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.718",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9422
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9425
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.741",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9445
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9448
+      },
+      "calleeKey": "",
+      "mode": "passthrough"
+    },
+    {
+      "id": "call.899",
+      "instruction": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9603
+      },
+      "continuation": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 9608
+      },
+      "calleeKey": "callee.46144",
+      "mode": "mock"
+    }
+  ],
+  "callees": [
+    {
+      "key": "callee.11004",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 11004
+      },
+      "enterSchemaId": "callee.11004.enter",
+      "leaveSchemaId": "callee.11004.leave"
+    },
+    {
+      "key": "callee.10620",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 10620
+      },
+      "enterSchemaId": "callee.10620.enter",
+      "leaveSchemaId": "callee.10620.leave"
+    },
+    {
+      "key": "callee.11040",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 11040
+      },
+      "enterSchemaId": "callee.11040.enter",
+      "leaveSchemaId": "callee.11040.leave"
+    },
+    {
+      "key": "callee.23680",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 23680
+      },
+      "enterSchemaId": "callee.23680.enter",
+      "leaveSchemaId": "callee.23680.leave"
+    },
+    {
+      "key": "callee.46144",
+      "identity": {
+        "module": "test_analyzers_integration.exe",
+        "relativeAddress": 46144
+      },
+      "enterSchemaId": "callee.46144.enter",
+      "leaveSchemaId": "callee.46144.leave"
+    }
+  ],
+  "returnSites": [
+    {
+      "module": "test_analyzers_integration.exe",
+      "relativeAddress": 9623
+    }
+  ]
+}

@@ -789,6 +789,31 @@ TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReports
     EXPECT_TRUE(rewritten->has_scoped_msvc_global_names);
 }
 
+TEST(SourceMaterializationTextRewrite, QualifiesTheWholeResolvedGlobalReference) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void update() {\n"
+                     "  use(parts::table, data::parts::table, ::data::parts::table);\n"
+                     "  use(table, other::table, item.table, item->table);\n"
+                     "  use(::parts::table, wrongparts::table, table::key);\n"
+                     "  // parts::table\n"
+                     "  use(\"parts::table\");\n"
+                     "}\n";
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                             "table", "data::parts::table", {}});
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+    ASSERT_TRUE(rewritten.has_value());
+    EXPECT_EQ(rewritten->source,
+              "void update() {\n"
+              "  use(data::parts::table, data::parts::table, ::data::parts::table);\n"
+              "  use(data::parts::table, other::table, item.table, item->table);\n"
+              "  use(::parts::table, wrongparts::table, table::key);\n"
+              "  // parts::table\n"
+              "  use(\"parts::table\");\n"
+              "}\n");
+}
+
 TEST(SourceMaterializationTextRewrite, AppliesSparseNamespaceRenamesToQualifiedCodeNamesOnly) {
     const source::SourceMaterializationService materializer;
     auto namespace_paths = std::make_shared<core::NamespacePathMappingIndex>();
@@ -1091,12 +1116,12 @@ TEST(SourceMaterializationTextRewrite, AdaptsStringLiteralsForMutableCharacterPo
         core::FunctionParameter{.name = "second", .type = core::DataTypeId{"type.module.pointer"}, .ordinal = 3U},
         core::FunctionParameter{.name = "read_only", .type = core::DataTypeId{"type.const_char.pointer"},
                                 .ordinal = 4U},
+        core::FunctionParameter{.name = "wide", .type = core::DataTypeId{"type.wchar.pointer"}, .ordinal = 5U},
     };
     callee.signature = std::move(signature);
-    const std::vector<std::string> parameter_types{"function_id", "int1*", "module_id*", "module_id*",
-                                                    "const char*"};
+    const std::vector<std::string> parameter_types{"", "int1*", "", "module_id*", "const char*", "wchar_t*"};
     std::string text =
-        "void caller() { try_get_function_slow(id, \"module\", first, \"module-id\", \"read-only\"); "
+        "void caller() { try_get_function_slow(id, \"module\", first, \"module-id\", \"read-only\", L\"wide\"); "
         "other_call(\"unchanged\"); /* try_get_function_slow(id, \"comment\", first); */ }";
     const auto body_start = text.find('{') + 1U;
 
@@ -1105,7 +1130,8 @@ TEST(SourceMaterializationTextRewrite, AdaptsStringLiteralsForMutableCharacterPo
     EXPECT_NE(text.find("reinterpret_cast<int1*>(const_cast<char*>(\"module\"))"), std::string::npos) << text;
     EXPECT_NE(text.find("reinterpret_cast<module_id*>(const_cast<char*>(\"module-id\"))"), std::string::npos)
         << text;
-    EXPECT_NE(text.find(", \"read-only\")"), std::string::npos) << text;
+    EXPECT_NE(text.find(", \"read-only\", const_cast<wchar_t*>(L\"wide\"))"), std::string::npos) << text;
+    EXPECT_NE(text.find("const_cast<wchar_t*>(L\"wide\")"), std::string::npos) << text;
     EXPECT_NE(text.find("other_call(\"unchanged\")"), std::string::npos) << text;
     EXPECT_NE(text.find("/* try_get_function_slow(id, \"comment\", first); */"), std::string::npos) << text;
 }

@@ -689,14 +689,15 @@ TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForP
     const auto function_directory = test_directory_for_function(function_id).parent_path().parent_path();
     const auto source_path = (function_directory / (source_name + ".cpp")).string();
     const auto initial_source = decompiler_get_when_ready(service(), function_id);
-    ASSERT_NE(initial_source.at("source").string().find("piVar1"), std::string::npos)
-        << initial_source.at("source").string();
     const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
     const auto local_type = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
-        return entry.at("entityType").string() == "local" && entry.at("name").string() == "piVar1" &&
+        return entry.at("entityType").string() == "local" &&
                entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
     });
     ASSERT_NE(local_type, initial_map.at("entries").array().end()) << initial_map.stringify();
+    const auto local_name = local_type->at("name").string();
+    ASSERT_NE(initial_source.at("source").string().find(local_name), std::string::npos)
+        << initial_source.at("source").string();
     const auto local_id = local_type->at("entityId").string();
     ASSERT_NE(local_id.find(".mapped.unique."), std::string::npos) << local_id;
     SnapshotMutationRestore close_project{[] {
@@ -711,19 +712,20 @@ TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForP
                                    object({{"symbolId", local_id}, {"typeId", "type.int8"},
                                            {"ownerTypeId", function_id}, {"targetKind", "local"}}));
     } catch (const std::exception& error) {
-        FAIL() << "Assigning int8 to snapshot_pointer_retarget::piVar1 through RPC failed: " << error.what();
+        FAIL() << "Assigning int8 to snapshot_pointer_retarget::" << local_name << " through RPC failed: "
+               << error.what();
     }
     EXPECT_EQ(retyped.at("entityId").string(), local_id) << retyped.stringify();
     const auto typed_source = decompiler_get_when_ready(service(), function_id);
     const auto typed_high_pcode =
         high_pcode_get_when_ready(service(), object({{"functionId", function_id}}));
-    EXPECT_NE(typed_source.at("source").string().find("int8 piVar1;"), std::string::npos)
+    EXPECT_NE(typed_source.at("source").string().find("int8 " + local_name + ";"), std::string::npos)
         << typed_source.at("source").string();
-    EXPECT_EQ(typed_source.at("source").string().find("int4* piVar1;"), std::string::npos)
+    EXPECT_EQ(typed_source.at("source").string().find("int4* " + local_name + ";"), std::string::npos)
         << typed_source.at("source").string();
-    EXPECT_NE(typed_source.at("source").string().find("*(int4 *)piVar1"), std::string::npos)
+    EXPECT_NE(typed_source.at("source").string().find("*(int4 *)" + local_name), std::string::npos)
         << typed_source.at("source").string() << typed_high_pcode.stringify();
-    EXPECT_EQ(typed_source.at("source").string().find("*piVar1"), std::string::npos)
+    EXPECT_EQ(typed_source.at("source").string().find("*" + local_name), std::string::npos)
         << typed_source.at("source").string() << typed_high_pcode.stringify();
 }
 

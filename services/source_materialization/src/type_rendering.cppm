@@ -521,6 +521,43 @@ public:
         return source_identifier(leaf);
     }
 
+    /// Returns the named base type of a simple native pointer declarator with no canonical descriptor.
+    [[nodiscard]] static std::optional<std::string_view> native_pointer_pointee_name(std::string_view spelling) {
+        const auto trim = [](std::string_view value) {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::string_view{};
+            return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1U);
+        };
+        spelling = trim(spelling);
+        if (!spelling.ends_with('*'))
+            return std::nullopt;
+        while (spelling.ends_with('*'))
+            spelling = trim(spelling.substr(0U, spelling.size() - 1U));
+        for (;;) {
+            const auto separator = spelling.find_first_of(" \t\r\n");
+            const auto word = spelling.substr(0U, separator);
+            if (separator == std::string_view::npos ||
+                (word != "const" && word != "volatile" && word != "struct" && word != "class" && word != "union"))
+                break;
+            spelling = trim(spelling.substr(separator));
+        }
+        if (spelling.starts_with("::"))
+            spelling.remove_prefix(2U);
+        for (auto part = spelling; ;) {
+            const auto separator = part.find("::");
+            const auto component = part.substr(0U, separator);
+            if (component.empty() || std::isdigit(static_cast<unsigned char>(component.front())) != 0 ||
+                !std::ranges::all_of(component, [](unsigned char value) {
+                    return std::isalnum(value) != 0 || value == '_';
+                }))
+                return std::nullopt;
+            if (separator == std::string_view::npos)
+                return spelling;
+            part.remove_prefix(separator + 2U);
+        }
+    }
+
     /// Reports host C runtime functions whose declarations use C language linkage in the MSVC/UCRT headers.
     /// @param name Unqualified function name from the project model.
     /// @return True for CRT declarations that must remain compatible with their host header declarations.

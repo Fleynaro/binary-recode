@@ -448,6 +448,68 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, CastsMismatchedDirectObjectReceiverDur
         << artifact.source;
 }
 
+/// Resolves imported character pointer typedefs by their base type and leaves unrelated pointer arguments unchanged.
+TEST(RuntimeRpcGeneratedFunctionArtifact, AdaptsStringLiteralOnlyWhenPointerConversionIsRequired) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = core::FunctionKey{core::EntityId{"string-argument-caller"}, core::Address{ram, 0x140003000U}};
+    caller.name = "string_argument_caller";
+
+    core::FunctionSnapshot imported;
+    imported.key = core::FunctionKey{core::EntityId{"import-output-debug-string"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x14000C010U}};
+    imported.name = "OutputDebugStringA";
+    core::FunctionSignature imported_signature;
+    imported_signature.return_type = core::DataTypeId{"type.void"};
+    imported_signature.parameters = {
+        core::FunctionParameter{.name = "message", .type = core::DataTypeId{"type.lpcstr"}, .ordinal = 0U},
+    };
+    imported.signature = std::move(imported_signature);
+
+    core::FunctionSnapshot object_api;
+    object_api.key = core::FunctionKey{core::EntityId{"object-api"}, core::Address{ram, 0x14000C020U}};
+    object_api.name = "takes_object";
+    core::FunctionSignature object_signature;
+    object_signature.return_type = core::DataTypeId{"type.void"};
+    object_signature.parameters = {
+        core::FunctionParameter{.name = "object", .type = core::DataTypeId{"type.object.pointer"}, .ordinal = 0U},
+    };
+    object_api.signature = std::move(object_signature);
+
+    std::vector<core::DataTypeDescriptor> types{
+        core::DataTypeDescriptor{.id = "type.void", .name = "void_t", .kind = core::DataTypeKind::void_type},
+        core::DataTypeDescriptor{.id = "type.int1", .name = "int1", .kind = core::DataTypeKind::signed_integer,
+                                 .size = 1U},
+        core::DataTypeDescriptor{.id = "type.char", .name = "CHAR", .kind = core::DataTypeKind::typedef_type,
+                                 .size = 1U, .element_type = "type.int1"},
+        core::DataTypeDescriptor{.id = "type.char.pointer", .name = "CHAR*", .kind = core::DataTypeKind::pointer,
+                                 .size = 8U, .element_type = "type.char"},
+        core::DataTypeDescriptor{.id = "type.lpcstr", .name = "LPCSTR", .kind = core::DataTypeKind::typedef_type,
+                                 .size = 8U, .element_type = "type.char.pointer"},
+        core::DataTypeDescriptor{.id = "type.object", .name = "Object", .kind = core::DataTypeKind::structure,
+                                 .size = 8U, .alignment = 8U},
+        core::DataTypeDescriptor{.id = "type.object.pointer", .name = "Object*", .kind = core::DataTypeKind::pointer,
+                                 .size = 8U, .element_type = "type.object"},
+    };
+    core::Decompilation decompilation;
+    decompilation.function = caller.key;
+    decompilation.c_source =
+        "void FUN_140003000(void) { Object* object; OutputDebugStringA(\"message\"); takes_object(object); }";
+    const std::array callees{imported, object_api};
+    const auto artifact = build_named_function_artifact(
+        caller, decompilation, types, nullptr, {}, {}, callees, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::source_text, {}, {},
+        {{"type.int1", "int1"}, {"type.object", "Object"}, {"type.object.pointer", "Object*"}});
+
+    EXPECT_NE(artifact.source.find(
+                  "OutputDebugStringA(reinterpret_cast<int1*>(const_cast<char*>(\"message\")))"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("takes_object(object)"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("reinterpret_cast<Object*>(const_cast<char*>(object))"), std::string::npos)
+        << artifact.source;
+}
+
 /// Includes a recovered temporary's owning type header even when the function declaration has its own header.
 TEST(RuntimeRpcGeneratedFunctionArtifact, IncludesHeaderForRecoveredTemporaryType) {
     const core::AddressSpaceId ram{"ram"};

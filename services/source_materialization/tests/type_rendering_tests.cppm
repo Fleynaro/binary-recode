@@ -30,6 +30,23 @@ namespace {
     return file;
 }
 
+TEST(SourceMaterializationTypeRendering, ExtractsNamedBaseFromNativePointerSpelling) {
+    EXPECT_EQ(source::TypeRendering::native_pointer_pointee_name(" const struct ::api::Record ** "), "api::Record");
+    EXPECT_EQ(source::TypeRendering::native_pointer_pointee_name("Record*"), "Record");
+    EXPECT_FALSE(source::TypeRendering::native_pointer_pointee_name("type.record.pointer"));
+    EXPECT_FALSE(source::TypeRendering::native_pointer_pointee_name("Record (*)[4]"));
+    EXPECT_FALSE(source::TypeRendering::native_pointer_pointee_name("api::::Record*"));
+}
+
+TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWithoutReadingTheBody) {
+    const auto names = source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(
+        "#include \"types/builtins.h\"\nnamespace recovered {\n"
+        "// <recode-function id=\"example\">\n"
+        "api::Result* process(const api::Input * input, Other ** output)\n"
+        "{ return (LocalOnly*)input; }\n}");
+    EXPECT_EQ(names, (std::set<std::string>{"Other", "api::Input", "api::Result"}));
+}
+
 /// Verifies prototype recovery preserves nested pointer-to-array declarators and ignores their internal commas.
 TEST(SourceMaterializationTypeRendering, ParsesNestedSourcePrototypeParameters) {
     const auto parsed = source::TypeRendering::parse_source_parameters(

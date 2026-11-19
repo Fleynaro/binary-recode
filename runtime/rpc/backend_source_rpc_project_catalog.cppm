@@ -28,16 +28,18 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
     const auto live_query = query_override ? std::move(query_override) : context_.query_state.project_query;
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (query) {
-        if (const auto indexed_identities = source_callee_identities_from_index(function)) {
-            const auto result = source_callee_function_snapshots_from_identities(
-                function, query, *indexed_identities);
-            span.attribute("recode.function.instruction_source", "decompilation_dependency_index");
-            span.attribute("recode.function.indexed_callee_count",
-                           static_cast<std::int64_t>(indexed_identities->size()));
-            span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
-            span.attribute("recode.function.callee_lookup", "decompilation_dependency_index");
-            span.result("decompilation_dependency_index");
-            return result;
+        if (decompiler_call_targets.empty()) {
+            if (const auto indexed_identities = source_callee_identities_from_index(function)) {
+                const auto result = source_callee_function_snapshots_from_identities(
+                    function, query, *indexed_identities);
+                span.attribute("recode.function.instruction_source", "decompilation_dependency_index");
+                span.attribute("recode.function.indexed_callee_count",
+                               static_cast<std::int64_t>(indexed_identities->size()));
+                span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
+                span.attribute("recode.function.callee_lookup", "decompilation_dependency_index");
+                span.result("decompilation_dependency_index");
+                return result;
+            }
         }
     }
     // Collect distinct exact entries from this function's bounded body, then resolve them in indexed batches.
@@ -301,7 +303,8 @@ BackendSourceRpcService::current_callee_source_dependencies_from_index(const cor
             continue;
         const auto* opcode = operation.find("opcode");
         if (opcode == nullptr || !opcode->is_string() ||
-            (opcode->string() != "CALL" && opcode->string() != "CALLIND"))
+            (opcode->string() != "CALL" && opcode->string() != "CALLIND" && opcode->string() != "call" &&
+             opcode->string() != "callind"))
             continue;
         const auto* space = operation.find("callTargetSpace");
         const auto* address = operation.find("callTargetAddress");
