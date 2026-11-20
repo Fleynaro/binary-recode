@@ -6423,10 +6423,9 @@ private:
         request.providers.artifact_source_run_id_exclusive_ceiling =
             static_cast<std::uint64_t>(task_options->artifact_source_run_id_exclusive_ceiling);
 
-        // GZF migrations can preserve one-byte x86 seed functions even when the first instruction's remaining
-        // bytes belong to the exact function that begins immediately afterward. Decode only that first instruction
-        // and, when the adjacent body is a small contiguous executable range in the same region, let this native
-        // request see the combined range. The canonical snapshot and its artifact fingerprint remain unchanged.
+        // Imported x86 seed functions can save only their first byte. Probe one instruction in executable memory
+        // and extend only this request when the complete terminating instruction has unclaimed trailing bytes,
+        // or when the existing adjacent-body recovery proves the combined range.
         bool first_instruction_exceeds_body{};
         if (architecture_ && (architecture_->pointer_size == 4U || architecture_->pointer_size == 8U) &&
             architecture_->language_id.starts_with("x86:") && request.providers.memory && request.providers.pcode &&
@@ -6453,9 +6452,28 @@ private:
                         if (first_instruction && first_instruction->address == entry.offset &&
                             first_instruction->length > 1U && first_instruction->length <= probe->size()) {
                             first_instruction_exceeds_body = true;
+                            if (first_instruction->flow.terminal && !first_instruction->flow.has_fallthrough) {
+                                // At most 14 extra bytes can belong to this single x86 instruction. Check the
+                                // indexed owners in one bounded query and refuse to overlap saved listing rows.
+                                std::vector<core::Address> trailing_bytes;
+                                for (std::size_t offset = 1U; offset < first_instruction->length; ++offset)
+                                    trailing_bytes.push_back(core::Address{entry.space, entry.offset + offset});
+                                const auto owners = query_snapshot->function_candidates_containing_batch(trailing_bytes);
+                                core::AddressRangeSet trailing_range;
+                                trailing_range.add(core::AddressRange{trailing_bytes.front(), trailing_bytes.back()});
+                                if (owners && owners->empty() && query_snapshot->instructions_in(trailing_range).empty()) {
+                                    request.function.body.add(core::AddressRange{entry, trailing_bytes.back()});
+                                    request.function.instruction_starts = {entry.offset};
+                                    first_instruction_exceeds_body = false;
+                                    span.attribute("recode.decompiler.terminal_entry_instruction_recovered", true);
+                                    span.attribute("recode.decompiler.terminal_entry_instruction_bytes",
+                                                   static_cast<std::int64_t>(first_instruction->length));
+                                }
+                            }
                             const auto adjacent = query_snapshot->function_at(*next_entry);
                             const auto adjacent_region = request.providers.memory->region_at(*next_entry);
-                            if (adjacent && adjacent->key.entry == *next_entry && !adjacent->external &&
+                            if (first_instruction_exceeds_body && adjacent &&
+                                adjacent->key.entry == *next_entry && !adjacent->external &&
                                 adjacent->blocks.empty() && adjacent->instruction_starts.empty() &&
                                 adjacent->body.ranges().size() == 1U && adjacent_region &&
                                 adjacent_region->permissions.executable && adjacent_region->id == memory_region->id) {
@@ -6487,9 +6505,8 @@ private:
             }
         }
         if (first_instruction_exceeds_body) {
-            // The imported range has no complete instruction at its entry and could not be safely extended into an
-            // adjacent function. Keep the canonical range untouched, but let the decompiler's explicit compile-only
-            // fallback publish a valid function artifact instead of recording a permanent no-code result.
+            // The available evidence does not establish a safe complete instruction range. Let the explicit
+            // compile-only fallback publish a function artifact with a diagnostic.
             request.function.body = core::AddressRangeSet{};
             span.attribute("recode.decompiler.compile_only_empty_body_fallback", true);
             span.attribute("recode.decompiler.compile_only_reason", "instruction_exceeds_imported_function_body");

@@ -1670,7 +1670,59 @@ public:
             result += "\n// Ghidra's Windows C printer uses this typedef spelling for the C++ wchar_t builtin.\n"
                       "using wchar_t_ = wchar_t;\n"
                       "using unkint7 = ::std::uint64_t;\n"
+                      "\n// The generated source tree stays independent of Windows SDK headers while resolving imported APIs.\n"
+                      "#if !defined(_WINDOWS_)\n"
+                      "struct HINSTANCE__;\n"
+                      "using HMODULE = HINSTANCE__*;\n"
+                      "using FARPROC = ::std::intptr_t (__stdcall*)();\n"
+                      "extern \"C\" __declspec(dllimport) HMODULE __stdcall LoadLibraryW(const wchar_t*);\n"
+                      "extern \"C\" __declspec(dllimport) FARPROC __stdcall GetProcAddress(HMODULE, const char*);\n"
+                      "#endif\n"
                       "\nnamespace re {\n"
+                      "// Owns one process-lifetime module reference per DLL name so separate API specializations share it.\n"
+                      "template <::std::size_t Extent>\n"
+                      "struct imported_api_string {\n"
+                      "    char value[Extent];\n"
+                      "    consteval imported_api_string(const char (&text)[Extent]) {\n"
+                      "        for (::std::size_t index = 0; index < Extent; ++index) value[index] = text[index];\n"
+                      "    }\n"
+                      "    [[nodiscard]] static constexpr ::std::size_t size() noexcept { return Extent; }\n"
+                      "};\n"
+                      "template <imported_api_string Library>\n"
+                      "class imported_api_module {\n"
+                      "public:\n"
+                      "    // Loads an imported DLL once and intentionally keeps its reference for process lifetime.\n"
+                      "    [[nodiscard]] static HMODULE get() {\n"
+                      "        static const HMODULE module = [] {\n"
+                      "            wchar_t name[Library.size()]{};\n"
+                      "            for (::std::size_t index = 0; index + 1U < Library.size(); ++index)\n"
+                      "                name[index] = static_cast<wchar_t>(static_cast<unsigned char>(Library.value[index]));\n"
+                      "            const auto loaded = ::LoadLibraryW(name);\n"
+                      "            if (loaded == nullptr) throw \"Unable to load imported API library\";\n"
+                      "            return loaded;\n"
+                      "        }();\n"
+                      "        return module;\n"
+                      "    }\n"
+                      "};\n"
+                      "// Resolves one typed export once while preserving the imported declaration's exact ABI.\n"
+                      "template <typename FunctionPointer, imported_api_string Library, imported_api_string Name>\n"
+                      "class imported_api {\n"
+                      "public:\n"
+                      "    // Invokes the cached export with the recovered parameter and calling-convention types.\n"
+                      "    template <typename... Arguments>\n"
+                      "    [[nodiscard]] decltype(auto) operator()(Arguments&&... arguments) const {\n"
+                      "        return resolve()(::std::forward<Arguments>(arguments)...);\n"
+                      "    }\n"
+                      "private:\n"
+                      "    [[nodiscard]] static FunctionPointer resolve() {\n"
+                      "        static const FunctionPointer function = [] {\n"
+                      "            const auto address = ::GetProcAddress(imported_api_module<Library>::get(), Name.value);\n"
+                      "            if (address == nullptr) throw \"Unable to resolve imported API export\";\n"
+                      "            return reinterpret_cast<FunctionPointer>(address);\n"
+                      "        }();\n"
+                      "        return function;\n"
+                      "    }\n"
+                      "};\n"
                       "// A recovered path cannot continue after a P-code halt.\n"
                       "[[noreturn]] inline void halt() noexcept { ::std::abort(); }\n"
                       "[[noreturn]] inline void halt_baddata() noexcept { halt(); }\n"
@@ -2790,7 +2842,11 @@ public:
                 const auto& parameter = signature->parameters[index];
                 const auto is_receiver = parameter.name == "this" || parameter.name == "this_ptr" ||
                                          parameter.name == "this_";
-                const auto parameter_name = is_receiver ? "this_" : TypeRendering::source_identifier(parameter.name);
+                const auto parameter_name = is_receiver
+                                                ? std::string{"this_"}
+                                                : parameter.name.empty()
+                                                      ? std::string{"param_"} + std::to_string(index + 1U)
+                                                      : TypeRendering::source_identifier(parameter.name);
                 const auto constructor_type = is_receiver
                                                   ? constructor_receiver_pointer_type(function, *signature, context)
                                                   : std::nullopt;
@@ -3238,9 +3294,43 @@ public:
                 inline_declaration.insert(std::string_view{"[[noreturn]] "}.size(), "inline ");
             else
                 inline_declaration.insert(0U, "inline ");
-            body = (signature ? function_comment_text(*signature) : std::string{}) + inline_declaration +
-                   " { throw \"No implementation for imported API " + escape_literal(qualified_name) +
-                   "\"; }\n";
+            const bool can_forward_import = signature && !signature->variadic && !signature->this_call;
+            if (can_forward_import) {
+                const auto separator = function.namespace_name.find("::");
+                auto library_name = function.namespace_name.substr(0U, separator);
+                const auto has_suffix = [&](std::string_view suffix) {
+                    if (library_name.size() < suffix.size())
+                        return false;
+                    return std::ranges::equal(
+                        std::string_view{library_name}.substr(library_name.size() - suffix.size()), suffix,
+                        [](unsigned char left, unsigned char right) {
+                            return std::tolower(left) == std::tolower(right);
+                        });
+                };
+                if (has_suffix("_DLL"))
+                    library_name.replace(library_name.size() - 4U, 4U, ".DLL");
+                else if (!has_suffix(".DLL"))
+                    library_name += ".DLL";
+
+                std::string arguments;
+                for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
+                    if (index != 0U)
+                        arguments += ", ";
+                    const auto& parameter = signature->parameters[index];
+                    arguments += parameter.name.empty()
+                                     ? "param_" + std::to_string(index + 1U)
+                                     : TypeRendering::source_identifier(parameter.name);
+                }
+                const auto function_identifier = TypeRendering::source_function_identifier(function.name);
+                body = (signature ? function_comment_text(*signature) : std::string{}) + inline_declaration +
+                       " { return ::re::imported_api<decltype(&" + function_identifier + "), \"" +
+                       escape_literal(library_name) + "\", \"" + escape_literal(function.name) +
+                       "\">{}(" + arguments + "); }\n";
+            } else {
+                body = (signature ? function_comment_text(*signature) : std::string{}) + inline_declaration +
+                       " { throw \"No implementation for imported API " + escape_literal(qualified_name) +
+                       "\"; }\n";
+            }
         }
         auto result = header + TypeRendering::open_source_namespace(function_namespace) + body +
                       TypeRendering::close_source_namespace(function_namespace);

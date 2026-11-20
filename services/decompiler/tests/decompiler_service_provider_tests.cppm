@@ -4208,6 +4208,30 @@ TEST(DecompilerServicePrototypeProvider, AppliesGuardDispatchFixupToExactWindows
     EXPECT_FALSE(disabled_prototype->call_fixup);
 }
 
+/// Preserves the compiler contract after migration projects the runtime prefix as a namespace.
+TEST(DecompilerServicePrototypeProvider, PreservesGuardDispatchFixupAfterNamespaceProjection) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"guard-projected"}, core::Address{code_space, 0x1234U}};
+    root.name = "dispatch_icall";
+    root.namespace_name = "guard";
+    root.signature.emplace();
+    root.signature->return_type = core::DataTypeId{"void_t"};
+    const auto architecture = recode::decompiler::make_x86_64_architecture();
+
+    const QueryPrototypeProvider projected{nullptr, code_space, root, {}, architecture, {}, true};
+    const auto prototype = projected.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(prototype);
+    EXPECT_EQ(prototype->call_fixup, std::optional<std::string>{"guard_dispatch_icall"});
+
+    // A similarly named local function in a different namespace is an ordinary direct call.
+    root.namespace_name = "app";
+    const QueryPrototypeProvider unrelated{nullptr, code_space, root, {}, architecture, {}, true};
+    const auto unrelated_prototype = unrelated.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(unrelated_prototype);
+    EXPECT_FALSE(unrelated_prototype->call_fixup);
+}
+
 /// Resolves the CFG call-fixup identity from an exact code function symbol when its function snapshot is default-named.
 TEST(DecompilerServicePrototypeProvider, FindsGuardDispatchEntryByExactFunctionSymbol) {
     const core::AddressSpaceId code_space{"ram"};
@@ -4550,6 +4574,33 @@ TEST(DecompilerServiceTypeProvider, PreservesFunctionDefinitionSignature) {
     EXPECT_EQ(projected->function_signature->parameters[0].type_name, "rage::btAxisSweep3*");
     EXPECT_EQ(projected->function_signature->parameters[1].name, "param_1");
     EXPECT_EQ(projected->function_signature->parameters[1].type_name, "uint2");
+}
+
+/// The Windows SDK's generic procedure pointer must not lock a resolved callback to zero arguments.
+TEST(DecompilerServiceTypeProvider, KeepsWindowsGenericProcedureTypeUnprototyped) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor generic;
+    generic.id = "type.test.opaque_windows_procedure";
+    generic.name = "FARPROC";
+    generic.namespace_name = "WinDef_h::functions";
+    generic.kind = core::DataTypeKind::function_definition;
+    generic.function_signature.emplace();
+    generic.function_signature->return_type = "type.int8";
+    auto ordinary = generic;
+    ordinary.id = "type.test.zero_argument_procedure";
+    ordinary.namespace_name = "application";
+    types->by_id.emplace(generic.id, generic);
+    types->by_id.emplace(ordinary.id, ordinary);
+
+    const QueryTypeProvider provider{types, {}};
+    const auto opaque = provider.type_named(generic.id);
+    ASSERT_TRUE(opaque);
+    EXPECT_EQ(opaque->kind, recode::decompiler::TypeKind::function_definition);
+    EXPECT_FALSE(opaque->function_signature);
+    const auto fixed = provider.type_named(ordinary.id);
+    ASSERT_TRUE(fixed);
+    ASSERT_TRUE(fixed->function_signature);
+    EXPECT_TRUE(fixed->function_signature->parameters.empty());
 }
 
 /// Prefetches a signature's transitive type graph with bounded batches instead of one authoritative event read per type.

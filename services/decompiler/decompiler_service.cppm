@@ -3236,11 +3236,25 @@ struct ProjectSymbolCatalogAccess final {
     return result;
 }
 
-/// Recognizes only the Windows CFG dispatcher entry and its one-byte native no-op target.
-/// @param name Project function identity recovered from the pinned symbol or function snapshot.
-/// @return True for `_guard_dispatch_icall` or `_guard_dispatch_icall_nop`, with no fuzzy matching.
-[[nodiscard]] bool is_guard_dispatch_function_name(std::string_view name) noexcept {
-    return name == "_guard_dispatch_icall" || name == "_guard_dispatch_icall_nop";
+/// Identifies the native register-indirect CFG target in the original or namespace-projected symbol model.
+/// @param name Exact leaf name from the pinned function or symbol snapshot.
+/// @param namespace_name Scope associated with the leaf, empty for the original compiler spelling.
+/// @return True only for the canonical no-op dispatcher identity.
+[[nodiscard]] bool is_guard_dispatch_noop_name(std::string_view name, std::string_view namespace_name) noexcept {
+    return (namespace_name.empty() && name == "_guard_dispatch_icall_nop") ||
+           (namespace_name == "guard" && name == "dispatch_icall_nop");
+}
+
+/// Recognizes the exact Windows CFG compiler intrinsic across raw and source-projected identities.
+/// @param name Exact leaf name from the pinned function or symbol snapshot.
+/// @param namespace_name Scope associated with the leaf, empty for the original compiler spelling.
+/// @return True for a supported dispatcher or its register-indirect target.
+[[nodiscard]] bool is_guard_dispatch_function_name(std::string_view name, std::string_view namespace_name) noexcept {
+    // Namespace projection splits the CRT prefix. Its collision spelling can also distinguish the
+    // function from data in that scope, so preserve both exact projected dispatcher spellings.
+    return (namespace_name.empty() && name == "_guard_dispatch_icall") ||
+           (namespace_name == "guard" && (name == "dispatch_icall" || name == "dispatch_icall_")) ||
+           is_guard_dispatch_noop_name(name, namespace_name);
 }
 
 /// Resolves exact function entries carrying the compiler-spec CFG dispatcher identity.
@@ -3878,7 +3892,7 @@ public:
         return guard_dispatch_function_entries_.contains(address) ||
                std::ranges::any_of(direct_callee_symbols_, [&](const auto& symbol) {
                    return symbol.address == address && symbol.space == address_space_.name() &&
-                          is_guard_dispatch_function_name(symbol.name);
+                          is_guard_dispatch_function_name(symbol.name, symbol.namespace_name);
                });
     }
 
@@ -4263,7 +4277,13 @@ private:
         }
         for (const auto& value : source.enum_values)
             result.enum_values.push_back({value.name, value.value});
-        if (source.function_signature) {
+        // The SDK's generic procedure address is callable only after the caller determines its ABI.
+        // The imported FARPROC shorthand describes zero parameters because no specific prototype is
+        // available. Preserve the named code type while leaving its native parameter recovery unlocked.
+        const bool opaque_windows_procedure = source.kind == core::DataTypeKind::function_definition &&
+            source.namespace_name == "WinDef_h::functions" && source.name == "FARPROC" &&
+            source.function_signature && source.function_signature->parameters.empty();
+        if (source.function_signature && !opaque_windows_procedure) {
             recode::decompiler::TypeFunctionSignatureDescription signature;
             signature.return_type = source_name(source.function_signature->return_type, active);
             signature.calling_convention = source.function_signature->calling_convention;
@@ -4418,7 +4438,8 @@ private:
 guard_dispatch_function_entries(std::span<const core::Symbol> symbols, const core::AddressSpaceId& address_space) {
     std::set<std::uint64_t> entries;
     for (const auto& symbol : symbols) {
-        if (symbol.kind != core::SymbolKind::function || !is_guard_dispatch_function_name(symbol.name) ||
+        if (symbol.kind != core::SymbolKind::function ||
+            !is_guard_dispatch_function_name(symbol.name, symbol.namespace_name) ||
             !symbol.address ||
             symbol.address->space != address_space)
             continue;
@@ -5085,7 +5106,7 @@ public:
         // the native external placeholder in that case, while keeping its inferred forwarded arguments variadic.
         const bool is_guard_dispatch_target =
             guard_dispatch_fixup_enabled_ &&
-            ((found && is_guard_dispatch_function_name(found->name)) ||
+            ((found && is_guard_dispatch_function_name(found->name, found->namespace_name)) ||
              (imported_tail_calls_ && imported_tail_calls_->is_guard_dispatch_target(address)));
         const core::Symbol* imported_symbol = imported_tail_calls_
                                                    ? imported_tail_calls_->prototype_symbol_at(address)
@@ -6885,7 +6906,7 @@ struct IndexedTailDispatchEvidence {
 /// @param function Project function snapshot reached by one persisted computed-jump edge.
 /// @return True only for the exact `_guard_dispatch_icall_nop` target identity.
 [[nodiscard]] bool is_guard_dispatch_noop_function(const core::FunctionSnapshot& function) noexcept {
-    return function.name == "_guard_dispatch_icall_nop";
+    return is_guard_dispatch_noop_name(function.name, function.namespace_name);
 }
 
 /// Checks whether an indirect JMP is the CFG no-op thunk's computed transfer.
@@ -7185,8 +7206,8 @@ public:
         }
     }
 
-    /// Marks a decoded unowned-block JMP as a returning call to its exact project function target.
-    /// @param tail_call Recovered branch site and exact local target; the site must be present in the expanded body.
+    /// Marks a recovered JMP as a returning call to its exact project function target.
+    /// @param tail_call Verified branch site and exact local target. The site must be present in the native body.
     void include_recovered_direct_tail_call(const RecoveredDirectTailCallSite& tail_call) {
         if (!query_ || tail_call.target.space != address_space_)
             return;
@@ -7278,18 +7299,6 @@ public:
             };
             const auto append_computed_branch = [&](const core::Instruction& instruction,
                                                     const std::vector<core::Address>& targets) {
-                if (targets.size() == 1U && !root->body.contains(targets.front()) &&
-                    is_small_indirect_tail(instruction)) {
-                    // Ghidra renders a bounded straight-line indirect tail transfer as a call, including inside an
-                    // exact child function reached during root expansion. Leaving the target as a one-arm jump table
-                    // can make the native second pass absorb that callee body into the root.
-                    description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
-                        instruction.key.address.offset, targets.front().offset});
-                    description.flow_overrides.push_back(recode::decompiler::FlowOverrideDescription{
-                        instruction.key.address.offset, std::string{small_indirect_tail_flow_override}});
-                    small_terminal_indirect_tail_callreturn_count_.fetch_add(1U, std::memory_order_relaxed);
-                    return;
-                }
                 if (guard_dispatch_fixup_enabled_ && targets.size() == 1U) {
                     const auto target = query_->function_at(targets.front());
                     if (target && is_guard_dispatch_noop_transfer(instruction, *target)) {
@@ -7302,6 +7311,18 @@ public:
                         guard_dispatch_noop_callreturn_count_.fetch_add(1U, std::memory_order_relaxed);
                         return;
                     }
+                }
+                if (targets.size() == 1U && !root->body.contains(targets.front()) &&
+                    is_small_indirect_tail(instruction)) {
+                    // Ghidra renders a bounded straight-line indirect tail transfer as a call, including inside an
+                    // exact child function reached during root expansion. Leaving the target as a one-arm jump table
+                    // can make the native second pass absorb that callee body into the root.
+                    description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
+                        instruction.key.address.offset, targets.front().offset});
+                    description.flow_overrides.push_back(recode::decompiler::FlowOverrideDescription{
+                        instruction.key.address.offset, std::string{small_indirect_tail_flow_override}});
+                    small_terminal_indirect_tail_callreturn_count_.fetch_add(1U, std::memory_order_relaxed);
+                    return;
                 }
                 std::vector<std::uint64_t> target_offsets;
                 target_offsets.reserve(targets.size());
@@ -8334,6 +8355,34 @@ public:
                     // Only source rendering borrows callback bodies. Keep provenance, CFG, and graph evidence from the
                     // first pass so the root candidate remains exactly bounded to its own persisted body.
                     result.c_source = std::move(expanded_result.c_source);
+                }
+            }
+            // A single entry JMP has no intervening work. If following the target's body still ends at a
+            // missing edge, retain the exact call boundary instead. This does not expand the saved root or
+            // require every later callee to be eligible for inlining.
+            if (provider_project && initial_output_has_missing_halt &&
+                result.c_source.find("halt_missing()") != std::string::npos && legacy_pcode &&
+                small_function_body_length(request.function)) {
+                const auto entry = request.function.key.entry;
+                const auto decoded = legacy_pcode->decode_from_memory(entry.offset);
+                if (decoded && decoded->address == entry.offset) {
+                    const auto branch = core::materialize_decoded_instruction(*decoded, entry);
+                    if (is_exact_single_instruction_direct_tail_thunk(request.function, branch) &&
+                        branch.flow.target->space == entry.space && !request.function.body.contains(*branch.flow.target)) {
+                        const auto callee = provider_project->function_at(*branch.flow.target);
+                        if (callee && callee->key.entry == *branch.flow.target && !callee->external &&
+                            !callee->body.empty()) {
+                            flow_provider->include_recovered_direct_tail_call(
+                                RecoveredDirectTailCallSite{entry.offset, *branch.flow.target});
+                            recode::decompiler::Decompiler fallback_native{architecture, native_context};
+                            auto fallback_result = fallback_native.decompile(native_function);
+                            const bool accepted = !fallback_result.c_source.empty() &&
+                                fallback_result.c_source.find("halt_missing()") == std::string::npos;
+                            span.attribute("recode.decompiler.exact_tail_call_fallback_accepted", accepted);
+                            if (accepted)
+                                result = std::move(fallback_result);
+                        }
+                    }
                 }
             }
             std::size_t short_fallthrough_instruction_count{};
