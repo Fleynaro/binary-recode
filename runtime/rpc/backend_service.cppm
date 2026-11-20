@@ -83,6 +83,8 @@ using recode::runtime::rpc::service::ProjectStatusSnapshot;
 using recode::runtime::rpc::service::RuntimePatchArtifactService;
 using recode::runtime::rpc::service::RuntimePatchFunctionSource;
 using recode::runtime::rpc::service::RuntimePatchImplementation;
+using recode::runtime::rpc::service::RuntimePatchReferenceKind;
+using recode::runtime::rpc::service::RuntimePatchSourceReference;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
 using recode::runtime::rpc::service::TaskQueueRpcService;
@@ -1145,12 +1147,18 @@ private:
                 throw RpcError{-32001, "Unable to read the canonical generated function header."};
 
             failure_stage = "isolate_function_members";
+            struct ExtractedSourceMember final {
+                std::string body;
+                std::size_t body_start{};
+                std::size_t body_end{};
+                std::size_t first_line{};
+            };
             const auto extract_member = [&](std::string_view text, const std::filesystem::path& member_path) {
                 const auto marker = "// <recode-function id=\"" + function_id + "\">";
                 const auto marker_position = text.find(marker);
                 if (marker_position == std::string_view::npos) {
                     if (source_owner->value().members.size() == 1U && header_owner->value().members.size() == 1U)
-                        return std::string{text};
+                        return ExtractedSourceMember{std::string{text}, 0U, text.size(), 0U};
                     throw RpcError{-32001, "The generated function file does not contain one unambiguous member block for " +
                                               function_id + "."};
                 }
@@ -1173,10 +1181,24 @@ private:
                 auto body_end = close_position;
                 if (body_end > body_start && text[body_end - 1U] == '\n')
                     --body_end;
-                return std::string{text.substr(body_start, body_end - body_start)};
+                const auto first_line = static_cast<std::size_t>(
+                    std::ranges::count(text.substr(0U, body_start), '\n'));
+                return ExtractedSourceMember{std::string{text.substr(body_start, body_end - body_start)}, body_start,
+                                             body_end, first_line};
             };
             const auto selected_source_body = extract_member(canonical_source, source_path);
             const auto selected_header_body = extract_member(canonical_header, header_path);
+            const auto selected_source_function_name =
+                function.name.empty() ? function.key.entity.value() : function.name;
+            const auto selected_function_name_offset = canonical_source.find(
+                selected_source_function_name, selected_source_body.body_start);
+            if (selected_function_name_offset == std::string::npos)
+                throw RpcError{-32001, "The selected function name is missing from its canonical member block."};
+            const auto selected_function_body_start = canonical_source.find(
+                '{', selected_function_name_offset + selected_source_function_name.size());
+            if (selected_function_body_start == std::string::npos ||
+                selected_function_body_start >= selected_source_body.body_end)
+                throw RpcError{-32001, "The selected function body is missing from its canonical member block."};
             const auto includes_from = [](std::string_view text, bool include_pragma_once,
                                           std::string_view excluded_include = {}) {
                 std::set<std::string, std::less<>> seen;
@@ -1202,40 +1224,146 @@ private:
                     result.push_back('\n');
                 return result;
             };
-            const auto strip_include_directives = [](std::string_view text) {
-                std::istringstream lines{std::string{text}};
-                std::string line;
-                std::string result;
-                while (std::getline(lines, line)) {
-                    const auto first = line.find_first_not_of(" \t");
-                    const auto trimmed = first == std::string::npos ? std::string_view{} :
-                                         std::string_view{line}.substr(first);
-                    if (trimmed.starts_with("#include") || trimmed == "#pragma once")
-                        continue;
-                    result += line + "\n";
-                }
-                return result;
-            };
             const auto qualified_function_name = source::TypeRendering::source_qualified_function_name(
                 function.name, function.namespace_name);
             const auto namespace_separator = qualified_function_name.rfind("::");
             const auto function_namespace = namespace_separator == std::string::npos
                                                 ? std::string{}
                                                 : qualified_function_name.substr(0U, namespace_separator);
-            const auto isolate_body = [&](std::string body, const core::GeneratedSourceFile& owner) {
-                body = strip_include_directives(body);
-                if (owner.group_by_namespace && !function_namespace.empty())
-                    body = source::TypeRendering::open_source_namespace(function_namespace) + body +
-                           source::TypeRendering::close_source_namespace(function_namespace);
-                return body;
+            const auto render_function_pointer_type = [this, &project_query](const core::FunctionSignature& signature) {
+                std::string parameters;
+                for (std::size_t index{}; index < signature.parameters.size(); ++index) {
+                    if (index != 0U)
+                        parameters += ", ";
+                    parameters += source_rpc_.source_type_declaration_for_id(
+                        signature.parameters[index].type.value(), "recode_parameter_" + std::to_string(index),
+                        project_query);
+                }
+                if (signature.parameters.empty() && !signature.variadic)
+                    parameters = "void";
+                else if (signature.variadic) {
+                    if (!parameters.empty())
+                        parameters += ", ";
+                    parameters += "...";
+                }
+                auto convention = signature.calling_convention.name;
+                if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
+                    convention == "thiscall" || convention == "vectorcall")
+                    convention = "__" + convention;
+                if (convention != "__cdecl" && convention != "__stdcall" && convention != "__fastcall" &&
+                    convention != "__thiscall" && convention != "__vectorcall")
+                    convention.clear();
+                if (convention.empty() && signature.this_call)
+                    convention = "__thiscall";
+                const auto declarator = "(" + (convention.empty() ? std::string{} : convention + " ") + "*) (" +
+                                        parameters + ")";
+                return source_rpc_.source_type_declaration_for_id(signature.return_type.value(), declarator,
+                                                                  project_query);
             };
-            auto isolated_source = includes_from(canonical_source, false, header_relative);
-            isolated_source += "#include \"" + function_stem + ".h\"\n\n";
-            isolated_source += isolate_body(selected_source_body, source_owner->value());
+            const auto selected_function_pointer_type = function.signature
+                                                            ? render_function_pointer_type(*function.signature)
+                                                            : std::string{};
+            constexpr std::size_t maximum_canonical_source_bytes = 16U * 1024U * 1024U;
+            constexpr std::size_t maximum_canonical_source_lines = 250'000U;
+            if (canonical_source.size() > maximum_canonical_source_bytes)
+                throw RpcError{-32001, "The selected generated source exceeds the 16 MiB source-map budget."};
+            std::vector<std::size_t> source_line_starts{0U};
+            for (std::size_t index{}; index < canonical_source.size(); ++index)
+                if (canonical_source[index] == '\n')
+                    source_line_starts.push_back(index + 1U);
+            if (source_line_starts.size() > maximum_canonical_source_lines)
+                throw RpcError{-32001, "The selected generated source exceeds the source-map line budget."};
+            struct FilteredSourceMember final {
+                std::string body;
+                std::vector<std::optional<std::size_t>> line_offsets;
+            };
+            const auto filter_member_body = [&](const ExtractedSourceMember& member) {
+                FilteredSourceMember filtered;
+                filtered.line_offsets.resize(source_line_starts.size());
+                if (member.body.empty())
+                    return filtered;
+                const auto final_line = static_cast<std::size_t>(
+                    std::ranges::count(std::string_view{canonical_source}.substr(0U, member.body_end), '\n'));
+                for (auto line_index = member.first_line;
+                     line_index < source_line_starts.size() && line_index <= final_line; ++line_index) {
+                    const auto line_start = source_line_starts[line_index];
+                    if (line_start < member.body_start || line_start > member.body_end)
+                        continue;
+                    auto line_end = canonical_source.find('\n', line_start);
+                    if (line_end == std::string::npos || line_end > member.body_end)
+                        line_end = member.body_end;
+                    const auto line = std::string_view{canonical_source}.substr(line_start, line_end - line_start);
+                    const auto first = line.find_first_not_of(" \t");
+                    const auto trimmed = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+                    if (trimmed.starts_with("#include") || trimmed == "#pragma once")
+                        continue;
+                    filtered.line_offsets[line_index] = filtered.body.size();
+                    filtered.body.append(line);
+                    filtered.body.push_back('\n');
+                }
+                return filtered;
+            };
+            auto filtered_source_body = filter_member_body(selected_source_body);
+            auto source_prefix = includes_from(canonical_source, false, header_relative);
+            // Recovered callers are rewritten to typed Patch SDK references below. Do not carry a stale or
+            // unmaterialized sibling-function header into the isolated copy: it is not needed to type those aliases,
+            // and generated projects intentionally materialize only a bounded subset of all function headers.
+            {
+                const auto source_root = std::filesystem::path{project_state_.descriptor.rootPath} / "recode";
+                std::istringstream lines{source_prefix};
+                std::string line;
+                std::string available_includes;
+                while (std::getline(lines, line)) {
+                    const auto first = line.find_first_not_of(" \t");
+                    const auto trimmed = first == std::string::npos ? std::string_view{} :
+                                                                      std::string_view{line}.substr(first);
+                    constexpr std::string_view function_include_prefix{"#include \"functions/"};
+                    if (trimmed.starts_with(function_include_prefix)) {
+                        const auto path_start = function_include_prefix.size();
+                        const auto path_end = trimmed.find('"', path_start);
+                        if (path_end == std::string_view::npos)
+                            throw RpcError{-32001, "The selected function source has a malformed function include."};
+                        const auto include_path = std::filesystem::path{
+                            std::string{trimmed.substr(path_start, path_end - path_start)}};
+                        if (!std::filesystem::is_regular_file(source_root / include_path))
+                            continue;
+                    }
+                    available_includes += line + "\n";
+                }
+                source_prefix = std::move(available_includes);
+            }
+            source_prefix += "#include \"" + function_stem + ".h\"\n\n";
+            const auto namespace_prefix = source_owner->value().group_by_namespace && !function_namespace.empty()
+                                              ? source::TypeRendering::open_source_namespace(function_namespace)
+                                              : std::string{};
+            auto isolated_source = source_prefix + namespace_prefix + filtered_source_body.body;
+            if (!namespace_prefix.empty())
+                isolated_source += source::TypeRendering::close_source_namespace(function_namespace);
             auto isolated_header = std::string{"#pragma once\n\n"} + includes_from(canonical_header, false);
-            isolated_header += isolate_body(selected_header_body, header_owner->value());
+            auto strip_header_member_includes = [](std::string_view body) {
+                std::istringstream lines{std::string{body}};
+                std::string line;
+                std::string filtered;
+                while (std::getline(lines, line)) {
+                    const auto first = line.find_first_not_of(" \t");
+                    const auto trimmed = first == std::string::npos ? std::string_view{} :
+                                                                     std::string_view{line}.substr(first);
+                    if (trimmed.starts_with("#include") || trimmed == "#pragma once")
+                        continue;
+                    filtered += line + "\n";
+                }
+                return filtered;
+            };
+            auto filtered_header_body = strip_header_member_includes(selected_header_body.body);
+            if (header_owner->value().group_by_namespace && !function_namespace.empty())
+                isolated_header += source::TypeRendering::open_source_namespace(function_namespace) +
+                                  filtered_header_body +
+                                  source::TypeRendering::close_source_namespace(function_namespace);
+            else
+                isolated_header += filtered_header_body;
             RuntimePatchFunctionSource source{
                 .function_name = function.name.empty() ? function.key.entity.value() : function.name,
+                .qualified_function_name = qualified_function_name,
                 .function_stem = function_stem,
                 .canonical_header_relative_path = header_relative,
                 .canonical_source_relative_path = canonical_relative,
@@ -1251,7 +1379,267 @@ private:
                 .relative_entry = metadata.at("relativeEntry").string(),
                 .prototype_fingerprint = metadata.at("prototypeFingerprint").string(),
                 .return_type = metadata.at("returnType").string(),
+                .function_pointer_type = selected_function_pointer_type,
             };
+            failure_stage = "function_source_mapping";
+            const auto function_source_map = source_rpc_.generated_function_source_map(
+                function, source_path.generic_string(), false, false, &source_owner->value(), false);
+            const auto* source_map_entries = function_source_map.find("entries");
+            if (source_map_entries == nullptr || !source_map_entries->is_array())
+                throw RpcError{-32001, "The selected function source map did not return mapped source entries."};
+            struct PendingSourceReference final {
+                RuntimePatchReferenceKind kind{RuntimePatchReferenceKind::function};
+                std::string entity_id;
+                std::string expression;
+                std::size_t source_offset{};
+                std::size_t source_length{};
+            };
+            std::vector<PendingSourceReference> pending_references;
+            std::vector<std::string> mapped_function_ids;
+            std::vector<std::string> mapped_global_ids;
+            std::set<std::string, std::less<>> unique_function_ids;
+            std::set<std::string, std::less<>> unique_global_ids;
+            const auto byte_offset_for_position = [&](std::uint32_t line, std::uint32_t character)
+                -> std::optional<std::size_t> {
+                if (line >= source_line_starts.size())
+                    return std::nullopt;
+                const auto line_start = source_line_starts[line];
+                auto line_end = canonical_source.find('\n', line_start);
+                if (line_end == std::string::npos)
+                    line_end = canonical_source.size();
+                if (line_end > line_start && canonical_source[line_end - 1U] == '\r')
+                    --line_end;
+                std::uint32_t utf16_column{};
+                auto cursor = line_start;
+                while (cursor < line_end && utf16_column < character) {
+                    const auto first_byte = static_cast<unsigned char>(canonical_source[cursor]);
+                    std::size_t width = first_byte < 0x80U ? 1U : (first_byte & 0xE0U) == 0xC0U ? 2U
+                                                          : (first_byte & 0xF0U) == 0xE0U ? 3U
+                                                          : (first_byte & 0xF8U) == 0xF0U ? 4U
+                                                                                         : 0U;
+                    if (width == 0U || cursor + width > line_end)
+                        return std::nullopt;
+                    std::uint32_t code_point = width == 1U ? first_byte : first_byte & (width == 2U ? 0x1FU
+                                                                                         : width == 3U ? 0x0FU
+                                                                                                       : 0x07U);
+                    for (std::size_t byte = 1U; byte < width; ++byte) {
+                        const auto continuation = static_cast<unsigned char>(canonical_source[cursor + byte]);
+                        if ((continuation & 0xC0U) != 0x80U)
+                            return std::nullopt;
+                        code_point = (code_point << 6U) | (continuation & 0x3FU);
+                    }
+                    const auto units = code_point > 0xFFFFU ? 2U : 1U;
+                    if (utf16_column + units > character)
+                        return std::nullopt;
+                    utf16_column += units;
+                    cursor += width;
+                }
+                return utf16_column == character ? std::optional<std::size_t>{cursor} : std::nullopt;
+            };
+            const auto source_offset_for_position = [&](std::uint32_t line, std::uint32_t character)
+                -> std::optional<std::size_t> {
+                const auto byte_offset = byte_offset_for_position(line, character);
+                if (!byte_offset || line >= filtered_source_body.line_offsets.size() ||
+                    !filtered_source_body.line_offsets[line])
+                    return std::nullopt;
+                const auto line_start = source_line_starts[line];
+                const auto isolated_body_offset = *filtered_source_body.line_offsets[line] + (*byte_offset - line_start);
+                return source_prefix.size() + namespace_prefix.size() + isolated_body_offset;
+            };
+            for (const auto& entry : source_map_entries->array()) {
+                if (!entry.is_object())
+                    continue;
+                const auto* entity_type = entry.find("entityType");
+                const auto* entity_id = entry.find("entityId");
+                const auto* range = entry.find("range");
+                if (entity_type == nullptr || !entity_type->is_string() || entity_id == nullptr ||
+                    !entity_id->is_string() || entity_id->string().empty() || range == nullptr || !range->is_object())
+                    continue;
+                RuntimePatchReferenceKind reference_kind{};
+                if (entity_type->string() == "function") {
+                    reference_kind = RuntimePatchReferenceKind::function;
+                } else if (entity_type->string() == "global") {
+                    reference_kind = RuntimePatchReferenceKind::global;
+                } else {
+                    continue;
+                }
+                const auto& start_value = range->at("startLine");
+                const auto& start_character_value = range->at("startCharacter");
+                const auto& end_value = range->at("endLine");
+                const auto& end_character_value = range->at("endCharacter");
+                if (!start_value.is_integer() || !start_character_value.is_integer() || !end_value.is_integer() ||
+                    !end_character_value.is_integer() || start_value.integer() < 0 ||
+                    start_character_value.integer() < 0 || end_value.integer() < 0 ||
+                    end_character_value.integer() < 0)
+                    throw RpcError{-32001, "The selected function source map contains an invalid reference range."};
+                const auto start_line = static_cast<std::uint32_t>(start_value.integer());
+                const auto start_character = static_cast<std::uint32_t>(start_character_value.integer());
+                const auto end_line = static_cast<std::uint32_t>(end_value.integer());
+                const auto end_character = static_cast<std::uint32_t>(end_character_value.integer());
+                if (start_line != end_line || start_line < selected_source_body.first_line ||
+                    start_line >= filtered_source_body.line_offsets.size() ||
+                    !filtered_source_body.line_offsets[start_line])
+                    continue;
+                const auto source_start = byte_offset_for_position(start_line, start_character);
+                const auto source_end = byte_offset_for_position(end_line, end_character);
+                if (entity_type->string() == "function" && entity_id->string() == function_id && source_start &&
+                    *source_start < selected_function_body_start)
+                    continue;
+                const auto isolated_start = source_offset_for_position(start_line, start_character);
+                const auto isolated_end = source_offset_for_position(end_line, end_character);
+                if (!source_start || !source_end || !isolated_start || !isolated_end || *source_end <= *source_start ||
+                    *source_start < selected_source_body.body_start || *source_end > selected_source_body.body_end ||
+                    *isolated_end > source.canonical_source.size()) {
+                    const auto offset_text = [](const std::optional<std::size_t>& value) {
+                        return value ? std::to_string(*value) : std::string{"unmapped"};
+                    };
+                    throw RpcError{-32001,
+                                   std::string{"The selected function source map range does not align with its "
+                                              "member block "} +
+                                       "(entity=" + entity_id->string() + ", range=" + std::to_string(start_line) + ":" +
+                                       std::to_string(start_character) + "-" + std::to_string(end_line) + ":" +
+                                       std::to_string(end_character) + ", bytes=" + offset_text(source_start) + "-" +
+                                       offset_text(source_end) + ", member=" +
+                                       std::to_string(selected_source_body.body_start) + "-" +
+                                       std::to_string(selected_source_body.body_end) + ", isolated=" +
+                                       offset_text(isolated_start) + "-" + offset_text(isolated_end) + ", output_bytes=" +
+                                       std::to_string(source.canonical_source.size()) + ")."};
+                }
+                const auto expression = canonical_source.substr(*source_start, *source_end - *source_start);
+                if (!std::ranges::all_of(expression, [](unsigned char character) {
+                        return std::isalnum(character) || character == '_' || character == ':';
+                    }))
+                    throw RpcError{-32001, "A mapped function/global reference is not a C++ identifier expression."};
+                if (source.canonical_source.substr(*isolated_start, *isolated_end - *isolated_start) != expression)
+                    throw RpcError{-32001, "The mapped reference does not match the isolated editable source."};
+                if (reference_kind == RuntimePatchReferenceKind::function) {
+                    if (unique_function_ids.emplace(entity_id->string()).second)
+                        mapped_function_ids.push_back(entity_id->string());
+                } else if (unique_global_ids.emplace(entity_id->string()).second) {
+                    mapped_global_ids.push_back(entity_id->string());
+                }
+                pending_references.push_back(PendingSourceReference{
+                    reference_kind, entity_id->string(), expression, *isolated_start, *isolated_end - *isolated_start});
+            }
+            std::map<std::string, core::contracts::FunctionIdentityMetadata, std::less<>> mapped_functions;
+            constexpr std::size_t function_identity_batch_size =
+                core::contracts::maximum_function_identity_metadata_batch_size;
+            for (std::size_t offset{}; offset < mapped_function_ids.size(); offset += function_identity_batch_size) {
+                const auto count = std::min(function_identity_batch_size, mapped_function_ids.size() - offset);
+                const auto resolved = project_query->function_metadata_by_identity(
+                    std::span<const std::string>{mapped_function_ids}.subspan(offset, count));
+                if (!resolved)
+                    throw RpcError{-32001, "Unable to resolve mapped function-reference identities: " +
+                                              resolved.error().message};
+                for (const auto& target : *resolved)
+                    mapped_functions.emplace(target.identity.value(), target);
+            }
+            std::map<std::uint64_t, core::Address> mapped_function_entries;
+            for (const auto& [identity, target] : mapped_functions) {
+                static_cast<void>(identity);
+                if (target.entry.space == function.key.entry.space &&
+                    target.entry.offset >= query_state_.preferred_image_base)
+                    mapped_function_entries.try_emplace(target.entry.offset, target.entry);
+            }
+            std::map<std::string, std::string, std::less<>> mapped_function_pointer_types;
+            constexpr std::size_t function_prototype_batch_size =
+                core::contracts::maximum_function_prototype_lookup_batch_size;
+            std::vector<core::Address> mapped_function_addresses;
+            mapped_function_addresses.reserve(mapped_function_entries.size());
+            for (const auto& [offset, address] : mapped_function_entries) {
+                static_cast<void>(offset);
+                mapped_function_addresses.push_back(address);
+            }
+            for (std::size_t offset{}; offset < mapped_function_addresses.size(); offset += function_prototype_batch_size) {
+                const auto count = std::min(function_prototype_batch_size, mapped_function_addresses.size() - offset);
+                const auto resolved = project_query->function_prototypes_at(
+                    std::span<const core::Address>{mapped_function_addresses}.subspan(offset, count));
+                if (!resolved)
+                    throw RpcError{-32001, "Unable to resolve mapped function prototypes: " +
+                                              resolved.error().message};
+                for (const auto& target : *resolved)
+                    if (target.signature)
+                        mapped_function_pointer_types.emplace(target.identity.value(),
+                                                              render_function_pointer_type(*target.signature));
+            }
+            std::map<std::string, core::Symbol, std::less<>> mapped_globals;
+            constexpr std::size_t global_identity_batch_size =
+                core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+            for (std::size_t offset{}; offset < mapped_global_ids.size(); offset += global_identity_batch_size) {
+                const auto count = std::min(global_identity_batch_size, mapped_global_ids.size() - offset);
+                const auto resolved = project_query->symbols_by_identity_checked(
+                    std::span<const std::string>{mapped_global_ids}.subspan(offset, count));
+                if (!resolved)
+                    throw RpcError{-32001, "Unable to resolve mapped global-reference identities: " +
+                                              resolved.error().message};
+                for (const auto& target : *resolved)
+                    mapped_globals.emplace(target.id.value(), target);
+            }
+            const auto synthetic_global_address = [](std::string_view identity) -> std::optional<std::uint64_t> {
+                constexpr std::string_view prefix{"global.ram.0x"};
+                if (!identity.starts_with(prefix) || identity.size() == prefix.size())
+                    return std::nullopt;
+                std::uint64_t address{};
+                const auto digits = identity.substr(prefix.size());
+                const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), address, 16);
+                if (error != std::errc{} || end != digits.data() + digits.size())
+                    return std::nullopt;
+                return address;
+            };
+            const auto mapped_target_identifier = [](std::string_view namespace_name,
+                                                     std::string_view symbol_name,
+                                                     std::string_view fallback) {
+                std::string qualified;
+                if (!namespace_name.empty()) {
+                    qualified.assign(namespace_name);
+                    qualified += "::";
+                }
+                qualified += symbol_name.empty() ? fallback : symbol_name;
+                return core::source_symbol_identifier(qualified);
+            };
+            for (const auto& pending : pending_references) {
+                std::optional<std::uint64_t> target_address;
+                std::string target_identifier;
+                std::string function_pointer_type;
+                if (pending.kind == RuntimePatchReferenceKind::function) {
+                    const auto target = mapped_functions.find(pending.entity_id);
+                    if (target == mapped_functions.end())
+                        throw RpcError{-32001, "Mapped function identity is missing from the indexed project."};
+                    target_identifier = mapped_target_identifier(target->second.namespace_name, target->second.name,
+                                                                 pending.expression);
+                    // Imported functions in an external address space are intentionally kept as declared calls. The
+                    // Patch SDK maps only main-image RVAs here; it does not fabricate an external module identity.
+                    if (target->second.entry.space == function.key.entry.space &&
+                        target->second.entry.offset >= query_state_.preferred_image_base) {
+                        target_address = target->second.entry.offset;
+                        const auto prototype = mapped_function_pointer_types.find(pending.entity_id);
+                        if (prototype != mapped_function_pointer_types.end())
+                            function_pointer_type = prototype->second;
+                    }
+                } else {
+                    const auto target = mapped_globals.find(pending.entity_id);
+                    if (target != mapped_globals.end()) {
+                        target_identifier = mapped_target_identifier(target->second.namespace_name,
+                                                                     target->second.name, pending.expression);
+                        if (!target->second.address || target->second.address->space != function.key.entry.space ||
+                            target->second.address->offset < query_state_.preferred_image_base)
+                            throw RpcError{-32001, "Mapped global does not resolve to a supported main-image RVA."};
+                        target_address = target->second.address->offset;
+                    } else {
+                        target_identifier = mapped_target_identifier({}, {}, pending.expression);
+                        target_address = synthetic_global_address(pending.entity_id);
+                        if (!target_address || function.key.entry.space.name() != "ram" ||
+                            *target_address < query_state_.preferred_image_base)
+                            throw RpcError{-32001, "Mapped global identity is neither an indexed symbol nor a "
+                                                  "supported synthetic RAM address."};
+                    }
+                }
+                if (target_address)
+                    source.source_references.push_back(RuntimePatchSourceReference{
+                        pending.kind, pending.entity_id, pending.expression, pending.source_offset,
+                        pending.source_length, std::move(target_identifier), *target_address,
+                        std::move(function_pointer_type)});
+            }
             failure_stage = "function_parameter_metadata";
             source.parameter_names.reserve(metadata.at("parameters").array().size());
             for (std::size_t index = 0; index < metadata.at("parameters").array().size(); ++index) {
@@ -1276,27 +1664,6 @@ private:
                     identifier = "param_" + std::to_string(index);
                 source.parameter_names.push_back(std::move(identifier));
             }
-            failure_stage = "function_identity_list";
-            // Names on decompiler-generated address labels are decoded directly from FUN_<hex>; only semantic names
-            // need indexed call-target metadata, which is hydrated from the selected function's dependency rows.
-            if (const auto dependency_index = project_state_.facade->dependency_index()) {
-                const auto callees = dependency_index->query_direct_function_callees(function_id);
-                if (!callees)
-                    throw RpcError{-32001, "Unable to resolve selected function call dependencies: " +
-                                              callees.error().message};
-                constexpr std::size_t metadata_batch_size = 500U;
-                for (std::size_t offset{}; offset < callees->size(); offset += metadata_batch_size) {
-                    const auto count = std::min(metadata_batch_size, callees->size() - offset);
-                    const auto callees_metadata = project_query->function_metadata_by_identity(
-                        std::span<const std::string>{*callees}.subspan(offset, count));
-                    if (!callees_metadata)
-                        throw RpcError{-32001, "Unable to resolve called function names: " +
-                                                  callees_metadata.error().message};
-                    for (const auto& callee : *callees_metadata)
-                        source.function_addresses.emplace_back(callee.name, callee.entry.offset);
-                }
-            }
-
             failure_stage = "artifact_service";
             const auto project_root = std::filesystem::path{project_state_.descriptor.rootPath};
             const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
@@ -2553,6 +2920,21 @@ private:
                 throw RpcError{-32001, "Unable to initialize the migrated language runtime: " +
                                            initialized.error().message};
             query_state_.preferred_image_base = 0U;
+            // GZF entities retain their preferred virtual addresses, while the runtime-patch SDK and TTD snapshots
+            // use stable image-relative RVAs. A migration may retain its primary PE without loading or analyzing it;
+            // read only its bounded DOS/NT headers to recover ImageBase for those conversions.
+            if (migration_has_primary_binary) {
+                const auto preferred_image_base =
+                    pe::PeLoader::read_preferred_image_base_file(project_state_.descriptor.binaryPath);
+                if (preferred_image_base) {
+                    query_state_.preferred_image_base = *preferred_image_base;
+                } else {
+                    telemetry::log(telemetry::Severity::warning, "project",
+                                   "Migrated primary binary did not provide a usable PE image base",
+                                   std::array{telemetry::Field{"recode.project.preferred_image_base",
+                                                               std::string{"unavailable"}}});
+                }
+            }
             query_state_.image_id = "migration:" + project_state_.descriptor.id;
             project_state_.analyzed = project_state_.descriptor.analysisComplete;
         }

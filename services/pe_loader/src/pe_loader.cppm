@@ -5148,6 +5148,82 @@ private:
 /// callers receive the same PE semantics and resource limits.
 export class PeLoader {
 public:
+    /// Reads the PE preferred image base without mapping or materializing the complete executable.
+    /// @param path PE file whose headers should be inspected.
+    /// @return The preferred image base stored in the PE32 or PE32+ optional header.
+    /// Failure: Returns a categorized I/O, truncation, or header-validation error; reads at most 120 bytes after
+    /// bounded seeks, and rejects an NT-header offset beyond the first 16 MiB.
+    [[nodiscard]] static std::expected<std::uint64_t, ParseError>
+    read_preferred_image_base_file(const std::filesystem::path& path) {
+        constexpr std::uint32_t maximum_nt_header_offset{16U * 1024U * 1024U};
+        std::ifstream input{path, std::ios::binary};
+        if (!input)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to open PE header file"});
+
+        const auto read_exact = [&](auto& bytes, FileOffset offset) -> bool {
+            input.clear();
+            input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!input)
+                return false;
+            input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            return input.gcount() == static_cast<std::streamsize>(bytes.size());
+        };
+        const auto u16 = [](const auto& bytes, std::size_t offset) {
+            return static_cast<std::uint16_t>(bytes[offset]) |
+                   static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
+        };
+        const auto u32 = [](const auto& bytes, std::size_t offset) {
+            std::uint32_t value{};
+            for (std::size_t index{}; index < sizeof(value); ++index)
+                value |= static_cast<std::uint32_t>(bytes[offset + index]) << (index * 8U);
+            return value;
+        };
+        const auto u64 = [](const auto& bytes, std::size_t offset) {
+            std::uint64_t value{};
+            for (std::size_t index{}; index < sizeof(value); ++index)
+                value |= static_cast<std::uint64_t>(bytes[offset + index]) << (index * 8U);
+            return value;
+        };
+
+        std::array<std::uint8_t, 64> dos_header{};
+        if (!read_exact(dos_header, 0U))
+            return std::unexpected(ParseError{ParseErrorCode::truncated, 0U, "PE DOS header is truncated"});
+        if (dos_header[0] != 'M' || dos_header[1] != 'Z')
+            return std::unexpected(ParseError{ParseErrorCode::invalid_dos_signature, 0U,
+                                              "PE DOS header has an invalid signature"});
+        const auto nt_offset = u32(dos_header, 0x3cU);
+        if (nt_offset < dos_header.size() || nt_offset > maximum_nt_header_offset)
+            return std::unexpected(ParseError{ParseErrorCode::invalid_dos_offset, 0x3cU,
+                                              "PE NT-header offset is outside the bounded header range"});
+
+        std::array<std::uint8_t, 24> nt_and_file_header{};
+        if (!read_exact(nt_and_file_header, nt_offset))
+            return std::unexpected(ParseError{ParseErrorCode::truncated, nt_offset,
+                                              "PE signature or COFF header is truncated"});
+        if (nt_and_file_header[0] != 'P' || nt_and_file_header[1] != 'E' || nt_and_file_header[2] != 0U ||
+            nt_and_file_header[3] != 0U)
+            return std::unexpected(ParseError{ParseErrorCode::invalid_pe_signature, nt_offset,
+                                              "PE NT header has an invalid signature"});
+        const auto optional_header_size = u16(nt_and_file_header, 20U);
+        if (optional_header_size < 32U)
+            return std::unexpected(ParseError{ParseErrorCode::invalid_optional_header,
+                                              static_cast<FileOffset>(nt_offset) + 24U,
+                                              "PE optional header is too short to contain ImageBase"});
+
+        std::array<std::uint8_t, 32> optional_header_prefix{};
+        const auto optional_header_offset = static_cast<FileOffset>(nt_offset) + nt_and_file_header.size();
+        if (!read_exact(optional_header_prefix, optional_header_offset))
+            return std::unexpected(ParseError{ParseErrorCode::truncated, optional_header_offset,
+                                              "PE optional header is truncated"});
+        const auto magic = u16(optional_header_prefix, 0U);
+        if (magic == 0x10bU)
+            return static_cast<std::uint64_t>(u32(optional_header_prefix, 28U));
+        if (magic == 0x20bU)
+            return u64(optional_header_prefix, 24U);
+        return std::unexpected(ParseError{ParseErrorCode::invalid_optional_header, optional_header_offset,
+                                          "PE optional header magic is unsupported"});
+    }
+
     /// Validates and parses a PE byte span without retaining the caller's storage.
     /// @param bytes Complete immutable PE file bytes; the parser copies them before returning a successful image.
     /// @param options Strictness, directory selection, and allocation/traversal limits for this load.

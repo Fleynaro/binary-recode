@@ -18,6 +18,12 @@ second whole-file heap buffer while preserving the `file_bytes()` view. The mapp
 is destroyed; project loading maps a digest-verified cache file, and callers should treat mapped input files as
 immutable while the image is open.
 
+`PeLoader::read_preferred_image_base_file` reads only the fixed DOS header, COFF header, and optional-header prefix at
+bounded offsets. It reports the PE32 or PE32+ `ImageBase` without mapping the executable or allocating image-sized
+storage, so metadata consumers such as GZF projects with a retained primary PE can convert stored virtual addresses
+to RVAs during project open. NT-header offsets beyond 16 MiB are rejected. Header-reader coverage is in
+[`tests/pe_loader_tests.cpp`](tests/pe_loader_tests.cpp).
+
 The loaded image retains the public header/section order and builds a separate address-sorted region index. Point
 lookups, executable permission checks, and mapped byte reads use binary search instead of rescanning every section.
 PE validation rejects overlapping virtual regions before this index is built, so the index returns the same owning

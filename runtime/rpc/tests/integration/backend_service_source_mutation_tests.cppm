@@ -2750,6 +2750,28 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         << "MSVC failed to compile the materialized grouped implementation: " << implementation_compile_command <<
         "\n" << implementation_text;
 
+    // Edit Source must extract one function from the shared namespace-grouped implementation/header, even though
+    // the canonical pair also owns the type declaration and may own sibling function members.
+    const auto sibling_function = service().handle("function/get", object({{"functionId", callee_function_id}}));
+    const auto sibling_function_name = sibling_function.at("name").string();
+    const auto editable = service().handle(
+        "runtimePatch/editFunction", object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    ASSERT_TRUE(editable.at("status").string() == "created" || editable.at("status").string() == "existing")
+        << editable.stringify();
+    std::ifstream editable_source_file(editable.at("sourcePath").string(), std::ios::binary);
+    ASSERT_TRUE(editable_source_file) << editable.at("sourcePath").string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_source_file},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_source.find(function_name + "("), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("// <recode-function id="), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find(sibling_function_name + "("), std::string::npos) << editable_source;
+    std::ifstream editable_header_file(editable.at("headerPath").string(), std::ios::binary);
+    ASSERT_TRUE(editable_header_file) << editable.at("headerPath").string();
+    const std::string editable_header{std::istreambuf_iterator<char>{editable_header_file},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_header.find(function_name + "("), std::string::npos) << editable_header;
+    EXPECT_EQ(editable_header.find(sibling_function_name + "("), std::string::npos) << editable_header;
+
     const auto grouped_map = source_map_when_ready(
         service(), object({{"documentPath", implementation_layout.at("absolutePath").string()},
                            {"functionId", function_id}}),

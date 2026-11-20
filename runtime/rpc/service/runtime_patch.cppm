@@ -17,6 +17,7 @@ export module recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.observability.telemetry;
+import recode.core.symbol;
 import std;
 
 export namespace recode::runtime::rpc::service {
@@ -31,10 +32,32 @@ enum class RuntimePatchImplementation {
     hook_only,
 };
 
+/// Identifies the SDK reference kind for one mapped source occurrence.
+enum class RuntimePatchReferenceKind {
+    function,
+    global,
+};
+
+/// Identifies one exact mapped symbol occurrence in the isolated canonical function body.
+struct RuntimePatchSourceReference final {
+    RuntimePatchReferenceKind kind{RuntimePatchReferenceKind::function};
+    std::string entity_id;
+    std::string expression;
+    std::size_t source_offset{};
+    std::size_t source_length{};
+    /// Current mapped target symbol, namespace flattened and made safe for use as an identifier.
+    std::string target_identifier;
+    std::uint64_t target_address{};
+    /// Exact function-pointer type rendered from the mapped target's prototype, when this is a function.
+    std::string function_pointer_type;
+};
+
 /// Supplies backend-derived source identity and ABI metadata for one generated function.
 struct RuntimePatchFunctionSource final {
     /// Canonical C++ function name declared by the generated header.
     std::string function_name;
+    /// Current source-qualified name used when taking the replacement function's address.
+    std::string qualified_function_name;
     /// Address-derived function directory and file stem.
     std::string function_stem;
     /// Header include path relative to the generated ReCode source root.
@@ -59,10 +82,12 @@ struct RuntimePatchFunctionSource final {
     std::string prototype_fingerprint;
     /// Recovered C++ return type for a call-through body.
     std::string return_type;
+    /// Exact function-pointer type rendered from the selected function's prototype.
+    std::string function_pointer_type;
     /// Parameter identifiers in declaration order for a call-through body.
     std::vector<std::string> parameter_names;
-    /// Analyzed function names and preferred-image entries used by replacement aliases.
-    std::vector<std::pair<std::string, std::uint64_t>> function_addresses;
+    /// Exact source-map occurrences resolved to target-image references.
+    std::vector<RuntimePatchSourceReference> source_references;
 };
 
 /// Creates editable function sources and isolated snapshot adapters under the active project.
@@ -226,8 +251,10 @@ public:
         const auto tests_directory = source_path.parent_path() / "tests";
         const auto snapshots_directory = tests_directory / "snapshots";
         const auto adapter_path = tests_directory / (function.function_stem + "_snapshot_tests.cppm");
+        const auto runner_path = tests_directory / (function.function_stem + "_snapshot_runner.cppm");
         set_failure_stage(failure_stage, "validate_snapshot_adapter_path");
         reject_symlink_components(recode_root, adapter_path);
+        reject_symlink_components(recode_root, runner_path);
         set_failure_stage(failure_stage, "create_snapshot_directories");
         std::error_code error;
         std::filesystem::create_directories(snapshots_directory, error);
@@ -235,6 +262,23 @@ public:
             throw RpcError{-32001, "Unable to create the function snapshot directory: " + error.message()};
 
         bool created_adapter = false;
+        bool created_runner = false;
+        set_failure_stage(failure_stage, "inspect_snapshot_runner");
+        if (!std::filesystem::exists(runner_path, error)) {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect the snapshot runner path: " + error.message()};
+            set_failure_stage(failure_stage, "render_snapshot_runner");
+            const auto runner_source = render_snapshot_runner(function);
+            set_failure_stage(failure_stage, "publish_snapshot_runner");
+            created_runner = write_new_file(runner_path, runner_source, failure_stage);
+        } else {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect the snapshot runner path: " + error.message()};
+            const auto status = std::filesystem::symlink_status(runner_path, error);
+            if (error || std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status))
+                throw RpcError{-32001,
+                               "The existing snapshot runner must be a regular file inside the function folder."};
+        }
         set_failure_stage(failure_stage, "inspect_snapshot_adapter");
         if (!std::filesystem::exists(adapter_path, error)) {
             if (error)
@@ -255,8 +299,10 @@ public:
         set_failure_stage(failure_stage, "complete");
         return object({{"sourcePath", source_path.string()},
                        {"adapterPath", adapter_path.string()},
+                       {"runnerPath", runner_path.string()},
                        {"createdSource", source_result.at("createdSource").boolean()},
-                       {"createdAdapter", created_adapter}});
+                       {"createdAdapter", created_adapter},
+                       {"createdRunner", created_runner}});
     }
 
 private:
@@ -413,33 +459,6 @@ private:
             source.replace(edit.start, edit.end - edit.start, edit.replacement);
     }
 
-    /// Parses a hexadecimal address suffix from an address-named symbol.
-    /// @param name Candidate C++ identifier.
-    /// @param prefix Expected address-backed name prefix.
-    /// @return Parsed full-width address, or empty when the identifier does not match.
-    [[nodiscard]] static std::optional<std::uint64_t> address_suffix(std::string_view name, std::string_view prefix) {
-        if (!name.starts_with(prefix) || name.size() == prefix.size())
-            return std::nullopt;
-        std::uint64_t value{};
-        const auto digits = name.substr(prefix.size());
-        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
-        if (error != std::errc{} || end != digits.data() + digits.size())
-            return std::nullopt;
-        return value;
-    }
-
-    /// Resolves a token to a known function entry or an encoded FUN address.
-    /// @param function Backend-provided function identities and preferred-image base.
-    /// @param name Token found in the recovered function body.
-    /// @return Preferred-image function entry, or empty for a local or unrelated identifier.
-    [[nodiscard]] static std::optional<std::uint64_t> function_address(const RuntimePatchFunctionSource& function,
-                                                                       std::string_view name) {
-        for (const auto& [candidate, address] : function.function_addresses)
-            if (candidate == name)
-                return address;
-        return address_suffix(name, "FUN_");
-    }
-
     /// Emits a call-through implementation that invokes the original trampoline.
     /// @param function Backend-derived function and prototype metadata.
     /// @param source Translation unit with the Patch SDK preamble.
@@ -472,10 +491,21 @@ private:
         const auto insertion = line_start(source, current_tokens[current_definition->name_index].start);
         const auto imports = "import std;\nimport recode.patch;\nusing recode::patch::original_reference;\n"
                              "static constexpr auto original_" +
-                             function.function_name + " = recode::patch::original_reference<decltype(&" +
-                             function.function_name + ")>(" + hex_literal(rva) + ");\n";
+                             function.function_name + " = recode::patch::original_reference<" +
+                             (function.function_pointer_type.empty() ? "decltype(&" + function.function_name + ")"
+                                                                     : function.function_pointer_type) +
+                             ">(" + hex_literal(rva) + ");\n";
         source.insert(insertion, imports);
-        source += "\nRECODE_REGISTER_HOOK_OFFSET(" + function.function_name + ", " + hex_literal(rva) + ");\n";
+        if (function.function_pointer_type.empty()) {
+            source += "\nRECODE_REGISTER_HOOK_OFFSET(" + function.function_name + ", " + hex_literal(rva) + ");\n";
+        } else {
+            source += "\nusing recode_patch_replacement_type = " + function.function_pointer_type + ";\n"
+                      "static constexpr recode_patch_replacement_type recode_patch_replacement = &" +
+                      function.qualified_function_name + ";\n"
+                      "namespace { const ::recode::patch::HookRegistration recode_patch_hook_registration{"
+                      "::recode::patch::TargetAddress::main_executable(" + hex_literal(rva) + "), "
+                      "recode_patch_replacement}; }\n";
+        }
         return source;
     }
 
@@ -507,34 +537,87 @@ private:
         if (!definition)
             throw RpcError{-32001, "The generated function definition could not be located for " +
                                        function.function_name + "."};
+        if (function.preferred_image_base == 0U || function.entry_address < function.preferred_image_base)
+            throw RpcError{-32001, "The selected function has no valid preferred image base for SDK RVA references."};
         const auto rva = function.entry_address - function.preferred_image_base;
         if (implementation == RuntimePatchImplementation::hook_only)
             return render_hook_only(function, std::move(source), tokens, *definition, rva);
 
-        std::map<std::string, std::pair<bool, std::uint64_t>, std::less<>> aliases;
+        struct Alias final {
+            RuntimePatchReferenceKind kind{RuntimePatchReferenceKind::function};
+            std::string expression;
+            std::uint64_t rva{};
+            std::string identifier;
+            std::string target_identifier;
+            std::string function_pointer_type;
+        };
+        using AliasKey = std::tuple<RuntimePatchReferenceKind, std::string, std::uint64_t>;
+        std::map<AliasKey, Alias> aliases;
         std::vector<TextEdit> edits;
-        for (std::size_t index = definition->open_brace + 1U; index < definition->close_brace; ++index) {
-            const auto& token = tokens[index];
-            if (token.kind != TokenKind::identifier || token.text == function.function_name)
+        std::set<std::string, std::less<>> generated_identifiers;
+        std::map<std::pair<std::size_t, std::size_t>, AliasKey> mapped_ranges;
+        const auto transformed_source_offset = std::string_view{"// ReCode runtime patch transformation\n#include <recode/patch.hpp>\n"}.size();
+        for (const auto& reference : function.source_references) {
+            if (reference.source_length == 0U || reference.source_offset > function.canonical_source.size() ||
+                reference.source_length > function.canonical_source.size() - reference.source_offset ||
+                function.canonical_source.substr(reference.source_offset, reference.source_length) !=
+                    reference.expression)
+                throw RpcError{-32001, "A mapped runtime-patch reference no longer matches its isolated source range."};
+            if (reference.target_address < function.preferred_image_base)
+                throw RpcError{-32001, "A mapped runtime-patch target is below the preferred image base."};
+            const auto start = transformed_source_offset + reference.source_offset;
+            const auto end = start + reference.source_length;
+            const auto key = AliasKey{reference.kind, reference.entity_id,
+                                      reference.target_address - function.preferred_image_base};
+            if (const auto existing_range = mapped_ranges.find({start, end}); existing_range != mapped_ranges.end()) {
+                if (existing_range->second != key)
+                    throw RpcError{-32001, "Overlapping source-map identities claim one runtime-patch reference."};
                 continue;
-            // Qualified type names and member names are already bound by their C++ declaration and must not be
-            // mistaken for same-spelled global function/data symbols from the binary's address map.
-            if (index > definition->open_brace + 1U &&
-                (tokens[index - 1U].text == "::" || tokens[index - 1U].text == "." || tokens[index - 1U].text == "->"))
-                continue;
-            if (const auto absolute = function_address(function, token.text)) {
-                if (*absolute < function.preferred_image_base)
-                    throw RpcError{-32001, "Function reference " + token.text +
-                                               " is below the preferred image base and cannot become an RVA."};
-                aliases[token.text] = {true, *absolute - function.preferred_image_base};
-                edits.push_back(TextEdit{token.start, token.end, token.text + "_"});
-            } else if (const auto absolute = address_suffix(token.text, "DAT_")) {
-                if (*absolute < function.preferred_image_base)
-                    throw RpcError{-32001, "Global reference " + token.text +
-                                               " is below the preferred image base and cannot become an RVA."};
-                aliases[token.text] = {false, *absolute - function.preferred_image_base};
-                edits.push_back(TextEdit{token.start, token.end, token.text + "_"});
             }
+            const auto first_token = std::ranges::find_if(tokens, [&](const auto& token) {
+                return token.start == start;
+            });
+            const auto last_token = std::ranges::find_if(tokens, [&](const auto& token) {
+                return token.end == end;
+            });
+            if (first_token == tokens.end() || last_token == tokens.end() || first_token > last_token)
+                throw RpcError{-32001, "A mapped runtime-patch range is not aligned to C++ identifier tokens."};
+            bool expect_identifier = true;
+            for (auto token = first_token; token <= last_token; ++token) {
+                if (expect_identifier ? token->kind != TokenKind::identifier : token->text != "::")
+                    throw RpcError{-32001, "A mapped runtime-patch range is not a qualified C++ identifier."};
+                expect_identifier = !expect_identifier;
+            }
+            if (expect_identifier)
+                throw RpcError{-32001, "A mapped runtime-patch range ends inside a qualified identifier."};
+            const auto token_index = static_cast<std::size_t>(first_token - tokens.begin());
+            const auto last_token_index = static_cast<std::size_t>(last_token - tokens.begin());
+            if (token_index <= definition->open_brace || last_token_index >= definition->close_brace)
+                throw RpcError{-32001, "A mapped runtime-patch reference is outside the selected function body."};
+
+            auto alias = aliases.find(key);
+            if (alias == aliases.end()) {
+                const auto symbol_identifier = reference.target_identifier.empty()
+                                                   ? recode::core::source_symbol_identifier(reference.expression)
+                                                   : reference.target_identifier;
+                const auto base = symbol_identifier + "_reference";
+                auto identifier = base;
+                for (std::uint64_t suffix = 1U;
+                     generated_identifiers.contains(identifier) ||
+                     std::ranges::any_of(tokens, [&](const auto& current) {
+                         return current.kind == TokenKind::identifier && current.text == identifier;
+                     });
+                     ++suffix)
+                    identifier = base + "_" + std::to_string(suffix);
+                generated_identifiers.emplace(identifier);
+                alias = aliases.emplace(key, Alias{reference.kind, reference.expression,
+                                                   reference.target_address - function.preferred_image_base,
+                                                   std::move(identifier), symbol_identifier,
+                                                   reference.function_pointer_type})
+                            .first;
+            }
+            mapped_ranges.emplace(std::pair{start, end}, key);
+            edits.push_back(TextEdit{start, end, alias->second.identifier});
         }
         for (std::size_t index = definition->name_index; index > 0U; --index) {
             const auto& token = tokens[index - 1U];
@@ -561,47 +644,75 @@ private:
             imports += "using recode::patch::function_reference;\nusing recode::patch::data_reference;\n";
         imports += "using recode::patch::original_reference;\n";
         std::string declarations;
-        for (const auto& [name, alias] : aliases) {
-            if (alias.first)
-                declarations += "static constexpr auto " + name + "_ = recode::patch::function_reference<decltype(&" +
-                                name + ")>(" + hex_literal(alias.second) + ");\n";
-            else
-                declarations += "static auto " + name + "_ = recode::patch::data_reference<decltype(" + name + ")>(" +
-                                hex_literal(alias.second) + ");\n";
+        for (const auto& [key, alias] : aliases) {
+            static_cast<void>(key);
+            declarations += "// " + alias.target_identifier + " mapped from " + alias.expression + "\n";
+            if (alias.kind == RuntimePatchReferenceKind::function) {
+                const auto function_type = alias.function_pointer_type.empty()
+                                               ? "decltype(&" + alias.expression + ")"
+                                               : alias.function_pointer_type;
+                declarations += "static constexpr auto " + alias.identifier +
+                                " = recode::patch::function_reference<" + function_type + ">(" +
+                                hex_literal(alias.rva) + ");\n";
+            } else {
+                declarations += "static auto " + alias.identifier +
+                                " = recode::patch::data_reference<decltype(" + alias.expression + ")>(" +
+                                hex_literal(alias.rva) + ");\n";
+            }
         }
         const auto insertion = line_start(source, tokens[final_definition->name_index].start);
         source.insert(insertion, imports + declarations);
-        source += "\nRECODE_REGISTER_HOOK_OFFSET(" + function.function_name + ", " + hex_literal(rva) + ");\n";
+        if (function.function_pointer_type.empty()) {
+            source += "\nRECODE_REGISTER_HOOK_OFFSET(" + function.function_name + ", " + hex_literal(rva) + ");\n";
+        } else {
+            source += "\nusing recode_patch_replacement_type = " + function.function_pointer_type + ";\n"
+                      "static constexpr recode_patch_replacement_type recode_patch_replacement = &" +
+                      function.qualified_function_name + ";\n"
+                      "namespace { const ::recode::patch::HookRegistration recode_patch_hook_registration{"
+                      "::recode::patch::TargetAddress::main_executable(" + hex_literal(rva) + "), "
+                      "recode_patch_replacement}; }\n";
+        }
         return source;
     }
 
-    /// Renders the GoogleTest module that delegates execution and comparison to the standalone Patch SDK.
+    /// Renders a GoogleTest module that delegates execution to a separate function-only runner module.
     /// @param function Function identity, canonical header, and prototype fingerprint.
     /// @return One-module source file containing a single snapshot replay test.
     [[nodiscard]] static std::string render_snapshot_adapter(const RuntimePatchFunctionSource& function) {
-        const auto rva = function.entry_address - function.preferred_image_base;
         const auto suffix = module_identifier(function.function_stem);
         return "// Module purpose: This generated test module replays every recorded invocation of " +
-               function.function_name +
-               " through the standalone Patch SDK.\nmodule;\n#include <gtest/gtest.h>\n#include \"" +
-               function.canonical_header_relative_path + "\"\nexport module recode.generated.snapshot_tests." + suffix +
-               ";\nimport std;\nimport recode.patch;\nimport recode.patch.snapshot_test_runtime;\n\n"
-               "/// Runs all portable snapshot invocations; change this one mode to enable per-mock validation.\n"
-               "[[nodiscard]] std::size_t run_snapshot_tests() {\n"
-               "    constexpr auto validation_mode = recode::patch::SnapshotValidationMode::non_strict;\n"
-               "    return recode::patch::test::run_all_snapshots<&" +
-               function.function_name +
-               ">(\n        std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
-               "        recode::patch::SnapshotFunctionIdentity{" +
-               cpp_string(function.module_name) + ", " + hex_literal(rva) + "}, " +
-               cpp_string(function.prototype_fingerprint) +
-               ", validation_mode);\n}\n\n"
+               function.function_name + " through the isolated Patch SDK runner.\nmodule;\n"
+               "#include <gtest/gtest.h>\nexport module recode.generated.snapshot_tests." + suffix +
+               ";\nimport std;\nimport recode.generated.snapshot_runner." + suffix + ";\n\n"
                "/// Reports the first semantic mismatch from the generated standalone replay helper.\n"
-               "TEST(" +
-               suffix +
-               ", MatchesRecordedExecutions) {\n    try {\n"
+               "TEST(" + suffix + ", MatchesRecordedExecutions) {\n    try {\n"
                "        EXPECT_GT(run_snapshot_tests(), 0U);\n"
                "    } catch (const std::exception& error) {\n        FAIL() << error.what();\n    }\n}\n";
+    }
+
+    /// Renders the snapshot runner without GTest includes to isolate recovered CRT-like declarations.
+    /// @param function Function identity, canonical header, and prototype fingerprint.
+    /// @return Module that resolves the exact function overload and replays its snapshots.
+    [[nodiscard]] static std::string render_snapshot_runner(const RuntimePatchFunctionSource& function) {
+        const auto rva = function.entry_address - function.preferred_image_base;
+        const auto suffix = module_identifier(function.function_stem);
+        if (function.function_pointer_type.empty())
+            throw RpcError{-32001, "The selected function has no exact prototype for snapshot replay."};
+        return "// Module purpose: This generated module selects and replays only the editable function " +
+               function.function_name + ".\nmodule;\n#include \"" + function.canonical_header_relative_path +
+               "\"\nexport module recode.generated.snapshot_runner." + suffix +
+               ";\nimport std;\nimport recode.patch;\nimport recode.patch.snapshot_test_runtime;\n\n"
+               "using recode_snapshot_target_type = " + function.function_pointer_type + ";\n"
+               "static constexpr recode_snapshot_target_type recode_snapshot_target = &" +
+               function.qualified_function_name + ";\n\n"
+               "/// Runs all portable snapshot invocations; change this one mode to enable per-mock validation.\n"
+               "export [[nodiscard]] std::size_t run_snapshot_tests() {\n"
+               "    constexpr auto validation_mode = recode::patch::SnapshotValidationMode::non_strict;\n"
+               "    return recode::patch::test::run_all_snapshots<recode_snapshot_target>(\n"
+               "        std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
+               "        recode::patch::SnapshotFunctionIdentity{" + cpp_string(function.module_name) + ", " +
+               hex_literal(rva) + "}, " + cpp_string(function.prototype_fingerprint) +
+               ", validation_mode);\n}\n";
     }
 
     /// Copies missing SDK files and prepares the shared editable-patch/read-only-source CMake project.

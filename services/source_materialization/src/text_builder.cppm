@@ -1497,8 +1497,11 @@ public:
                     if (type.name == "_LARGE_INTEGER") {
                         result += "    constexpr _LARGE_INTEGER() noexcept {}\n";
                         result += "    template <typename Value> requires (::std::is_integral_v<Value>)\n";
-                        result += "    constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<winnt_h::LONGLONG>(value)) {}\n";
-                        result += "    constexpr operator winnt_h::LONGLONG() const noexcept { return QuadPart; }\n";
+                        // The union can be materialized outside the original WinNT namespace (for example as a
+                        // PDB-global aggregate). Refer to its actual storage member so the helper remains valid in
+                        // either namespace layout and does not depend on an unrelated platform typedef header.
+                        result += "    constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<decltype(QuadPart)>(value)) {}\n";
+                        result += "    constexpr operator decltype(QuadPart)() const noexcept { return QuadPart; }\n";
                     }
                     result += "};\n#pragma pack(pop)\n";
                     if (layout_assertions_valid) {

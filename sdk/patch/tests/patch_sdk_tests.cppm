@@ -740,7 +740,7 @@ public:
             {"abi", Json{{"architecture", "x86:LE:64:default"},
                          {"pointerBytes", 8U},
                          {"byteOrder", "little"},
-                         {"callingConvention", "windows-x64"}}},
+                         {"callingConvention", "__cdecl"}}},
             {"assurance", Json{{"schemaCoverage", "declared_complete"}, {"concurrency", "unchecked_shared"}}},
             {"arguments", Json::array({Json{{"id", "target.arg.0"},
                                              {"typeId", "int32*"},

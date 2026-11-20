@@ -54,11 +54,14 @@ algorithms live in the `source/` child package.
   with `BackendService`.
 - [`runtime_patch.cppm`](runtime_patch.cppm) owns editable runtime-patch source
   and snapshot-test adapter creation. It receives analyzed function identity
-  from `BackendService`, installs SDK assets from the backend's own source
+  and exact source-map references from `BackendService`, installs SDK assets from the backend's own source
   checkout into the active project, prepares the shared Patch SDK CMake project
   and read-only materialized-source `.exe` build, preserves existing user-owned
-  files, and reports bounded failure-stage labels to the RPC handler for
-  correlated diagnostics without adding paths or source payloads to telemetry.
+  files, and applies SDK aliases only to the mapped source ranges for in-image
+  callees and globals. The composition root extracts one marked function member
+  from grouped `.cpp`/`.h` files before it calls this service. It reports bounded
+  failure-stage labels to the RPC handler for correlated diagnostics without
+  adding paths or source payloads to telemetry.
 - [`snapshot_targets.cppm`](snapshot_targets.cppm) owns RPC-local bounded ABI
   facts, identity-matched PDB recovery, allowlisted Kernel32 import signatures,
   and trace module-entry resolution used by snapshot schema preparation. These

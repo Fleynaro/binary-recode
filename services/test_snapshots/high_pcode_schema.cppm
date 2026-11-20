@@ -49,7 +49,7 @@ struct SnapshotSchemaRegisterMapping {
     std::string register_name;
 };
 
-/// Describes a callee that can be identified and mocked at a direct High-Pcode call site.
+/// Describes a callee that can be identified and mocked at a direct or argument-backed indirect High-Pcode call site.
 struct HighPcodeSnapshotCallee;
 
 /// Supplies the ABI and module facts that High-Pcode alone cannot encode as a portable recorder request.
@@ -68,11 +68,14 @@ struct HighPcodeSnapshotContext {
     std::optional<SnapshotSchemaValueFacts> result;
     /// Explicit register aliases; an empty list selects the Windows x64 GPR/XMM mapping.
     std::vector<SnapshotSchemaRegisterMapping> register_mappings;
-    /// Known direct callees keyed by the address represented by their High-Pcode CALL target operand.
+    /// Canonical names of target formal parameters, used when HighSymbol provenance preserves a parameter name
+    /// but the corresponding register pieces are unavailable or were not propagated through SSA.
+    std::vector<std::string> parameter_names;
+    /// Known callees keyed by a direct CALL target or an identified function-pointer argument.
     std::vector<HighPcodeSnapshotCallee> callees;
 };
 
-/// Describes a callee that can be identified and mocked at a direct High-Pcode call site.
+/// Describes a callee that can be identified and mocked at a direct or argument-backed indirect High-Pcode call site.
 struct HighPcodeSnapshotCallee {
     /// Address encoded by the direct call target operand; for an import this may be a resolved IAT thunk address.
     std::uint64_t pcode_target_address{};
@@ -86,6 +89,8 @@ struct HighPcodeSnapshotCallee {
     std::optional<SnapshotSchemaValueFacts> result;
     /// Completed callee graph when the runtime already decompiled this known same-image function for effect coverage.
     std::shared_ptr<const core::Decompilation> decompilation;
+    /// Caller parameter ordinal supplying this dynamic function pointer; empty for statically addressed calls.
+    std::optional<std::size_t> call_target_parameter_index;
 };
 
 /// Builds recorder schemas from a completed High-Pcode SSA graph and records the selected function through any provider.
@@ -594,6 +599,24 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
     if (value == nullptr || !active.insert(value_id).second)
         return std::nullopt;
     const auto release = [&] { active.erase(value_id); };
+    if (!value->high_variable_name.empty()) {
+        for (std::size_t index = 0U; index < context.parameter_names.size(); ++index) {
+            if (context.parameter_names[index] == value->high_variable_name) {
+                release();
+                return index;
+            }
+        }
+    }
+    if (!value->stable_symbol_identity.empty()) {
+        for (std::size_t index = 0U; index < context.parameters.size(); ++index) {
+            const auto expected_identity =
+                context.recording.target_key + ".parameter." + std::to_string(index);
+            if (value->stable_symbol_identity == expected_identity) {
+                release();
+                return index;
+            }
+        }
+    }
     if ((value->space == "register" || value->space == "registers") && !value->defining_op) {
         const auto name = register_name(mappings, value->offset);
         for (std::size_t index = 0U; index < context.parameters.size(); ++index) {
@@ -608,11 +631,34 @@ find_operation(const core::Decompilation& graph, std::uint64_t sequence) {
     }
     if (value->defining_op) {
         const auto* operation = find_operation(graph, *value->defining_op);
+        if (operation != nullptr && is_opcode(*operation, core::PcodeOpcode::multiequal) &&
+            !operation->input_varnodes.empty()) {
+            std::optional<std::size_t> merged_parameter;
+            bool all_inputs_match = true;
+            for (const auto input_id : operation->input_varnodes) {
+                const auto input_parameter =
+                    parameter_index_from_value(graph, input_id, context, mappings, active);
+                if (!input_parameter || (merged_parameter && *merged_parameter != *input_parameter)) {
+                    all_inputs_match = false;
+                    break;
+                }
+                merged_parameter = input_parameter;
+            }
+            release();
+            return all_inputs_match ? merged_parameter : std::nullopt;
+        }
         if (operation != nullptr && operation->input_varnodes.size() == 1U &&
             (is_opcode(*operation, core::PcodeOpcode::copy) || is_opcode(*operation, core::PcodeOpcode::cast) ||
              is_opcode(*operation, core::PcodeOpcode::int_zext) ||
              is_opcode(*operation, core::PcodeOpcode::int_sext) ||
              is_opcode(*operation, core::PcodeOpcode::subpiece))) {
+            const auto result = parameter_index_from_value(graph, operation->input_varnodes.front(), context, mappings,
+                                                           active);
+            release();
+            return result;
+        }
+        if (operation != nullptr && is_opcode(*operation, core::PcodeOpcode::indirect) &&
+            !operation->input_varnodes.empty()) {
             const auto result = parameter_index_from_value(graph, operation->input_varnodes.front(), context, mappings,
                                                            active);
             release();
@@ -1261,8 +1307,16 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
             if (operation->input_varnodes.empty())
                 return false;
             const auto* target_value = detail::find_value(decompilation, operation->input_varnodes.front());
-            return target_value != nullptr && target_value->space == "const" &&
-                   target_value->offset == callee.pcode_target_address;
+            if (target_value != nullptr && target_value->space == "const" &&
+                target_value->offset == callee.pcode_target_address)
+                return true;
+            if (!callee.call_target_parameter_index ||
+                !detail::is_opcode(*operation, core::PcodeOpcode::call_ind))
+                return false;
+            std::unordered_set<std::uint32_t> active;
+            const auto parameter_index = detail::parameter_index_from_value(
+                decompilation, operation->input_varnodes.front(), context, aliases, active);
+            return parameter_index == callee.call_target_parameter_index;
         });
         if (!is_direct_call_target || !callee.decompilation)
             continue;
@@ -1360,6 +1414,17 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                                                  "High-Pcode graph contains no target RETURN boundary."));
 
     std::unordered_set<std::uint64_t> call_addresses;
+    const HighPcodeSnapshotCallee* unique_traced_callback{};
+    bool multiple_traced_callbacks{};
+    for (const auto& candidate : context.callees) {
+        if (!candidate.call_target_parameter_index)
+            continue;
+        if (unique_traced_callback != nullptr) {
+            multiple_traced_callbacks = true;
+            break;
+        }
+        unique_traced_callback = std::addressof(candidate);
+    }
     for (std::size_t ordinal = 0U; ordinal < calls.size(); ++ordinal) {
         const auto* operation = calls[ordinal];
         if (!call_addresses.insert(operation->address).second)
@@ -1379,13 +1444,33 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
                                                   &HighPcodeSnapshotCallee::pcode_target_address);
             if (found != context.callees.end())
                 callee = std::addressof(*found);
-        } else if (!operation->input_varnodes.empty()) {
+        }
+        if (callee == nullptr && !operation->input_varnodes.empty()) {
             const auto* target_value = detail::find_value(decompilation, operation->input_varnodes.front());
             if (target_value != nullptr && target_value->space == "const") {
                 const auto found = std::ranges::find(context.callees, target_value->offset,
                                                      &HighPcodeSnapshotCallee::pcode_target_address);
                 if (found != context.callees.end())
                     callee = std::addressof(*found);
+            }
+            if (callee == nullptr && detail::is_opcode(*operation, core::PcodeOpcode::call_ind)) {
+                std::unordered_set<std::uint32_t> active;
+                const auto parameter_index = detail::parameter_index_from_value(
+                    decompilation, operation->input_varnodes.front(), context, aliases, active);
+                if (parameter_index && *parameter_index < context.parameters.size() &&
+                    context.parameters[*parameter_index].code_pointer) {
+                    const auto found = std::ranges::find_if(context.callees, [&](const auto& candidate) {
+                        return candidate.call_target_parameter_index == parameter_index;
+                    });
+                    if (found != context.callees.end())
+                        callee = std::addressof(*found);
+                }
+                // Some native graphs retain the callback formal as CALLIND's display/input value but omit its
+                // HighSymbol provenance after loop lowering. When the trace supplied exactly one same-image
+                // callback, use it as the candidate for unresolved CALLIND sites; TTD validates each actual
+                // destination against that identity before the schema is committed.
+                if (callee == nullptr && unique_traced_callback != nullptr && !multiple_traced_callbacks)
+                    callee = unique_traced_callback;
             }
         }
         core::SnapshotCallSiteSchema site;

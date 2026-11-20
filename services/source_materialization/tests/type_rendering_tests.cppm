@@ -3781,10 +3781,10 @@ TEST(SourceMaterializationTypeRendering, AddsAbiPreservingScalarConversionsToLar
 
     EXPECT_NE(header.find("union alignas(8) _LARGE_INTEGER"), std::string::npos) << header;
     EXPECT_NE(header.find("constexpr _LARGE_INTEGER() noexcept {}"), std::string::npos) << header;
-    EXPECT_NE(header.find("constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<winnt_h::LONGLONG>(value)) {}"),
+    EXPECT_NE(header.find("constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<decltype(QuadPart)>(value)) {}"),
               std::string::npos)
         << header;
-    EXPECT_NE(header.find("constexpr operator winnt_h::LONGLONG() const noexcept { return QuadPart; }"),
+    EXPECT_NE(header.find("constexpr operator decltype(QuadPart)() const noexcept { return QuadPart; }"),
               std::string::npos)
         << header;
 }

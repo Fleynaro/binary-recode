@@ -322,6 +322,30 @@ TEST(PeLoaderFixture, LoadsHeaders) {
     EXPECT_EQ(image.optional_header().address_of_entry_point, 0x2eebU);
 }
 
+/// Reads only DOS/NT/optional-header bytes when a migrated project needs the preferred base for stable image RVAs.
+TEST(PeLoaderFixture, ReadsPreferredImageBaseWithoutLoadingTheWholeImage) {
+    const auto fixture_base = pe::PeLoader::read_preferred_image_base_file(PE_LOADER_TEST_FIXTURE);
+    ASSERT_TRUE(fixture_base) << fixture_base.error().message;
+    EXPECT_EQ(*fixture_base, 0x140000000ULL);
+
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("recode-pe-header-only-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".exe");
+    const auto bytes = make_minimal_pe(false);
+    {
+        std::ofstream output{path, std::ios::binary};
+        ASSERT_TRUE(output.good());
+        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(output.good());
+    }
+    const auto pe32_base = pe::PeLoader::read_preferred_image_base_file(path);
+    std::error_code remove_error;
+    std::filesystem::remove(path, remove_error);
+    ASSERT_TRUE(pe32_base) << pe32_base.error().message;
+    EXPECT_EQ(*pe32_base, 0x400000ULL);
+    EXPECT_FALSE(remove_error) << remove_error.message();
+}
+
 /// Verifies the checked entry-point translation and indexed region ownership used by analysis hot paths.
 TEST(PeLoaderFixture, ResolvesEntryPointAndExecutableRanges) {
     const auto image = load_fixture();

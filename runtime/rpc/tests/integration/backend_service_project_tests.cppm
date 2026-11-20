@@ -1096,6 +1096,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_LT(materialized_type_headers, 4'837U)
         << "Ghidra category groups must keep generated headers below the individual type count";
 
+    const auto workspace_metadata =
+        migration_service.handle("workspace/load", object({{"functionLimit", std::int64_t{0}}}));
+    EXPECT_EQ(workspace_metadata.at("image").at("preferredImageBase").string(), "0x140000000")
+        << "GZF-imported PE virtual addresses must retain the executable's ImageBase for RVA consumers";
     const auto workspace_tree = migration_service.handle("workspace/initialize", object({}));
     EXPECT_EQ(workspace_tree.at("rootRelativePath").string(), "recode");
     EXPECT_FALSE(workspace_tree.at("generationPending").boolean());
@@ -2740,7 +2744,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(locale_update_source_file.is_open()) << locale_update_implementation->stringify();
     const std::string locale_update_source{std::istreambuf_iterator<char>{locale_update_source_file},
                                            std::istreambuf_iterator<char>{}};
-    EXPECT_NE(locale_update_source.find("LocaleUpdate_ns::_LocaleUpdate(&_Stack_28,0);"), std::string::npos)
+    EXPECT_NE(locale_update_source.find(
+                  "LocaleUpdate_ns::_LocaleUpdate(&_Stack_28,static_cast<crt::locale::pointers*>(nullptr));"),
+              std::string::npos)
         << locale_update_source;
     EXPECT_EQ(locale_update_source.find("(__crt_locale_pointers_*)0x0"), std::string::npos) << locale_update_source;
     const auto locale_update_constructor_id = function_id_for_address("0x140003FD8");
@@ -3076,11 +3082,11 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(qsort_text.find("param_3"), std::string::npos) << qsort_text;
     EXPECT_NE(qsort_text.find("param_4"), std::string::npos) << qsort_text;
     EXPECT_EQ(qsort_text.find("qsort(void)"), std::string::npos) << qsort_text;
-    // Match qsort's four typed parameters from FUN_140002200.md. GZF stores the callback as an anonymous
-    // FunctionDefinition rather than the PDB-only alias, and collision-safe imported scalar names may carry suffixes.
+    // Match qsort's four typed parameters from FUN_140002200.md. The callback's GZF FunctionDefinition is emitted
+    // through its shared generated alias, and collision-safe imported scalar names may carry suffixes.
     EXPECT_EQ(canonical_source_tokens(qsort_signature),
               canonical_source_tokens("void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
-                                      "int4 (__cdecl *param_4)(void_t *, void_t *))"))
+                                      "::func::__cdecl_int_void_ptr_void_ptr* param_4)"))
         << qsort_signature;
 
     const auto canonical_events = (*database)->query_text_rows(

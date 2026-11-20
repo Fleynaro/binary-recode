@@ -117,8 +117,8 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     EXPECT_NE(batch_text.find("ReCodeMaterializedSources"), std::string::npos) << batch_text;
 }
 
-/// Verifies patch rewriting preserves a qualified PDB type even when a binary function has the same basename.
-TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctionCalls) {
+/// Verifies patch rewriting changes only the exact source-map range, not same-spelled type or comment text.
+TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesOnlyMappedFunctionCallRanges) {
     ScopedRuntimePatchTestDirectory project;
     const auto root = project.root();
     const auto recode_root = root / "recode";
@@ -145,16 +145,23 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
                   "int4 __cdecl snapshot_damage(engine::Ped* param_1);\n";
     }
 
+    const std::string canonical_source = "#include \"FUN_140001320.h\"\n"
+                                         "int4 __cdecl snapshot_damage(engine::Ped* param_1) {\n"
+                                         "    // Ped() in this comment is not a mapped call.\n"
+                                         "    if (param_1 == (engine::Ped*)0) return 0;\n"
+                                         "    return Ped() + state;\n"
+                                         "}\n";
+    const auto mapped_call_offset = canonical_source.find("Ped()", canonical_source.find("return Ped()"));
+    ASSERT_NE(mapped_call_offset, std::string::npos);
+    const auto mapped_global_offset = canonical_source.find("state", mapped_call_offset);
+    ASSERT_NE(mapped_global_offset, std::string::npos);
     rpc_service::RuntimePatchFunctionSource function{
         .function_name = "snapshot_damage",
+        .qualified_function_name = "snapshot_damage",
         .function_stem = "FUN_140001320",
         .canonical_header_relative_path = "functions/FUN_140001320/FUN_140001320.h",
         .canonical_source_relative_path = "functions/FUN_140001320/FUN_140001320.cpp",
-        .canonical_source = "#include \"FUN_140001320.h\"\n"
-                            "int4 __cdecl snapshot_damage(engine::Ped* param_1) {\n"
-                            "    if (param_1 == (engine::Ped*)0) return 0;\n"
-                            "    return Ped();\n"
-                            "}\n",
+        .canonical_source = canonical_source,
         .canonical_header_source = "#pragma once\n#include \"types/pdb_imported.h\"\n"
                                    "int4 __cdecl snapshot_damage(engine::Ped* param_1);\n",
         .editable_relative_directory = "functions/FUN_140001320/build",
@@ -164,8 +171,23 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
         .relative_entry = "4896",
         .prototype_fingerprint = "pdb-type-fixture-prototype",
         .return_type = "int4",
+        .function_pointer_type = "int4 (__cdecl *)(engine::Ped*)",
         .parameter_names = {"param_1"},
-        .function_addresses = {{"Ped", 0x140001ed0ULL}},
+        .source_references = {{.kind = rpc_service::RuntimePatchReferenceKind::function,
+                               .entity_id = "function.Ped",
+                               .expression = "Ped",
+                               .source_offset = mapped_call_offset,
+                               .source_length = 3U,
+                               .target_identifier = "engine_Ped",
+                               .target_address = 0x140001ed0ULL,
+                               .function_pointer_type = "int4 (*)()"},
+                              {.kind = rpc_service::RuntimePatchReferenceKind::global,
+                               .entity_id = "global.ram.0x140001F00",
+                               .expression = "state",
+                               .source_offset = mapped_global_offset,
+                               .source_length = 5U,
+                               .target_identifier = "state",
+                               .target_address = 0x140001f00ULL}},
     };
     const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
     const auto created = rpc_service::RuntimePatchArtifactService::edit_function(
@@ -180,9 +202,20 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
     EXPECT_NE(editable_source.find("engine::Ped* param_1"), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("(engine::Ped*)0"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("engine::Ped_*"), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("function_reference<decltype(&Ped)>"), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("return Ped_();"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("function_reference<int4 (*)()>(0x1ed0ULL)"), std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("data_reference<decltype(state)>"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("return engine_Ped_reference() + state_reference;"),
+              std::string::npos)
+        << editable_source;
+    EXPECT_EQ(editable_source.find("recode_function_reference_0"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("// Ped() in this comment is not a mapped call."), std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("engine::Ped* param_1"), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("#include \"FUN_140001320.h\""), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("recode_patch_replacement_type = int4 (__cdecl *)(engine::Ped*)"),
+              std::string::npos)
+        << editable_source;
     EXPECT_TRUE(created.at("createdHeader").boolean());
     std::ifstream header_input{editable_header_path, std::ios::binary};
     ASSERT_TRUE(header_input) << editable_header_path.string();

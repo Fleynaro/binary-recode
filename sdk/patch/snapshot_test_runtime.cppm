@@ -234,10 +234,10 @@ public:
         if (target_index >= trampoline_targets_.size())
             throw std::runtime_error{"Snapshot trampoline target token is outside its invocation-local table."};
         const auto& calls = snapshot_.at("mockCalls");
+        const auto& target = trampoline_targets_[static_cast<std::size_t>(target_index)];
         if (next_mock_ >= calls.size())
             throw std::runtime_error{"Edited function called an indirect target absent from this snapshot."};
         const auto& expected = calls.at(next_mock_);
-        const auto& target = trampoline_targets_[static_cast<std::size_t>(target_index)];
         const auto& expected_target = expected.at("callee");
         // Imported calls have no RVA; their ordered mock identity is the validated DLL basename plus export name.
         const bool target_identity_matches = expected_target.contains("symbol")
@@ -313,6 +313,10 @@ public:
                     continue;
                 // Global objects may hold several callback slots; resolve each slot from the shared table base.
                 const auto object_offset = target.rva() - alias_rva;
+                const auto object_size = snapshot_runtime_detail::unsigned_field(object, "byteSize");
+                if (alias_offset > object_size || object_offset > object_size - alias_offset ||
+                    size > object_size - alias_offset - object_offset)
+                    continue;
                 auto* storage = resolve_allocation_alias(object, alias);
                 if (object_offset > std::numeric_limits<std::size_t>::max())
                     continue;

@@ -213,10 +213,12 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
         << editable_source;
     EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
-    // The fixture's PE export supplies a semantic name, so the transformed global write must keep that name instead
-    // of falling back to an address label or a synthetic data-reference expression.
-    EXPECT_NE(editable_source.find("engine::state = engine::state ^ (int4)*pcVar2;"), std::string::npos)
+    // The source map resolves the exported semantic global to its address, and the editable copy routes both uses
+    // through one typed SDK reference alias.
+    EXPECT_NE(editable_source.find("engine_state_reference = engine_state_reference ^ (int4)*pcVar2;"),
+              std::string::npos)
         << editable_source;
+    EXPECT_EQ(editable_source.find("recode_global_reference_0"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_materialized_assignment_detail"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("DAT_"), std::string::npos) << editable_source;
     std::ifstream editable_header_file{editable_header_path, std::ios::binary};
@@ -244,19 +246,29 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
 
     const auto tests = service().handle("runtimePatch/createTests", object({{"functionId", function_id}}));
     ASSERT_TRUE(tests.at("adapterPath").is_string()) << tests.stringify();
+    ASSERT_TRUE(tests.at("runnerPath").is_string()) << tests.stringify();
     EXPECT_FALSE(tests.at("createdSource").boolean());
     EXPECT_TRUE(tests.at("createdAdapter").boolean() ||
                 std::filesystem::is_regular_file(tests.at("adapterPath").string()))
         << tests.stringify();
     const auto adapter_path = std::filesystem::path{tests.at("adapterPath").string()};
+    const auto runner_path = std::filesystem::path{tests.at("runnerPath").string()};
     // The adapter filename is keyed by the stable entry-based function stem, while its module calls the canonical name.
     EXPECT_EQ(adapter_path, build_directory / "tests" / (function_directory.filename().string() + "_snapshot_tests.cppm"));
+    EXPECT_EQ(runner_path, build_directory / "tests" / (function_directory.filename().string() + "_snapshot_runner.cppm"));
     EXPECT_TRUE(std::filesystem::is_directory(build_directory / "tests" / "snapshots"));
     std::ifstream adapter_file{adapter_path, std::ios::binary};
     ASSERT_TRUE(adapter_file) << adapter_path.string();
     const std::string adapter{std::istreambuf_iterator<char>{adapter_file}, std::istreambuf_iterator<char>{}};
-    EXPECT_NE(adapter.find("import recode.patch.snapshot_test_runtime;"), std::string::npos);
-    EXPECT_NE(adapter.find("run_all_snapshots<&" + function_name + ">"), std::string::npos);
+    EXPECT_NE(adapter.find("import recode.generated.snapshot_runner." + function_directory.filename().string()),
+              std::string::npos);
+    EXPECT_EQ(adapter.find("canonical_header_relative_path"), std::string::npos);
+    std::ifstream runner_file{runner_path, std::ios::binary};
+    ASSERT_TRUE(runner_file) << runner_path.string();
+    const std::string runner{std::istreambuf_iterator<char>{runner_file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(runner.find("import recode.patch.snapshot_test_runtime;"), std::string::npos);
+    EXPECT_NE(runner.find("run_all_snapshots<recode_snapshot_target>"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::is_regular_file(runner_path));
 
     // Rebuilding generated siblings must leave nested developer-owned sources and test adapters intact.
     static_cast<void>(service().handle("source/tree", object({})));
@@ -264,6 +276,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
         << "Publishing generated siblings must preserve the editable function implementation.";
     EXPECT_TRUE(std::filesystem::is_regular_file(adapter_path))
         << "Publishing generated siblings must preserve the snapshot test adapter.";
+    EXPECT_TRUE(std::filesystem::is_regular_file(runner_path))
+        << "Publishing generated siblings must preserve the snapshot test runner.";
 
     const auto expected_sdk = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch" / "VERSION";
     const auto copied_sdk = project_root_ / "recode" / "sdk" / "patch" / "VERSION";

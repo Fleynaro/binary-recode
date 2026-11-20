@@ -896,6 +896,47 @@ private:
             .code_pointer = code_pointer};
     }
 
+    /// Resolves one ABI type and its immediate pointee from the pinned project query.
+    /// @param query Immutable project view used to resolve typedefs and pointee metadata.
+    /// @param type_id Stable type identity from a recovered callee prototype.
+    /// @return Bounded facts used by the trace recorder to model call arguments and memory effects.
+    [[nodiscard]] static snapshot_facts::SnapshotAbiTypeFacts
+    snapshot_abi_type(const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string type_id) {
+        snapshot_facts::SnapshotAbiTypeFacts result;
+        for (std::size_t depth = 0; depth < 16U; ++depth) {
+            const auto type = query->data_type(type_id);
+            if (!type)
+                return result;
+            if (type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty()) {
+                type_id = type->element_type;
+                continue;
+            }
+            result.kind = type->kind;
+            result.size = type->size;
+            result.signed_value = type->signed_value;
+            if (type->kind == core::DataTypeKind::pointer && !type->element_type.empty()) {
+                auto pointee_id = type->element_type;
+                for (std::size_t pointee_depth = 0; pointee_depth < 16U; ++pointee_depth) {
+                    const auto pointee = query->data_type(pointee_id);
+                    if (!pointee)
+                        break;
+                    if (pointee->kind == core::DataTypeKind::typedef_type && !pointee->element_type.empty()) {
+                        pointee_id = pointee->element_type;
+                        continue;
+                    }
+                    result.pointee_kind = pointee->kind;
+                    result.pointee_size = pointee->size;
+                    result.pointee_alignment = pointee->alignment;
+                    result.pointee_signed = pointee->signed_value;
+                    result.pointee_fingerprint = pointee_id;
+                    break;
+                }
+            }
+            return result;
+        }
+        return result;
+    }
+
     /// Builds the target and callee schema context from analyzed ABI facts plus one completed decompiler graph.
     /// @param target Existing generated-test target that supplies stable identity, ABI, and known callees.
     /// @param query Immutable project view used to validate data and image facts.
@@ -904,8 +945,10 @@ private:
     /// @errors Returns invalid_argument for incomplete ABI metadata and unsupported for non-x64 target images.
     [[nodiscard]] core::Result<test_snapshots::HighPcodeSnapshotContext>
     high_pcode_snapshot_context(const snapshot_facts::SnapshotTargetFacts& target,
+                                const core::Decompilation& decompilation,
                                 const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                core::OperationId operation_id, SnapshotPdbCatalog& pdb_catalog) const {
+                                core::OperationId operation_id, SnapshotPdbCatalog& pdb_catalog,
+                                std::span<const snapshot_facts::SnapshotCallTargetFacts> additional_call_targets = {}) const {
         const auto signature = target.function.signature;
         if (!signature)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -940,12 +983,22 @@ private:
         context.recording.limits.maximum_calls = 4096U;
         context.recording.limits.maximum_path_steps = 64U;
         context.parameters.reserve(signature->parameters.size());
+        context.parameter_names.reserve(signature->parameters.size());
         for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
-            const auto facts = snapshot_schema_facts(signature->parameters[index].type.value(),
-                                                     target.parameter_types[index], context.recording.abi.pointer_bytes);
+            context.parameter_names.push_back(signature->parameters[index].name);
+            auto facts = snapshot_schema_facts(signature->parameters[index].type.value(),
+                                               target.parameter_types[index], context.recording.abi.pointer_bytes);
             if (facts.width == 0U || facts.width > 64U || facts.type_id.empty())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                          "Snapshot target parameter has an unsupported ABI width or type."));
+            // A captured callback argument can prove that a PDB-opaque pointer is executable even when its
+            // pointee node is not modeled as a function definition. Preserve that evidence for CALLIND
+            // parameter association below; the callback candidate itself is still constrained by the trace and
+            // same-image function lookup in the RPC layer.
+            if (std::ranges::any_of(additional_call_targets, [&](const auto& candidate) {
+                    return candidate.call_target_parameter_index == index;
+                }))
+                facts.code_pointer = true;
             context.parameters.push_back(facts);
         }
         const auto return_facts = snapshot_schema_facts(signature->return_type.value(), target.return_type,
@@ -972,14 +1025,32 @@ private:
                 context.image_size = image_end - context.image_base;
         }
 
+        std::vector<const snapshot_facts::SnapshotCallTargetFacts*> call_target_candidates;
+        call_target_candidates.reserve(target.call_targets.size() + additional_call_targets.size());
+        for (const auto& candidate : target.call_targets)
+            call_target_candidates.push_back(std::addressof(candidate));
+        for (const auto& candidate : additional_call_targets)
+            call_target_candidates.push_back(std::addressof(candidate));
+
         std::set<std::uint64_t> seen_callee_addresses;
-        for (const auto& candidate : target.call_targets) {
+        for (const auto* candidate_pointer : call_target_candidates) {
+            const auto& candidate = *candidate_pointer;
             if (candidate.identity.relative_entry > std::numeric_limits<std::uint64_t>::max() - context.image_base ||
                 candidate.parameter_types.size() != candidate.signature.parameters.size())
                 continue;
             const auto target_address = context.image_base + candidate.identity.relative_entry;
-            if (!seen_callee_addresses.insert(target_address).second)
+            if (!seen_callee_addresses.insert(target_address).second) {
+                // The bounded PDB candidate scan may already have admitted this same callback by RVA. Preserve
+                // trace-derived parameter provenance on that existing ABI record instead of dropping it with the
+                // duplicate address.
+                if (candidate.call_target_parameter_index) {
+                    const auto existing = std::ranges::find(context.callees, target_address,
+                                                            &test_snapshots::HighPcodeSnapshotCallee::pcode_target_address);
+                    if (existing != context.callees.end() && !existing->call_target_parameter_index)
+                        existing->call_target_parameter_index = candidate.call_target_parameter_index;
+                }
                 continue;
+            }
             const bool imported = !candidate.external_module.empty() && !candidate.external_symbol.empty();
             const std::string identity_module = imported ? candidate.external_module : candidate.identity.module;
             if (identity_module.empty())
@@ -1020,7 +1091,99 @@ private:
                 "callee." + std::to_string(candidate.identity.relative_entry),
                 std::move(identity),
                 std::move(parameters),
-                std::move(result)});
+                std::move(result),
+                {},
+                candidate.call_target_parameter_index});
+        }
+
+        // Indexed instruction flow can omit a direct target even when the durable High-Pcode/source map retains
+        // the exact CALL destination. Resolve those destinations in bounded batches so the snapshot schema models
+        // the same calls that Edit Source redirects through Patch SDK references.
+        constexpr std::size_t maximum_direct_pcode_callees{4096U};
+        constexpr std::size_t direct_pcode_lookup_batch_size{64U};
+        std::map<std::uint64_t, std::set<std::uint64_t>> raw_targets_by_entry;
+        for (const auto& operation : decompilation.pcode_provenance) {
+            if (operation.opcode_value != std::to_underlying(core::PcodeOpcode::call) ||
+                !operation.call_target_address ||
+                (operation.call_target_space &&
+                 *operation.call_target_space != target.function.key.entry.space.name()))
+                continue;
+            const auto raw_target = *operation.call_target_address;
+            auto entry_offset = raw_target;
+            if (entry_offset < context.image_base) {
+                if (entry_offset > std::numeric_limits<std::uint64_t>::max() - context.image_base)
+                    continue;
+                entry_offset += context.image_base;
+            }
+            if (entry_offset < context.image_base ||
+                (context.image_size != 0U && entry_offset - context.image_base >= context.image_size))
+                continue;
+            raw_targets_by_entry[entry_offset].insert(raw_target);
+            if (raw_targets_by_entry.size() > maximum_direct_pcode_callees)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Snapshot preparation exceeds the 4,096 direct-call target limit.",
+                    "Split the function or reduce its direct-call set before recording a portable snapshot."));
+        }
+
+        std::vector<core::Address> direct_entries;
+        direct_entries.reserve(raw_targets_by_entry.size());
+        for (const auto& [entry_offset, raw_targets] : raw_targets_by_entry) {
+            static_cast<void>(raw_targets);
+            direct_entries.emplace_back(target.function.key.entry.space, entry_offset);
+        }
+        for (std::size_t offset = 0U; offset < direct_entries.size(); offset += direct_pcode_lookup_batch_size) {
+            const auto count = std::min(direct_pcode_lookup_batch_size, direct_entries.size() - offset);
+            const auto prototypes = query->function_prototypes_at(
+                std::span<const core::Address>{direct_entries}.subspan(offset, count));
+            if (!prototypes)
+                return std::unexpected(prototypes.error());
+            for (const auto& prototype : *prototypes) {
+                if (prototype.external || !prototype.signature ||
+                    prototype.entry.offset < context.image_base ||
+                    prototype.entry.space != target.function.key.entry.space)
+                    continue;
+                const auto raw_targets = raw_targets_by_entry.find(prototype.entry.offset);
+                if (raw_targets == raw_targets_by_entry.end())
+                    continue;
+                const auto relative_entry = prototype.entry.offset - context.image_base;
+                for (const auto raw_target : raw_targets->second) {
+                    if (std::ranges::any_of(context.callees, [raw_target](const auto& callee) {
+                            return callee.pcode_target_address == raw_target;
+                        }))
+                        continue;
+                    std::vector<test_snapshots::SnapshotSchemaValueFacts> parameters;
+                    parameters.reserve(prototype.signature->parameters.size());
+                    bool supported = true;
+                    for (const auto& parameter : prototype.signature->parameters) {
+                        const auto abi = snapshot_abi_type(query, parameter.type.value());
+                        auto facts = snapshot_schema_facts(parameter.type.value(), abi,
+                                                           context.recording.abi.pointer_bytes);
+                        if (facts.width == 0U || facts.width > 64U || facts.type_id.empty()) {
+                            supported = false;
+                            break;
+                        }
+                        parameters.push_back(std::move(facts));
+                    }
+                    if (!supported)
+                        continue;
+                    std::optional<test_snapshots::SnapshotSchemaValueFacts> result;
+                    const auto return_abi = snapshot_abi_type(query, prototype.signature->return_type.value());
+                    if (return_abi.kind != core::DataTypeKind::void_type && return_abi.size != 0U) {
+                        auto facts = snapshot_schema_facts(prototype.signature->return_type.value(), return_abi,
+                                                           context.recording.abi.pointer_bytes);
+                        if (facts.width > 64U || facts.type_id.empty())
+                            continue;
+                        result = std::move(facts);
+                    }
+                    context.callees.push_back(test_snapshots::HighPcodeSnapshotCallee{
+                        raw_target,
+                        "callee." + std::to_string(relative_entry),
+                        core::SnapshotAddressSelector{context.module, {}, relative_entry},
+                        std::move(parameters),
+                        std::move(result)});
+                }
+            }
         }
         return context;
     }
@@ -1086,22 +1249,25 @@ private:
             }
         }
         std::size_t attached{};
+        std::vector<std::string> queued_callee_ids;
         for (auto& callee : context.callees) {
             if (!direct_targets.contains(callee.pcode_target_address) ||
                 callee.identity.module != context.module || callee.pcode_target_address == target.function.key.entry.offset)
                 continue;
-            const core::Address entry{target.function.key.entry.space, callee.pcode_target_address};
+            auto entry_offset = callee.pcode_target_address;
+            if (entry_offset < context_.preferred_image_base &&
+                entry_offset <= std::numeric_limits<std::uint64_t>::max() - context_.preferred_image_base)
+                entry_offset += context_.preferred_image_base;
+            const core::Address entry{target.function.key.entry.space, entry_offset};
             const auto function = query->function_at(entry);
             if (!function || function->key == target.function.key)
                 continue;
             auto graph = durable_decompilation(*function);
             if (!graph) {
-                if (graph.error().message == "The function snapshot is queued for asynchronous decompilation")
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Snapshot callee graph is queued for asynchronous decompilation: " +
-                            function->key.entity.value(),
-                        "Retry snapshot generation after the function task completes."));
+                if (graph.error().message == "The function snapshot is queued for asynchronous decompilation") {
+                    queued_callee_ids.push_back(function->key.entity.value());
+                    continue;
+                }
                 telemetry::log(telemetry::Severity::warning, "rpc",
                                "Snapshot callee graph is unavailable; retaining its ABI-only schema",
                                std::array{telemetry::Field{"recode.snapshot.callee_rva",
@@ -1122,9 +1288,116 @@ private:
             callee.decompilation = std::make_shared<const core::Decompilation>(std::move(*graph));
             ++attached;
         }
+        if (!queued_callee_ids.empty()) {
+            std::ranges::sort(queued_callee_ids);
+            queued_callee_ids.erase(std::unique(queued_callee_ids.begin(), queued_callee_ids.end()),
+                                    queued_callee_ids.end());
+            std::string queued_ids;
+            for (const auto& function_id : queued_callee_ids) {
+                if (!queued_ids.empty())
+                    queued_ids += ", ";
+                queued_ids += function_id;
+            }
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Snapshot callee graph is queued for asynchronous decompilation: " + queued_ids,
+                "Retry snapshot generation after all listed function tasks complete."));
+        }
         span.attribute("recode.test_snapshot.callee_decompiled_count", static_cast<std::int64_t>(attached));
         span.result(attached == 0U ? "abi_only" : "graphs_attached");
         return attached;
+    }
+
+    /// Builds bounded ABI candidates for same-image callbacks captured in one target invocation's function-pointer
+    /// arguments. These candidates let High-Pcode bind CALLIND sites back to the exact callback parameter.
+    /// @param target Function whose portable argument bindings were recorded.
+    /// @param invocation Trace-derived target invocation containing normalized callback identities.
+    /// @param query Pinned indexed project view used for one callback entry and its prototype.
+    /// @return Supported callback candidates keyed by their target-function argument ordinal.
+    [[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts> snapshot_callback_call_targets(
+        const snapshot_facts::SnapshotTargetFacts& target, const core::SchemaFunctionSnapshot& invocation,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        constexpr std::size_t maximum_callback_parameters{64U};
+        std::vector<snapshot_facts::SnapshotCallTargetFacts> callbacks;
+        const auto signature = target.function.signature;
+        if (!signature || !query)
+            return callbacks;
+        std::size_t typed_function_references{};
+        std::size_t same_module_references{};
+        std::size_t indexed_functions{};
+        std::size_t recovered_signatures{};
+        std::size_t supported_abis{};
+        const auto count = std::min({invocation.arguments.size(), signature->parameters.size(),
+                                     target.parameter_types.size(), maximum_callback_parameters});
+        callbacks.reserve(count);
+        for (std::size_t index = 0U; index < count; ++index) {
+            const auto& argument = invocation.arguments[index];
+            // Some PDB catalogs represent a function-pointer typedef as an opaque named node instead of a
+            // pointer-to-function descriptor. The trace's typed function_reference plus High-Pcode CALLIND
+            // parameter provenance is stronger evidence than that lossy pointee classification.
+            if (argument.value.kind != core::SchemaSnapshotValueKind::function_reference ||
+                !argument.value.function.relative_address)
+                continue;
+            ++typed_function_references;
+            if (argument.value.function.module != target.identity.module)
+                continue;
+            ++same_module_references;
+            const auto relative_entry = *argument.value.function.relative_address;
+            if (relative_entry > std::numeric_limits<std::uint64_t>::max() - context_.preferred_image_base)
+                continue;
+            const core::Address callback_entry{target.function.key.entry.space,
+                                               context_.preferred_image_base + relative_entry};
+            const auto callback_function = query->function_at(callback_entry);
+            if (!callback_function)
+                continue;
+            ++indexed_functions;
+            auto callback_signature = context_.recoverable_function_signature(*callback_function);
+            if (!callback_signature && callback_function->signature)
+                callback_signature = callback_function->signature;
+            if (!callback_signature)
+                continue;
+            ++recovered_signatures;
+
+            std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
+            parameter_types.reserve(callback_signature->parameters.size());
+            bool supported = true;
+            for (const auto& parameter : callback_signature->parameters) {
+                auto parameter_abi = snapshot_abi_type(query, parameter.type.value());
+                const auto facts = snapshot_schema_facts(parameter.type.value(), parameter_abi,
+                                                         static_cast<std::uint8_t>(target.pointer_width / 8U));
+                if (facts.width == 0U || facts.width > 64U || facts.type_id.empty()) {
+                    supported = false;
+                    break;
+                }
+                parameter_types.push_back(std::move(parameter_abi));
+            }
+            if (!supported)
+                continue;
+            ++supported_abis;
+            auto return_type = snapshot_abi_type(query, callback_signature->return_type.value());
+            callbacks.push_back(snapshot_facts::SnapshotCallTargetFacts{
+                .identity = {argument.value.function.module, relative_entry},
+                .signature = *callback_signature,
+                .parameter_types = std::move(parameter_types),
+                .return_type = std::move(return_type),
+                // Invocation argument bindings are constructed in target ABI order. Use this stable positional
+                // ordinal rather than optional recorder metadata, which can describe a nested binding instead.
+                .call_target_parameter_index = static_cast<std::uint32_t>(index),
+            });
+        }
+        if (typed_function_references != 0U && callbacks.empty())
+            telemetry::log(telemetry::Severity::warning, "rpc", "Traced callback was not admitted to snapshot schema",
+                           std::array{telemetry::Field{"recode.snapshot.callback_typed_references",
+                                                       static_cast<std::int64_t>(typed_function_references)},
+                                      telemetry::Field{"recode.snapshot.callback_same_module_references",
+                                                       static_cast<std::int64_t>(same_module_references)},
+                                      telemetry::Field{"recode.snapshot.callback_indexed_functions",
+                                                       static_cast<std::int64_t>(indexed_functions)},
+                                      telemetry::Field{"recode.snapshot.callback_recovered_signatures",
+                                                       static_cast<std::int64_t>(recovered_signatures)},
+                                      telemetry::Field{"recode.snapshot.callback_supported_abis",
+                                                       static_cast<std::int64_t>(supported_abis)}});
+        return callbacks;
     }
 
     /// Prepares automatic capture routes from the function's completed High-Pcode graph.
@@ -1135,13 +1408,15 @@ private:
     [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
     prepare_high_pcode_snapshot_request(const snapshot_facts::SnapshotTargetFacts& target,
                                         const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                        SnapshotPdbCatalog& pdb_catalog) const {
+                                        SnapshotPdbCatalog& pdb_catalog,
+                                        std::span<const snapshot_facts::SnapshotCallTargetFacts> additional_call_targets = {}) const {
         auto decompiled = durable_decompilation(target.function);
         if (!decompiled)
             return std::unexpected(decompiled.error());
 
         test_snapshots::HighPcodeSnapshotService snapshot_service;
-        auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id(), pdb_catalog);
+        auto context = high_pcode_snapshot_context(target, *decompiled, query, telemetry::current_operation_id(),
+                                                   pdb_catalog, additional_call_targets);
         if (!context)
             return std::unexpected(context.error());
         const auto attached = attach_snapshot_callee_decompilations(*context, target, *decompiled, query);
@@ -1646,12 +1921,75 @@ private:
                             }
                             ++target_invocations;
                             ++invocations_scanned;
+                            const auto invocation_position = replay_session->position();
+                            if (!invocation_position) {
+                                append_error(invocation_position.error());
+                                status = "failed";
+                                break;
+                            }
                             auto captured = snapshot_service.record(*replay_session, *prepared);
                             if (!captured) {
                                 append_error(captured.error());
                                 status = captured.error().code == core::DiagnosticCode::unsupported ? "unsupported"
                                                                                                     : "failed";
                                 break;
+                            }
+                            if (!custom_schema_file) {
+                                target_query = query->pinned_snapshot();
+                                if (!target_query) {
+                                    append_error(core::Error::make(
+                                        core::DiagnosticCode::resource_unavailable,
+                                        "The project query could not pin a revision to resolve a traced callback."));
+                                    status = "failed";
+                                    break;
+                                }
+                                const auto callbacks = snapshot_callback_call_targets(*target, *captured, target_query);
+                                if (!callbacks.empty()) {
+                                    auto callback_prepared = prepare_high_pcode_snapshot_request(
+                                        *target, target_query, pdb_catalog, callbacks);
+                                    target_query.reset();
+                                    if (!callback_prepared) {
+                                        append_error(callback_prepared.error());
+                                        status = callback_prepared.error().code == core::DiagnosticCode::unsupported
+                                                     ? "unsupported"
+                                                     : "failed";
+                                        break;
+                                    }
+                                    const auto mock_site_count = [](const auto& request) {
+                                        return std::ranges::count_if(request.call_sites, [](const auto& site) {
+                                            return site.mode == core::SnapshotCallMode::mock;
+                                        });
+                                    };
+                                    if (mock_site_count(*callback_prepared) > mock_site_count(*prepared)) {
+                                        callback_prepared->operation_id = telemetry::current_operation_id();
+                                        const auto rewound = replay_session->seek(*invocation_position);
+                                        if (!rewound) {
+                                            append_error(rewound.error());
+                                            status = "failed";
+                                            break;
+                                        }
+                                        const auto reselected = replay_session->select_thread(target_thread->id);
+                                        if (!reselected) {
+                                            append_error(reselected.error());
+                                            status = "failed";
+                                            break;
+                                        }
+                                        auto callback_capture = snapshot_service.record(*replay_session,
+                                                                                        *callback_prepared);
+                                        if (!callback_capture) {
+                                            append_error(callback_capture.error());
+                                            status = callback_capture.error().code ==
+                                                             core::DiagnosticCode::unsupported
+                                                         ? "unsupported"
+                                                         : "failed";
+                                            break;
+                                        }
+                                        prepared = std::move(callback_prepared);
+                                        captured = std::move(callback_capture);
+                                    }
+                                } else {
+                                    target_query.reset();
+                                }
                             }
                             const auto file = write_schema_snapshot(
                                 target->snapshot_directory, telemetry::current_operation_id().value(), ordinal,

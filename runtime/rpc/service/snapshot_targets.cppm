@@ -47,6 +47,8 @@ struct SnapshotCallTargetFacts {
     std::string external_module;
     /// Exact PE import symbol for imported targets; empty for same-image candidates.
     std::string external_symbol;
+    /// Target-function argument whose runtime function pointer supplies an indirect CALL destination.
+    std::optional<std::size_t> call_target_parameter_index;
 };
 
 /// Bundles the analyzed function and candidate callee facts used only to prepare its snapshot schema.

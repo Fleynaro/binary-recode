@@ -479,6 +479,38 @@ TEST(HighPcodeSchemaPipeline, RepeatedPreparationProducesIdenticalCompleteJson) 
     EXPECT_EQ(request_json(*first), request_json(*second));
 }
 
+/// Ensures a CALLIND rooted in a declared function-pointer parameter becomes a recorded callee boundary when its
+/// runtime callback identity is available from the invocation arguments.
+TEST(HighPcodeSchemaPipeline, MocksIndirectCallThroughFunctionPointerParameter) {
+    constexpr std::uint64_t entry = 0x1000U;
+    auto graph = decompile_low_pcode(
+        entry,
+        {instruction(entry, {core::PcodeOp{core::PcodeOpcode::call_ind, std::nullopt,
+                                            {low_pcode::reg(8U, 8U)}}}),
+         instruction(entry + 1U, {low_pcode::RETURN(low_pcode::constant(0U, 8U))})},
+        "indirect_callback");
+    auto context = context_for(
+        entry, {SnapshotSchemaValueFacts{.type_id = "fixture.callback", .width = 8U, .code_pointer = true}},
+        std::nullopt);
+    context.callees.push_back(HighPcodeSnapshotCallee{
+        .pcode_target_address = 0U,
+        .callee_key = "fixture.callback",
+        .identity = {"fixture.exe", {}, 0x9000U},
+        .parameters = {SnapshotSchemaValueFacts{"void_pointer", 8U, true, false, false, 4U}},
+        .result = SnapshotSchemaValueFacts{"int32", 4U},
+        .call_target_parameter_index = 0U,
+    });
+
+    const HighPcodeSnapshotService service;
+    const auto request = service.prepare(graph, std::move(context));
+    ASSERT_TRUE(request) << (request ? "" : request.error().message);
+    ASSERT_EQ(request->call_sites.size(), 1U);
+    EXPECT_EQ(request->call_sites.front().mode, core::SnapshotCallMode::mock);
+    EXPECT_EQ(request->call_sites.front().callee_key, "fixture.callback");
+    ASSERT_EQ(request->callees.size(), 1U);
+    EXPECT_EQ(request->callees.front().identity.relative_address, 0x9000U);
+}
+
 INSTANTIATE_TEST_SUITE_P(LowToHighToSchema,
                          HighPcodeSchemaPipelineTest,
                          testing::Values("field_read", "array_write", "nested_object", "class_field_write",

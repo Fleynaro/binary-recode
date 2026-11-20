@@ -73,6 +73,25 @@ struct ObjectGeometry final {
     return name;
 }
 
+/// Maps Windows x64 source-level convention spellings to the runtime's single native ABI contract.
+/// @param abi Portable snapshot ABI object from the source recording schema.
+/// @return The canonical `windows-x64` runtime spelling.
+/// @throws std::runtime_error When the recording does not use a supported Windows x64 convention.
+[[nodiscard]] std::string normalize_calling_convention(const Json& abi) {
+    const auto architecture = abi.at("architecture").get<std::string>();
+    const auto pointer_bytes = unsigned_field(abi, "pointerBytes");
+    const auto convention = abi.at("callingConvention").get<std::string>();
+    const bool windows_x64 = pointer_bytes == 8U && architecture.starts_with("x86:LE:64:");
+    if (!windows_x64)
+        throw std::runtime_error{"Portable snapshot architecture is unsupported by this Windows x64 test runtime."};
+    if (convention == "windows-x64" || convention == "default" || convention == "cdecl" ||
+        convention == "__cdecl" || convention == "stdcall" || convention == "__stdcall" ||
+        convention == "fastcall" || convention == "__fastcall" || convention == "thiscall" ||
+        convention == "__thiscall")
+        return "windows-x64";
+    throw std::runtime_error{"Portable snapshot calling convention is unsupported by this Windows x64 test runtime."};
+}
+
 /// Decodes a hexadecimal byte string without accepting whitespace or a partial trailing byte.
 /// @param hex Lower- or upper-case hexadecimal text from a portable snapshot.
 /// @return The decoded bytes in recording order.
@@ -464,10 +483,13 @@ void append_boundary_values(const Json& boundary, const std::unordered_map<std::
                             const std::unordered_map<std::string, std::uint64_t>& object_ids,
                             const std::unordered_map<std::uint64_t, ObjectGeometry>& geometries,
                             Json& memory_values, Json& pointer_edges, Json& function_pointers,
-                            const std::unordered_set<std::string>* allowed_cells = nullptr) {
+                            const std::unordered_set<std::string>* allowed_cells = nullptr,
+                            bool skip_unmapped_cells = false) {
     for (const auto& value : boundary.at("values")) {
         const auto cell_id = value.at("cellId").get<std::string>();
         if (allowed_cells != nullptr && !allowed_cells->contains(cell_id))
+            continue;
+        if (skip_unmapped_cells && !cells.contains(cell_id))
             continue;
         if (value.contains("hex")) {
             append_cell_bytes(memory_values, cells, cell_id, value.at("hex").get<std::string>(), geometries);
@@ -831,8 +853,11 @@ void append_delta(const Json& delta, const std::unordered_map<std::string, CellL
         Json strict_callee_values = Json::array();
         Json strict_callee_references = Json::array();
         Json strict_callee_functions = Json::array();
+        // Callee-only module memory is not part of this invocation's caller-owned arena. Compare callee state only
+        // when the recorder rooted that cell in the target layout; unmapped helper-private globals cannot be read
+        // from the isolated test executable and do not affect replay of the caller's recorded boundary.
         append_boundary_values(call.at("calleeEnter"), cells, object_ids, geometries, strict_callee_values,
-                               strict_callee_references, strict_callee_functions);
+                               strict_callee_references, strict_callee_functions, nullptr, true);
         for (const auto& post_call : source.at("postCalls")) {
             if (unsigned_field(post_call, "ordinal") != unsigned_field(call, "ordinal"))
                 continue;
@@ -922,7 +947,7 @@ void append_delta(const Json& delta, const std::unordered_map<std::string, CellL
                 {"abi", Json{{"architecture", source.at("abi").at("architecture")},
                              {"pointerWidth", pointer_bytes * 8U},
                              {"byteOrder", "little_endian"},
-                             {"callingConvention", source.at("abi").at("callingConvention")},
+                             {"callingConvention", normalize_calling_convention(source.at("abi"))},
                              {"prototypeFingerprint", prototype_fingerprint},
                              {"portableSchema", true}}},
                 {"invocation", Json{{"completion", "normal_return"}, {"hermetic", true}}},
