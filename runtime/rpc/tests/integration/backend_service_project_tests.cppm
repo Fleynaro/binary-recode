@@ -607,6 +607,43 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssig
     EXPECT_NE(source.find("0x14000c378"), std::string::npos) << source;
 }
 
+/// Carries field dependencies from an automatic receiver into materialized C++.
+TEST_F(BackendServiceIntegrationTest, ProjectMigrationResolvesScopedEnumThroughImplicitReceiver) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-receiver-enum-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service{DebuggerSessionHosting::managed_workers,
+                                     runtime_rpc_test_sqlite_configuration()};
+    static_cast<void>(migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()}})));
+
+    constexpr std::string_view function_id{"FUN_1400058E0"};
+    const auto refresh_requested_at_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                  .count();
+    const auto refresh = migration_service.handle("source/refreshEntity",
+                                                  object({{"entityId", std::string{function_id}}}));
+    const auto& paths = refresh.at("invalidatedFiles").array();
+    const auto implementation_path = std::ranges::find_if(paths, [](const auto& path) {
+        return path.string().ends_with(".cpp");
+    });
+    ASSERT_NE(implementation_path, paths.end()) << refresh.stringify();
+    const auto implementation = wait_for_generated_source_file_layout(migration_service,
+                                                                       implementation_path->string());
+    static_cast<void>(wait_for_source_file_regeneration(
+        migration_service, implementation.at("fileId").string(), refresh_requested_at_unix_ms,
+        std::chrono::seconds{180}));
+    std::ifstream input{implementation.at("absolutePath").string(), std::ios::binary};
+    ASSERT_TRUE(input.is_open()) << implementation.stringify();
+    const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(source.find("locale_status::updated_via_ptd"), std::string::npos) << source;
+    EXPECT_NE(source.find("#include \"types/ghidra/crt/cached_ptd_host/cached_ptd_host.h\""), std::string::npos)
+        << source;
+}
+
 /// Verifies namespace F2 rename accepts a migrated type header that has no generic generated-source file layout row.
 TEST_F(BackendServiceIntegrationTest, NamespaceRenameSupportsMigratedTypeHeadersWithoutGenericFileLayout) {
     const auto project_root = std::filesystem::temp_directory_path() /

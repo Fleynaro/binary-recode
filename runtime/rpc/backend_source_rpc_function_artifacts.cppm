@@ -103,11 +103,12 @@ namespace {
     return result;
 }
 
-/// Finds exact data-type name candidates in one bounded set of native HighSymbol type spellings.
+/// Finds data-type name candidates from native locals, casts, and ABI receiver declarations.
 /// The SLEIGH/decompiler-facing type text carries names, not stable ReCode identities; the caller resolves these
 /// candidates through the indexed SQLite type-name owner query before loading any descriptors.
 [[nodiscard]] std::vector<core::contracts::ProjectModelDataTypeNameOwnerCandidate>
-native_local_type_name_candidates(std::span<const std::string> spellings) {
+native_type_name_candidates(std::span<const std::string> local_spellings,
+                            std::span<const core::SourceMaterializationFunctionArtifact> artifacts) {
     constexpr std::size_t maximum_candidates{8192U};
     static constexpr std::array ignored_keywords{
         std::string_view{"auto"},      std::string_view{"bool"},      std::string_view{"char"},
@@ -127,11 +128,24 @@ native_local_type_name_candidates(std::span<const std::string> spellings) {
             !seen.emplace(name_space, name).second)
             return;
         if (result.size() >= maximum_candidates)
-            throw RpcError{-32001, "Native local type-name candidates exceed the 8,192-name source budget."};
+            throw RpcError{-32001, "Native type-name candidates exceed the 8,192-name source budget."};
         result.push_back({std::move(name), std::move(name_space)});
     };
 
-    for (const auto& spelling : spellings) {
+    for (const auto& artifact : artifacts) {
+        // An ABI receiver is often absent from the persisted signature. Its field types can still supply
+        // body dependencies, such as the definition of an enum used by a receiver member.
+        const auto receiver =
+            source::GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(artifact.source);
+        if (!receiver)
+            continue;
+        const auto separator = receiver->rfind("::");
+        if (separator == std::string::npos)
+            add(*receiver, {});
+        else
+            add(receiver->substr(separator + 2U), receiver->substr(0U, separator));
+    }
+    for (const auto& spelling : local_spellings) {
         std::vector<std::string> qualified_parts;
         for (std::size_t cursor{}; cursor < spelling.size();) {
             const auto character = static_cast<unsigned char>(spelling[cursor]);
@@ -1956,13 +1970,13 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     }
     for (const auto& type_id : native_local_type_ids)
         enqueue_type(type_id);
-    const auto local_type_name_candidates = native_local_type_name_candidates(native_local_type_spellings);
-    if (!local_type_name_candidates.empty()) {
-        const auto local_type_owners = query->data_type_name_owners_checked(local_type_name_candidates);
-        if (!local_type_owners)
-            throw RpcError{-32001, "Unable to resolve implementation High-Pcode local types: " +
-                                       local_type_owners.error().message};
-        for (const auto& owner : *local_type_owners)
+    const auto type_name_candidates = native_type_name_candidates(native_local_type_spellings,
+                                                                   input.function_artifacts);
+    if (!type_name_candidates.empty()) {
+        const auto type_owners = query->data_type_name_owners_checked(type_name_candidates);
+        if (!type_owners)
+            throw RpcError{-32001, "Unable to resolve native implementation types: " + type_owners.error().message};
+        for (const auto& owner : *type_owners)
             enqueue_type(owner.type_id);
     }
     if (!pending_type_ids.empty()) {
@@ -2037,7 +2051,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         type_dependency_span.attribute("recode.source.type_dependency.local_type_override_count",
                                        static_cast<std::int64_t>(local_type_override_count));
         type_dependency_span.attribute("recode.source.type_dependency.native_local_type_name_count",
-                                       static_cast<std::int64_t>(local_type_name_candidates.size()));
+                                       static_cast<std::int64_t>(type_name_candidates.size()));
         type_dependency_span.attribute("recode.source.type_dependency.descriptor_count",
                                        static_cast<std::int64_t>(input.types.size()));
         type_dependency_span.attribute("recode.source.type_dependency.file_count",

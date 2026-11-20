@@ -1504,6 +1504,157 @@ TEST(SourceMaterializationService, AdaptsCStringReturnsWhenGzfArtifactOmitsItsRe
         << output->files.front().content;
 }
 
+TEST(SourceMaterializationService, PreservesNativeImplicitReceiverTypeInMaterializedPrototype) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    auto& function = input.functions.front();
+    function.name = "update_locale_slow";
+    function.namespace_name = "crt::cached_ptd_host";
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    signature.this_call = true;
+    function.signature = signature;
+    input.types = {void_type};
+    input.function_artifacts = {{function.key.entity.value(),
+                                 "void_t __thiscall update_locale_slow(crt::cached_ptd_host_ * this_)\n"
+                                 "{\n    return;\n}\n",
+                                 std::nullopt}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& source = output->files.front().content;
+    EXPECT_NE(source.find("crt::cached_ptd_host_ * this_"), std::string::npos) << source;
+    EXPECT_EQ(source.find("void_t* this_"), std::string::npos) << source;
+}
+
+TEST(SourceMaterializationService, IncludesNativeImplicitReceiverTypeOwnerInFunctionHeader) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.decompilations.clear();
+    auto& function = input.functions.front();
+    function.name = "update_locale_slow";
+    function.namespace_name = "crt::cached_ptd_host";
+    core::DataTypeDescriptor receiver_type;
+    receiver_type.id = "type.cached-ptd-host";
+    receiver_type.name = "cached_ptd_host_";
+    receiver_type.namespace_name = "crt";
+    receiver_type.kind = core::DataTypeKind::structure;
+    receiver_type.size = 64U;
+    receiver_type.alignment = 8U;
+    function.signature.reset();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    const std::array receiver_type_ids{receiver_type.id};
+    input.types = {void_type, receiver_type};
+    input.generated_source_files = {
+        type_source_file("types.crt", "types/ghidra/crt/crt.h", receiver_type_ids)};
+    input.function_artifacts = {{function.key.entity.value(),
+                                 "void_t __thiscall update_locale_slow(crt::cached_ptd_host_ * this_)\n"
+                                 "{\n    return;\n}\n",
+                                 std::nullopt}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& header = output->files.front().content;
+    EXPECT_NE(header.find("#include \"types/ghidra/crt/crt.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("crt::cached_ptd_host_ * this_"), std::string::npos) << header;
+}
+
+TEST(SourceMaterializationService, UsesConstructorReturnTypeForExplicitReceiverParameter) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.decompilations.clear();
+    auto& function = input.functions.front();
+    function.name = "_LocaleUpdate";
+    function.namespace_name = "_LocaleUpdate";
+
+    core::DataTypeDescriptor owner_type;
+    owner_type.id = "type.locale-update";
+    owner_type.name = "_LocaleUpdate__";
+    owner_type.kind = core::DataTypeKind::structure;
+    owner_type.size = 32U;
+    owner_type.alignment = 8U;
+    core::DataTypeDescriptor owner_pointer;
+    owner_pointer.id = "type.locale-update-pointer";
+    owner_pointer.name = "_LocaleUpdate__*";
+    owner_pointer.kind = core::DataTypeKind::pointer;
+    owner_pointer.element_type = owner_type.id;
+    core::DataTypeDescriptor wrong_receiver;
+    wrong_receiver.id = "type.wrong-receiver";
+    wrong_receiver.name = "_LocaleUpdate_*";
+    wrong_receiver.kind = core::DataTypeKind::structure;
+    wrong_receiver.size = 32U;
+    wrong_receiver.alignment = 8U;
+    core::DataTypeDescriptor wrong_receiver_pointer;
+    wrong_receiver_pointer.id = "type.wrong-receiver-pointer";
+    wrong_receiver_pointer.name = "_LocaleUpdate_*";
+    wrong_receiver_pointer.kind = core::DataTypeKind::pointer;
+    wrong_receiver_pointer.element_type = wrong_receiver.id;
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{owner_pointer.id};
+    signature.calling_convention.name = "__thiscall";
+    signature.this_call = true;
+    core::FunctionParameter receiver;
+    receiver.name = "this";
+    receiver.type = core::DataTypeId{wrong_receiver_pointer.id};
+    signature.parameters.push_back(receiver);
+    function.signature = signature;
+    input.types = {owner_type, owner_pointer, wrong_receiver, wrong_receiver_pointer};
+    input.function_artifacts = {{function.key.entity.value(),
+                                 "::_LocaleUpdate__* __thiscall _LocaleUpdate(::_LocaleUpdate__* this)\n"
+                                 "{\n    return this;\n}\n",
+                                 signature}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& header = output->files.front().content;
+    EXPECT_NE(header.find("::_LocaleUpdate__* this_"), std::string::npos) << header;
+    EXPECT_EQ(header.find("::_LocaleUpdate_* this_"), std::string::npos) << header;
+}
+
+TEST(SourceMaterializationService, IncludesOwnerOfQualifiedCompilerGeneratedLocalType) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.decompilations.clear();
+    core::DataTypeDescriptor temporary_type;
+    temporary_type.id = "type.generated-local";
+    temporary_type.name = "guarded_call_void_";
+    temporary_type.namespace_name = "crt::seh";
+    temporary_type.kind = core::DataTypeKind::structure;
+    temporary_type.size = 1U;
+    temporary_type.alignment = 1U;
+    const std::array type_ids{temporary_type.id};
+    input.types = {temporary_type};
+    input.generated_source_files = {type_source_file("types.seh", "types/ghidra/crt/seh/seh.h", type_ids)};
+    input.function_artifacts = {{input.functions.front().key.entity.value(),
+                                 "void_t __cdecl update(void)\n{\n"
+                                 "    crt::seh::guarded_call_void_ local;\n    return;\n}\n",
+                                 std::nullopt}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find("#include \"types/ghidra/crt/seh/seh.h\""),
+              std::string::npos)
+        << output->files.front().content;
+}
+
 TEST(SourceMaterializationService, RemovesPaddingAroundEveryFunctionDefinition) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
@@ -1876,6 +2027,32 @@ TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunct
         return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_id &&
                dependency.entity_id == "namespace.engine.calls";
     }));
+}
+
+TEST(SourceMaterializationService, UsesFunctionPrototypeWhenArtifactHasNoStoredSignature) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "value", .type = core::DataTypeId{integer.id}, .ordinal = 0U});
+    input.functions.front().signature = signature;
+    input.function_artifacts.front().signature.reset();
+    input.function_artifacts.front().source = "int4 update(int4 value)\n{\n    return value;\n}\n";
+    input.types.push_back(integer);
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find("::int32 update(::int32 value)"), std::string::npos)
+        << result->files.front().content;
 }
 
 TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImplementationFiles) {

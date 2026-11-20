@@ -3847,13 +3847,13 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
     EXPECT_TRUE(retained->parameters.empty());
 }
 
-/// Reconstructs the GZF receiver when a namespaced `__thiscall` signature has no ordinary saved parameters.
-TEST(DecompilerServicePrototypeProvider, SynthesizesMissingNamespacedThisPointerBeforeExplicitParameters) {
+/// Keeps an unresolved lambda receiver opaque when namespace metadata does not identify a class datatype.
+TEST(DecompilerServicePrototypeProvider, UsesVoidReceiverForUnresolvedNamespacedThisPointer) {
     const core::AddressSpaceId code_space{"ram"};
     core::FunctionSnapshot root;
     root.key = core::FunctionKey{core::EntityId{"missing-this-prototype"}, core::Address{code_space, 0x1000U}};
-    root.name = "Object";
-    root.namespace_name = "engine::Object";
+    root.name = "operator__";
+    root.namespace_name = "app::cleanup::closure";
     core::FunctionSignature signature;
     signature.return_type = core::DataTypeId{"void_t"};
     signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
@@ -3861,20 +3861,31 @@ TEST(DecompilerServicePrototypeProvider, SynthesizesMissingNamespacedThisPointer
         .name = "value", .type = core::DataTypeId{"int32"}, .ordinal = 0U});
     root.signature = signature;
 
-    QueryPrototypeProvider provider{nullptr, code_space, root};
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor same_named_enum;
+    same_named_enum.id = "type.closure";
+    same_named_enum.name = "closure";
+    same_named_enum.namespace_name = "app::cleanup";
+    same_named_enum.kind = core::DataTypeKind::enumeration;
+    same_named_enum.size = 4U;
+    types->by_id.emplace(same_named_enum.id, same_named_enum);
+    types->id_by_name.emplace(root.namespace_name, same_named_enum.id);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
+                                    types};
     const auto projected = provider.prototype_at(root.key.entry.offset);
 
     ASSERT_TRUE(projected);
     ASSERT_EQ(projected->parameters.size(), 2U);
     EXPECT_EQ(projected->parameters[0].name, "this");
-    EXPECT_EQ(projected->parameters[0].type_name, "engine::Object *");
+    EXPECT_EQ(projected->parameters[0].type_name, "void *");
     EXPECT_TRUE(projected->parameters[0].this_pointer);
     EXPECT_EQ(projected->parameters[1].name, "value");
     EXPECT_FALSE(projected->parameters[1].this_pointer);
 }
 
-/// Recovers the implicit receiver from `__thiscall` metadata when a global-class archive has no receiver type row.
-TEST(DecompilerServicePrototypeProvider, SynthesizesGlobalThisPointerWhenOnlyCallingConventionIsAvailable) {
+/// Keeps the implicit receiver opaque when global-class metadata has no recovered receiver type row.
+TEST(DecompilerServicePrototypeProvider, UsesVoidGlobalThisPointerWhenOnlyCallingConventionIsAvailable) {
     const core::AddressSpaceId code_space{"ram"};
     core::FunctionSnapshot root;
     root.key = core::FunctionKey{core::EntityId{"global-class-this-prototype"}, core::Address{code_space, 0x1000U}};
@@ -3891,7 +3902,7 @@ TEST(DecompilerServicePrototypeProvider, SynthesizesGlobalThisPointerWhenOnlyCal
     ASSERT_TRUE(projected);
     ASSERT_EQ(projected->parameters.size(), 1U);
     EXPECT_EQ(projected->parameters.front().name, "this");
-    EXPECT_EQ(projected->parameters.front().type_name, "__crt_cached_ptd_host *");
+    EXPECT_EQ(projected->parameters.front().type_name, "void *");
     EXPECT_TRUE(projected->parameters.front().this_pointer);
 }
 
@@ -3990,6 +4001,93 @@ TEST(DecompilerServicePrototypeProvider, PreservesConcretePersistedThisPointerTy
     ASSERT_TRUE(projected);
     ASSERT_EQ(projected->parameters.size(), 1U);
     EXPECT_EQ(projected->parameters.front().type_name, concrete_receiver.id);
+    EXPECT_TRUE(projected->parameters.front().this_pointer);
+}
+
+/// Resolves an imported aggregate whose name was suffixed to avoid a collision with its owning namespace.
+TEST(DecompilerServicePrototypeProvider, ResolvesCollisionRenamedSiblingAggregateForPersistedVoidThisPointer) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"collision-renamed-this"}, core::Address{code_space, 0x1000U}};
+    root.name = "get_raw_ptd";
+    root.namespace_name = "crt::cached_ptd_host";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "this_", .type = core::DataTypeId{"type.void-pointer"}, .ordinal = 0U});
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U});
+    root.signature = signature;
+
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    types->by_id.emplace(void_type.id, void_type);
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "type.void-pointer";
+    void_pointer.name = "void_t_ptr";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = "type.void";
+    void_pointer.size = 8U;
+    types->by_id.emplace(void_pointer.id, void_pointer);
+    core::DataTypeDescriptor receiver_class;
+    receiver_class.id = "type.cached-ptd-host-collision";
+    receiver_class.name = "cached_ptd_host_";
+    receiver_class.namespace_name = "crt";
+    receiver_class.kind = core::DataTypeKind::structure;
+    receiver_class.size = 0x40U;
+    receiver_class.alignment = 8U;
+    types->by_id.emplace(receiver_class.id, receiver_class);
+    types->id_by_name.emplace("crt::cached_ptd_host_", receiver_class.id);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(), types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 2U);
+    EXPECT_EQ(projected->parameters[0].name, "this_");
+    EXPECT_EQ(projected->parameters[0].type_name, "crt::cached_ptd_host_ *");
+    EXPECT_TRUE(projected->parameters[0].this_pointer);
+    EXPECT_EQ(projected->parameters[1].name, "param_1");
+    EXPECT_EQ(projected->parameters[1].type_name, "type.int4");
+    EXPECT_FALSE(projected->parameters[1].this_pointer);
+}
+
+/// Synthesizes the exact collision-renamed aggregate receiver when an imported __thiscall row omits it.
+TEST(DecompilerServicePrototypeProvider, SynthesizesCollisionRenamedAggregateReceiverForOmittedThisPointer) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"collision-renamed-synthetic-this"},
+                                 core::Address{code_space, 0x1000U}};
+    root.name = "get_raw_ptd";
+    root.namespace_name = "crt::cached_ptd_host";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    root.signature = signature;
+
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor receiver_class;
+    receiver_class.id = "type.cached-ptd-host-collision";
+    receiver_class.name = "cached_ptd_host_";
+    receiver_class.namespace_name = "crt";
+    receiver_class.kind = core::DataTypeKind::structure;
+    receiver_class.size = 0x40U;
+    receiver_class.alignment = 8U;
+    types->by_id.emplace(receiver_class.id, receiver_class);
+    types->id_by_name.emplace("crt::cached_ptd_host_", receiver_class.id);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
+                                    types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 1U);
+    EXPECT_EQ(projected->parameters.front().name, "this");
+    EXPECT_EQ(projected->parameters.front().type_name, "crt::cached_ptd_host_ *");
     EXPECT_TRUE(projected->parameters.front().this_pointer);
 }
 
@@ -5851,6 +5949,27 @@ TEST(DecompilerServiceFlowProvider, RecognizesSingleInstructionStackIndirectTail
         core::FlowKind::indirect_branch, true, exact_jump));
     EXPECT_FALSE(is_verified_single_instruction_stack_indirect_tail(
         core::FlowKind::branch, false, exact_jump));
+}
+
+/// Leaves a proven one-instruction local JMP wrapper as branch flow so its exact callee body can be recovered.
+TEST(DecompilerServiceFlowProvider, RecognizesExactSingleInstructionDirectTailThunk) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot thunk;
+    thunk.key = core::FunctionKey{core::EntityId{"direct-tail-thunk"}, core::Address{ram, 0x1000U}};
+    thunk.body.add(core::AddressRange{thunk.key.entry, core::Address{ram, 0x1004U}});
+
+    core::Instruction jump;
+    jump.key = core::InstructionKey{core::EntityId{"direct-tail-thunk-jump"}, thunk.key.entry};
+    jump.length = 5U;
+    jump.flow.kind = core::FlowKind::branch;
+    jump.flow.target = core::Address{ram, 0x1010U};
+
+    EXPECT_TRUE(is_exact_single_instruction_direct_tail_thunk(thunk, jump));
+    jump.length = 4U;
+    EXPECT_FALSE(is_exact_single_instruction_direct_tail_thunk(thunk, jump));
+    jump.length = 5U;
+    jump.flow.kind = core::FlowKind::conditional_branch;
+    EXPECT_FALSE(is_exact_single_instruction_direct_tail_thunk(thunk, jump));
 }
 
 /// Applies the same bounded indirect-tail call correction to exact child functions reached during root expansion.

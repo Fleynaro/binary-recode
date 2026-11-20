@@ -47,6 +47,23 @@ TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWitho
     EXPECT_EQ(names, (std::set<std::string>{"Other", "api::Input", "api::Result"}));
 }
 
+TEST(SourceMaterializationTypeRendering, ExtractsNativeThiscallReceiverPointeeIncludingHiddenReturnStorage) {
+    const auto ordinary = source::GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(
+        "void_t __thiscall api::Owner::run(api::Owner_* this_, api::Input* value) { return; }");
+    ASSERT_TRUE(ordinary.has_value());
+    EXPECT_EQ(*ordinary, "api::Owner_");
+
+    const auto hidden_return = source::GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(
+        "api::Result* __thiscall api::Owner::create(api::Result* __return_storage_ptr__, "
+        "api::Owner_* this, api::Input* value) { return __return_storage_ptr__; }");
+    ASSERT_TRUE(hidden_return.has_value());
+    EXPECT_EQ(*hidden_return, "api::Owner_");
+
+    EXPECT_FALSE(source::GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(
+                     "void_t __cdecl api::Owner::run(api::Owner_* param_1) { return; }")
+                     .has_value());
+}
+
 /// Verifies prototype recovery preserves nested pointer-to-array declarators and ignores their internal commas.
 TEST(SourceMaterializationTypeRendering, ParsesNestedSourcePrototypeParameters) {
     const auto parsed = source::TypeRendering::parse_source_parameters(
@@ -1484,7 +1501,19 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     const auto qsort_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
         qsort, "void_t __cdecl qsort(void) { }", qsort.signature, context);
     EXPECT_EQ(qsort_declaration, "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
-                                 "int4 (__cdecl *param_4)(void_t *, void_t *))");
+                                 "::_func___cdecl_int_void_ptr_void_ptr* param_4)");
+
+    core::FunctionSnapshot callback_factory;
+    callback_factory.name = "get_callback";
+    core::FunctionSignature callback_factory_signature;
+    callback_factory_signature.return_type = core::DataTypeId{callback_pointer.id};
+    callback_factory_signature.calling_convention = {"__thiscall", "windows"};
+    callback_factory_signature.this_call = true;
+    const auto callback_factory_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        callback_factory, "::_func___cdecl_int_void_ptr_void_ptr* __thiscall get_callback(void) { }",
+        callback_factory_signature, context);
+    EXPECT_EQ(callback_factory_declaration,
+              "::_func___cdecl_int_void_ptr_void_ptr* __thiscall get_callback(void_t* this_)");
 
     core::FunctionSnapshot recovered_method;
     recovered_method.name = "get_raw_ptd";
@@ -1528,8 +1557,7 @@ TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExpli
     get_callback.signature = callback_return_signature;
     const auto callback_return_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
         get_callback, "int4 get_callback(void) { }", get_callback.signature, context);
-    EXPECT_EQ(callback_return_declaration,
-              "int4 (__cdecl *__cdecl get_callback(uint8 param_1))(void_t *, void_t *)");
+    EXPECT_EQ(callback_return_declaration, "::_func___cdecl_int_void_ptr_void_ptr* __cdecl get_callback(uint8 param_1)");
 
     const std::array type_rows{int4, uint8, void_type, callback, callback_alias, callback_pointer_alias};
     const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(type_rows, "types/ghidra.h", context);

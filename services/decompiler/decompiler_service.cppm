@@ -5263,7 +5263,7 @@ public:
             native_parameter.type_name = parameter.type.value();
             native_parameter.indirect_storage = parameter.indirect;
             native_parameter.this_pointer =
-                parameter.name == "this" || (signature.this_call && parameter_index == 0U);
+                is_receiver_parameter_name(parameter.name) || (signature.this_call && parameter_index == 0U);
             if (native_parameter.this_pointer && is_void_object_pointer(parameter.type.value()) &&
                 has_recovered_receiver_class(*found)) {
                 // Some imported signatures persist the implicit receiver as an ordinary `void*` parameter instead
@@ -5499,10 +5499,17 @@ private:
     [[nodiscard]] static bool needs_synthetic_receiver(const core::FunctionSignature& signature) {
         const bool uses_this_pointer = signature.this_call || signature.calling_convention.name == "__thiscall";
         const bool named_receiver = std::ranges::any_of(signature.parameters, [](const auto& parameter) {
-            return parameter.name == "this";
+            return is_receiver_parameter_name(parameter.name);
         });
         const bool add_receiver = uses_this_pointer && !named_receiver && !signature.this_call;
         return uses_this_pointer && (signature.parameters.empty() || add_receiver);
+    }
+
+    /// Recognizes the implicit `this` name and its C/C++-safe imported spelling `this_`.
+    /// @param name Persisted parameter identifier.
+    /// @return True when the identifier denotes the method receiver.
+    [[nodiscard]] static bool is_receiver_parameter_name(std::string_view name) noexcept {
+        return name == "this" || name == "this_";
     }
 
     /// Identifies a pointer whose pointee resolves through typedefs to the canonical void type.
@@ -5530,21 +5537,23 @@ private:
     /// @param function Function whose first `this` parameter is being considered for type refinement.
     /// @return True only when project type metadata resolves the inferred receiver class.
     [[nodiscard]] bool has_recovered_receiver_class(const core::FunctionSnapshot& function) const {
-        if (!types_ || function.namespace_name.empty())
-            return false;
-        const auto object_type_name = receiver_object_type_name(function);
-        if (object_type_name.empty())
-            return false;
-        return types_->type_by_name(object_type_name, query_.get()).has_value();
+        return !receiver_object_type_name(function).empty();
     }
 
     /// Resolves the qualified class type used by the generated Ghidra class datatype, if it exists in this project.
     /// @param function Member function whose namespace identifies its owning class.
-    /// @return The exact indexed class datatype name, or the function namespace as a compatibility fallback.
+    /// @return The exact indexed aggregate datatype name, or an empty string when no receiver type was recovered.
     [[nodiscard]] std::string receiver_object_type_name(const core::FunctionSnapshot& function) const {
         if (function.namespace_name.empty())
             return {};
         if (types_) {
+            const auto aggregate_type_name = [&](std::string_view candidate) -> std::optional<std::string> {
+                const auto descriptor = types_->type_by_name(candidate, query_.get());
+                if (!descriptor || (descriptor->kind != core::DataTypeKind::structure &&
+                                    descriptor->kind != core::DataTypeKind::union_type))
+                    return std::nullopt;
+                return std::string{candidate};
+            };
             constexpr std::string_view class_data_types_namespace{"ClassDataTypes::"};
             std::string class_namespace = function.namespace_name;
             if (!class_namespace.starts_with(class_data_types_namespace))
@@ -5553,26 +5562,42 @@ private:
             if (separator != std::string::npos && separator + 2U < class_namespace.size()) {
                 std::string class_type_name = class_namespace;
                 class_type_name.append(class_namespace.substr(separator));
-                if (types_->type_by_name(class_type_name, query_.get()))
-                    return class_type_name;
+                if (const auto resolved = aggregate_type_name(class_type_name))
+                    return *resolved;
             }
-            if (types_->type_by_name(class_namespace, query_.get()))
-                return class_namespace;
-            if (types_->type_by_name(function.namespace_name, query_.get()))
-                return function.namespace_name;
+            if (const auto resolved = aggregate_type_name(class_namespace))
+                return *resolved;
+            // Imported type names may be collision-renamed when the corresponding function namespace already
+            // occupies the unsuffixed spelling (for example, namespace `crt::cached_ptd_host` and aggregate
+            // `crt::cached_ptd_host_`). Try that exact sibling aggregate before the unsuffixed spelling.
+            const auto namespace_separator = function.namespace_name.rfind("::");
+            const auto class_name = namespace_separator == std::string::npos
+                                        ? std::string_view{function.namespace_name}
+                                        : std::string_view{function.namespace_name}.substr(namespace_separator + 2U);
+            if (!class_name.empty()) {
+                std::string collision_resolved_type;
+                if (namespace_separator != std::string::npos) {
+                    collision_resolved_type.assign(function.namespace_name, 0U, namespace_separator + 2U);
+                }
+                collision_resolved_type.append(class_name);
+                collision_resolved_type.push_back('_');
+                if (const auto resolved = aggregate_type_name(collision_resolved_type))
+                    return *resolved;
+            }
+            if (const auto resolved = aggregate_type_name(function.namespace_name))
+                return *resolved;
         }
-        return function.namespace_name;
+        return {};
     }
 
     /// Produces the receiver pointer spelling, preferring a stored Ghidra class datatype when available.
     /// @param function Member function whose namespace identifies its owning class.
-    /// @return A qualified class pointer spelling, or `void *` when the function has no namespace.
+    /// @return A qualified aggregate pointer spelling, or `void *` when no concrete receiver class was recovered.
     [[nodiscard]] std::string receiver_pointer_type_name(const core::FunctionSnapshot& function) const {
-        if (function.namespace_name.empty())
-            return "void *";
         if (const auto receiver_type = constructor_receiver_pointer_type_name(function))
             return *receiver_type;
-        return receiver_object_type_name(function) + " *";
+        const auto object_type = receiver_object_type_name(function);
+        return object_type.empty() ? "void *" : object_type + " *";
     }
 
     /// Uses a constructor's aggregate-pointer return descriptor when the owner namespace has no matching class row.
@@ -6840,6 +6865,20 @@ struct IndexedTailDispatchEvidence {
     return kind == core::FlowKind::branch;
 }
 
+/// Identifies a complete one-instruction function whose only operation transfers to another function entry.
+/// @param function Function snapshot whose bounded body defines the thunk boundary.
+/// @param instruction Candidate transfer from that function.
+/// @return True only when exact body metadata proves this is a single direct-JMP wrapper.
+[[nodiscard]] bool is_exact_single_instruction_direct_tail_thunk(
+    const core::FunctionSnapshot& function, const core::Instruction& instruction) noexcept {
+    const auto& ranges = function.body.ranges();
+    return ranges.size() == 1U && ranges.front().start == function.key.entry &&
+           ranges.front().end.offset >= ranges.front().start.offset &&
+           ranges.front().end.offset - ranges.front().start.offset + 1U == instruction.length &&
+           instruction.key.address == function.key.entry && can_apply_direct_tail_call_override(instruction.flow.kind) &&
+           instruction.flow.target.has_value();
+}
+
 /// Identifies the CFG no-op thunk whose computed branch should use the registered Windows call-fixup.
 /// @param function Project function snapshot reached by one persisted computed-jump edge.
 /// @return True only for the exact `_guard_dispatch_icall_nop` target identity.
@@ -7211,12 +7250,14 @@ public:
                 }
                 const auto target_function = query_->function_at(*instruction.flow.target);
                 if (target_function) {
-                    // An unconditional jump to another function's exact entry is a tail call. Preserve the callee
-                    // boundary as CALL_RETURN so Ghidra's normal call target and prototype recovery can render it
-                    // as a named call instead of folding the callee body into this function.
-                    description.flow_overrides.push_back(
-                        recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
-                    accepted_override_count_.fetch_add(1U, std::memory_order_relaxed);
+                    if (!is_exact_single_instruction_direct_tail_thunk(*root, instruction)) {
+                        // Keep tail transfers inside ordinary functions as calls. A complete one-instruction local
+                        // wrapper is different: Ghidra follows that branch into the exact callee body, so leave the
+                        // branch intact and let bounded child-body recovery reproduce the wrapper's expanded body.
+                        description.flow_overrides.push_back(recode::decompiler::FlowOverrideDescription{
+                            instruction.key.address.offset, "callreturn"});
+                        accepted_override_count_.fetch_add(1U, std::memory_order_relaxed);
+                    }
                 } else {
                     unknown_function_target_count_.fetch_add(1U, std::memory_order_relaxed);
                 }

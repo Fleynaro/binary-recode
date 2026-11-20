@@ -856,6 +856,10 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             if (const auto pointee = TypeRendering::native_pointer_pointee_name(id))
                 enqueue_pointee(*pointee);
         for (const auto& artifact : input.function_artifacts)
+            if (const auto pointee = source::GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(
+                    artifact.source))
+                enqueue_pointee(*pointee);
+        for (const auto& artifact : input.function_artifacts)
             if (!artifact.signature)
                 for (const auto& pointee : source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(
                          artifact.source))

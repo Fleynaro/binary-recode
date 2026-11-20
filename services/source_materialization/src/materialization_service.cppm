@@ -1929,7 +1929,8 @@ private:
                     !input.replacement_source.empty()) {
                     header = input.replacement_source;
                 } else if (artifact != artifacts_by_id.end() && !artifact->second->source.empty()) {
-                    rendered_signature = artifact->second->signature;
+                    rendered_signature = artifact->second->signature ? artifact->second->signature
+                                                                       : function->second->signature;
                     auto function_snapshot = *function->second;
                     function_snapshot.signature = rendered_signature;
                     header = GeneratedSourceTextBuilder::render_function_header(

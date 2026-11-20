@@ -2218,6 +2218,96 @@ public:
         return names;
     }
 
+    /// Extracts the native implicit receiver's pointee from a `__thiscall` declaration.
+    /// The receiver is an ABI parameter even when it is absent from the persisted editable signature; callers use
+    /// this spelling to add the receiver's owning type to a bounded materialization dependency closure.
+    /// @param source Decompiled function source containing its native declaration.
+    /// @return The receiver pointee spelling when the declaration has a typed `this` parameter.
+    [[nodiscard]] static std::optional<std::string>
+    native_thiscall_receiver_pointee_name(std::string_view source) {
+        const auto declaration = native_function_declaration_text(source);
+        const auto convention_position = declaration.find("__thiscall");
+        if (convention_position == std::string_view::npos)
+            return std::nullopt;
+        const auto convention_end = convention_position + std::string_view{"__thiscall"}.size();
+        // Hidden aggregate-return storage precedes the receiver on some ABIs. Try both legal receiver positions;
+        // the parser verifies the parameter name, so an ordinary explicit argument cannot be mistaken for `this`.
+        for (const bool has_hidden_return_parameter : {false, true}) {
+            const auto receiver = native_receiver_type_spelling(declaration, convention_end,
+                                                                has_hidden_return_parameter);
+            if (!receiver)
+                continue;
+            if (const auto pointee = TypeRendering::native_pointer_pointee_name(*receiver))
+                return std::string{*pointee};
+        }
+        return std::nullopt;
+    }
+
+    /// Collects qualified identifiers from C++ tokens so local types emitted only in the function body can pull in
+    /// their owning generated headers. The indexed type-name callback filters ordinary qualified calls and members.
+    /// @param source Decompiled function source.
+    /// @return Unique globally-qualified or namespace-qualified identifier spellings, without a leading `::`.
+    [[nodiscard]] static std::set<std::string> qualified_source_identifiers(std::string_view source) {
+        const auto is_identifier_start = [](char value) {
+            const auto character = static_cast<unsigned char>(value);
+            return std::isalpha(character) != 0 || value == '_';
+        };
+        const auto is_identifier = [&](char value) {
+            const auto character = static_cast<unsigned char>(value);
+            return std::isalnum(character) != 0 || value == '_';
+        };
+        std::set<std::string> result;
+        std::size_t cursor{};
+        while (cursor < source.size()) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                cursor = source.find('\n', cursor + 2U);
+                if (cursor == std::string_view::npos)
+                    break;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto end = source.find("*/", cursor + 2U);
+                cursor = end == std::string_view::npos ? source.size() : end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto delimiter = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\' && cursor + 1U < source.size()) {
+                        cursor += 2U;
+                        continue;
+                    }
+                    if (source[cursor++] == delimiter)
+                        break;
+                }
+                continue;
+            }
+            const auto chain_start = cursor;
+            if (source[cursor] == ':' && cursor + 1U < source.size() && source[cursor + 1U] == ':')
+                cursor += 2U;
+            const auto first_name = cursor;
+            if (cursor >= source.size() || !is_identifier_start(source[cursor])) {
+                cursor = chain_start + 1U;
+                continue;
+            }
+            while (cursor < source.size() && is_identifier(source[cursor]))
+                ++cursor;
+            auto segment_count = 1U;
+            while (cursor + 2U < source.size() && source[cursor] == ':' && source[cursor + 1U] == ':' &&
+                   is_identifier_start(source[cursor + 2U])) {
+                cursor += 2U;
+                while (cursor < source.size() && is_identifier(source[cursor]))
+                    ++cursor;
+                ++segment_count;
+            }
+            if (segment_count > 1U)
+                result.emplace(source.substr(first_name, cursor - first_name));
+            if (cursor == chain_start)
+                ++cursor;
+        }
+        return result;
+    }
+
     /// Resolves canonical function and declaration types to generated header dependencies.
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
@@ -2226,13 +2316,16 @@ public:
     [[nodiscard]] static std::vector<std::string>
     function_type_header_includes(const core::FunctionSnapshot& function, std::string_view source,
                                   const std::optional<core::FunctionSignature>& signature,
-                                  const GeneratedSourceTextContext& context) {
+                                  const GeneratedSourceTextContext& context,
+                                  std::string_view rendered_declaration = {},
+                                  bool has_hidden_return_parameter = false) {
         if (context.generated_source_files.empty() && context.type_source_paths_by_id.empty() &&
             !context.find_type_source_path && !context.find_type_source_path_by_source_name)
             return {};
 
         const auto source_declaration = native_function_declaration_text(source);
         std::set<std::string> referenced_types;
+        std::set<std::string> receiver_include_paths;
         const auto& effective_signature = signature ? signature : function.signature;
         if (effective_signature) {
             referenced_types.insert(effective_signature->return_type.value());
@@ -2265,8 +2358,31 @@ public:
         for (const auto& variable : function.variables)
             referenced_types.insert(variable.type.value());
 
+        // The implicit receiver is not part of FunctionSignature::parameters. Its source type is recovered while
+        // rendering the native prototype, so also resolve that exact declarator as a header dependency. This keeps
+        // generated declarations self-contained when a receiver's defining type lives outside the function body.
+        // The stored signature may encode thiscall only in its calling-convention spelling (or the native
+        // declaration may be the source of truth for legacy snapshots). The renderer can still emit an implicit
+        // receiver in either case, so inspect the rendered declaration instead of relying only on this_call.
+        const bool renders_this_call = rendered_declaration.find("__thiscall") != std::string_view::npos;
+        if (renders_this_call && context.find_type_source_path_by_source_name && !rendered_declaration.empty()) {
+            // Locate the first parameter list after the calling-convention marker. Function names such as
+            // compiler-generated operator/lambda identifiers can have a source spelling different from the
+            // canonical snapshot name, so use the already-rendered declaration instead of matching names.
+            const auto convention_position = rendered_declaration.find("__thiscall");
+            if (convention_position != std::string_view::npos) {
+                if (const auto receiver_type = native_receiver_type_spelling(
+                        rendered_declaration, convention_position + std::string_view{"__thiscall"}.size(),
+                        has_hidden_return_parameter)) {
+                    if (const auto pointee = TypeRendering::native_pointer_pointee_name(*receiver_type))
+                        if (const auto path = context.find_type_source_path_by_source_name(*pointee))
+                            receiver_include_paths.insert(std::filesystem::path{*path}.generic_string());
+                }
+            }
+        }
+
         const auto& source_files = context.generated_source_files;
-        std::set<std::string> include_paths;
+        std::set<std::string> include_paths = std::move(receiver_include_paths);
         /// Matches a primitive alias as a complete C++ identifier, not as part of a longer name.
         /// Checks exact identifier tokens before deciding whether a primitive alias is used in a declaration.
         const auto contains_identifier = [](std::string_view text, std::string_view identifier) {
@@ -2323,6 +2439,13 @@ public:
                 if (const auto path = context.find_type_source_path_by_source_name(pointee_name))
                     include_paths.insert(std::filesystem::path{*path}.generic_string());
 
+        // Some compiler-generated stack objects have no HighSymbol/local-variable record. Resolve exact qualified
+        // type tokens from the body through the indexed project type-name lookup, then include only their true owners.
+        if (context.find_type_source_path_by_source_name)
+            for (const auto& spelling : qualified_source_identifiers(source))
+                if (const auto path = context.find_type_source_path_by_source_name(spelling))
+                    include_paths.insert(std::filesystem::path{*path}.generic_string());
+
         const auto primitive_file =
             std::ranges::find(source_files, "generated-source:types/builtins.h", &core::GeneratedSourceFile::id);
         if (primitive_file != source_files.end()) {
@@ -2353,6 +2476,23 @@ public:
         const auto root = context.find_type(type_id);
         if (!root || root->kind != core::DataTypeKind::pointer)
             return context.source_type_declaration(type_id, std::move(declarator));
+
+        std::set<std::string> function_type_path;
+        auto pointee_id = root->element_type;
+        const core::DataTypeDescriptor* pointee{};
+        while (!pointee_id.empty() && function_type_path.emplace(pointee_id).second) {
+            pointee = context.find_type(pointee_id);
+            if (!pointee || (pointee->kind != core::DataTypeKind::pointer &&
+                             pointee->kind != core::DataTypeKind::typedef_type))
+                break;
+            pointee_id = pointee->element_type;
+        }
+        if (pointee && pointee->kind == core::DataTypeKind::function_definition && pointee->source_archive &&
+            *pointee->source_archive == "ghidra.gzf" && context.source_type_spelling) {
+            const auto spelling = context.source_type_spelling(type_id);
+            if (!spelling.empty())
+                return spelling + (declarator.empty() ? std::string{} : " " + declarator);
+        }
 
         std::set<std::string> visited;
         std::string current_id = root->element_type;
@@ -2618,10 +2758,14 @@ public:
                 });
             const bool add_explicit_this_parameter = uses_this_call && !has_explicit_this_parameter;
             if (add_explicit_this_parameter) {
-                const auto receiver_type = constructor_receiver_pointer_type(function, *signature, context);
-                function_declarator += receiver_type
-                                           ? render_signature_type_declaration(*receiver_type, "this_", context)
-                                           : "void_t* this_";
+                const auto constructor_type = constructor_receiver_pointer_type(function, *signature, context);
+                if (constructor_type)
+                    function_declarator += render_signature_type_declaration(*constructor_type, "this_", context);
+                else if (const auto receiver_type = native_receiver_type_spelling(
+                             declaration, native_name_end, has_hidden_return_parameter))
+                    function_declarator += *receiver_type + " this_";
+                else
+                    function_declarator += "void_t* this_";
             }
             for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
                 if (index != 0U || add_explicit_this_parameter)
@@ -2630,8 +2774,11 @@ public:
                 const auto is_receiver = parameter.name == "this" || parameter.name == "this_ptr" ||
                                          parameter.name == "this_";
                 const auto parameter_name = is_receiver ? "this_" : TypeRendering::source_identifier(parameter.name);
+                const auto constructor_type = is_receiver
+                                                  ? constructor_receiver_pointer_type(function, *signature, context)
+                                                  : std::nullopt;
                 function_declarator += render_signature_type_declaration(
-                    parameter.type.value(), parameter_name, context);
+                    constructor_type.value_or(parameter.type.value()), parameter_name, context);
                 // C-callable imported APIs can be emitted with fewer actual arguments than their recovered
                 // prototypes (for example, indirect jumps that Ghidra prints as FlsGetValue()). Give external
                 // stubs value-initialized defaults so C++ accepts those source call sites while retaining the
@@ -3002,7 +3149,10 @@ public:
                                                             const std::optional<core::FunctionSignature>& signature,
                                                              const GeneratedSourceTextContext& context,
                                                              bool has_hidden_return_parameter = false) {
-        auto type_includes = function_type_header_includes(function, source, signature, context);
+        const auto declaration = render_function_declaration(function, source, signature, context,
+                                                             has_hidden_return_parameter);
+        auto type_includes = function_type_header_includes(function, source, signature, context, declaration,
+                                                           has_hidden_return_parameter);
         const bool uses_imported_functions = source.find("__imp_") != std::string_view::npos;
         // Every recovered function may use a compiler-spec primitive that is absent from its typed signature, so
         // make the stable project prelude a direct dependency of each read-only function declaration.
@@ -3019,8 +3169,6 @@ public:
         if (!type_includes.empty())
             header.push_back('\n');
 
-        const auto declaration = render_function_declaration(function, source, signature, context,
-                                                             has_hidden_return_parameter);
         // These imported CRT entry points already have platform declarations in the target's C runtime headers.
         // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
         const bool platform_declares_function = function.name == "__doserrno" || function.name == "_msize_base";
@@ -3083,6 +3231,46 @@ public:
     }
 
 private:
+    /// Recovers the receiver type emitted by the native ABI prototype when canonical metadata omits auto `this`.
+    /// Ghidra stores the implicit receiver outside the editable parameter list, but the decompiler C prototype
+    /// contains it. Preserve that analyzed type in the materialized C++ declaration instead of replacing it with
+    /// `void_t*`; skip the compiler-managed return-storage argument when the native prototype has one.
+    /// @param declaration Native declaration text for this function.
+    /// @param native_name_end End of the function identifier in that declaration.
+    /// @param has_hidden_return_parameter Whether the native declaration begins with compiler return storage.
+    /// @return Native first receiver type spelling, if the parsed argument list contains it.
+    [[nodiscard]] static std::optional<std::string>
+    native_receiver_type_spelling(std::string_view declaration, std::size_t native_name_end,
+                                  bool has_hidden_return_parameter) {
+        const auto parameter_open = declaration.find('(', native_name_end);
+        if (parameter_open == std::string_view::npos)
+            return std::nullopt;
+        std::size_t depth{};
+        auto parameter_close = std::string_view::npos;
+        for (auto cursor = parameter_open; cursor < declaration.size(); ++cursor) {
+            if (declaration[cursor] == '(')
+                ++depth;
+            else if (declaration[cursor] == ')' && depth > 0U && --depth == 0U) {
+                parameter_close = cursor;
+                break;
+            }
+        }
+        if (parameter_close == std::string_view::npos)
+            return std::nullopt;
+        const auto parameters = TypeRendering::parse_source_parameters(
+            declaration.substr(parameter_open + 1U, parameter_close - parameter_open - 1U));
+        if (!parameters)
+            return std::nullopt;
+        const auto receiver_index = static_cast<std::size_t>(has_hidden_return_parameter);
+        if (receiver_index >= parameters->size())
+            return std::nullopt;
+        const auto& receiver = (*parameters)[receiver_index];
+        if (receiver.name != "this" && receiver.name != "this_" && receiver.name != "this_ptr")
+            return std::nullopt;
+        return receiver.type_spelling.empty() ? std::nullopt
+                                              : std::optional<std::string>{receiver.type_spelling};
+    }
+
     /// Uses a class-pointer return type as the omitted receiver only for constructor-like ABI signatures.
     /// Ghidra represents these as ordinary `thiscall` functions whose owner and function names match and whose
     /// return type points to an aggregate. Other methods keep the existing opaque receiver fallback.

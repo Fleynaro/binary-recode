@@ -6012,6 +6012,41 @@ TEST(DecompilerExamples, X64ProviderPrototypeRecoversImplicitXmmReturnStorage) {
     EXPECT_EQ(result.c_source.find("return this->"), std::string::npos);
 }
 
+/// Keeps a provider's class-pointer receiver type when native ABI assignment supplies its register location.
+TEST(DecompilerExamples, X64ProviderReceiverKeepsDeclaredTypeWithoutExplicitStorage) {
+    constexpr std::uint64_t entry = 0x140374208;
+    std::vector<std::uint8_t> image_bytes{0xc3};
+    image_bytes.insert(image_bytes.end(), 16U, 0x90U);
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata = MetadataBuilder{}
+                                   .type(legacy_type("crt::cached_ptd_host_", 0x40U, TypeKind::structure))
+                                   .type(pointer_type("crt::cached_ptd_host_ *", "crt::cached_ptd_host_"))
+                                   .prototype(entry,
+                                              make_prototype("__thiscall", "void", std::nullopt,
+                                                             {PrototypeParameterDescription{
+                                                                 .name = "this",
+                                                                 .type_name = "crt::cached_ptd_host_ *",
+                                                                 .this_pointer = true,
+                                                             }}))
+                                   .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"typed_implicit_receiver", entry, entry + 1U});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_NE(result.c_source.find("crt::cached_ptd_host_ * this"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.recovered_prototype.parameters.size(), 1U);
+    EXPECT_EQ(result.recovered_prototype.parameters.front().type_name, "crt::cached_ptd_host_ *");
+}
+
 /// Verifies Microsoft's four position-based GP/XMM slots and the first stack argument beyond the 32-byte home area.
 TEST(DecompilerExamples, X64FastcallAssignsMixedPositionedArgumentsAndFifthStackSlot) {
     constexpr std::uint64_t entry = 0x140001130;

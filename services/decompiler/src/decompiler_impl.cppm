@@ -4751,13 +4751,18 @@ static ghidra::uint4 provider_parameter_flags(const PrototypeParameterDescriptio
 /// @param parameter Provider metadata supplying the logical name and parameter-role assertions.
 /// @return Locked parameter pieces at the assigned location with the indirect-storage bit applied.
 static ghidra::ParameterPieces reflag_assigned_parameter(ghidra::ProtoParameter* assigned,
-                                                         const PrototypeParameterDescription& parameter) {
+                                                         const PrototypeParameterDescription& parameter,
+                                                         ghidra::Datatype* declared_type) {
     if (assigned == nullptr)
         throw ghidra::BadDataError("Indirect provider parameter has no convention-assigned ABI location");
+    if (declared_type == nullptr)
+        throw ghidra::BadDataError("Provider parameter has no resolved declared type");
 
     ghidra::ParameterPieces result{};
     result.addr = assigned->getAddress();
-    result.type = assigned->getType();
+    // Keep the ABI-assigned slot, but do not keep its provisional type. In particular, native x64 models
+    // initially assign an implicit receiver as void*; the provider's resolved class pointer is authoritative.
+    result.type = declared_type;
     result.flags = provider_parameter_flags(parameter);
     // Preserve ABI roles already assigned by the model when replacing the native parameter record.
     if (assigned->isThisPointer())
@@ -4967,8 +4972,8 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
                 !parameter.storage_pieces.empty())
                 continue;
             const auto parameter_index = static_cast<ghidra::int4>(index + parameter_index_offset);
-            const ghidra::ParameterPieces parameter_storage =
-                reflag_assigned_parameter(function_prototype.getParam(parameter_index), parameter);
+            const ghidra::ParameterPieces parameter_storage = reflag_assigned_parameter(
+                function_prototype.getParam(parameter_index), parameter, pieces.intypes[index + parameter_index_offset]);
             function_prototype.setParam(parameter_index, parameter.name, parameter_storage);
         }
     }
