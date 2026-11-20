@@ -199,6 +199,158 @@ TEST_F(BackendServiceIntegrationTest, EnablingAnalyzerFixtureOnReadyProjectKeeps
     EXPECT_EQ(builtins_file.at("kind").string(), "header");
 }
 
+/// Uses the real archive to catch losses between imported function metadata and native call/flow recovery.
+TEST_F(BackendServiceIntegrationTest, MigratedControlTransfersPreserveCallbacksAndSharedReturns) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-migrated-control-transfers-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service;
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "Migrated control transfers"}}));
+    ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+    const auto workspace = migration_service.handle("workspace/load", object({}));
+    const auto& functions = workspace.at("functions").array();
+
+    // Match by address because the archive contains overloaded names and generated namespaces.
+    const auto function_at = [&](std::string_view entry) {
+        return std::ranges::find_if(functions, [&](const auto& function) {
+            return function.at("entry").string() == entry;
+        });
+    };
+
+    // A real callback must be present in High P-code with the forwarded arguments. A direct call to the
+    // dispatcher or a value read from an unassigned extraout temporary does not preserve the callback.
+    struct CallbackCase {
+        /// Entry in the fixture's Ghidra oracle reports.
+        std::string_view entry;
+        /// Exact saved dispatcher sites in the fixture. An empty second site marks a single call.
+        std::array<std::string_view, 2U> sites;
+        /// Minimum number of inputs, including the computed target, on the recovered callback.
+        std::size_t inputs;
+    };
+    constexpr std::array callbacks{
+        CallbackCase{"0x1400028C4", {"0x140002915", {}}, 6U},
+        CallbackCase{"0x140003218", {"0x140003260", {}}, 2U},
+        CallbackCase{"0x140003300", {"0x140003510", "0x14000351C"}, 2U},
+        CallbackCase{"0x140003C30", {"0x140003C7C", {}}, 3U},
+        CallbackCase{"0x140003CB0", {"0x140003D54", {}}, 10U},
+        CallbackCase{"0x140003DA4", {"0x140003DEC", {}}, 3U},
+        CallbackCase{"0x1400052B0", {"0x1400052CC", {}}, 2U},
+    };
+    for (const auto& [entry, sites, inputs] : callbacks) {
+        SCOPED_TRACE(entry);
+        const auto function = function_at(entry);
+        ASSERT_NE(function, functions.end());
+        const auto id = function->at("id").string();
+        const auto result = decompiler_get_when_ready(migration_service, id);
+        const auto& source_text = result.at("source").string();
+        EXPECT_EQ(source_text.find("dispatch_icall("), std::string::npos) << source_text;
+        EXPECT_EQ(source_text.find("dispatch_icall_("), std::string::npos) << source_text;
+        EXPECT_EQ(source_text.find("extraout_RAX"), std::string::npos) << source_text;
+        const auto pcode = migration_service.handle("highPcode/get", object({{"functionId", id}}));
+        for (const auto site : sites) {
+            if (site.empty())
+                continue;
+            EXPECT_TRUE(std::ranges::any_of(pcode.at("operations").array(), [&](const auto& operation) {
+                const auto& opcode = operation.at("opcode").string();
+                return operation.at("address").string() == site && (opcode == "CALLIND" || opcode == "callind") &&
+                       operation.at("inputs").array().size() >= inputs;
+            })) << site << "\n" << source_text;
+        }
+    }
+
+    // The resolver and TLS fallback occupy separate tail arms. Require a dynamic call at the actual
+    // non-null arm so the presence of the unrelated TLS call cannot hide a dropped callback.
+    {
+        SCOPED_TRACE("0x140008A1C");
+        const auto function = function_at("0x140008A1C");
+        ASSERT_NE(function, functions.end());
+        const auto id = function->at("id").string();
+        const auto result = decompiler_get_when_ready(migration_service, id);
+        const auto& source_text = result.at("source").string();
+        EXPECT_EQ(source_text.find("halt_missing"), std::string::npos) << source_text;
+        EXPECT_NE(source_text.find("TlsGetValue"), std::string::npos) << source_text;
+        EXPECT_NE(source_text.find("try_get_function"), std::string::npos) << source_text;
+        EXPECT_EQ(source_text.find("dispatch_icall_nop("), std::string::npos) << source_text;
+        const auto pcode = migration_service.handle("highPcode/get", object({{"functionId", id}}));
+        EXPECT_TRUE(std::ranges::any_of(pcode.at("operations").array(), [](const auto& operation) {
+            const auto& opcode = operation.at("opcode").string();
+            const auto* static_target = operation.find("callTargetAddress");
+            return operation.at("address").string() == "0x140008A4F" &&
+                   (opcode == "CALLIND" || opcode == "callind") &&
+                   (static_target == nullptr || static_target->is_null()) &&
+                   !operation.at("inputs").array().empty();
+        })) << source_text;
+    }
+
+    /// Identifies the valid implementations for a missing direct tail edge in the real fixture.
+    struct DirectTailCase {
+        /// Entry of the single-instruction wrapper in the imported archive.
+        std::string_view entry;
+        /// Exact destination of the wrapper's saved JMP.
+        std::uint64_t target;
+        /// Import call visible in C source when the implementation is successfully expanded.
+        std::string_view expanded_call;
+    };
+    constexpr std::array direct_tails{
+        DirectTailCase{"0x140005BC0", 0x140005B80ULL, "HeapSize"},
+        DirectTailCase{"0x1400090AC", 0x1400090B4ULL, "HeapFree"},
+        DirectTailCase{"0x1400090B4", 0x1400090D0ULL, "HeapFree"},
+    };
+    for (const auto& [entry, target, expanded_call] : direct_tails) {
+        SCOPED_TRACE(entry);
+        const auto function = function_at(entry);
+        ASSERT_NE(function, functions.end());
+        const auto id = function->at("id").string();
+        const auto result = decompiler_get_when_ready(migration_service, id);
+        const auto& source_text = result.at("source").string();
+        EXPECT_EQ(source_text.find("halt_missing"), std::string::npos) << source_text;
+        const auto pcode = migration_service.handle("highPcode/get", object({{"functionId", id}}));
+        const auto target_address = std::to_string(target);
+        // The wrapper's own declaration is not evidence of forwarding. Verify a real call to the
+        // exact callee, and require an input besides its target so the forwarded pointer survives.
+        const bool exact_tail_call = std::ranges::any_of(pcode.at("operations").array(), [&](const auto& operation) {
+            const auto& opcode = operation.at("opcode").string();
+            const auto* destination = operation.find("callTargetAddress");
+            const auto* space = operation.find("callTargetSpace");
+            return operation.at("address").string() == entry && (opcode == "CALL" || opcode == "call") &&
+                   destination && destination->is_string() && destination->string() == target_address &&
+                   space && space->is_string() && space->string() == "ram" &&
+                   operation.at("inputs").array().size() >= 2U;
+        });
+        EXPECT_TRUE(exact_tail_call || source_text.find(expanded_call) != std::string::npos) << source_text;
+    }
+
+    // The PE has a complete indirect jump at each dispatcher entry, even where the archive's
+    // listing saved a single-byte placeholder. The generated function must retain the transfer.
+    for (const auto entry : {"0x14000B3E0", "0x14000B400", "0x14000B420"}) {
+        SCOPED_TRACE(entry);
+        const auto function = function_at(entry);
+        ASSERT_NE(function, functions.end());
+        const auto id = function->at("id").string();
+        const auto admitted = migration_service.handle(
+            "taskQueue/enqueueFunctions",
+            object({{"functionIds", JsonValue::Array{JsonValue{id}}}, {"forceNativeDecompilation", true}}));
+        ASSERT_EQ(admitted.at("acceptedCount").integer(), 1) << admitted.stringify();
+        const auto result = decompiler_get_when_ready(migration_service, id);
+        const auto& source_text = result.at("source").string();
+        EXPECT_EQ(source_text.find("Compile-only fallback"), std::string::npos) << source_text;
+        EXPECT_TRUE(source_text.find("(*") != std::string::npos ||
+                    source_text.find("unverified_call_target") != std::string::npos) << source_text;
+        const auto pcode = migration_service.handle("highPcode/get", object({{"functionId", id}}));
+        EXPECT_TRUE(std::ranges::any_of(pcode.at("operations").array(), [&](const auto& operation) {
+            const auto& opcode = operation.at("opcode").string();
+            return operation.at("address").string() == entry &&
+                   (opcode == "CALLIND" || opcode == "callind" || opcode == "BRANCHIND" || opcode == "branchind") &&
+                   !operation.at("inputs").array().empty();
+        })) << source_text;
+    }
+}
+
 /// Verifies GZF migration is the sole source of canonical entities and instruction chunks, without invoking PE load.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndListingProjections) {
     const auto project_root = std::filesystem::temp_directory_path() /
@@ -2720,9 +2872,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             throw std::runtime_error("No migrated function exists at " + std::string{address});
         return function->at("id").string();
     };
-    // Ghidra preserves the native CRT type name in this call-site cast, while the generated callee header uses a
-    // collision-resolved C++ alias. Materialization must see the direct callee's signature type and rewrite only
-    // that conflicting token so its body call agrees with the declaration.
+    // The generated constructor call must use the same projected locale-pointer type as the callee declaration.
+    // Test the typed null so a stale cast to Ghidra's original CRT type cannot pass.
     const auto locale_update_caller_id = function_id_for_address("0x140004074");
     static_cast<void>(decompiler_get_when_ready(migration_service, locale_update_caller_id));
     static_cast<void>(migration_service.handle(
@@ -2740,7 +2891,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(locale_update_source_file.is_open()) << locale_update_implementation->stringify();
     const std::string locale_update_source{std::istreambuf_iterator<char>{locale_update_source_file},
                                            std::istreambuf_iterator<char>{}};
-    EXPECT_NE(locale_update_source.find("LocaleUpdate_ns::_LocaleUpdate(&_Stack_28,0);"), std::string::npos)
+    EXPECT_NE(locale_update_source.find(
+                  "LocaleUpdate_ns::_LocaleUpdate(&_Stack_28,static_cast<crt::locale::pointers*>(nullptr));"),
+              std::string::npos)
         << locale_update_source;
     EXPECT_EQ(locale_update_source.find("(__crt_locale_pointers_*)0x0"), std::string::npos) << locale_update_source;
     const auto locale_update_constructor_id = function_id_for_address("0x140003FD8");
@@ -2886,37 +3039,37 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "The large type catalog must keep the project-wide source inventory deferred even after one function is "
            "materialized";
 
-    // Ghidra confirms these guarded-dispatch stubs have one imported byte but no decoded instructions or p-code.
-    // They are absent from the automatic queue; explicit native regeneration must produce a labeled compile-only
-    // artifact instead of permanently failing the generated .h/.cpp files that refer to them.
-    const JsonValue::Array compile_only_function_ids{
+    // The archive listing lacks complete instructions for these stubs. Explicit native regeneration
+    // still has the original executable bytes and should publish the recovered indirect transfer.
+    const JsonValue::Array sparse_dispatch_function_ids{
         JsonValue{no_code_function_ids[0]}, JsonValue{no_code_function_ids[1]}};
-    const auto compile_only_admission = checked_migration_rpc(
-        "compile-only guarded-dispatch decompilation admission", "taskQueue/enqueueFunctions",
-        object({{"functionIds", compile_only_function_ids}, {"forceNativeDecompilation", true}}));
-    EXPECT_EQ(compile_only_admission.at("acceptedCount").integer(), 2);
+    const auto sparse_dispatch_admission = checked_migration_rpc(
+        "sparse guarded-dispatch decompilation admission", "taskQueue/enqueueFunctions",
+        object({{"functionIds", sparse_dispatch_function_ids}, {"forceNativeDecompilation", true}}));
+    EXPECT_EQ(sparse_dispatch_admission.at("acceptedCount").integer(), 2);
     for (const auto& function_id : no_code_function_ids) {
-        const auto compile_only_decompilation = decompiler_get_when_ready(migration_service, function_id);
-        const auto& compile_only_source = compile_only_decompilation.at("source").string();
-        EXPECT_NE(compile_only_source.find("Compile-only fallback"), std::string::npos) << compile_only_source;
+        const auto decompilation = decompiler_get_when_ready(migration_service, function_id);
+        const auto& source_text = decompilation.at("source").string();
+        EXPECT_EQ(source_text.find("Compile-only fallback"), std::string::npos) << source_text;
+        EXPECT_NE(source_text.find("(*"), std::string::npos) << source_text;
     }
     const auto republish_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
                                             std::chrono::system_clock::now().time_since_epoch())
                                             .count();
-    const auto compile_only_republish = checked_migration_rpc(
-        "compile-only guarded-dispatch source republication", "taskQueue/enqueueFunctions",
-        object({{"functionIds", compile_only_function_ids}, {"republishGeneratedSource", true}}));
-    EXPECT_EQ(compile_only_republish.at("acceptedCount").integer(), 2);
-    constexpr std::array<std::uint64_t, 2U> compile_only_entry_addresses{0x14000B400U, 0x14000B420U};
+    const auto sparse_dispatch_republish = checked_migration_rpc(
+        "sparse guarded-dispatch source republication", "taskQueue/enqueueFunctions",
+        object({{"functionIds", sparse_dispatch_function_ids}, {"republishGeneratedSource", true}}));
+    EXPECT_EQ(sparse_dispatch_republish.at("acceptedCount").integer(), 2);
+    constexpr std::array<std::uint64_t, 2U> sparse_dispatch_entry_addresses{0x14000B400U, 0x14000B420U};
     for (std::size_t index{}; index < no_code_function_ids.size(); ++index) {
-        core::FunctionSnapshot compile_only_function;
-        compile_only_function.key = core::FunctionKey{
+        core::FunctionSnapshot dispatch_function;
+        dispatch_function.key = core::FunctionKey{
             core::EntityId{no_code_function_ids[index]},
-            core::Address{core::AddressSpaceId{"ram"}, compile_only_entry_addresses[index]}};
+            core::Address{core::AddressSpaceId{"ram"}, sparse_dispatch_entry_addresses[index]}};
         const auto implementation_path =
-            source::GeneratedSourceRepository::function_source_relative_path(compile_only_function, ".cpp");
+            source::GeneratedSourceRepository::function_source_relative_path(dispatch_function, ".cpp");
         const auto header_path =
-            source::GeneratedSourceRepository::function_source_relative_path(compile_only_function, ".h");
+            source::GeneratedSourceRepository::function_source_relative_path(dispatch_function, ".h");
         const auto implementation_layout =
             wait_for_generated_source_file_layout(migration_service, implementation_path.generic_string());
         const auto header_layout = wait_for_generated_source_file_layout(migration_service, header_path.generic_string());
@@ -3076,12 +3229,32 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(qsort_text.find("param_3"), std::string::npos) << qsort_text;
     EXPECT_NE(qsort_text.find("param_4"), std::string::npos) << qsort_text;
     EXPECT_EQ(qsort_text.find("qsort(void)"), std::string::npos) << qsort_text;
-    // Match qsort's four typed parameters from FUN_140002200.md. GZF stores the callback as an anonymous
-    // FunctionDefinition rather than the PDB-only alias, and collision-safe imported scalar names may carry suffixes.
+    // The generated signature names the projected FunctionDefinition. Verify both its use here and its emitted
+    // definition so a callback with the wrong argument or return types cannot pass under the same name.
     EXPECT_EQ(canonical_source_tokens(qsort_signature),
               canonical_source_tokens("void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
-                                      "int4 (__cdecl *param_4)(void_t *, void_t *))"))
+                                      "::func::__cdecl_int_void_ptr_void_ptr* param_4)"))
         << qsort_signature;
+    constexpr std::string_view qsort_callback_alias{"using __cdecl_int_void_ptr_void_ptr ="};
+    const auto qsort_callback_definition =
+        canonical_source_tokens("using __cdecl_int_void_ptr_void_ptr = int4 __cdecl (void_t *, void_t *);");
+    bool qsort_callback_type_matches{};
+    for (const auto& file : std::filesystem::directory_iterator(generated_root / "types" / "ghidra" / "func")) {
+        if (!file.is_regular_file() || file.path().extension() != ".h")
+            continue;
+        std::ifstream header{file.path(), std::ios::binary};
+        const std::string text{std::istreambuf_iterator<char>{header}, std::istreambuf_iterator<char>{}};
+        const auto alias_start = text.find(qsort_callback_alias);
+        const auto alias_end = alias_start == std::string::npos ? std::string::npos : text.find(';', alias_start);
+        if (alias_end == std::string::npos)
+            continue;
+        if (canonical_source_tokens(std::string_view{text}.substr(alias_start, alias_end - alias_start + 1U)) ==
+            qsort_callback_definition) {
+            qsort_callback_type_matches = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(qsort_callback_type_matches) << qsort_signature;
 
     const auto canonical_events = (*database)->query_text_rows(
         "SELECT event_type,COUNT(*) FROM event_history WHERE project_id=? AND event_type IN "

@@ -38,10 +38,12 @@ PDB analysis groups source-declarable types into bounded, manual namespace heade
 
 The parent runtime and build workflow are documented in [`../README.md`](../README.md) and [`../../build.bat`](../../build.bat). Markdown contract reports use the shared policy in [`../../tests/README.md`](../../tests/README.md).
 
-When a migrated x86 function has a one-byte imported body whose first decoded instruction does not fit and whose
-adjacent range cannot safely be claimed, the decompilation task preserves the canonical function range but sends an
-empty body in its request snapshot. The decompiler then records an explicitly labeled compile-only fallback with an
-`unsupported` diagnostic, allowing generated source files to compile without presenting the missing behavior as
-recovered. See [`project_session.cppm`](project_session.cppm), the paired Ghidra reports in
+For a one-byte imported x86 function, the task probes at most one instruction in executable memory. A complete
+terminating instruction can extend the request when its trailing bytes have no indexed function owner or saved
+instruction. The probe checks at most 14 trailing addresses in one bounded query. The existing adjacent-body
+path also permits an exact contiguous local range when the request can recover it safely. When neither check
+establishes a complete instruction, the request uses the explicit compile-only fallback and an `unsupported`
+diagnostic. These choices preserve the canonical range and its artifact identity. See
+[`project_session.cppm`](project_session.cppm), the paired Ghidra reports in
 [`../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/`](../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/),
 and the migration integration coverage in [`../rpc/tests/integration/backend_service_project_tests.cppm`](../rpc/tests/integration/backend_service_project_tests.cppm).
