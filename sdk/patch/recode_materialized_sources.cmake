@@ -272,6 +272,21 @@ add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
 )
+add_executable(ReCodeImportedApiFixture "${CMAKE_CURRENT_LIST_DIR}/imported_api_compile_fixture.cpp")
+target_compile_features(ReCodeImportedApiFixture PRIVATE cxx_std_23)
+target_include_directories(ReCodeImportedApiFixture PRIVATE "${RECODE_MATERIALIZED_ROOT}")
+set_property(TARGET ReCodeImportedApiFixture PROPERTY CXX_SCAN_FOR_MODULES OFF)
+set_target_properties(ReCodeImportedApiFixture PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
+)
+foreach(configuration Debug Release RelWithDebInfo MinSizeRel)
+    string(TOUPPER "${configuration}" configuration_upper)
+    set_target_properties(ReCodeImportedApiFixture PROPERTIES
+        "RUNTIME_OUTPUT_DIRECTORY_${configuration_upper}" "${CMAKE_SOURCE_DIR}/bin"
+        "PDB_OUTPUT_DIRECTORY_${configuration_upper}" "${CMAKE_SOURCE_DIR}/bin"
+    )
+endforeach()
 set(RECODE_RUNNABLE_ENTRY_SOURCE "" CACHE FILEPATH
     "Explicit translation unit providing main for the strict recovered-source target")
 if(RECODE_RUNNABLE_ENTRY_SOURCE)

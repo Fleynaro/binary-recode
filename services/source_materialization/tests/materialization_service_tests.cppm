@@ -1233,7 +1233,7 @@ TEST(SourceMaterializationService, RegeneratesFunctionHeaderFromDurableArtifactW
     EXPECT_EQ(output->files.front().source_map.front().entity_id, "function.main");
 }
 
-TEST(SourceMaterializationService, EmitsCompilableThrowingStubForImportedSymbolWithoutPrototype) {
+TEST(SourceMaterializationService, EmitsThrowingFallbackForImportedSymbolWithoutPrototype) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
     auto function = input.functions.front();
@@ -1291,9 +1291,10 @@ TEST(SourceMaterializationService, ValueInitializesOmittedArgumentsForImportedAp
     ASSERT_EQ(output->files.size(), 1U);
     EXPECT_NE(output->files.front().content.find("dwFlsIndex = {}"), std::string::npos)
         << output->files.front().content;
-    EXPECT_NE(output->files.front().content.find("No implementation for imported API KERNEL32_DLL::FlsGetValue"),
-              std::string::npos)
-        << output->files.front().content;
+    EXPECT_NE(output->files.front().content.find(
+                  "inline ::int32 FlsGetValue(::int32 dwFlsIndex = {}) { return "
+                  "::re::imported_api<decltype(&FlsGetValue), \"KERNEL32.DLL\", \"FlsGetValue\">{}(dwFlsIndex); }"),
+              std::string::npos) << output->files.front().content;
 }
 
 TEST(SourceMaterializationService, OmitsCallDispatchHelpersFromBuiltins) {

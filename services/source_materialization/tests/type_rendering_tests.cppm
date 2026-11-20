@@ -736,6 +736,11 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
     EXPECT_EQ(header.find("using long ="), std::string::npos) << header;
     EXPECT_NE(header.find("using wchar_t_ = wchar_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("namespace re {"), std::string::npos) << header;
+    EXPECT_NE(header.find("class imported_api_module"), std::string::npos) << header;
+    EXPECT_NE(header.find("class imported_api {"), std::string::npos) << header;
+    EXPECT_NE(header.find("::LoadLibraryW(name)"), std::string::npos) << header;
+    EXPECT_NE(header.find("::GetProcAddress(imported_api_module<Library>::get(), Name.value)"),
+              std::string::npos) << header;
     EXPECT_NE(header.find("class subpiece_reference"), std::string::npos) << header;
     EXPECT_NE(header.find("operator=(Result value) noexcept"), std::string::npos) << header;
     EXPECT_NE(header.find("Width <= 16U"), std::string::npos) << header;
@@ -1812,10 +1817,10 @@ TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesThe
     EXPECT_EQ(imported_header.find("#include <stdexcept>"), std::string::npos) << imported_header;
     EXPECT_NE(imported_header.find("inline int4 __stdcall WriteFile(int4 hFile"), std::string::npos)
         << imported_header;
-    EXPECT_NE(imported_header.find("throw \"No implementation for imported API"),
-              std::string::npos)
-        << imported_header;
-    EXPECT_NE(imported_header.find("KERNEL32"), std::string::npos) << imported_header;
+    EXPECT_NE(imported_header.find(
+                  "return ::re::imported_api<decltype(&WriteFile), \"KERNEL32.DLL\", \"WriteFile\">{}(hFile);"),
+              std::string::npos) << imported_header;
+    EXPECT_EQ(imported_header.find("No implementation for imported API"), std::string::npos) << imported_header;
     EXPECT_EQ(imported_header.find("using KERNEL32_DLL::WriteFile;"), std::string::npos) << imported_header;
 
     core::FunctionSnapshot invalid_name_function;
