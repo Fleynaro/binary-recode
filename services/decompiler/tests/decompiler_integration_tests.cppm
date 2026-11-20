@@ -2293,6 +2293,106 @@ TEST(DecompilerLowPcode, EmitsStaticCastForOpaqueCallResultAssignedToGlobalPoint
         << run->result.c_source;
 }
 
+TEST(DecompilerLowPcode, RoutesUnrelatedCallResultToGlobalThroughVoidPointer) {
+    constexpr std::uint64_t entry = 0x4180;
+    constexpr std::uint64_t callee_entry = 0x4190;
+    constexpr std::uint64_t global_address = 0x2120;
+    const Storage result{"registers", 0, 8};
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::operation(PcodeOpcode::call, result, {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::STORE(advanced_const(global_address, 8), result, "data"));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(pointer_type("uint8_t **", "uint8_t *"));
+    const auto callee = make_prototype("generic_lowpcode_cc", "int8_t *", std::nullopt, {});
+    SymbolDescription function_symbol;
+    function_symbol.address = function_symbol.identity = callee_entry;
+    function_symbol.name = "get_bytes";
+    function_symbol.kind = SymbolKind::function;
+    SymbolDescription global;
+    global.address = global.identity = global_address;
+    global.name = "typed_global";
+    global.kind = SymbolKind::data;
+    global.size = 8;
+    global.type_name = "uint8_t **";
+    auto providers = advanced_metadata(entry, "void", result, {}, std::move(types), {{callee_entry, callee}},
+                                       {std::move(function_symbol), std::move(global)});
+    providers.analysis_options.cpp_features_enabled = true;
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "unrelated_call_result", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    const auto& source = run->result.c_source;
+    EXPECT_TRUE(source.contains("typed_global = static_cast<uint8_t **>(static_cast<void *>(") ||
+                source.contains("typed_global = (uint8_t **)get_bytes();")) << source;
+    EXPECT_FALSE(source.contains("typed_global = static_cast<uint8_t **>(get_bytes());")) << source;
+}
+
+TEST(DecompilerLowPcode, EmitsTypedNullForFixedPrototypeCallInCppMode) {
+    constexpr std::uint64_t entry = 0x4140;
+    constexpr std::uint64_t callee_entry = 0x4150;
+    const Storage result{"registers", 0, 4};
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(advanced_reg(0x10, 8), advanced_const(0, 8)));
+    program.add(low_pcode::operation(PcodeOpcode::call, result, {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(result));
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    const auto callee = make_prototype("generic_lowpcode_cc", "int32_t", result,
+                                     advanced_parameters({{"value", "int8_t *", 0x10, 8}}));
+    SymbolDescription symbol;
+    symbol.address = callee_entry;
+    symbol.identity = callee_entry;
+    symbol.kind = SymbolKind::function;
+    symbol.name = "select_value";
+    auto providers = advanced_metadata(entry, "int32_t", result, {}, std::move(types),
+                                       {{callee_entry, callee}}, {std::move(symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_null_call", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("select_value(static_cast<int8_t *>(nullptr))"), std::string::npos)
+        << run->result.c_source;
+}
+
+TEST(DecompilerLowPcode, LowersSquareRootOpcodeToQualifiedHelperOnlyInCppMode) {
+    for (const bool cpp : {false, true}) {
+        constexpr std::uint64_t entry = 0x4160;
+        const Storage input{"registers", 0x10, 8};
+        const Storage output{"registers", 0, 8};
+        AdvancedLowPcodeProgram program{entry};
+        program.add(low_pcode::FLOAT_SQRT(output, input));
+        program.add(low_pcode::RETURN(output));
+        auto types = advanced_common_types();
+        types.push_back(legacy_type("double", 8, TypeKind::floating_point));
+        auto providers = advanced_metadata(entry, "double", output,
+                                           advanced_parameters({{"value", "double", 0x10, 8}}), std::move(types));
+        providers.analysis_options.cpp_features_enabled = cpp;
+        const auto run = run_advanced_low_pcode(entry, std::move(program), "square_root", std::move(providers));
+        ASSERT_TRUE(run.has_value());
+        EXPECT_NE(run->result.c_source.find(cpp ? "::re::sqrt(" : "SQRT("), std::string::npos)
+            << run->result.c_source;
+    }
+}
+
+TEST(DecompilerLowPcode, EmitsScopedConstantFromRecoveredEnumInCppMode) {
+    constexpr std::uint64_t entry = 0x4170;
+    const Storage output{"registers", 0, 1};
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::INT_EQUAL(output, advanced_reg(0x10, 4), advanced_const(2, 4)));
+    program.add(low_pcode::RETURN(output));
+    auto types = advanced_common_types();
+    auto mode = legacy_type("lighting::Mode", 4, TypeKind::enumeration);
+    mode.enum_values.push_back({"uninitialized", 2});
+    types.push_back(std::move(mode));
+    auto providers = advanced_metadata(entry, "bool", output,
+        advanced_parameters({{"mode", "lighting::Mode", 0x10, 4}}), std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "read_mode", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("lighting::Mode::uninitialized"), std::string::npos)
+        << run->result.c_source;
+}
+
 /// Keeps the direct call and its compact C cast when the decompiler supplies a receiver conversion.
 TEST(DecompilerLowPcode, KeepsDirectCallAndCompactReceiverConversionInCppMode) {
     constexpr std::uint64_t entry = 0x40a3;
@@ -2743,7 +2843,9 @@ TEST(DecompilerLowPcode, CastsOpaquePointerBeforeIndirectCallInCppMode) {
     EXPECT_NE(run->result.c_source.find("reinterpret_cast<"), std::string::npos) << run->result.c_source;
     EXPECT_NE(run->result.c_source.find("reinterpret_cast<void (*)(void)>"), std::string::npos)
         << run->result.c_source;
-    EXPECT_NE(run->result.c_source.find("callback))();"), std::string::npos)
+    EXPECT_NE(run->result.c_source.find("(*::re::unverified_call_target(reinterpret_cast<"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("callback)))();"), std::string::npos)
         << run->result.c_source;
 }
 

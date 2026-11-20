@@ -3532,7 +3532,8 @@ protected:
     bool cppPointerCastNeedsVoidIntermediate(Datatype* target, Datatype* source) const;
     void pushCppStaticCastStart(Datatype* target, const PcodeOp* op);
     void pushCppReinterpretCastStart(Datatype* target, const PcodeOp* op);
-    void pushCppStaticCast(Datatype* target, const Varnode* source, const PcodeOp* op);
+    void pushCppPointerConversionStart(Datatype* target, Datatype* source, const PcodeOp* op);
+    void pushCppCallArgument(const Varnode* source, const PcodeOp* op, ProtoParameter* parameter);
     void pushCppRequiredCast(Datatype* target, const Varnode* source, const PcodeOp* op);
     void pushCastedVn(Datatype* castTarget, const Varnode* vn, const PcodeOp* op, uint4 m) override;
     void pushCppCallOutputCastStart(Datatype* target, const PcodeOp* op);
@@ -29019,7 +29020,8 @@ Datatype* PrintC::cppEffectiveSourceType(const Varnode* source, const PcodeOp* o
     }
     // CPUI_INDIRECT is a COPY with a side-effect dependency. The dependency is P-Code bookkeeping, not part of
     // the value's C++ type; preserve the value type from input 0 when HighType propagation widened the output.
-    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_INDIRECT && definition->numInput() >= 1 &&
+    if (definition != (const PcodeOp*)0 && definition->code() == CPUI_INDIRECT &&
+        !definition->isIndirectCreation() && definition->numInput() >= 1 &&
         definition->getIn(0)->getSize() == source->getSize()) {
         Datatype* indirect_type = cppEffectiveSourceType(definition->getIn(0), op);
         if (indirect_type != (Datatype*)0 && indirect_type->getSize() == source->getSize())
@@ -29831,13 +29833,17 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
         return type;
     };
     Datatype* target_type = cppScalarPointerValueType(target, source->getSize(), op);
-    Datatype* source_type = cppScalarPointerValueType(cppEffectiveSourceType(source, op),
-                                                      source->getSize(), op);
+    Datatype* source_type = cppEffectiveSourceType(source, op);
+    Datatype* source_root = resolve_typedef(source_type);
+    if (source_root != nullptr && source_root->getMetatype() != TYPE_ARRAY)
+        source_type = cppScalarPointerValueType(source_type, source->getSize(), op);
+    Datatype* emitted_target = target_type;
     target_type = resolve_typedef(target_type);
     source_type = resolve_typedef(source_type);
     const auto* target_pointer = dynamic_cast<const TypePointer*>(target_type);
     const TypePointer* source_pointer = dynamic_cast<const TypePointer*>(source_type);
-    Datatype* emitted_target = target_pointer != nullptr ? target_type : target;
+    if (target_pointer == nullptr)
+        emitted_target = target;
     if (target_pointer != nullptr && source_pointer == nullptr) {
         const auto* source_array = dynamic_cast<const TypeArray*>(source_type);
         if (source_array != nullptr && source_array->getBase() != (Datatype*)0) {
@@ -29866,25 +29872,8 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
     }
 
     if (target_pointer != nullptr && source_pointer != nullptr) {
-        Datatype* target_pointee = resolve_typedef(target_pointer->getPtrTo());
-        Datatype* source_pointee = resolve_typedef(source_pointer->getPtrTo());
-        const bool function_pointer = target_pointee != (Datatype*)0 && source_pointee != (Datatype*)0 &&
-                                      (target_pointee->getMetatype() == TYPE_CODE ||
-                                       source_pointee->getMetatype() == TYPE_CODE);
-        if (function_pointer) {
-            push_reinterpret_start(emitted_target);
-            pushVn(source, op, mods);
-            return;
-        }
-        if (cppPointerCastNeedsVoidIntermediate(emitted_target, source_type)) {
-            Datatype* intermediate = glb->types->getTypePointer(
-                source_pointer->getSize(), glb->types->getTypeVoid(), source_pointer->getWordSize());
-            pushCppStaticCastStart(emitted_target, op);
-            pushCppStaticCastStart(intermediate, op);
-            pushVn(source, op, mods);
-            return;
-        }
-        pushCppStaticCast(emitted_target, source, op);
+        pushCppPointerConversionStart(emitted_target, source_type, op);
+        pushVn(source, op, mods);
         return;
     }
 
@@ -30003,6 +29992,30 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
 /// Applies a queued C++ cast while the containing expression is resolving its RPN inputs.
 void PrintC::pushCastedVn(Datatype* castTarget, const Varnode* vn, const PcodeOp* op, uint4 m) {
     static_cast<void>(m); // The pending node has already installed this modifier set in the printer.
+    if (op != nullptr && op->isCall()) {
+        if (op->code() == CPUI_CALLIND && vn == op->getIn(0)) {
+            const auto* prototype = op->getParent()->getFuncdata()->getCallSpecs(op);
+            if (prototype == nullptr || !prototype->isInputLocked() || !prototype->isOutputLocked() ||
+                (!prototype->isDotdotdot() && op->numInput() - 1 > prototype->numParams()) ||
+                (op->getOut() != nullptr && prototype->getOutputType()->getMetatype() == TYPE_VOID)) {
+                pushOp(&function_call, op);
+                pushAtom(Atom("::re::unverified_call_target", optoken, EmitMarkup::funcname_color, op));
+            }
+        } else {
+            const auto* value = vn->isWritten() && vn->getDef()->code() == CPUI_CAST
+                                    ? vn->getDef()->getIn(0) : vn;
+            if (value->isConstant() && value->getOffset() == 0) {
+                Datatype* resolved = castTarget;
+                while (resolved->getTypedef() != nullptr)
+                    resolved = resolved->getTypedef();
+                if (dynamic_cast<TypePointer*>(resolved) != nullptr) {
+                    pushCppStaticCastStart(castTarget, op);
+                    pushAtom(Atom("nullptr", vartoken, EmitMarkup::const_color, op, value));
+                    return;
+                }
+            }
+        }
+    }
     pushCppRequiredCast(castTarget, vn, op);
 }
 
@@ -30031,13 +30044,7 @@ void PrintC::pushCppCallOutputCastStart(Datatype* target, const PcodeOp* op) {
     const auto* target_pointer = dynamic_cast<const TypePointer*>(target);
     const auto* source_pointer = dynamic_cast<const TypePointer*>(source);
     if (target_pointer != nullptr && source_pointer != nullptr) {
-        Datatype* target_pointee = resolve_typedef(target_pointer->getPtrTo());
-        Datatype* source_pointee = resolve_typedef(source_pointer->getPtrTo());
-        if ((target_pointee != (Datatype*)0 && target_pointee->getMetatype() == TYPE_CODE) ||
-            (source_pointee != (Datatype*)0 && source_pointee->getMetatype() == TYPE_CODE))
-            pushCppReinterpretCastStart(original_target, op);
-        else
-            pushCppStaticCastStart(original_target, op);
+        pushCppPointerConversionStart(original_target, source, op);
         return;
     }
     if (target_pointer != nullptr) {
@@ -30107,36 +30114,57 @@ void PrintC::pushCppReinterpretCastStart(Datatype* target, const PcodeOp* op) {
     pushType(target);
 }
 
-/// Pushes a typed native static_cast expression onto the C printer's RPN stack.
-void PrintC::pushCppStaticCast(Datatype* target, const Varnode* source, const PcodeOp* op) {
-    Datatype* source_type = source->getHighTypeReadFacing(op);
-    while (source_type != (Datatype*)0 && source_type->getTypedef() != (Datatype*)0)
-        source_type = source_type->getTypedef();
-    const auto* source_pointer = dynamic_cast<const TypePointer*>(source_type);
-    if (source_pointer == nullptr) {
-        const auto* source_array = dynamic_cast<const TypeArray*>(source_type);
-        Datatype* resolved_target = target;
-        while (resolved_target != (Datatype*)0 && resolved_target->getTypedef() != (Datatype*)0)
-            resolved_target = resolved_target->getTypedef();
-        const auto* target_pointer = dynamic_cast<const TypePointer*>(resolved_target);
-        if (source_array != nullptr && target_pointer != nullptr && source_array->getBase() != (Datatype*)0) {
-            source_type = glb->types->getTypePointer(target_pointer->getSize(), source_array->getBase(),
-                                                    target_pointer->getWordSize());
-            source_pointer = dynamic_cast<const TypePointer*>(source_type);
-        }
-    }
-    if (cppPointerCastNeedsVoidIntermediate(target, source->getHighTypeReadFacing(op))) {
-        if (source_pointer != nullptr) {
-            Datatype* void_type = glb->types->getTypeVoid();
-            Datatype* intermediate = glb->types->getTypePointer(
-                source_pointer->getSize(), void_type, source_pointer->getWordSize());
-            pushCppStaticCastStart(target, op);
-            pushCppStaticCastStart(intermediate, op);
-            pushVn(source, op, mods);
-            return;
-        }
+/// Emits the same pointer conversion for an ordinary operand and a fixed-prototype call result.
+void PrintC::pushCppPointerConversionStart(Datatype* target, Datatype* source, const PcodeOp* op) {
+    const auto pointer_pointee = [](Datatype* type) -> const Datatype* {
+        while (type != nullptr && type->getTypedef() != nullptr)
+            type = type->getTypedef();
+        auto* pointer = dynamic_cast<TypePointer*>(type);
+        type = pointer == nullptr ? nullptr : pointer->getPtrTo();
+        while (type != nullptr && type->getTypedef() != nullptr)
+            type = type->getTypedef();
+        return type;
+    };
+    const auto* from = pointer_pointee(source);
+    const auto* to = pointer_pointee(target);
+    if ((from != nullptr && from->getMetatype() == TYPE_CODE) ||
+        (to != nullptr && to->getMetatype() == TYPE_CODE)) {
+        pushCppReinterpretCastStart(target, op);
+        return;
     }
     pushCppStaticCastStart(target, op);
+    if (cppPointerCastNeedsVoidIntermediate(target, source)) {
+        while (source->getTypedef() != nullptr)
+            source = source->getTypedef();
+        const auto* pointer = static_cast<const TypePointer*>(source);
+        pushCppStaticCastStart(glb->types->getTypePointer(
+            pointer->getSize(), glb->types->getTypeVoid(), pointer->getWordSize()), op);
+    }
+}
+
+/// A call can select an overload. Print a pointer-typed null with the selected prototype's parameter type.
+void PrintC::pushCppCallArgument(const Varnode* source, const PcodeOp* op, ProtoParameter* parameter) {
+    if (option_cpp_features) {
+        const auto* value = source;
+        if (source->isWritten() && source->getDef()->code() == CPUI_CAST)
+            value = source->getDef()->getIn(0);
+        if (value->isConstant() && value->getOffset() == 0) {
+            Datatype* type = parameter == nullptr ? cppEffectiveSourceType(source, op) : parameter->getType();
+            Datatype* resolved = type;
+            while (resolved != nullptr && resolved->getTypedef() != nullptr)
+                resolved = resolved->getTypedef();
+            if (dynamic_cast<TypePointer*>(resolved) != nullptr) {
+                queueVnWithCppCast(source, op, mods, type);
+                return;
+            }
+        }
+        if (parameter != nullptr) {
+            if (Datatype* cast = cppRequiredCastTarget(parameter->getType(), source, op)) {
+                queueVnWithCppCast(source, op, mods, cast);
+                return;
+            }
+        }
+    }
     pushVn(source, op, mods);
 }
 
@@ -30148,7 +30176,8 @@ void PrintC::opFunc(const PcodeOp* op) {
     pushOp(&function_call, op);
     // Using function syntax but don't markup the name as
     // a normal function call
-    string nm = op->getOpcode()->getOperatorName(op);
+    string nm = option_cpp_features && op->code() == CPUI_FLOAT_SQRT
+                    ? "::re::sqrt" : op->getOpcode()->getOperatorName(op);
     pushAtom(Atom(nm, optoken, EmitMarkup::no_color, op));
     if (op->numInput() > 0) {
         for (int4 i = 0; i < op->numInput() - 1; ++i)
@@ -30518,13 +30547,7 @@ void PrintC::opCall(const PcodeOp* op) {
             ProtoParameter* parameter = i - 1 < argument_prototype->numParams()
                                             ? argument_prototype->getParam(i - 1)
                                             : (ProtoParameter*)0;
-            Datatype* cast_target = parameter != (ProtoParameter*)0
-                                        ? cppRequiredCastTarget(parameter->getType(), op->getIn(i), op)
-                                        : (Datatype*)0;
-            if (cast_target != (Datatype*)0)
-                queueVnWithCppCast(op->getIn(i), op, mods, cast_target);
-            else
-                pushVn(op->getIn(i), op, mods);
+            pushCppCallArgument(op->getIn(i), op, parameter);
         }
     } else // Push empty token for void
         pushAtom(Atom(EMPTY_STRING, blanktoken, EmitMarkup::no_color));
@@ -30606,26 +30629,14 @@ void PrintC::opCallind(const PcodeOp* op) {
             ProtoParameter* parameter = i - 1 < emitted_argument_prototype->numParams()
                                             ? emitted_argument_prototype->getParam(i - 1)
                                             : (ProtoParameter*)0;
-            Datatype* cast_target = parameter != (ProtoParameter*)0
-                                        ? cppRequiredCastTarget(parameter->getType(), op->getIn(i), op)
-                                        : (Datatype*)0;
-            if (cast_target != (Datatype*)0)
-                queueVnWithCppCast(op->getIn(i), op, mods, cast_target);
-            else
-                pushVn(op->getIn(i), op, mods);
+            pushCppCallArgument(op->getIn(i), op, parameter);
         }
     } else if (count == 1) { // One parameter
         const int4 input_slot = skip == 1 ? 2 : 1;
         ProtoParameter* parameter = input_slot - 1 < emitted_argument_prototype->numParams()
                                         ? emitted_argument_prototype->getParam(input_slot - 1)
                                         : (ProtoParameter*)0;
-        Datatype* cast_target = parameter != (ProtoParameter*)0
-                                    ? cppRequiredCastTarget(parameter->getType(), op->getIn(input_slot), op)
-                                    : (Datatype*)0;
-        if (cast_target != (Datatype*)0)
-            queueVnWithCppCast(op->getIn(input_slot), op, mods, cast_target);
-        else
-            pushVn(op->getIn(input_slot), op, mods);
+        pushCppCallArgument(op->getIn(input_slot), op, parameter);
         push_indirect_target();
     } else { // A void function
         push_indirect_target();
@@ -31700,6 +31711,19 @@ void PrintC::pushEnumConstant(uintb val, const TypeEnum* ct, tagtype tag, const 
     TypeEnum::Representation rep;
 
     ct->getMatches(val, rep);
+    if (option_cpp_features && !ct->getName().empty()) {
+        if (rep.matchname.size() == 1U && !rep.complement && rep.shiftAmount == 0) {
+            const auto& type_name = ct->getDisplayName();
+            const auto enumerator = (type_name.starts_with("::") ? "" : "::") +
+                                    type_name + "::" + rep.matchname.front();
+            pushAtom(Atom(enumerator, tag, EmitMarkup::const_color, op, vn, val));
+        } else {
+            // Scoped enums do not provide bitwise operators. Preserve the exact recovered representation.
+            pushCppStaticCastStart(const_cast<TypeEnum*>(ct), op);
+            push_integer(val, ct->getSize(), false, tag, vn, op, ct->getDisplayFormat());
+        }
+        return;
+    }
     if (rep.matchname.size() > 0) {
         if (rep.shiftAmount != 0)
             pushOp(&shift_right, op);

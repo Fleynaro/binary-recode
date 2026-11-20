@@ -1143,7 +1143,6 @@ private:
 
     struct NativeTypeSpellings final {
         std::vector<std::pair<std::string, std::string>> values;
-        std::vector<std::pair<std::string, std::string>> enum_values;
         core::NamespacePathMappingIndex namespace_paths;
         bool truncated{};
     };
@@ -1164,13 +1163,6 @@ private:
         std::unordered_map<std::string, NativeTypeSpellingCandidate> spellings_by_native_name;
         std::unordered_map<std::string, std::string> namespaces_by_native_path;
         std::unordered_set<std::string> ambiguous_namespaces;
-        struct EnumValueSpelling final {
-            std::string source_name;
-            bool global_namespace{};
-            bool ambiguous{};
-        };
-        std::unordered_map<std::string, EnumValueSpelling> enum_spellings_by_name;
-        std::unordered_set<std::string> ambiguous_enum_names;
         spellings_by_native_name.reserve(std::min(maximum_spellings, types.size()));
         namespaces_by_native_path.reserve(std::min(maximum_spellings, types.size()));
         const auto add = [&](std::string_view native_name, std::string_view source_name,
@@ -1236,28 +1228,6 @@ private:
             } else if (type.namespace_name.empty()) {
                 namespace_priority = 1U;
             }
-            if (type.kind == core::DataTypeKind::enumeration) {
-                const auto enum_name = emitted_namespace.empty()
-                                           ? "::" + emitted_name
-                                           : "::" + emitted_namespace + "::" + emitted_name;
-                for (const auto& value : type.enum_values) {
-                    if (value.name.empty() || ambiguous_enum_names.contains(value.name))
-                        continue;
-                    const auto qualified_value = enum_name + "::" + TypeRendering::source_identifier(value.name);
-                    const bool global_namespace = type.namespace_name.empty();
-                    const auto [position, inserted] = enum_spellings_by_name.emplace(
-                        value.name, EnumValueSpelling{qualified_value, global_namespace, false});
-                    if (inserted || position->second.source_name == qualified_value)
-                        continue;
-                    if (global_namespace && !position->second.global_namespace) {
-                        position->second = EnumValueSpelling{qualified_value, true, false};
-                    } else if (!position->second.global_namespace && !global_namespace) {
-                        position->second.ambiguous = true;
-                    } else if (position->second.global_namespace) {
-                        position->second.ambiguous = true;
-                    }
-                }
-            }
             const auto add_name_family = [&](std::string_view name) {
                 if (name.empty() || (name.front() != '_' && !TypeRendering::is_host_global_type_name(name)))
                     return;
@@ -1283,8 +1253,7 @@ private:
             if (!type.source_name.empty() && type.source_name != type.name)
                 add_name_family(type.source_name);
             if (spellings_by_native_name.size() >= maximum_spellings ||
-                namespaces_by_native_path.size() >= maximum_spellings ||
-                enum_spellings_by_name.size() >= maximum_spellings) {
+                namespaces_by_native_path.size() >= maximum_spellings) {
                 result.truncated = true;
                 break;
             }
@@ -1295,12 +1264,7 @@ private:
             if (!candidate.ambiguous && candidate.requires_rewrite)
                 result.values.emplace_back(std::move(native_name), std::move(candidate.source_name));
         result.namespace_paths.current_by_original = std::move(namespaces_by_native_path);
-        result.enum_values.reserve(enum_spellings_by_name.size());
-        for (auto& [native_name, spelling] : enum_spellings_by_name)
-            if (!spelling.ambiguous)
-                result.enum_values.emplace_back(std::move(native_name), std::move(spelling.source_name));
         std::ranges::sort(result.values, {}, &std::pair<std::string, std::string>::first);
-        std::ranges::sort(result.enum_values, {}, &std::pair<std::string, std::string>::first);
         return result;
     }
 
@@ -2842,6 +2806,98 @@ private:
                 }
                 return false;
             };
+            struct ExpressionType {
+                const core::DataTypeDescriptor* descriptor{};
+                std::size_t pointer_depth{};
+            };
+            const auto resolve_alias = [&find_type_by_identity_or_source_name](const core::DataTypeDescriptor* type) {
+                for (std::size_t depth{}; type && type->kind == core::DataTypeKind::typedef_type && depth < 32U;
+                     ++depth)
+                    type = find_type_by_identity_or_source_name(type->element_type);
+                return type;
+            };
+            std::map<std::string, ExpressionType, std::less<>> expression_roots;
+            const auto add_root = [&](std::string_view name, std::string_view spelling) {
+                std::size_t pointer_depth{};
+                while (!spelling.empty()) {
+                    if (spelling.ends_with('*')) {
+                        spelling.remove_suffix(1U);
+                        ++pointer_depth;
+                    } else if (std::isspace(static_cast<unsigned char>(spelling.back())) != 0) {
+                        spelling.remove_suffix(1U);
+                    } else {
+                        break;
+                    }
+                }
+                if (const auto* type = resolve_alias(find_type_by_identity_or_source_name(spelling)))
+                    expression_roots.try_emplace(TypeRendering::source_identifier(name),
+                                                 ExpressionType{type, pointer_depth});
+            };
+            for (const auto& variable : mapped_function.variables)
+                add_root(variable.name, variable.type.value());
+            if (signature)
+                for (const auto& parameter : signature->parameters)
+                    add_root(parameter.name, parameter.type.value());
+            if (const auto receiver = GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(definition))
+                add_root("this_", *receiver + "*");
+            const auto native_locals = SourceTextRewriter::collect_simple_declared_variables(
+                definition, maximum_definition_bytes);
+            for (const auto& local : native_locals)
+                add_root(local.name, local.type_spelling);
+            const auto indirect = [&](ExpressionType type, bool array_allowed) -> ExpressionType {
+                if (type.pointer_depth != 0U) {
+                    --type.pointer_depth;
+                    return type;
+                }
+                if (type.descriptor && (type.descriptor->kind == core::DataTypeKind::pointer ||
+                    (array_allowed && type.descriptor->kind == core::DataTypeKind::array)))
+                    return {resolve_alias(find_type_by_identity_or_source_name(type.descriptor->element_type)), 0U};
+                return {};
+            };
+            const auto field = [](ExpressionType owner, std::string_view member) -> const core::DataTypeField* {
+                if (owner.pointer_depth != 0U || !owner.descriptor)
+                    return nullptr;
+                const auto& fields = owner.descriptor->fields;
+                const auto found = std::ranges::find(fields, member, &core::DataTypeField::name);
+                return found == fields.end() ? nullptr : &*found;
+            };
+            const auto resolve_member = [&](std::string_view operand, std::string_view member, bool pointer)
+                -> const core::DataTypeField* {
+                const auto path_separator = operand.find_first_of(".[-");
+                const auto root = expression_roots.find(operand.substr(0U, path_separator));
+                if (root == expression_roots.end())
+                    return nullptr;
+                auto type = root->second;
+                if (path_separator != std::string_view::npos)
+                    operand.remove_prefix(path_separator);
+                else
+                    operand = {};
+                for (std::size_t depth{}; !operand.empty() && depth < 32U; ++depth) {
+                    if (operand.starts_with('[')) {
+                        const auto close = operand.find(']');
+                        if (close == std::string_view::npos)
+                            return nullptr;
+                        operand.remove_prefix(close + 1U);
+                        type = indirect(type, true);
+                        continue;
+                    }
+                    if (operand.starts_with("->")) {
+                        type = indirect(type, false);
+                        operand.remove_prefix(2U);
+                    } else if (operand.starts_with('.')) {
+                        operand.remove_prefix(1U);
+                    } else {
+                        return nullptr;
+                    }
+                    const auto separator = operand.find_first_of(".[-");
+                    const auto* selected = field(type, operand.substr(0U, separator));
+                    if (selected == nullptr)
+                        return nullptr;
+                    type = {resolve_alias(find_type_by_identity_or_source_name(selected->type_id)), 0U};
+                    operand = separator == std::string_view::npos ? std::string_view{} : operand.substr(separator);
+                }
+                return operand.empty() ? field(pointer ? indirect(type, false) : type, member) : nullptr;
+            };
             const auto omitted_aggregate_member_accesses = [&render_context, &find_type_by_identity_or_source_name](
                                                                 std::string_view root_name,
                                                                 std::string_view root_type_id,
@@ -2908,8 +2964,7 @@ private:
                     const auto additions = omitted_aggregate_member_accesses(parameter.name, parameter.type.value());
                     erased_aggregate_members.insert(erased_aggregate_members.end(), additions.begin(), additions.end());
                 }
-            for (const auto& local : SourceTextRewriter::collect_simple_declared_variables(
-                     definition, maximum_definition_bytes)) {
+            for (const auto& local : native_locals) {
                 auto type_spelling = std::string_view{local.type_spelling};
                 while (!type_spelling.empty() && std::isspace(static_cast<unsigned char>(type_spelling.back())) != 0)
                     type_spelling.remove_suffix(1U);
@@ -2970,8 +3025,6 @@ private:
             }
             static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
                 definition, native_spellings.values, maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
-                definition, native_spellings.enum_values, maximum_definition_bytes));
             if (signature && render_context.find_type && render_context.source_type_spelling) {
                 const auto resolve_alias = [&render_context](std::string_view id) {
                     std::set<std::string_view> visited;
@@ -3068,22 +3121,23 @@ private:
                     static_cast<void>(SourceTextRewriter::rewrite_integral_union_casts(
                         definition, body + 1U, maximum_definition_bytes, union_member));
             }
-            static_cast<void>(SourceTextRewriter::rewrite_known_msvc_enum_values(
-                definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_duplicate_namespace_qualifiers(
                 definition, maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_crt_locale_status_assignments(
-                definition, maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_wcsncmp_wide_literal_arguments(
-                definition, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_enum_member_assignments(
+                definition, maximum_definition_bytes, [&](auto receiver, auto member_name, bool pointer) {
+                    const auto* selected = resolve_member(receiver, member_name, pointer);
+                    if (selected == nullptr || !is_enum_type(selected->type_id) || !render_context.source_type_spelling)
+                        return std::string{};
+                    return render_context.source_type_spelling(selected->type_id);
+                }));
             if (signature && is_enum_type(signature->return_type.value()))
                 static_cast<void>(SourceTextRewriter::rewrite_enum_class_integer_returns(
                     definition, render_context.source_type_spelling(signature->return_type.value()),
                     maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_byte_subpiece_accesses(
-                definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_raw_subpiece_accesses(
-                definition, maximum_definition_bytes));
+                definition, maximum_definition_bytes, [&](auto receiver, auto member_name, bool pointer) {
+                    return resolve_member(receiver, member_name, pointer) != nullptr;
+                }));
             static_cast<void>(SourceTextRewriter::rewrite_integral_casts_of_materialized_subpieces(
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(
@@ -3097,8 +3151,6 @@ private:
             static_cast<void>(SourceTextRewriter::rewrite_enum_class_array_indices(
                 definition, enum_index_variables, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_ghidra_float_constants(
-                definition, maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_unqualified_sqrt_calls(
                 definition, maximum_definition_bytes));
             if (signature && (signature->this_call || signature->calling_convention.name == "__thiscall" ||
                               signature->calling_convention.name == "thiscall")) {

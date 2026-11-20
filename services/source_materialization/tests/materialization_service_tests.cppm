@@ -336,6 +336,35 @@ TEST(SourceMaterializationService, ResolvesTemporaryEnumLocalTypeByQualifiedSour
         << result->files.front().content;
 }
 
+TEST(SourceMaterializationService, PreservesLocalNamesAlsoUsedByRecoveredEnumerators) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto& function = input.functions.front();
+    core::DataTypeDescriptor mode;
+    mode.id = "type.mode";
+    mode.name = "Mode";
+    mode.namespace_name = "game";
+    mode.kind = core::DataTypeKind::enumeration;
+    mode.size = 4U;
+    mode.alignment = 4U;
+    mode.enum_values = {core::DataTypeEnumValue{"enum.mode.uninitialized", "uninitialized", 0U, 0, {}}};
+    input.types.push_back(mode);
+    function.variables.push_back(core::VariableDescription{
+        .id = core::EntityId{"local.mode"}, .name = "mode", .type = core::DataTypeId{mode.id}});
+    const std::string source =
+        "void update(void) {\n    int4 uninitialized = 3;\n"
+        "    mode = game::Mode::uninitialized;\n    use(uninitialized);\n}\n";
+    input.decompilations.front().c_source = source;
+    input.function_artifacts = {{function.key.entity.value(), source, std::nullopt}};
+
+    const auto result = renderer.materialize(input, {});
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_TRUE(result->files.front().content.contains("int4 uninitialized = 3;")) << result->files.front().content;
+    EXPECT_TRUE(result->files.front().content.contains("use(uninitialized);")) << result->files.front().content;
+    EXPECT_TRUE(result->files.front().content.contains("game::Mode::uninitialized")) << result->files.front().content;
+}
+
 TEST(SourceMaterializationService, QualifiedFunctionNameIndexesItsPhysicalSourceFile) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);

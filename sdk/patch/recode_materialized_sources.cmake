@@ -272,6 +272,27 @@ add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
 )
+set(RECODE_RUNNABLE_ENTRY_SOURCE "" CACHE FILEPATH
+    "Explicit translation unit providing main for the strict recovered-source target")
+if(RECODE_RUNNABLE_ENTRY_SOURCE)
+    if(NOT EXISTS "${RECODE_RUNNABLE_ENTRY_SOURCE}" OR IS_DIRECTORY "${RECODE_RUNNABLE_ENTRY_SOURCE}")
+        message(FATAL_ERROR "RECODE_RUNNABLE_ENTRY_SOURCE must name an existing source file providing main.")
+    endif()
+    add_executable(ReCodeRunnableSources EXCLUDE_FROM_ALL
+        ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
+        ${RECODE_MATERIALIZED_HEADER_SOURCES}
+        "${RECODE_RUNNABLE_ENTRY_SOURCE}")
+    target_compile_features(ReCodeRunnableSources PRIVATE cxx_std_23)
+    target_compile_definitions(ReCodeRunnableSources PRIVATE
+        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN RECODE_STRICT_MATERIALIZED_EXECUTION)
+    target_compile_options(ReCodeRunnableSources PRIVATE /bigobj /we4359 /we4700 /we4715)
+    target_include_directories(ReCodeRunnableSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
+    target_link_libraries(ReCodeRunnableSources PRIVATE user32 ntdll)
+    set_target_properties(ReCodeRunnableSources PROPERTIES
+        CXX_SCAN_FOR_MODULES OFF
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
+endif()
 target_compile_features(ReCodeMaterializedSources PRIVATE cxx_std_23)
 target_compile_definitions(ReCodeMaterializedSources PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(ReCodeMaterializedSources PRIVATE /bigobj)

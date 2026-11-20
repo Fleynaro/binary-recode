@@ -36,11 +36,12 @@ TEST(SourceMaterializationTextRewrite, EmitsInlineCastsForErasedCallsAndPreserve
     const std::vector<std::string> typed_parameters{"typed_callback"};
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_erased_indirect_calls(text, 4096U, typed_parameters));
-    EXPECT_NE(text.find("(*reinterpret_cast<decltype(result) (*)(...)>(erased_callback))(1, nested(2))"),
+    EXPECT_NE(text.find("(*reinterpret_cast<decltype(result) (*)(...)>(::re::unverified_call_target(erased_callback)))(1, nested(2))"),
               std::string::npos)
         << text;
-    EXPECT_NE(text.find("(*reinterpret_cast<void (*)(...)>(erased_callback))()"), std::string::npos) << text;
-    EXPECT_NE(text.find("(*reinterpret_cast<decltype(initialized) (*)(...)>(erased_callback))(3)"),
+    EXPECT_NE(text.find("(*reinterpret_cast<void (*)(...)>(::re::unverified_call_target(erased_callback)))()"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("(*reinterpret_cast<decltype(initialized) (*)(...)>(::re::unverified_call_target(erased_callback)))(3)"),
               std::string::npos)
         << text;
     EXPECT_NE(text.find("typed_result = (*typed_callback)(4);"), std::string::npos) << text;
@@ -178,35 +179,17 @@ TEST(SourceMaterializationTextRewrite, QualifiesCStyleEnumValuesForScopedCppEnum
     EXPECT_NE(text.find("\"__acrt_heap_lock\""), std::string::npos) << text;
 }
 
-TEST(SourceMaterializationTextRewrite, QualifiesKnownMsvcEnumValuesOutsideTheSelectedTypeClosure) {
-    std::string text =
-        "void f() { __acrt_lock(__acrt_locale_lock); auto status = uninitialized; "
-        "auto id = FlsGetValue_id; auto policy = AppPolicyProcessTerminationMethod_ExitProcess; "
-        "auto cleanup = _crt_exit_no_cleanup; }\n"
-        "// __acrt_locale_lock must remain a comment\n"
-        "const char* literal = \"FlsGetValue_id\";\n"
-        "void already_scoped() { auto lock = ::__acrt_lock_id::__acrt_locale_lock; }\n";
-
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_known_msvc_enum_values(text, 4096U));
-    EXPECT_NE(text.find("::acrt::lock_id::__acrt_locale_lock"), std::string::npos) << text;
-    EXPECT_NE(text.find("::crt::cached_ptd_host::locale_status::uninitialized"), std::string::npos) << text;
-    EXPECT_NE(text.find("::_anon_14174AEA::function_id::FlsGetValue_id"), std::string::npos) << text;
-    EXPECT_NE(text.find("::AppPolicyProcessTerminationMethod::AppPolicyProcessTerminationMethod_ExitProcess"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("::_crt_exit_cleanup_mode::_crt_exit_no_cleanup"), std::string::npos) << text;
-    EXPECT_NE(text.find("// __acrt_locale_lock must remain a comment"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"FlsGetValue_id\""), std::string::npos) << text;
-    EXPECT_NE(text.find("auto lock = ::__acrt_lock_id::__acrt_locale_lock;"), std::string::npos) << text;
-}
-
 TEST(SourceMaterializationTextRewrite, ConvertsRecoveredLocaleStatusAssignmentsToTheScopedEnum) {
     std::string text =
         "void f() { state._locale_status = locale_changed == 0; "
         "if (state._locale_status == uninitialized) {} "
         "// state._locale_status = false;\nconst char* note = \"_locale_status = true;\"; }";
 
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_crt_locale_status_assignments(text, 4096U));
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_enum_member_assignments(
+        text, 4096U, [](auto root, auto field, bool pointer) -> std::string {
+            return root == "state" && field == "_locale_status" && !pointer
+                       ? "::crt::cached_ptd_host::locale_status" : "";
+        }));
     EXPECT_NE(text.find("state._locale_status = static_cast<::crt::cached_ptd_host::locale_status>(locale_changed == 0);"),
               std::string::npos)
         << text;
@@ -220,17 +203,6 @@ TEST(SourceMaterializationTextRewrite, RestoresScopedEnumTypeWhenIntegerCastFeed
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_enum_class_integer_returns(text, "process_end_policy", 4096U));
     EXPECT_NE(text.find("return static_cast<process_end_policy>((uint4)(value != zero));"), std::string::npos) << text;
-}
-
-TEST(SourceMaterializationTextRewrite, CastsWideLiteralsAtRecoveredMutableWcsncmpCalls) {
-    std::string text =
-        "int f(wchar_t* name) { return wcsncmp(name, L\"api-ms-\", 7); } "
-        "// wcsncmp(name, L\"ignored\", 7);\nconst char* note = \"wcsncmp(name, L'ignored', 7)\";";
-
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_wcsncmp_wide_literal_arguments(text, 4096U));
-    EXPECT_NE(text.find("wcsncmp(name, const_cast<wchar_t*>(L\"api-ms-\"), 7)"), std::string::npos) << text;
-    EXPECT_NE(text.find("// wcsncmp(name, L\"ignored\", 7);"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"wcsncmp(name, L'ignored', 7)\""), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, RemovesRepeatedNamespaceFromLoweredThisCallFunctionAddresses) {
@@ -384,22 +356,6 @@ TEST(SourceMaterializationTextRewrite, KeepsAnAlreadyExplicitHiddenReturnParamet
         declaration, "build_result", true));
     EXPECT_EQ(declaration,
               "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)");
-}
-
-TEST(SourceMaterializationTextRewrite, RewritesGhidraByteSubpieceAccessesToPortableExtraction) {
-    std::string text =
-        "void f() { auto value = buffer[0]._1_1_; auto other = word._1_1_; "
-        "// ignored._1_1_\n const char* s = \"text._1_1_\"; }";
-
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_byte_subpiece_accesses(text, 4096U));
-    EXPECT_NE(text.find("static_cast<::std::uint8_t>((static_cast<::std::uint64_t>(buffer[0]) >> 8U) & 0xffU)"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("static_cast<::std::uint8_t>((static_cast<::std::uint64_t>(word) >> 8U) & 0xffU)"),
-              std::string::npos)
-        << text;
-    EXPECT_NE(text.find("// ignored._1_1_"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"text._1_1_\""), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, RewritesWiderSubpiecesAsBoundedOffsetReads) {
@@ -628,21 +584,6 @@ TEST(SourceMaterializationTextRewrite, RewritesGhidraFloatingConstantsToTypedBit
         << text;
     EXPECT_NE(text.find("// __real_40000000"), std::string::npos) << text;
     EXPECT_NE(text.find("\"__real_40000000\""), std::string::npos) << text;
-}
-
-/// Routes only unqualified square-root calls through the inline materialized helper.
-TEST(SourceMaterializationTextRewrite, RewritesUnqualifiedSquareRootCalls) {
-    std::string text =
-        "void f() { auto a = sqrt(x); auto b = sqrt (y); auto c = ::std::sqrt(z); object.sqrt(w); "
-        "// sqrt(comment)\n const char* s = \"sqrt(literal)\"; }";
-
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_unqualified_sqrt_calls(text, 4096U));
-    EXPECT_NE(text.find("re::sqrt(x)"), std::string::npos) << text;
-    EXPECT_NE(text.find("re::sqrt (y)"), std::string::npos) << text;
-    EXPECT_NE(text.find("::std::sqrt(z)"), std::string::npos) << text;
-    EXPECT_NE(text.find("object.sqrt(w)"), std::string::npos) << text;
-    EXPECT_NE(text.find("// sqrt(comment)"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"sqrt(literal)\""), std::string::npos) << text;
 }
 
 /// Makes the implicit this pointer an ordinary identifier in emitted free-function definitions.
@@ -1254,10 +1195,10 @@ TEST(SourceMaterializationTextRewrite, AdaptsMismatchedDirectCallAritiesAndPrese
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_mismatched_direct_call_arities(
         text, body_start, callee, "FUN_14000132C", false, "int4", "__cdecl"));
-    EXPECT_NE(text.find("(*reinterpret_cast<int4 (__cdecl *)(...)>(&FUN_14000132c))();"),
+    EXPECT_NE(text.find("(*reinterpret_cast<int4 (__cdecl *)(...)>(::re::unverified_call_target(&FUN_14000132c)))();"),
               std::string::npos)
         << text;
-    EXPECT_NE(text.find("(*reinterpret_cast<int4 (__cdecl *)(...)>(&FUN_14000132c))(param_1);"),
+    EXPECT_NE(text.find("(*reinterpret_cast<int4 (__cdecl *)(...)>(::re::unverified_call_target(&FUN_14000132c)))(param_1);"),
               std::string::npos)
         << text;
     EXPECT_NE(text.find("FUN_14000132c(param_1, param_2);"), std::string::npos) << text;
@@ -1324,10 +1265,45 @@ TEST(SourceMaterializationTextRewrite, AdaptsLineBrokenQualifiedCallsWithoutReta
 
     EXPECT_TRUE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
         text, body_start, callee, "operator_lambda", false, "void", "__cdecl"));
-    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(&guarded::\n operator_lambda)"),
+    EXPECT_NE(text.find("reinterpret_cast<void (__cdecl *)(...)>(::re::unverified_call_target(&guarded::\n operator_lambda)"),
               std::string::npos)
         << text;
     EXPECT_EQ(text.find("recode_call::invoke"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, DoesNotGuessArityOfTemplateArgumentsOrMatchDifferentCalls) {
+    core::FunctionSnapshot callee;
+    callee.name = "emit";
+    callee.namespace_name = "api";
+    core::FunctionSignature signature;
+    signature.parameters.push_back(core::FunctionParameter{.name = "value", .type = core::DataTypeId{"type.int4"}});
+    callee.signature = std::move(signature);
+    const std::string original =
+        "void caller() { api::emit(make<int, int>()); Emit(1, 2); other::emit(1, 2); other::\n emit(1, 2); }";
+    auto text = original;
+    EXPECT_FALSE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, text.find('{') + 1U, callee, "emit", false, "void", "__cdecl"));
+    EXPECT_EQ(text, original);
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsFullReturnTemplateAndFindsExactDeclarator) {
+    std::string text = "inline std::pair<int, int> api::build(int build_count)";
+    ASSERT_TRUE(SourceTextRewriter::add_hidden_return_pointer_parameter(text, "build", true));
+    EXPECT_EQ(text, "inline std::pair<int, int>* api::build(std::pair<int, int>* __return_storage_ptr__, int build_count)");
+
+    std::string empty = "Box build(void)";
+    ASSERT_TRUE(SourceTextRewriter::add_hidden_return_pointer_parameter(empty, "build", true));
+    EXPECT_EQ(empty, "Box* build(Box* __return_storage_ptr__)");
+}
+
+TEST(SourceMaterializationTextRewrite, DistinguishesNestedByteWritesFromDeclaredMembers) {
+    std::string text = "void f() { outer.words[2]._1_1_ = 5; other._1_1_ = 6; }";
+    ASSERT_TRUE(SourceTextRewriter::rewrite_raw_subpiece_accesses(
+        text, 4096U, [](auto root, auto member, bool pointer) {
+            return root == "other" && member == "_1_1_" && !pointer;
+        }));
+    EXPECT_NE(text.find("re::subpiece<1U, 1U>(outer.words[2]) = 5;"), std::string::npos) << text;
+    EXPECT_NE(text.find("other._1_1_ = 6;"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, PreservesDirectThiscallCallsWhenSignatureAlreadyIncludesReceiver) {

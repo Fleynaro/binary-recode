@@ -1741,7 +1741,7 @@ public:
             function_source_start =
                 marker_line_end == std::string::npos ? artifact.source.size() : marker_line_end + 1U;
         }
-        if (function.name == "_msize_base")
+        if (function.namespace_name.empty() && function.name == "_msize_base")
             static_cast<void>(context.materialization_service->rewrite_host_msize_base_exception_spec(artifact.source));
         const auto function_body_open = artifact.source.find('{', function_source_start);
         const auto function_body_search_start = function_body_open == std::string::npos

@@ -1156,7 +1156,10 @@ public:
                             // recovered field layout against a fallback representation.
                             layout_assertions_valid = false;
                             const auto storage_length = std::max<std::uint32_t>(1U, field->length);
-                            return "std::uint8_t " + field_name + "[" + std::to_string(storage_length) + "]";
+                            return "\n#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)\n"
+                                   "#error ReCode could not recover a typed member with its required layout\n"
+                                   "#endif\n    std::uint8_t " + field_name + "[" +
+                                   std::to_string(storage_length) + "]";
                         }
                         if (const auto* prototype = function_prototype_type(field->type_id)) {
                             if (const auto local = local_prototype_alias_names.find(prototype->id);
@@ -1885,10 +1888,21 @@ public:
                       "template <typename Value>\n"
                       "[[nodiscard]] inline auto sqrt(Value value) noexcept\n"
                       "    -> decltype(::std::sqrt(value)) { return ::std::sqrt(value); }\n"
+                      "\n// Calls whose complete binary ABI could not be proven.\n"
+                      "template <typename Value> Value unverified_call_target(Value value)\n"
+                      "#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)\n"
+                      "    = delete;\n"
+                      "#else\n"
+                      "    noexcept { return value; }\n"
+                      "#endif\n"
                       "\n// Compile-only fallbacks for user-defined operations in the active SLEIGH language.\n"
                       "namespace userop_detail {\n"
                       "template <typename... Arguments>\n"
                       "[[nodiscard]] inline auto fallback(Arguments&&... arguments) noexcept {\n"
+                      "#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)\n"
+                      "    static_assert(sizeof...(Arguments) != sizeof...(Arguments),\n"
+                      "                  \"Unsupported SLEIGH operation in runnable recovered source\");\n"
+                      "#endif\n"
                       "    if constexpr (sizeof...(Arguments) == 0U)\n"
                       "        return ::std::uint64_t{};\n"
                       "    else\n"
@@ -3171,7 +3185,8 @@ public:
 
         // These imported CRT entry points already have platform declarations in the target's C runtime headers.
         // Re-emitting an archive prototype with a different return type or exception specification is ill-formed.
-        const bool platform_declares_function = function.name == "__doserrno" || function.name == "_msize_base";
+        const bool platform_declares_function = function.namespace_name.empty() &&
+                                                (function.name == "__doserrno" || function.name == "_msize_base");
         const bool member_function = signature && signature->this_call;
         const auto qualified_function_name = TypeRendering::source_qualified_function_name(
             function.name, function.namespace_name, context.source_namespace_name);

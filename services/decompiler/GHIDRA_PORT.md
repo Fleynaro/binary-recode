@@ -163,6 +163,17 @@ The provider architecture also transfers the x86-64 processor spec's tracked ent
 
 **Status:** The tested Windows x64 position-based GP/XMM assignments, stack argument start, small-aggregate fastcall rules, distinct thiscall aggregate behavior, stack local ranges, preserved registers, two-byte `wchar_t`, and the bounded `alloca_probe` stack adjustment described in [Windows x64 stack-probe callfixup](#windows-x64-stack-probe-callfixup) are covered. The synthetic spec still does not port other Windows compiler-spec call-fixup payloads or the complete data-organization table. SysV x86-64 and 32-bit fastcall remain unsupported by this provider bootstrap; no full compiler-spec equivalence is claimed.
 
+### Opt-in C++ expression printing
+
+The [native printer](src/interface_runtime.cppm) retains upstream C rendering when C++ mode is disabled.
+The C++ adaptations at `PrintC::opFunc`, `pushEnumConstant`, `opCall`, and `opCallind` correspond to the
+same operations in [Ghidra's C printer](../../Ghidra/Features/Decompiler/src/decompile/cpp/printc.cc).
+They route the square-root opcode to the generated helper, qualify exact recovered enumerators, retain typed
+null call arguments in the pending expression queue, and reject inferred ABI call adapters in the strict target.
+Where an enum value has no exact enumerator, C++ mode preserves the numeric representation using a cast to the enum.
+[Low-Pcode regression tests](tests/decompiler_integration_tests.cppm) cover these C++ projections independently of
+Ghidra's default C output. Pointer qualification and inheritance adjustments still require explicit provider facts.
+
 The original [`x86-64.pspec`](../../Ghidra/Processors/x86/data/languages/x86-64.pspec) declares `vector_lane_sizes="1,2,4,8"` for XMM/YMM/ZMM registers. The native [`ActionLaneDivide`](../../Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc) port already runs in the base action group and can split wide register values and their data flow into typed lanes, but the provider architecture previously omitted the processor-spec metadata that enables it. `RegisterDescription::vector_lane_sizes` now carries the modeled widths for XMM0–XMM15 in [`src/decompiler.cppm`](src/decompiler.cppm); [`src/decompiler_impl.cppm`](src/decompiler_impl.cppm) merges widths by register size into the native `lanerecords` table without synthesizing/parsing XML. This preserves Ghidra's `Architecture::decodeRegisterData` aggregation behavior and keeps provider setup bounded to its register list. [`tests/decompiler_architecture_tests.cppm`](tests/decompiler_architecture_tests.cppm) covers width declaration and malformed lane rejection; [`tests/decompiler_integration_tests.cppm`](tests/decompiler_integration_tests.cppm) compares High-Pcode for a packed MOVAPS load followed by scalar ADDSS with lane metadata enabled and disabled, and checks the typed float output.
 
 **Status:** XMM lane metadata is now available for the x86-64 provider architecture and is covered by focused provider and decompilation regressions. This does not yet import arbitrary processor-spec metadata or model YMM/ZMM storage in `ArchitectureDescription`; other architectures and vector widths still require explicit provider metadata before this action can use their preferred lanes. No full processor-spec compatibility is claimed.
