@@ -864,7 +864,8 @@ public:
         };
         const TypeRendering::SourceTypeNameRenderer render_type_name =
             [source_type_names, &is_omitted_type_header](const core::DataTypeDescriptor& type) {
-                if (type.kind == core::DataTypeKind::unknown && is_omitted_type_header(type)) {
+                if (type.kind == core::DataTypeKind::unknown && is_omitted_type_header(type) &&
+                    !TypeRendering::has_intrinsic_source_spelling(type)) {
                     // Unknown imported scalars use unsigned fixed-width aliases in their owner header. Reuse the
                     // same underlying representation when cycle breaking removes that header's include edge.
                     const auto byte_width = std::clamp<std::uint64_t>(type.size, 1U, 8U);
@@ -2774,14 +2775,33 @@ private:
                         return std::tuple{std::string_view{type->name}, std::string_view{type->namespace_name}} <
                                std::tuple{key.first, key.second};
                     });
-                if (exact == source_name_types.end() || (*exact)->name != name ||
-                    (*exact)->namespace_name != name_space)
+                const auto duplicate = exact == source_name_types.end() ? source_name_types.end() : std::next(exact);
+                if (exact != source_name_types.end() && (*exact)->name == name &&
+                    (*exact)->namespace_name == name_space &&
+                    (duplicate == source_name_types.end() || (*duplicate)->name != name ||
+                     (*duplicate)->namespace_name != name_space))
+                    return *exact;
+
+                // When multiple imports share a display name, use the complete spelling emitted by the same type
+                // renderer that produced this declaration. Do not guess from an unqualified leaf name.
+                if (!render_context.source_type_spelling)
                     return nullptr;
-                const auto duplicate = std::next(exact);
-                if (duplicate != source_name_types.end() && (*duplicate)->name == name &&
-                    (*duplicate)->namespace_name == name_space)
-                    return nullptr;
-                return *exact;
+                auto normalized = type_name;
+                while (normalized.starts_with("::"))
+                    normalized.remove_prefix(2U);
+                const core::DataTypeDescriptor* match{};
+                for (const auto* candidate : source_name_types) {
+                    const auto spelling_storage = render_context.source_type_spelling(candidate->id);
+                    auto spelling = std::string_view{spelling_storage};
+                    while (spelling.starts_with("::"))
+                        spelling.remove_prefix(2U);
+                    if (spelling != normalized)
+                        continue;
+                    if (match != nullptr)
+                        return nullptr;
+                    match = candidate;
+                }
+                return match;
             };
             const auto is_enum_type = [&render_context, &find_type_by_identity_or_source_name](
                                           std::string_view type_id) {
@@ -2801,7 +2821,8 @@ private:
             };
             const auto omitted_aggregate_member_accesses = [&render_context, &find_type_by_identity_or_source_name](
                                                                 std::string_view root_name,
-                                                                std::string_view root_type_id)
+                                                                std::string_view root_type_id,
+                                                                bool root_is_pointer_override = false)
                 -> std::vector<OmittedAggregateMemberAccess> {
                 std::vector<OmittedAggregateMemberAccess> result;
                 if (root_name.empty() || root_type_id.empty() || !render_context.find_type_source_path ||
@@ -2821,8 +2842,9 @@ private:
                 const auto* root_type = resolve_typedef(root_type_id);
                 if (root_type == nullptr)
                     return result;
-                const bool root_is_pointer = root_type->kind == core::DataTypeKind::pointer;
-                if (root_is_pointer)
+                const bool root_is_pointer = root_is_pointer_override ||
+                                             root_type->kind == core::DataTypeKind::pointer;
+                if (root_type->kind == core::DataTypeKind::pointer)
                     root_type = resolve_typedef(root_type->element_type);
                 if (root_type == nullptr ||
                     (root_type->kind != core::DataTypeKind::structure &&
@@ -2863,6 +2885,31 @@ private:
                     const auto additions = omitted_aggregate_member_accesses(parameter.name, parameter.type.value());
                     erased_aggregate_members.insert(erased_aggregate_members.end(), additions.begin(), additions.end());
                 }
+            for (const auto& local : SourceTextRewriter::collect_simple_declared_variables(
+                     definition, maximum_definition_bytes)) {
+                auto type_spelling = std::string_view{local.type_spelling};
+                while (!type_spelling.empty() && std::isspace(static_cast<unsigned char>(type_spelling.back())) != 0)
+                    type_spelling.remove_suffix(1U);
+                bool pointer{};
+                while (!type_spelling.empty() && type_spelling.back() == '*') {
+                    pointer = true;
+                    type_spelling.remove_suffix(1U);
+                    while (!type_spelling.empty() &&
+                           std::isspace(static_cast<unsigned char>(type_spelling.back())) != 0)
+                        type_spelling.remove_suffix(1U);
+                }
+                if (!pointer)
+                    continue;
+                while (type_spelling.starts_with("const "))
+                    type_spelling.remove_prefix(6U);
+                while (type_spelling.starts_with("volatile "))
+                    type_spelling.remove_prefix(9U);
+                const auto* local_type = find_type_by_identity_or_source_name(type_spelling);
+                if (local_type == nullptr)
+                    continue;
+                const auto additions = omitted_aggregate_member_accesses(local.name, local_type->id, true);
+                erased_aggregate_members.insert(erased_aggregate_members.end(), additions.begin(), additions.end());
+            }
             const auto add_enum_index_variable = [&enum_index_variables, &is_enum_type](std::string_view name,
                                                                                         std::string_view type_id) {
                 if (name.empty() || !is_enum_type(type_id))
@@ -2902,6 +2949,102 @@ private:
                 definition, native_spellings.values, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
                 definition, native_spellings.enum_values, maximum_definition_bytes));
+            if (signature && render_context.find_type && render_context.source_type_spelling) {
+                const auto resolve_alias = [&render_context](std::string_view id) {
+                    std::set<std::string_view> visited;
+                    while (!id.empty() && visited.emplace(id).second) {
+                        const auto* type = render_context.find_type(id);
+                        if (!type || type->kind != core::DataTypeKind::typedef_type)
+                            return type;
+                        id = type->element_type;
+                    }
+                    return static_cast<const core::DataTypeDescriptor*>(nullptr);
+                };
+                const auto union_member = [&](std::string_view spelling, std::string_view operand) -> std::string {
+                    if (spelling.starts_with("::"))
+                        spelling.remove_prefix(2U);
+                    const auto parameter = std::ranges::find_if(signature->parameters, [&](const auto& candidate) {
+                        return TypeRendering::source_identifier(candidate.name) == operand;
+                    });
+                    if (parameter == signature->parameters.end())
+                        return {};
+                    const auto* source_type = resolve_alias(parameter->type.value());
+                    if (!source_type || (source_type->kind != core::DataTypeKind::signed_integer &&
+                                         source_type->kind != core::DataTypeKind::unsigned_integer))
+                        return {};
+                    std::vector<const core::DataTypeDescriptor*> targets;
+                    for (const auto& type : input.types) {
+                        if (type.kind != core::DataTypeKind::typedef_type &&
+                            type.kind != core::DataTypeKind::union_type)
+                            continue;
+                        const auto name = render_context.source_type_spelling(type.id);
+                        auto unrooted = std::string_view{name};
+                        if (unrooted.starts_with("::"))
+                            unrooted.remove_prefix(2U);
+                        auto declared_name = render_context.source_type_name
+                                                 ? render_context.source_type_name(type)
+                                                 : TypeRendering::source_identifier(type.name);
+                        auto declared_namespace = render_context.source_namespace_name
+                                                      ? render_context.source_namespace_name(type.namespace_name)
+                                                      : TypeRendering::source_namespace_name(type.namespace_name);
+                        if (!declared_namespace.empty())
+                            declared_name = declared_namespace + "::" + declared_name;
+                        if (declared_name.starts_with("::"))
+                            declared_name.erase(0U, 2U);
+                        // Native decompiler C text retains the archived cast spelling even when project-wide source
+                        // collision handling assigns a different emitted alias to this descriptor. Match the exact
+                        // persisted name and namespace as a final lookup key; later layout checks still require every
+                        // matching identity to prove the same unique scalar member before rewriting the cast.
+                        auto archived_name = TypeRendering::source_qualified_name(type.name, type.namespace_name);
+                        if (archived_name.starts_with("::"))
+                            archived_name.erase(0U, 2U);
+                        if (unrooted != spelling && declared_name != spelling && archived_name != spelling)
+                            continue;
+                        const auto* resolved = resolve_alias(type.id);
+                        if (!resolved || resolved->kind != core::DataTypeKind::union_type)
+                            continue;
+                        if (std::ranges::find(targets, resolved) == targets.end())
+                            targets.push_back(resolved);
+                    }
+                    std::string selected_name;
+                    for (const auto* target : targets) {
+                        if (target->size != source_type->size || target->size == 0U)
+                            continue;
+                        const core::DataTypeField* selected{};
+                        for (const auto& field : target->fields) {
+                            if (field.offset != 0U || field.bit_size != 0U)
+                                continue;
+                            const auto* field_type = resolve_alias(field.type_id);
+                            if (!field_type || field_type->kind != source_type->kind ||
+                                field_type->size != source_type->size)
+                                continue;
+                            const auto member_size = TypeRendering::source_object_size(
+                                field.type_id, render_context.find_type, render_context.target_pointer_size,
+                                render_context.target_wchar_size);
+                            const auto recovered_member_size = member_size.value_or(field.length);
+                            if (recovered_member_size != target->size ||
+                                (field.length != 0U && field.length != target->size))
+                                continue;
+                            if (selected || field.name.empty()) {
+                                selected = nullptr;
+                                break;
+                            }
+                            selected = &field;
+                        }
+                        if (selected == nullptr)
+                            continue;
+                        const auto member_name = TypeRendering::source_identifier(selected->name);
+                        if (selected_name.empty())
+                            selected_name = member_name;
+                        else if (selected_name != member_name)
+                            return {};
+                    }
+                    return selected_name;
+                };
+                if (const auto body = definition.find('{'); body != std::string::npos)
+                    static_cast<void>(SourceTextRewriter::rewrite_integral_union_casts(
+                        definition, body + 1U, maximum_definition_bytes, union_member));
+            }
             static_cast<void>(SourceTextRewriter::rewrite_known_msvc_enum_values(
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_duplicate_namespace_qualifiers(

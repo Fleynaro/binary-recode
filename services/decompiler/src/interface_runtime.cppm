@@ -29397,13 +29397,13 @@ Datatype* PrintC::cppRequiredCastTarget(Datatype* target, Datatype* source) cons
             }
             return original_target;
         }
-        if (target->isPointerRel())
-            return (Datatype*)0;
-
         // Array expressions decay to a pointer to their first element in calls and assignments. Use that effective
         // source type so a pointer array passed to an incompatible pointer parameter can receive a native cast.
+        const auto* source_array = dynamic_cast<const TypeArray*>(source);
+        Datatype* array_element = source_array == nullptr ? (Datatype*)0 : resolve_typedef(source_array->getBase());
+        const bool source_array_of_pointers = array_element != (Datatype*)0 &&
+                                              array_element->getMetatype() == TYPE_PTR;
         if (source_pointer == nullptr) {
-            const auto* source_array = dynamic_cast<const TypeArray*>(source);
             if (source_array != nullptr && source_array->getBase() != (Datatype*)0) {
                 source = glb->types->getTypePointer(target_pointer->getSize(), source_array->getBase(),
                                                    target_pointer->getWordSize());
@@ -29417,6 +29417,15 @@ Datatype* PrintC::cppRequiredCastTarget(Datatype* target, Datatype* source) cons
 
         Datatype* source_pointee = resolve_typedef(source_pointer->getPtrTo());
         if (target_pointee == (Datatype*)0 || source_pointee == (Datatype*)0)
+            return (Datatype*)0;
+        // Pointer-relative values normally need their native relationship preserved. A nested object-pointer
+        // value is the exception: the outer pointer addresses a pointer object, so C++ requires a conversion when
+        // its inner pointer type differs. This also covers array decay from T* [N] to U** without casting arrays
+        // or other pointer-relative expressions that already have valid native syntax.
+        const bool nested_object_pointer_conversion = target_pointee->getMetatype() == TYPE_PTR &&
+                                                     (source_pointee->getMetatype() == TYPE_PTR ||
+                                                      source_array_of_pointers);
+        if (target->isPointerRel() && !nested_object_pointer_conversion)
             return (Datatype*)0;
         if (target_pointee->getId() == source_pointee->getId())
             return (Datatype*)0;
@@ -29864,6 +29873,14 @@ void PrintC::pushCppRequiredCast(Datatype* target, const Varnode* source, const 
                                        source_pointee->getMetatype() == TYPE_CODE);
         if (function_pointer) {
             push_reinterpret_start(emitted_target);
+            pushVn(source, op, mods);
+            return;
+        }
+        if (cppPointerCastNeedsVoidIntermediate(emitted_target, source_type)) {
+            Datatype* intermediate = glb->types->getTypePointer(
+                source_pointer->getSize(), glb->types->getTypeVoid(), source_pointer->getWordSize());
+            pushCppStaticCastStart(emitted_target, op);
+            pushCppStaticCastStart(intermediate, op);
             pushVn(source, op, mods);
             return;
         }
@@ -30749,7 +30766,7 @@ void PrintC::opReturn(const PcodeOp* op) {
             break;
     }
     pushOp(&function_call, op);
-    pushAtom(Atom(nm, optoken, EmitMarkup::funcname_color, op));
+    pushAtom(Atom(option_cpp_features ? "::re::" + nm : nm, optoken, EmitMarkup::funcname_color, op));
     pushAtom(Atom(EMPTY_STRING, blanktoken, EmitMarkup::no_color));
 }
 

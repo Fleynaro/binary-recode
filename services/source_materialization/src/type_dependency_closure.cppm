@@ -67,7 +67,11 @@ public:
 
         const auto enqueue_declarations = [&](std::string_view type_id,
                                               const core::DataTypeDescriptor& descriptor) -> bool {
-            if (owner_type_ids.contains(std::string{type_id})) {
+            // A referenced union's member types are needed for layout-aware source repairs (for example, selecting
+            // the unique scalar member when native C text casts an integer into a recovered union). Structure
+            // bodies remain owner-only to avoid recursively loading unrelated aggregate layouts.
+            if (owner_type_ids.contains(std::string{type_id}) ||
+                descriptor.kind == core::DataTypeKind::union_type) {
                 if (!enqueue_type(descriptor.element_type))
                     return false;
                 for (const auto& field : descriptor.fields)

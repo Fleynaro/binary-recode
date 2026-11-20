@@ -121,6 +121,44 @@ TEST(TypeDependencyClosure, FollowsSignatureTypesForNonOwnerFunctionPointers) {
               "int4 (__cdecl *param_4)(uint4)");
 }
 
+/// A non-owner union's field descriptors are needed by layout-based source repairs that inspect its members.
+TEST(TypeDependencyClosure, FollowsMemberTypesForReferencedNonOwnerUnions) {
+    std::unordered_map<std::string, core::DataTypeDescriptor> catalog;
+    catalog.emplace("integer_alias", core::DataTypeDescriptor{.id = "integer_alias",
+                                                                 .kind = core::DataTypeKind::typedef_type,
+                                                                 .element_type = "integer_union"});
+    catalog.emplace("integer_union", core::DataTypeDescriptor{
+                                         .id = "integer_union",
+                                         .kind = core::DataTypeKind::union_type,
+                                         .fields = {{.id = "field.quad", .name = "QuadPart",
+                                                     .type_id = "long_long", .length = 8U}},
+                                     });
+    catalog.emplace("long_long", core::DataTypeDescriptor{.id = "long_long",
+                                                            .kind = core::DataTypeKind::typedef_type,
+                                                            .element_type = "int8"});
+    catalog.emplace("int8", core::DataTypeDescriptor{.id = "int8",
+                                                       .kind = core::DataTypeKind::signed_integer,
+                                                       .size = 8U});
+
+    std::unordered_set<std::string> owners{"integer_alias"};
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    const auto result = TypeDependencyClosure::resolve(
+        owners, {"integer_alias"}, cache,
+        [&catalog](std::span<const std::string> ids) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            std::vector<core::DataTypeDescriptor> selected;
+            for (const auto& id : ids)
+                if (const auto found = catalog.find(id); found != catalog.end())
+                    selected.push_back(found->second);
+            return selected;
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; });
+
+    ASSERT_TRUE(result.has_value());
+    for (const auto* id : {"integer_alias", "integer_union", "long_long", "int8"})
+        ASSERT_TRUE(cache.contains(id)) << id;
+    EXPECT_EQ(cache.at("int8")->size, 8U);
+}
+
 TEST(TypeDependencyClosure, UsesSingleLookupOnlyWhenBatchLookupIsUnsupported) {
     const auto descriptor = core::DataTypeDescriptor{.id = "selected"};
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;

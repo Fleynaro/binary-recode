@@ -12,6 +12,12 @@ Function-header source maps locate receiver parameters using the emitted `this_`
 
 Native C text is adapted to collision-resolved host type aliases using the selected type closure. If same-spelled types exist in several namespaces, the alias from the function's nearest enclosing namespace wins, matching C++ lookup; a text rewrite is emitted only when a collision actually requires one. Rewrites are limited to code identifiers, preserve comments and string literals, and skip callable names.
 
+Type header cycle planning prioritizes the definitions needed by embedded fields over dependencies used only by declarations. The planner topologically orders those layout edges within each cyclic group of headers. If the required layout edges themselves form a cycle, the existing byte storage fallback preserves field extents.
+
+Native integral casts to unions can be rendered as designated initializers when the operand has a known parameter type and the union has exactly one matching full-width integral field. Aggregate argument adaptation uses the emitted callee spelling and checks the outer pointer cast for the field type.
+
+The built-in prelude supplies the `re::halt*` functions emitted for terminal P-code paths in C++ output. Calling one stops execution. A missing-flow diagnostic continues to identify a recovery gap.
+
 ## Modules
 
 - [generated_global_symbol.cppm](generated_global_symbol.cppm) re-exports the canonical global-symbol value from [core/domain/generated_global_symbol.cppm](../../../core/domain/generated_global_symbol.cppm).

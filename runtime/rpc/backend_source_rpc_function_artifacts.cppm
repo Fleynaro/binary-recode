@@ -1,6 +1,7 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
+import recode.services.source_materialization.source_text_rewriter;
 
 namespace recode::runtime::rpc::service {
 namespace {
@@ -1745,6 +1746,15 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         collect_local_type_roots(artifact.source_local_types);
         // Older durable presentations retain the expanded debugger-local list but predate compact source roots.
         collect_local_type_roots(artifact.high_pcode_local_variables);
+        for (auto& spelling : recode::services::source_materialization::SourceTextRewriter::
+                 collect_simple_c_style_cast_type_spellings(
+                 artifact.source, 72U * 1024U * 1024U)) {
+            if (!native_local_type_spellings_seen.emplace(spelling).second)
+                continue;
+            if (native_local_type_spellings.size() >= maximum_implementation_type_roots)
+                throw RpcError{-32001, "Native cast type names exceed the 8,192-name source budget."};
+            native_local_type_spellings.push_back(std::move(spelling));
+        }
     };
     // When declarations or a structure move to shared files, an immutable native artifact may retain includes for
     // their former owners. The current declaration owner is already included for this implementation, so suppress
@@ -1986,6 +1996,26 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         if (!type_files)
             throw RpcError{-32001, "Unable to resolve implementation type headers: " + type_files.error().message};
         input.generated_source_files = std::move(*type_files);
+        // Type headers were generated from the complete project-wide dependency graph. The small closure used
+        // here can produce a different cycle-breaking cut, so recomputing omissions from this subset is not
+        // sufficient to describe byte-backed fields already present in those headers. Reuse the published plan,
+        // restricted to the headers in this function's bounded type closure.
+        if (const auto metadata = cached_source_project_metadata(query)) {
+            std::unordered_set<std::string> selected_type_paths;
+            selected_type_paths.reserve(input.generated_source_files.size());
+            for (const auto& type_file : input.generated_source_files)
+                selected_type_paths.emplace(std::filesystem::path{type_file.relative_path}.generic_string());
+            for (const auto& [owner_path, omitted_paths] : metadata->omitted_header_dependencies) {
+                const auto normalized_owner = std::filesystem::path{owner_path}.generic_string();
+                if (!selected_type_paths.contains(normalized_owner))
+                    continue;
+                for (const auto& omitted_path : omitted_paths) {
+                    const auto normalized_omitted = std::filesystem::path{omitted_path}.generic_string();
+                    if (selected_type_paths.contains(normalized_omitted))
+                        input.omitted_header_dependencies[normalized_owner].emplace(normalized_omitted);
+                }
+            }
+        }
         for (const auto& type_file : input.generated_source_files) {
             if (type_file.kind != core::GeneratedSourceFileKind::header)
                 throw RpcError{-32001, "An implementation type dependency resolved to a non-header file."};

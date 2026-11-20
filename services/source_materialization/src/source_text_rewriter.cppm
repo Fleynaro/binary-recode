@@ -11,6 +11,12 @@ export namespace recode::services::source_materialization {
 /// Half-open byte range in generated UTF-8 source text.
 using GeneratedTextRange = std::pair<std::size_t, std::size_t>;
 
+/// Simple C++ local declarator recovered from one generated function body.
+struct DeclaredVariable final {
+    std::string type_spelling;
+    std::string name;
+};
+
 /// Describes a by-value aggregate field that had to be emitted as bytes because its type header was omitted from a
 /// cyclic include edge. The original member type remains available, so nested member access can use a typed view.
 struct OmittedAggregateMemberAccess final {
@@ -23,8 +29,150 @@ struct OmittedAggregateMemberAccess final {
 /// Provides deterministic lookup and replacement for one local declaration in generated C++ text.
 class SourceTextRewriter final {
 public:
-    /// Restores typed access to nested members of aggregate fields erased to byte storage by header cycle breaking.
-    /// Only occurrences followed by another member access are changed; raw storage reads and unrelated expressions
+    /// Recovers bounded, simple local declarations so metadata-based repairs can include decompiler-created locals.
+    /// Complex declarators and initializers are intentionally skipped; this is not a general C++ parser.
+    [[nodiscard]] static std::vector<DeclaredVariable> collect_simple_declared_variables(
+        std::string_view source, std::size_t maximum_source_bytes) {
+        std::vector<DeclaredVariable> result;
+        if (source.size() > maximum_source_bytes)
+            return result;
+        const auto is_identifier = [](std::string_view value) {
+            if (value.empty())
+                return false;
+            const auto first = static_cast<unsigned char>(value.front());
+            if (std::isalpha(first) == 0 && value.front() != '_')
+                return false;
+            return std::ranges::all_of(value.substr(1U), [](char character) {
+                const auto byte = static_cast<unsigned char>(character);
+                return std::isalnum(byte) != 0 || character == '_';
+            });
+        };
+        const auto trim = [](std::string_view value) {
+            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0)
+                value.remove_prefix(1U);
+            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0)
+                value.remove_suffix(1U);
+            return value;
+        };
+        for (std::size_t line_start{}; line_start < source.size();) {
+            const auto line_end = source.find('\n', line_start);
+            auto line = source.substr(line_start,
+                                     line_end == std::string_view::npos ? std::string_view::npos
+                                                                        : line_end - line_start);
+            line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+            if (const auto comment = line.find("//"); comment != std::string_view::npos)
+                line = line.substr(0U, comment);
+            if (const auto comment = line.find("/*"); comment != std::string_view::npos)
+                line = line.substr(0U, comment);
+            line = trim(line);
+            if (line.empty() || line.back() != ';')
+                continue;
+            line.remove_suffix(1U);
+            line = trim(line);
+            if (const auto initializer = line.find('='); initializer != std::string_view::npos)
+                line = trim(line.substr(0U, initializer));
+            const auto split = line.find_last_of(" \t\r\n");
+            if (split == std::string_view::npos)
+                continue;
+            auto type = trim(line.substr(0U, split));
+            auto declarator = trim(line.substr(split + 1U));
+            while (!declarator.empty() && declarator.back() == ']') {
+                const auto bracket = declarator.rfind('[');
+                if (bracket == std::string_view::npos)
+                    break;
+                declarator = trim(declarator.substr(0U, bracket));
+            }
+            if (!is_identifier(declarator) || type.empty() ||
+                type.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:*& \t") !=
+                    std::string_view::npos ||
+                std::ranges::find_if(result, [&](const DeclaredVariable& candidate) {
+                    return candidate.name == declarator;
+                }) != result.end())
+                continue;
+            result.push_back({.type_spelling = std::string{type}, .name = std::string{declarator}});
+        }
+        return result;
+    }
+
+    /// Collects simple C-style cast target spellings from a bounded native function body.
+    /// The caller resolves candidates through its indexed type-name catalog; this scanner does not guess whether
+    /// an identifier names a type and intentionally skips complex declarators and non-code text.
+    [[nodiscard]] static std::vector<std::string> collect_simple_c_style_cast_type_spellings(
+        std::string_view source, std::size_t maximum_source_bytes, std::size_t maximum_spellings = 8192U) {
+        std::vector<std::string> result;
+        if (source.empty() || source.size() > maximum_source_bytes || maximum_spellings == 0U)
+            return result;
+        const auto is_identifier_start = [](char character) {
+            const auto byte = static_cast<unsigned char>(character);
+            return std::isalpha(byte) != 0 || character == '_';
+        };
+        const auto is_type_character = [](char character) {
+            const auto byte = static_cast<unsigned char>(character);
+            return std::isalnum(byte) != 0 || character == '_' || character == ':' || character == '*' ||
+                   character == '&' || std::isspace(byte) != 0;
+        };
+        const auto skip_space = [source](std::size_t& cursor) {
+            while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                ++cursor;
+        };
+        std::unordered_set<std::string> seen;
+        for (std::size_t cursor{}; cursor < source.size() && result.size() < maximum_spellings;) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto end = source.find('\n', cursor + 2U);
+                cursor = end == std::string_view::npos ? source.size() : end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto end = source.find("*/", cursor + 2U);
+                cursor = end == std::string_view::npos ? source.size() : end + 2U;
+                continue;
+            }
+            if (source[cursor] == '"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+            if (source[cursor] != '(') {
+                ++cursor;
+                continue;
+            }
+            auto type_start = cursor + 1U;
+            skip_space(type_start);
+            auto type_end = type_start;
+            while (type_end < source.size() && is_type_character(source[type_end]))
+                ++type_end;
+            while (type_end > type_start && std::isspace(static_cast<unsigned char>(source[type_end - 1U])) != 0)
+                --type_end;
+            if (type_end == type_start || type_end >= source.size() || source[type_end] != ')' ||
+                !is_identifier_start(source[type_start])) {
+                ++cursor;
+                continue;
+            }
+            auto after = type_end + 1U;
+            skip_space(after);
+            if (after >= source.size() ||
+                (!is_identifier_start(source[after]) && source[after] != '(' && source[after] != '*' &&
+                 source[after] != '&')) {
+                ++cursor;
+                continue;
+            }
+            auto spelling = std::string{source.substr(type_start, type_end - type_start)};
+            if (seen.emplace(spelling).second)
+                result.push_back(std::move(spelling));
+            cursor = type_end + 1U;
+        }
+        return result;
+    }
+
+    /// Restores typed use of aggregate fields erased to byte storage by header cycle breaking.
+    /// Nested member access and taking the field's address are repaired; raw storage reads and unrelated expressions
     /// remain byte-oriented. The generated cast views the existing object storage and does not add a temporary.
     [[nodiscard]] static bool rewrite_omitted_aggregate_member_accesses(
         std::string& source, std::span<const OmittedAggregateMemberAccess> members,
@@ -72,18 +220,36 @@ public:
                            std::isspace(static_cast<unsigned char>(source[nested_access])) != 0)
                         ++nested_access;
                 }
-                if (source.compare(nested_access, 2U, "->") != 0 &&
-                    (nested_access >= source.size() || source[nested_access] != '.'))
-                    continue;
-
                 const auto base_end = member_end;
                 const auto base = std::string_view{source}.substr(start, base_end - start);
-                std::string replacement{"(*static_cast<"};
+                if (source.compare(nested_access, 2U, "->") == 0 ||
+                    (nested_access < source.size() && source[nested_access] == '.')) {
+                    std::string replacement{"(*static_cast<"};
+                    replacement += member.aggregate_type;
+                    replacement += "*>(static_cast<void*>(&";
+                    replacement.append(base);
+                    replacement += ")))";
+                    edits.push_back({start, base_end, std::move(replacement)});
+                    break;
+                }
+
+                // A byte-backed aggregate field can also be passed by address to a helper whose prototype still
+                // names the recovered aggregate. Restore that pointer type only for an address-taking use.
+                auto address = start;
+                while (address > 0U && std::isspace(static_cast<unsigned char>(source[address - 1U])) != 0)
+                    --address;
+                if (address == 0U || source[address - 1U] != '&' ||
+                    (address > 1U && source[address - 2U] == '&'))
+                    continue;
+                const auto after = source.find_first_not_of(" \t\r\n", base_end);
+                if (after != std::string::npos && std::string_view{",);]}"}.find(source[after]) == std::string_view::npos)
+                    continue;
+                std::string replacement{"static_cast<"};
                 replacement += member.aggregate_type;
                 replacement += "*>(static_cast<void*>(&";
                 replacement.append(base);
-                replacement += ")))";
-                edits.push_back({start, base_end, std::move(replacement)});
+                replacement += "))";
+                edits.push_back({address - 1U, base_end, std::move(replacement)});
                 break;
             }
             return true;
@@ -738,7 +904,8 @@ public:
                             return true;
                         const auto current_scope = current.substr(0U, current_separator);
                         const auto canonical_scope = canonical.substr(0U, canonical_separator);
-                        if (canonical_scope != current_scope) {
+                        if (canonical_scope != current_scope &&
+                            canonical_scope != TypeRendering::source_namespace_name(current_scope)) {
                             if (rooted || canonical_scope.size() <= current_scope.size() ||
                                 !canonical_scope.ends_with(current_scope) ||
                                 !canonical_scope.substr(0U, canonical_scope.size() - current_scope.size()).ends_with("::"))
@@ -4757,6 +4924,72 @@ public:
         return true;
     }
 
+    /// Converts an explicit native scalar-to-union cast when the caller can prove the member from layout and type.
+    [[nodiscard]] static bool rewrite_integral_union_casts(
+        std::string& source, std::size_t body_start, std::size_t maximum_output_bytes,
+        const std::function<std::string(std::string_view, std::string_view)>& member_for_cast) {
+        if (source.size() > maximum_output_bytes || body_start >= source.size() || !member_for_cast)
+            return false;
+        const auto is_identifier = [](char character) {
+            return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
+        };
+        struct Edit {
+            std::size_t start;
+            std::size_t end;
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        std::size_t output_size = source.size();
+        const auto completed = for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            if (start <= body_start || std::isdigit(static_cast<unsigned char>(source[start])) != 0)
+                return true;
+            const auto skip_space_back = [&](std::size_t position) {
+                while (position > body_start &&
+                       std::isspace(static_cast<unsigned char>(source[position - 1U])) != 0)
+                    --position;
+                return position;
+            };
+            const auto close = skip_space_back(start);
+            if (close == body_start || source[close - 1U] != ')')
+                return true;
+            const auto type_end = skip_space_back(close - 1U);
+            auto type_start = type_end;
+            while (type_start > body_start && (is_identifier(source[type_start - 1U]) ||
+                                                source[type_start - 1U] == ':'))
+                --type_start;
+            const auto opening = skip_space_back(type_start);
+            if (type_start == type_end || opening == body_start || source[opening - 1U] != '(')
+                return true;
+            const auto before_cast = skip_space_back(opening - 1U);
+            if (before_cast > body_start &&
+                std::string_view{"(=,{?:"}.find(source[before_cast - 1U]) == std::string_view::npos &&
+                source[before_cast - 1U] != ',')
+                return true; // Do not interpret a function argument list as a cast.
+            const auto after = source.find_first_not_of(" \t\r\n", end);
+            if (after == std::string::npos ||
+                std::string_view{",);}"}.find(source[after]) == std::string_view::npos)
+                return true; // Only a complete simple operand.
+            const auto type = std::string_view{source}.substr(type_start, type_end - type_start);
+            const auto operand = std::string_view{source}.substr(start, end - start);
+            const auto member = member_for_cast(type, operand);
+            if (member.empty())
+                return true;
+            auto replacement = std::string{type} + "{." + member + " = " + std::string{operand} + "}";
+            const auto edit_start = opening - 1U;
+            output_size -= end - edit_start;
+            if (replacement.size() > maximum_output_bytes - output_size)
+                return false;
+            output_size += replacement.size();
+            edits.push_back({edit_start, end, std::move(replacement)});
+            return true;
+        });
+        if (!completed || edits.empty())
+            return false;
+        for (auto edit = edits.rbegin(); edit != edits.rend(); ++edit)
+            source.replace(edit->start, edit->end - edit->start, edit->replacement);
+        return true;
+    }
+
     /// Replaces direct integer-zero stores to selected aggregate globals with C++ value-initialization.
     [[nodiscard]] static bool rewrite_zero_assignments_to_aggregate_globals(
         std::string& source, const std::vector<std::string>& aggregate_global_spellings) {
@@ -5301,12 +5534,28 @@ public:
                     expression.remove_suffix(1U);
                 const auto compact_expression = compact_type_spelling(expression);
                 const auto compact_member_type = compact_type_spelling(adaptation.member_pointer_type_spelling);
-                const auto cast_type = compact_expression.find(compact_member_type);
-                if (compact_member_type.empty() || cast_type == std::string::npos ||
-                    (expression.find("static_cast<") == std::string_view::npos &&
-                     expression.find("reinterpret_cast<") == std::string_view::npos &&
-                     expression.find("(" + adaptation.member_pointer_type_spelling + ")") ==
-                         std::string_view::npos))
+                const std::string_view cast{compact_expression};
+                std::size_t type_start{};
+                char type_end{};
+                if (cast.starts_with("static_cast<")) {
+                    type_start = std::string_view{"static_cast<"}.size();
+                    type_end = '>';
+                } else if (cast.starts_with("reinterpret_cast<")) {
+                    type_start = std::string_view{"reinterpret_cast<"}.size();
+                    type_end = '>';
+                } else if (cast.starts_with('(')) {
+                    type_start = 1U;
+                    type_end = ')';
+                } else {
+                    continue;
+                }
+                const auto close = cast.find(type_end, type_start);
+                if (close == std::string_view::npos || close + 1U == cast.size())
+                    continue;
+                const auto unrooted = [](std::string_view type) {
+                    return type.starts_with("::") ? type.substr(2U) : type;
+                };
+                if (unrooted(cast.substr(type_start, close - type_start)) != unrooted(compact_member_type))
                     continue;
                 std::string replacement{adaptation.aggregate_type_spelling};
                 replacement += "{";

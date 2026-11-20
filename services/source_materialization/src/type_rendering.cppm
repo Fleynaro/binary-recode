@@ -428,7 +428,8 @@ public:
                                                               : std::string_view{type.source_name};
         // Built-in keywords are valid C type spellings and must not be escaped as user-defined identifiers.
         // GZF may preserve these descriptors as unknown/typedef nodes, so their semantic name is also authoritative.
-        if (recovered_name == "wchar_t" || recovered_name == "char8_t" || recovered_name == "char16_t" ||
+        if (recovered_name == "wchar_t" || recovered_name == "wchar_t_" || recovered_name == "char8_t" ||
+            recovered_name == "char16_t" ||
             recovered_name == "char32_t" || recovered_name == "float" || recovered_name == "double")
             return std::string{recovered_name};
         // MSVC treats these spellings as intrinsic type keywords, so they cannot be redeclared as using-aliases.
@@ -462,6 +463,16 @@ public:
         // Keep the imported declaration spelling in generated source. Stable IDs remain in the marker comments and
         // source maps, where they provide identity without making the C++ declaration unreadable.
         return source_identifier(type.name);
+    }
+
+    /// Reports whether an imported descriptor's source spelling is a C++ fundamental type name.
+    /// Fundamental types need no generated declaration even when the archive represents them as `unknown`.
+    [[nodiscard]] static bool has_intrinsic_source_spelling(const core::DataTypeDescriptor& type) noexcept {
+        const auto recovered_name = type.source_name.empty() ? std::string_view{type.name}
+                                                              : std::string_view{type.source_name};
+        return recovered_name == "wchar_t" || recovered_name == "wchar_t_" || recovered_name == "char8_t" ||
+               recovered_name == "char16_t" ||
+               recovered_name == "char32_t" || recovered_name == "float" || recovered_name == "double";
     }
 
     /// Converts an optional namespace plus a possibly qualified source name into one valid C++ name.

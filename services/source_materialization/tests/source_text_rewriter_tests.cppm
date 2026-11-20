@@ -491,6 +491,42 @@ TEST(SourceMaterializationTextRewrite, RestoresNestedMembersFromByteBackedAggreg
     EXPECT_NE(text.find("\"param_1->_setloc_data._ignored\""), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RestoresAddressTypeForByteBackedAggregateField) {
+    std::string text = "void f(CatchableType* param_4) { AdjustPointer(object, &param_4->thisDisplacement); }";
+    const std::array members{source::OmittedAggregateMemberAccess{
+        .root_name = "param_4", .member_name = "thisDisplacement", .aggregate_type = "PMD",
+        .root_is_pointer = true}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(text, members, 4096U));
+    EXPECT_NE(text.find("AdjustPointer(object, static_cast<PMD*>(static_cast<void*>(&param_4->thisDisplacement)))"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RecoversTypedPointerLocalsForAggregateAccessRepairs) {
+    const std::string text =
+        "void f() {\n"
+        "  IMAGE::SECTION_HEADER* pIVar1;\n"
+        "  uint4 index;\n"
+        "  pIVar1 = (IMAGE::SECTION_HEADER*)(base + index);\n"
+        "}";
+    const auto declarations = SourceTextRewriter::collect_simple_declared_variables(text, 4096U);
+    const auto local = std::ranges::find_if(declarations, [](const auto& item) {
+        return item.name == "pIVar1";
+    });
+    ASSERT_NE(local, declarations.end());
+    EXPECT_EQ(local->type_spelling, "IMAGE::SECTION_HEADER*");
+}
+
+TEST(SourceMaterializationTextRewrite, CollectsCStyleCastTypesOnlyFromCode) {
+    const std::string text =
+        "void f(int8 value) { target((winnt_h::LARGE::INTEGER)value); "
+        "auto pointer = (IMAGE::SECTION_HEADER*)(base + 4); "
+        "// (comment::Type)value\n const char* note = \"(literal::Type)value\"; }";
+    const auto spellings = SourceTextRewriter::collect_simple_c_style_cast_type_spellings(text, 4096U);
+    EXPECT_EQ(spellings, (std::vector<std::string>{"winnt_h::LARGE::INTEGER", "IMAGE::SECTION_HEADER*"}));
+}
+
 /// Keeps a Ghidra fallback spelling when the selected imported type declares that member.
 TEST(SourceMaterializationTextRewrite, PreservesDeclaredRawOffsetMemberNames) {
     std::string text = "void f(Ped_* param_1) { param_1->field_0x18 = 3; param_1->field_0x20 = 4; }";
@@ -931,6 +967,15 @@ TEST(SourceMaterializationTextRewrite, ContinuesPastMsvcScopedGlobalNames) {
 
     EXPECT_NE(rewritten.find("*(void**)this_ = engine::Asset::`vftable';"), std::string::npos);
     EXPECT_NE(rewritten.find("return this_;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, RewritesResolvedGlobalNamespaceAfterSanitization) {
+    std::string source = "void f() { auto* table = std::exception::vftable; }";
+    const auto rewritten = source::SourceTextRewriter::replace_identifier_bounded(
+        std::move(source), "std::exception::vftable", "std_::exception::vftable", 4096U, true);
+
+    ASSERT_TRUE(rewritten.has_value());
+    EXPECT_NE(rewritten->find("std_::exception::vftable"), std::string::npos);
 }
 
 TEST(SourceMaterializationTextRewrite, MatchesAndListsNamespacedFunctionSpellings) {
@@ -1399,6 +1444,53 @@ TEST(SourceMaterializationTextRewrite, ReconstructsPointerWrappedAggregateAtDire
     EXPECT_NE(text.find("\"__acrt_stdio_free_stream(static_cast<__crt_stdio_stream_data_ *>(param_1))\""),
               std::string::npos)
         << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ReconstructsAggregateForQualifiedCalleeAndRootedPointerType) {
+    core::FunctionSnapshot callee;
+    callee.name = "native_consume";
+    callee.signature.emplace().parameters = {
+        core::FunctionParameter{.name = "value", .type = core::DataTypeId{"type.wrapper"}},
+    };
+    const std::array arguments{core::contracts::SourceMaterializationAggregatePointerArgument{
+        .parameter_index = 0U,
+        .aggregate_type_spelling = "::moved::Wrapper",
+        .member_pointer_type_spelling = "::moved::Data*",
+    }};
+    std::string source = "void caller() { moved::consume(static_cast<moved::Data*>(raw)); "
+                         "moved::consume(static_cast<moved::Wrapper>(factory<moved::Data*>())); }";
+    EXPECT_TRUE(SourceTextRewriter::rewrite_direct_call_aggregate_pointer_arguments(
+        source, source.find('{') + 1U, callee, "moved::consume", arguments));
+    EXPECT_NE(source.find("moved::consume(::moved::Wrapper{static_cast<moved::Data*>(raw)})"), std::string::npos);
+    EXPECT_NE(source.find("moved::consume(static_cast<moved::Wrapper>(factory<moved::Data*>()))"),
+              std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, ConstructsUnionOnlyForProvenScalarCast) {
+    std::string source = "void caller(long long offset) { "
+                         "consume((imported::Number)offset); "
+                         "consume((imported::Number)offset.member); "
+                         "consume((imported::Other)offset); "
+                         "consume(imported::Number) offset; "
+                         "const char* comment = \"consume((imported::Number)offset)\"; }";
+    EXPECT_TRUE(SourceTextRewriter::rewrite_integral_union_casts(
+        source, source.find('{') + 1U, 4096U, [](std::string_view type, std::string_view operand) {
+            return type == "imported::Number" && operand == "offset" ? "whole" : "";
+        }));
+    EXPECT_NE(source.find("consume(imported::Number{.whole = offset});"), std::string::npos);
+    EXPECT_NE(source.find("consume((imported::Number)offset.member);"), std::string::npos);
+    EXPECT_NE(source.find("consume((imported::Other)offset);"), std::string::npos);
+    EXPECT_NE(source.find("consume(imported::Number) offset;"), std::string::npos);
+    EXPECT_NE(source.find("\"consume((imported::Number)offset)\""), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, ConstructsUnionCastInLaterCallArgument) {
+    std::string source = "void caller(handle file, long long offset) { SetPosition(file,(winnt::Integer)offset); }";
+    EXPECT_TRUE(SourceTextRewriter::rewrite_integral_union_casts(
+        source, source.find('{') + 1U, 4096U, [](std::string_view type, std::string_view operand) {
+            return type == "winnt::Integer" && operand == "offset" ? "QuadPart" : "";
+        }));
+    EXPECT_NE(source.find("SetPosition(file,winnt::Integer{.QuadPart = offset})"), std::string::npos);
 }
 
 /// Adds a native receiver conversion only to a direct call that passes the current `this_` expression.

@@ -1304,6 +1304,71 @@ TEST(SourceMaterializationTypeRendering, PreservesBuiltinFloatingAndWideCharacte
     EXPECT_EQ(source::TypeRendering::source_name(float_type), "float");
 }
 
+/// Keeps arrays of pointers to intrinsic types typed even when GZF labels the pointee descriptor as unknown.
+TEST(SourceMaterializationTypeRendering, KeepsArrayOfPointersToIntrinsicUnknownTypeTyped) {
+    core::DataTypeDescriptor wide_character;
+    wide_character.id = "ghidra.type.wchar";
+    wide_character.name = "wchar_t_";
+    wide_character.source_name = "wchar_t";
+    wide_character.kind = core::DataTypeKind::unknown;
+    wide_character.size = 2U;
+
+    core::DataTypeDescriptor wide_character_pointer;
+    wide_character_pointer.id = "ghidra.type.wchar.pointer";
+    wide_character_pointer.name = "wchar_t_pointer";
+    wide_character_pointer.kind = core::DataTypeKind::pointer;
+    wide_character_pointer.size = 8U;
+    wide_character_pointer.element_type = wide_character.id;
+
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "ghidra.type.wchar.pointer.array";
+    pointer_array.name = "wchar_t_pointer_array";
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.size = 48U;
+    pointer_array.element_type = wide_character_pointer.id;
+    pointer_array.element_count = 6U;
+
+    core::DataTypeDescriptor structure;
+    structure.id = "ghidra.type.locale.data";
+    structure.name = "locale_data";
+    structure.kind = core::DataTypeKind::structure;
+    structure.size = 48U;
+    structure.alignment = 8U;
+    structure.fields = {core::DataTypeField{.id = "field.locale_name",
+                                            .name = "locale_name",
+                                            .type_id = pointer_array.id,
+                                            .offset = 0U,
+                                            .length = 48U,
+                                            .ordinal = 0U}};
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {wide_character.id, wide_character}, {wide_character_pointer.id, wide_character_pointer},
+        {pointer_array.id, pointer_array}, {structure.id, structure}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("generated-source:types/builtins.h", "types/builtins.h", {wide_character.id}),
+    };
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array declarations{wide_character, wide_character_pointer, pointer_array, structure};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/ghidra/locale_data.h", context);
+    EXPECT_NE(header.find("wchar_t *locale_name[6];"), std::string::npos) << header;
+    EXPECT_EQ(header.find("std::uint8_t locale_name[48];"), std::string::npos) << header;
+}
+
 /// Verifies a migrated GZF callback retains its real function type, scalar ABI widths, and valid generated aliases.
 TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
@@ -2209,6 +2274,33 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     EXPECT_NE(second_header.find(first_name + " first;"), std::string::npos) << second_header;
     EXPECT_NE(second_header.find(second_name + " {"), std::string::npos) << second_header;
     EXPECT_EQ(second_header.find("// <recode-type id=\"type.cycle.first\">"), std::string::npos) << second_header;
+}
+
+TEST(SourceMaterializationTypeRendering, PreservesEmbeddedLayoutWhenBreakingAliasCycle) {
+    core::DataTypeDescriptor owner;
+    owner.id = "type.owner";
+    owner.name = "Owner";
+    owner.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor embedded;
+    embedded.id = "type.embedded";
+    embedded.name = "Embedded";
+    embedded.kind = core::DataTypeKind::structure;
+    owner.fields = {{.name = "embedded", .type_id = embedded.id, .length = 8U}};
+    core::DataTypeDescriptor back_reference;
+    back_reference.id = "type.owner-alias";
+    back_reference.name = "OwnerAlias";
+    back_reference.kind = core::DataTypeKind::typedef_type;
+    back_reference.element_type = owner.id;
+
+    const std::vector<core::DataTypeDescriptor> types{owner, embedded, back_reference};
+    const std::vector<core::GeneratedSourceFile> files{
+        type_source_file("owner", "types/a.h", {owner.id}, 0U),
+        type_source_file("embedded", "types/z.h", {embedded.id, back_reference.id}, 0U),
+    };
+    const auto plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(files, types);
+    EXPECT_FALSE(plan.omitted_dependencies.contains("types/a.h"));
+    ASSERT_TRUE(plan.omitted_dependencies.contains("types/z.h"));
+    EXPECT_TRUE(plan.omitted_dependencies.at("types/z.h").contains("types/a.h"));
 }
 
 /// Verifies an omitted imported pointer typedef is expanded to its forward-declarable aggregate target in fields.

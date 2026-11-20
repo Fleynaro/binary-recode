@@ -2134,6 +2134,125 @@ TEST(DecompilerLowPcode, EmitsStaticCastForIncompatibleObjectPointerCallResultIn
         << run->result.c_source;
 }
 
+/// Routes a required cast between unrelated object-pointer depths through void* in C++ mode.
+TEST(DecompilerLowPcode, CastsBetweenUnrelatedNestedObjectPointersThroughVoidInCppMode) {
+    constexpr std::uint64_t entry = 0x40d1;
+    AdvancedLowPcodeProgram program{entry};
+    const Storage parameter_register{"registers", 0x10, 8};
+    const Storage return_register{"registers", 0, 8};
+    program.add(low_pcode::COPY(return_register, parameter_register));
+    program.add(low_pcode::RETURN(return_register));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(pointer_type("int8_t **", "int8_t *"));
+    types.push_back(pointer_type("uint8_t *", "uint8_t"));
+    types.push_back(pointer_type("uint8_t **", "uint8_t *"));
+    auto providers = advanced_metadata(entry, "uint8_t **", return_register,
+                                       advanced_parameters({{"source", "int8_t **", 0x10, 8}}),
+                                       std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "nested_object_pointer_conversion",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "return static_cast<uint8_t **>(static_cast<void *>(source));"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("source[0]"), std::string::npos) << run->result.c_source;
+}
+
+/// Casts a recovered pointer-to-function-pointer call result when its callback signature differs at the C++ type level.
+TEST(DecompilerLowPcode, CastsPointerToFunctionPointerCallResultInCppMode) {
+    constexpr std::uint64_t entry = 0x40d3U;
+    constexpr std::uint64_t callee_entry = 0x40e3U;
+    AdvancedLowPcodeProgram program{entry};
+    const Storage return_register{"registers", 0U, 8U};
+    program.add(low_pcode::operation(PcodeOpcode::call, return_register,
+                                     {Storage{"program", callee_entry, 8U}}));
+    program.add(low_pcode::RETURN(return_register));
+
+    TypeDescription mutable_callback;
+    mutable_callback.name = "MutableCallback";
+    mutable_callback.size = 1U;
+    mutable_callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription mutable_signature;
+    mutable_signature.return_type = "void";
+    mutable_signature.calling_convention = "generic_lowpcode_cc";
+    mutable_signature.parameters = {{"text", "uint16_t *"}};
+    mutable_callback.function_signature = std::move(mutable_signature);
+
+    TypeDescription signed_callback;
+    signed_callback.name = "SignedCallback";
+    signed_callback.size = 1U;
+    signed_callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription signed_signature;
+    signed_signature.return_type = "void";
+    signed_signature.calling_convention = "generic_lowpcode_cc";
+    signed_signature.parameters = {{"text", "int8_t *"}};
+    signed_callback.function_signature = std::move(signed_signature);
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(pointer_type("uint16_t *", "uint16_t"));
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(std::move(mutable_callback));
+    types.push_back(std::move(signed_callback));
+    types.push_back(pointer_type("MutableCallback *", "MutableCallback"));
+    types.push_back(pointer_type("MutableCallback **", "MutableCallback *"));
+    types.push_back(pointer_type("SignedCallback *", "SignedCallback"));
+    types.push_back(pointer_type("SignedCallback **", "SignedCallback *"));
+    const auto callee = make_prototype("generic_lowpcode_cc", "MutableCallback **", return_register, {});
+    SymbolDescription callee_symbol;
+    callee_symbol.address = callee_entry;
+    callee_symbol.name = "get_callback_slot";
+    callee_symbol.kind = SymbolKind::function;
+    callee_symbol.identity = callee_entry;
+    auto providers = advanced_metadata(entry, "SignedCallback **", return_register, {}, std::move(types),
+                                       {{callee_entry, callee}}, {std::move(callee_symbol)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "callback_slot_call_result",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("ppMVar1 = get_callback_slot();"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find(
+                  "return static_cast<SignedCallback **>(static_cast<void *>(ppMVar1));"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
+/// Keeps an explicit conversion when an array of pointers decays to a differently typed pointer-to-pointer.
+TEST(DecompilerLowPcode, CastsIncompatiblePointerArrayDecayInCppMode) {
+    constexpr std::uint64_t entry = 0x40d2;
+    AdvancedLowPcodeProgram program{entry};
+    const Storage parameter_register{"registers", 0x10, 8};
+    const Storage return_register{"registers", 0, 8};
+    program.add(low_pcode::COPY(return_register, parameter_register));
+    program.add(low_pcode::RETURN(return_register));
+
+    auto types = advanced_common_types();
+    types.push_back(pointer_type("int8_t *", "int8_t"));
+    types.push_back(pointer_type("int8_t **", "int8_t *"));
+    types.push_back(array_type("int8_t_pointer_array", "int8_t *", 6, 8));
+    types.push_back(pointer_type("uint8_t *", "uint8_t"));
+    types.push_back(pointer_type("uint8_t **", "uint8_t *"));
+    auto providers = advanced_metadata(entry, "uint8_t **", return_register,
+                                       advanced_parameters({{"source", "int8_t_pointer_array", 0x10, 8}}),
+                                       std::move(types));
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "pointer_array_decay_conversion",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find(
+                  "return static_cast<uint8_t **>(static_cast<void *>(source[0]));"),
+              std::string::npos)
+        << run->result.c_source;
+}
+
 /// Uses the declared global type when a direct call result is assigned to a global pointer in C++ mode.
 TEST(DecompilerLowPcode, EmitsStaticCastForOpaqueCallResultAssignedToGlobalPointerInCppMode) {
     constexpr std::uint64_t entry = 0x4060;

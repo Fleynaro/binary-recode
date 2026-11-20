@@ -439,6 +439,14 @@ TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenIts
     wchar16.size = 2U;
     wchar16.source_archive = "ghidra.gzf";
 
+    core::DataTypeDescriptor builtin_wchar;
+    builtin_wchar.id = "type.builtin-wchar";
+    builtin_wchar.name = "wchar_t_";
+    builtin_wchar.source_name = "wchar_t";
+    builtin_wchar.kind = core::DataTypeKind::unknown;
+    builtin_wchar.size = 2U;
+    builtin_wchar.source_archive = "ghidra.gzf";
+
     core::DataTypeDescriptor callback;
     callback.id = "type.callback";
     callback.name = "_func___cdecl_void_wchar16";
@@ -446,7 +454,8 @@ TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenIts
     callback.source_archive = "ghidra.gzf";
     callback.function_signature = core::DataTypeFunctionSignature{
         .return_type = void_type.id,
-        .parameters = {{"parameter.callback.wchar16", "value", wchar16.id, 0U, {}, {}}},
+        .parameters = {{"parameter.callback.wchar16", "value", wchar16.id, 0U, {}, {}},
+                       {"parameter.callback.builtin-wchar", "wide_value", builtin_wchar.id, 1U, {}, {}}},
         .calling_convention = "cdecl"};
 
     core::DataTypeDescriptor callback_alias;
@@ -457,13 +466,13 @@ TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenIts
     callback_alias.source_archive = "ghidra.gzf";
 
     const std::array callback_ids{callback.id};
-    const std::array scalar_ids{wchar16.id, callback_alias.id};
+    const std::array scalar_ids{wchar16.id, builtin_wchar.id, callback_alias.id};
     core::SourceMaterializationInput input;
     input.project_id = "project.unknown-scalar-cycle";
     input.project_revision = 3U;
     input.file_generation = 1U;
     input.file = type_source_file("types.callback", "types/a_callback.h", callback_ids);
-    input.types = {void_type, wchar16, callback, callback_alias};
+    input.types = {void_type, wchar16, builtin_wchar, callback, callback_alias};
     input.generated_source_files = {
         type_source_file("types.builtins", "types/builtins.h", std::array{void_type.id}),
         input.file,
@@ -483,6 +492,7 @@ TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenIts
     EXPECT_EQ(header.find("#include \"types/z_scalars.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("::std::uint16_t"), std::string::npos) << header;
     EXPECT_EQ(header.find("wchar16 value"), std::string::npos) << header;
+    EXPECT_NE(header.find("::std::uint16_t, wchar_t)"), std::string::npos) << header;
 }
 
 /// Resolves an omitted typedef even when a pointer descriptor hides it behind a recursive type edge.
@@ -547,6 +557,79 @@ TEST(SourceMaterializationService, ExpandsOmittedTypedefBehindPointerDescriptors
     EXPECT_EQ(header.find("#include \"types/z_target.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("using VisiblePointerAlias = ::Target**;"), std::string::npos) << header;
     EXPECT_EQ(header.find("OmittedTargetPointer"), std::string::npos) << header;
+}
+
+TEST(SourceMaterializationService, RestoresAddressToOmittedAggregateFieldAtFunctionCall) {
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto& function = input.functions.front();
+    function.name = "use_pmd";
+
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+
+    core::DataTypeDescriptor pmd;
+    pmd.id = "type.pmd";
+    pmd.name = "PMD";
+    pmd.kind = core::DataTypeKind::structure;
+    pmd.size = 12U;
+    pmd.alignment = 4U;
+    pmd.fields = {
+        {.name = "mdisp", .type_id = integer.id, .offset = 0U, .length = 4U},
+        {.name = "pdisp", .type_id = integer.id, .offset = 4U, .length = 4U},
+        {.name = "vdisp", .type_id = integer.id, .offset = 8U, .length = 4U},
+    };
+
+    core::DataTypeDescriptor catchable;
+    catchable.id = "type.catchable";
+    catchable.name = "CatchableType";
+    catchable.kind = core::DataTypeKind::structure;
+    catchable.size = 12U;
+    catchable.alignment = 4U;
+    catchable.fields = {{.name = "thisDisplacement", .type_id = pmd.id, .offset = 0U, .length = 12U}};
+
+    core::DataTypeDescriptor catchable_pointer;
+    catchable_pointer.id = "type.catchable.pointer";
+    catchable_pointer.name = "CatchableType*";
+    catchable_pointer.kind = core::DataTypeKind::pointer;
+    catchable_pointer.element_type = catchable.id;
+    catchable_pointer.size = 8U;
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.parameters = {{.name = "param_4", .type = core::DataTypeId{catchable_pointer.id}, .ordinal = 0U}};
+    function.signature = signature;
+    input.types = {void_type, integer, pmd, catchable, catchable_pointer};
+    const std::array pmd_ids{pmd.id};
+    const std::array catchable_ids{catchable.id};
+    input.generated_source_files = {
+        type_source_file("types.catchable", "types/a_catchable.h", catchable_ids),
+        type_source_file("types.pmd", "types/z_pmd.h", pmd_ids),
+    };
+    // The project-wide header pass can cut a dependency because of a cycle elsewhere in the complete type graph.
+    // This selected per-function closure is acyclic, so its local planner cannot rediscover that published cut.
+    input.omitted_header_dependencies["types/a_catchable.h"].emplace("types/z_pmd.h");
+    input.decompilations.front().c_source =
+        "void use_pmd(CatchableType* param_4) { AdjustPointer(object, &param_4->thisDisplacement); }\n";
+    input.decompilations.front().recovered_signature = signature;
+
+    const service::SourceMaterializationService renderer;
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "AdjustPointer(object, static_cast<::PMD*>(static_cast<void*>(&param_4->thisDisplacement)))"),
+              std::string::npos)
+        << output->files.front().content;
 }
 
 /// Keeps an imported pointer field typed when an omitted header leaves typedefs inside its pointee chain.
@@ -1215,6 +1298,100 @@ TEST(SourceMaterializationService, RewritesSingleUnderscoreNativeTypeToItsSafeIm
         << output->files.front().content;
     EXPECT_EQ(output->files.front().content.find("_Mbstatet* state"), std::string::npos)
         << output->files.front().content;
+}
+
+TEST(SourceMaterializationService, ConstructsRecoveredWideIntegerUnionArgumentFromLayout) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+
+    core::DataTypeDescriptor int8;
+    int8.id = "type.union-cast.int8";
+    int8.name = "int8";
+    int8.kind = core::DataTypeKind::signed_integer;
+    int8.size = 8U;
+    int8.alignment = 8U;
+
+    core::DataTypeDescriptor long64;
+    long64.id = "ghidra.type.union-cast.long64";
+    long64.name = "long64";
+    long64.kind = core::DataTypeKind::typedef_type;
+    long64.element_type = int8.id;
+    long64.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor long_long;
+    long_long.id = "type.union-cast.long-long";
+    long_long.name = "LONGLONG";
+    long_long.namespace_name = "winnt_h";
+    long_long.kind = core::DataTypeKind::typedef_type;
+    long_long.element_type = int8.id;
+    long_long.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor signed_overlay;
+    signed_overlay.id = "type.union-cast.signed-overlay";
+    signed_overlay.name = "_struct_19";
+    signed_overlay.namespace_name = "winnt_h";
+    signed_overlay.kind = core::DataTypeKind::structure;
+    signed_overlay.size = 8U;
+    signed_overlay.alignment = 8U;
+
+    core::DataTypeDescriptor unsigned_overlay;
+    unsigned_overlay.id = "type.union-cast.unsigned-overlay";
+    unsigned_overlay.name = "_struct_20";
+    unsigned_overlay.namespace_name = "winnt_h";
+    unsigned_overlay.kind = core::DataTypeKind::structure;
+    unsigned_overlay.size = 8U;
+    unsigned_overlay.alignment = 8U;
+
+    core::DataTypeDescriptor integer_union;
+    integer_union.id = "type.union-cast.integer-union";
+    integer_union.name = "INTEGER_";
+    integer_union.namespace_name = "winnt_h::LARGE";
+    integer_union.kind = core::DataTypeKind::union_type;
+    integer_union.size = 8U;
+    integer_union.alignment = 8U;
+    integer_union.fields = {
+        core::DataTypeField{.id = "field.union-cast.signed-overlay", .name = "s",
+                            .type_id = signed_overlay.id, .offset = 0U, .length = 8U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.union-cast.unsigned-overlay", .name = "u",
+                            .type_id = unsigned_overlay.id, .offset = 0U, .length = 8U, .ordinal = 1U},
+        core::DataTypeField{.id = "field.union-cast.quad-part", .name = "QuadPart",
+                            .type_id = long_long.id, .offset = 0U, .length = 8U, .ordinal = 2U}};
+
+    core::DataTypeDescriptor integer_alias;
+    integer_alias.id = "type.union-cast.integer-alias";
+    integer_alias.name = "INTEGER";
+    integer_alias.namespace_name = "winnt_h::LARGE";
+    integer_alias.kind = core::DataTypeKind::typedef_type;
+    integer_alias.element_type = integer_union.id;
+    integer_alias.source_archive = "ghidra.gzf";
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{long64.id};
+    signature.parameters = {core::FunctionParameter{.name = "param_2",
+                                                     .type = core::DataTypeId{long64.id},
+                                                     .ordinal = 0U}};
+    input.functions.front().signature = signature;
+    input.types = {int8, long64, long_long, signed_overlay, unsigned_overlay, integer_union, integer_alias};
+    input.source_type_names_by_id.emplace(integer_alias.id, "INTEGER_source_alias");
+    input.function_artifacts = {{"function.main",
+                                 "int8 __cdecl lseek_nolock___int64(int4 param_1, int8 param_2, int4 param_3)\n{\n"
+                                 "    KERNEL32_DLL::SetFilePointerEx(hFile,(winnt_h::LARGE::INTEGER)param_2,\n"
+                                 "                                    awStack_18,param_3);\n"
+                                 "    return param_2;\n}\n",
+                                 signature}};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find(
+                  "KERNEL32_DLL::SetFilePointerEx(hFile,winnt_h::LARGE::INTEGER{.QuadPart = param_2}"),
+              std::string::npos)
+        << result->files.front().content;
+    EXPECT_EQ(result->files.front().content.find("(winnt_h::LARGE::INTEGER)param_2"), std::string::npos)
+        << result->files.front().content;
 }
 
 TEST(SourceMaterializationService, NormalizesLambdaFunctionCallsAfterTypeNamespaceRewrites) {

@@ -153,6 +153,7 @@ public:
         };
 
         std::vector<std::vector<std::size_t>> dependencies(file_paths.size());
+        std::vector<std::vector<std::size_t>> layout_dependencies(file_paths.size());
         for (const auto& file : files) {
             if (file.relative_path.empty())
                 continue;
@@ -169,23 +170,24 @@ public:
                     owner_type->second->kind == core::DataTypeKind::array)
                     continue;
                 const auto& type = *owner_type->second;
-                std::set<std::pair<std::string, bool>> visited;
-                const std::function<void(std::string_view, bool)> add_dependency = [&](std::string_view id,
-                                                                                       bool by_value) {
+                std::set<std::tuple<std::string, bool, bool>> visited;
+                const std::function<void(std::string_view, bool, bool)> add_dependency =
+                    [&](std::string_view id, bool by_value, bool needs_layout) {
                     const auto found = types_by_id.find(std::string{id});
                     if (found == types_by_id.end())
                         return;
                     const auto& dependency = *found->second;
-                    if (!visited.emplace(dependency.id, by_value).second)
+                    if (!visited.emplace(dependency.id, by_value, needs_layout).second)
                         return;
                     if (dependency.kind == core::DataTypeKind::pointer) {
                         const auto target = types_by_id.find(dependency.element_type);
-                        add_dependency(dependency.element_type, target != types_by_id.end() &&
-                                                                    target->second->kind == core::DataTypeKind::array);
+                        const bool array = target != types_by_id.end() &&
+                                           target->second->kind == core::DataTypeKind::array;
+                        add_dependency(dependency.element_type, array, needs_layout && array);
                         return;
                     }
                     if (dependency.kind == core::DataTypeKind::array) {
-                        add_dependency(dependency.element_type, true);
+                        add_dependency(dependency.element_type, true, needs_layout);
                         return;
                     }
                     const bool aggregate = dependency.kind == core::DataTypeKind::structure ||
@@ -193,6 +195,8 @@ public:
                                            dependency.kind == core::DataTypeKind::enumeration;
                     if (!by_value && aggregate)
                         return;
+                    if (needs_layout && dependency.kind == core::DataTypeKind::typedef_type)
+                        add_dependency(dependency.element_type, by_value, true);
                     const auto dependency_path = paths_by_id.find(dependency.id);
                     if (dependency_path == paths_by_id.end())
                         return;
@@ -200,11 +204,13 @@ public:
                     const auto target = file_indices.find(dependency_key);
                     if (target != file_indices.end() && target->second != owner->second) {
                         dependencies[owner->second].push_back(target->second);
+                        if (needs_layout && aggregate)
+                            layout_dependencies[owner->second].push_back(target->second);
                     }
                 };
 
                 if (!type.element_type.empty())
-                    add_dependency(type.element_type, true);
+                    add_dependency(type.element_type, true, false);
                 for (const auto& field : type.fields) {
                     const auto* prototype = (type.kind == core::DataTypeKind::structure ||
                                              type.kind == core::DataTypeKind::union_type)
@@ -217,7 +223,7 @@ public:
                          (prototype_path != paths_by_id.end() &&
                           std::filesystem::path{prototype_path->second}.generic_string() != owner_key));
                     if (!local_prototype) {
-                        add_dependency(field.type_id, true);
+                        add_dependency(field.type_id, true, true);
                         continue;
                     }
 
@@ -225,25 +231,32 @@ public:
                     // dependencies instead of adding an include edge to the shared alias header; this both keeps
                     // the prototype beside its vtable and prevents inherited-vtable include cycles.
                     if (prototype->function_signature) {
-                        add_dependency(prototype->function_signature->return_type, true);
+                        add_dependency(prototype->function_signature->return_type, true, false);
                         for (const auto& parameter : prototype->function_signature->parameters)
-                            add_dependency(parameter.type_id, true);
+                            add_dependency(parameter.type_id, true, false);
                     }
                 }
                 if (type.function_signature) {
-                    add_dependency(type.function_signature->return_type, true);
+                    add_dependency(type.function_signature->return_type, true, false);
                     for (const auto& parameter : type.function_signature->parameters)
-                        add_dependency(parameter.type_id, true);
+                        add_dependency(parameter.type_id, true, false);
                 }
             }
         }
         std::vector<std::vector<std::size_t>> reverse_dependencies(file_paths.size());
+        std::vector<std::vector<std::size_t>> layout_users(file_paths.size());
         for (std::size_t owner{}; owner < file_paths.size(); ++owner) {
             auto& targets = dependencies[owner];
             std::ranges::sort(targets);
             targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
             for (const auto target : targets)
                 reverse_dependencies[target].push_back(owner);
+            auto& layouts = layout_dependencies[owner];
+            std::ranges::sort(layouts);
+            const auto duplicate_layouts = std::ranges::unique(layouts);
+            layouts.erase(duplicate_layouts.begin(), duplicate_layouts.end());
+            for (const auto target : layouts)
+                layout_users[target].push_back(owner);
         }
 
         // Use iterative Kosaraju passes so even a very large imported type catalog cannot exhaust the C++ stack.
@@ -277,6 +290,8 @@ public:
         std::vector<std::size_t> pending;
         std::vector<std::size_t> component_by_file(file_paths.size(), file_paths.size());
         std::size_t component_id{};
+        std::vector<std::size_t> order_in_component(file_paths.size(), file_paths.size());
+        std::vector<std::size_t> remaining_layouts(file_paths.size());
         for (auto position = finish_order.rbegin(); position != finish_order.rend(); ++position) {
             const auto root = *position;
             if (visited[root])
@@ -300,15 +315,38 @@ public:
                 continue;
             for (const auto member : component)
                 component_by_file[member] = component_id;
+            std::set<std::size_t> remaining(component.begin(), component.end());
+            std::set<std::size_t> ready;
+            for (const auto member : component) {
+                remaining_layouts[member] = static_cast<std::size_t>(
+                    std::ranges::count_if(layout_dependencies[member], [&](const auto target) {
+                        return component_by_file[target] == component_id;
+                    }));
+                if (remaining_layouts[member] == 0U)
+                    ready.emplace(member);
+            }
+            for (std::size_t order{}; !remaining.empty(); ++order) {
+                // Only a cycle of required layouts can exhaust the ready set. Keep the existing deterministic
+                // byte-storage fallback for that case, including malformed mutually embedded types.
+                const auto member = ready.empty() ? *remaining.begin() : *ready.begin();
+                ready.erase(member);
+                remaining.erase(member);
+                order_in_component[member] = order;
+                for (const auto user : layout_users[member])
+                    if (component_by_file[user] == component_id &&
+                        order_in_component[user] == file_paths.size() && --remaining_layouts[user] == 0U)
+                        ready.emplace(user);
+            }
             ++component_id;
         }
-        // Keep only edges from a path to a later path out of each cyclic component. Retained edges point strictly
-        // toward earlier paths, so the include graph is acyclic without expanding a cycle into every member header.
+        // Include dependencies ordered before their users. Prefer complete definitions for embedded fields
+        // over includes used for declarations, which can often use a forward declaration or expand an alias.
         for (std::size_t owner{}; owner < dependencies.size(); ++owner)
             if (component_by_file[owner] != file_paths.size())
                 for (const auto target : dependencies[owner])
-                    if (component_by_file[target] == component_by_file[owner] && target > owner)
-            plan.omitted_dependencies[file_paths[owner]].emplace(file_paths[target]);
+                    if (component_by_file[target] == component_by_file[owner] &&
+                        order_in_component[target] > order_in_component[owner])
+                        plan.omitted_dependencies[file_paths[owner]].emplace(file_paths[target]);
         return plan;
     }
 
@@ -673,7 +711,7 @@ public:
         std::string result =
             "// Generated by ReCode C++23 type projection.\n#pragma once\n\n#include <cstddef>\n#include <cstdint>\n";
         if (relative_path == "types/builtins.h")
-            result += "#include <array>\n#include <bit>\n#include <cmath>\n#include <tuple>\n#include <type_traits>\n#include <utility>\n";
+            result += "#include <array>\n#include <bit>\n#include <cmath>\n#include <cstdlib>\n#include <tuple>\n#include <type_traits>\n#include <utility>\n";
         result += "// Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.\n";
         // These declarations let independently generated headers refer to one another through pointers without
         // requiring a complete object layout at include time.
@@ -968,12 +1006,16 @@ public:
                                 else if (canonical_target->kind == core::DataTypeKind::array ||
                                          canonical_target->kind == core::DataTypeKind::pointer)
                                     invalid = self(self, canonical_target->id, active);
-                                else if (canonical_target->kind == core::DataTypeKind::unknown ||
-                                         canonical_target->kind == core::DataTypeKind::function_definition)
+                                else if (canonical_target->kind == core::DataTypeKind::unknown)
+                                    invalid = !TypeRendering::has_intrinsic_source_spelling(*canonical_target) &&
+                                              !declaration_available(canonical_target->id);
+                                else if (canonical_target->kind == core::DataTypeKind::function_definition)
                                     invalid = !declaration_available(canonical_target->id);
                             }
-                            else if (target && (target->kind == core::DataTypeKind::unknown ||
-                                                target->kind == core::DataTypeKind::function_definition))
+                            else if (target && target->kind == core::DataTypeKind::unknown)
+                                invalid = !TypeRendering::has_intrinsic_source_spelling(*target) &&
+                                          !declaration_available(target->id);
+                            else if (target && target->kind == core::DataTypeKind::function_definition)
                                 invalid = !declaration_available(target->id);
                         } else if (field_type->kind == core::DataTypeKind::array)
                             invalid = field_type->element_count == 0U || self(self, field_type->element_type, active);
@@ -1623,6 +1665,12 @@ public:
                       "using wchar_t_ = wchar_t;\n"
                       "using unkint7 = ::std::uint64_t;\n"
                       "\nnamespace re {\n"
+                      "// A recovered path cannot continue after a P-code halt.\n"
+                      "[[noreturn]] inline void halt() noexcept { ::std::abort(); }\n"
+                      "[[noreturn]] inline void halt_baddata() noexcept { halt(); }\n"
+                      "[[noreturn]] inline void halt_unimplemented() noexcept { halt(); }\n"
+                      "[[noreturn]] inline void halt_missing() noexcept { halt(); }\n"
+                      "\n"
                       "// Reads and writes recovered Ghidra subpieces at their little-endian byte offset.\n"
                       "template <::std::size_t Offset, ::std::size_t Width, typename Value>\n"
                       "class subpiece_reference {\n"

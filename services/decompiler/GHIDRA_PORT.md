@@ -242,6 +242,10 @@ The converted-header facade has been decomposed without changing the provider co
 
 The runtime partition [`src/interface_runtime.cppm`](src/interface_runtime.cppm) contains `Action`/`Rule` base contracts, options, p-code injection, prefer-split/transforms, user-op management, `Architecture`, heritage, `Funcdata`, flow records, block/CFG classes, C/Java printer contracts, and string management. Implementations from the matching legacy units were moved into that same `.cppm` source where the dependency graph permits. The C printer's two `BlockSwitch`-dependent emitters remain in [`src/printc.cppm`](src/printc.cppm), which imports the named `BlockSwitch` sibling module; the other 104 `PrintC` methods are co-located in runtime. The primary module does not import `BlockSwitch`, preventing the sibling-to-primary cycle.
 
+The C++ output option deliberately qualifies the terminal calls emitted by `PrintC::opReturn` with
+`::re::`. Upstream `printc.cc` uses unqualified halt names. The C++ materializer provides corresponding
+terminal functions in its generated prelude. The operation, branch, and diagnostic remain the same.
+
 ## Byte-Offset Rendering for Incompletely Typed `PTRSUB`
 
 **Status: compatibility extension; validated by live GTA5 retries.** The upstream C printer's

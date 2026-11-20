@@ -1350,6 +1350,8 @@ public:
         std::map<std::uint64_t, std::string> global_names_by_markup;
         std::map<std::string, std::string, std::less<>> global_names_by_native_name;
         std::set<std::string, std::less<>> ambiguous_global_native_names;
+        std::map<std::string, std::string, std::less<>> global_qualified_names_by_native_name;
+        std::set<std::string, std::less<>> ambiguous_global_qualified_native_names;
         std::set<std::string, std::less<>> non_global_native_names;
         const auto global_address_space_for_varnode = [](const core::DecompilationVarnodeProvenance& varnode)
             -> std::string_view {
@@ -1358,7 +1360,9 @@ public:
         };
         const auto resolve_global_varnode = [&](const core::DecompilationVarnodeProvenance& varnode,
                                                 bool allow_synthetic,
-                                                std::string* native_source_name = nullptr) -> std::optional<std::string> {
+                                                std::string* native_source_name = nullptr,
+                                                std::string* native_qualified_source_name = nullptr)
+            -> std::optional<std::string> {
             const auto global_space = global_address_space_for_varnode(varnode);
             if (global_space.empty() || (allow_synthetic && varnode.high_variable_name.empty()))
                 return std::nullopt;
@@ -1392,6 +1396,19 @@ public:
             const auto namespace_name = data_symbol != nullptr ? data_symbol->namespace_name
                                         : named_global_symbol != nullptr ? named_global_symbol->namespace_name
                                                                          : std::string{};
+            if (native_qualified_source_name != nullptr) {
+                const auto separator = name.rfind("::");
+                if (separator != std::string::npos) {
+                    // Renames and imported symbol names may already carry their fully qualified C++ spelling.
+                    // Preserve it as-is; prepending the metadata namespace would duplicate that scope.
+                    *native_qualified_source_name = name;
+                } else {
+                auto effective_namespace = namespace_name;
+                *native_qualified_source_name = effective_namespace.empty()
+                                                    ? name
+                                                    : effective_namespace + "::" + name;
+                }
+            }
             const auto source_namespace = context.source_namespace_name
                                               ? context.source_namespace_name(namespace_name)
                                               : namespace_name;
@@ -1423,7 +1440,9 @@ public:
                 continue;
             }
             std::string native_source_name;
-            const auto qualified_name = resolve_global_varnode(varnode, false, &native_source_name);
+            std::string native_qualified_source_name;
+            const auto qualified_name = resolve_global_varnode(varnode, false, &native_source_name,
+                                                               &native_qualified_source_name);
             if (!qualified_name || native_source_name.empty())
                 continue;
             if (ambiguous_global_native_names.contains(native_source_name))
@@ -1433,6 +1452,15 @@ public:
             if (!inserted && existing_name->second != *qualified_name) {
                 global_names_by_native_name.erase(existing_name);
                 ambiguous_global_native_names.emplace(native_source_name);
+            }
+            if (!native_qualified_source_name.empty() && native_qualified_source_name != *qualified_name &&
+                !ambiguous_global_qualified_native_names.contains(native_qualified_source_name)) {
+                const auto [existing_qualified, inserted_qualified] = global_qualified_names_by_native_name.try_emplace(
+                    native_qualified_source_name, *qualified_name);
+                if (!inserted_qualified && existing_qualified->second != *qualified_name) {
+                    global_qualified_names_by_native_name.erase(existing_qualified);
+                    ambiguous_global_qualified_native_names.emplace(native_qualified_source_name);
+                }
             }
         }
         for (const auto& name : non_global_native_names)
@@ -1476,6 +1504,10 @@ public:
             final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
                                           native_name, qualified_name, {}});
         }
+        for (const auto& [native_name, qualified_name] : global_qualified_names_by_native_name)
+            if (!ambiguous_global_qualified_native_names.contains(native_name))
+                final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                              native_name, qualified_name, {}});
 
         // Only transformed names require a source rewrite; valid native identifiers keep the existing fast path.
         const auto sanitize_emitted_name = [&](std::string_view name) {
@@ -1904,7 +1936,7 @@ public:
                     static_cast<void>(context.materialization_service
                                           ->rewrite_direct_call_aggregate_pointer_arguments(
                                               artifact.source, function_body_open + 1U, callee,
-                                              context.function_source_name(callee), aggregate_pointer_arguments));
+                                              source_qualified_name, aggregate_pointer_arguments));
                     static_cast<void>(context.materialization_service->rewrite_character_string_literal_arguments(
                         artifact.source, function_body_open + 1U, callee,
                         context.function_source_name(callee), parameter_type_spellings));
