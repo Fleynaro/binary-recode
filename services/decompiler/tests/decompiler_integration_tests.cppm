@@ -3509,6 +3509,39 @@ TEST(DecompilerLowPcode, DecompilesArithmeticOperationsDirectly) {
                                    "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
 }
 
+/// Applies processor-spec entry register defaults to the initial SSA state while preserving later register writes.
+TEST(DecompilerLowPcode, AppliesEntryRegisterDefaultsBeforeFunctionPcode) {
+    constexpr std::uint64_t entry = 0x4300;
+    const auto run = [&](bool writes_direction_flag) {
+        std::vector<PcodeOperation> operations;
+        if (writes_direction_flag) {
+            operations.push_back(low_pcode::COPY(low_pcode::reg(0x20a, 1), low_pcode::constant(1, 1)));
+        }
+        operations.push_back(low_pcode::COPY(low_pcode::unique(0x00, 1), low_pcode::reg(0x20a, 1)));
+        operations.push_back(low_pcode::INT_ZEXT(low_pcode::reg(0x00, 8), low_pcode::unique(0x00, 1)));
+        operations.push_back(low_pcode::RETURN(low_pcode::constant(0, 8)));
+        ProviderContext providers;
+        providers.pcode = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+            Instruction{entry, 1, "LOW_PCODE", "DF input and return", std::move(operations)}});
+        providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+        ProviderContext metadata = MetadataBuilder{}
+                                       .type(integer_type("uint64_t", 8, false))
+                                       .prototype(entry, make_prototype("__cdecl", "uint64_t",
+                                                                        storage("register", 0, 8), {}))
+                                       .build();
+        install_metadata(providers, metadata);
+        Decompiler decompiler(make_x86_64_architecture(), std::move(providers));
+        return decompiler.decompile(FunctionDescription{"direction_flag_entry_default", entry, entry + 1});
+    };
+
+    const DecompilationResult default_clear = run(false);
+    EXPECT_NE(default_clear.c_source.find("return 0;"), std::string::npos) << default_clear.c_source;
+    EXPECT_EQ(default_clear.c_source.find("unaff_DF"), std::string::npos) << default_clear.c_source;
+
+    const DecompilationResult explicitly_set = run(true);
+    EXPECT_NE(explicitly_set.c_source.find("return 1;"), std::string::npos) << explicitly_set.c_source;
+}
+
 /// Verifies that typed pointer parameters and canonical memory-space operands survive direct Low P-Code emission.
 /// The provider uses LOAD, INT_ADD, STORE, a second LOAD, COPY, and RETURN with no Sleigh decoder; checking native
 /// High P-Code selectors and producing a C function covers both the analysis path and its lossless graph boundary.
@@ -6601,11 +6634,12 @@ TEST(DecompilerExamples, Example3TypedChildCallEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
+    providers.functions = std::make_shared<FunctionIdentityTableProvider>(
+        std::vector<FunctionDescription>{{"first_helper", 0x14032b6f4, 0x14032b6f5},
+                                        {"second_helper", 0x14032b5e0, 0x14032b5e1}});
     ProviderContext metadata =
         MetadataBuilder{}
             .symbol(0x140333210, "FUN_140333210")
-            .symbol(0x14032b6f4, "FUN_14032b6f4")
-            .symbol(0x14032b5e0, "FUN_14032b5e0")
             .symbol(0x141705a10, "rand")
             .type(legacy_type("undefined1", 1, TypeKind::unsigned_integer))
             .type(legacy_type("undefined8", 8, TypeKind::unsigned_integer))
@@ -6629,6 +6663,10 @@ TEST(DecompilerExamples, Example3TypedChildCallEndToEnd) {
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result = decompiler.decompile(
         FunctionDescription{"FUN_140333210", 0x140333210, 0x140333210 + function_bytes.size(), true});
+
+    EXPECT_NE(result.c_source.find("first_helper("), std::string::npos) << result.c_source;
+    EXPECT_NE(result.c_source.find("second_helper("), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("FUN_536"), std::string::npos) << result.c_source;
 
     report::verify_function_report(
         "Example3TypedChildCallEndToEnd",

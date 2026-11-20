@@ -276,6 +276,26 @@ public:
         return core::SourceMaterializationFunctionTextRewrite{std::move(source), has_scoped_msvc_global_names};
     }
 
+    /// Repairs only a uniquely type-verified nested member omitted by the native C expression printer.
+    [[nodiscard]] core::Result<std::string> rewrite_nested_parameter_member_paths(
+        std::string source, const std::optional<core::FunctionSignature>& signature,
+        std::function<const core::DataTypeDescriptor*(std::string_view)> find_type,
+        std::size_t maximum_source_bytes) const override {
+        constexpr std::size_t hard_source_limit = 64U * 1024U * 1024U;
+        constexpr std::size_t hard_output_limit = 72U * 1024U * 1024U;
+        if (maximum_source_bytes == 0U || maximum_source_bytes > hard_source_limit ||
+            source.size() > maximum_source_bytes)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Nested-member rewrite input exceeds its configured source budget", {}});
+        GeneratedSourceTextContext context{.find_type = std::move(find_type)};
+        auto rewritten = GeneratedSourceTextBuilder::rewrite_nested_parameter_member_paths_in_function(
+            source, signature, context);
+        if (rewritten.size() > hard_output_limit)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Nested-member rewrite output exceeds the service hard limit", {}});
+        return rewritten;
+    }
+
     /// Composes includes, namespace wrappers, and comments around one function body.
     [[nodiscard]] core::Result<core::SourceMaterializationFunctionSource>
     compose_function_source(core::SourceMaterializationFunctionSourceRequest request) const override {
@@ -2750,6 +2770,8 @@ private:
                                              member.entity_id);
                 continue;
             }
+            definition = GeneratedSourceTextBuilder::rewrite_nested_parameter_member_paths_in_function(
+                definition, signature, render_context);
             definition = remove_source_includes(definition);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             constexpr std::size_t maximum_definition_bytes = 72U * 1024U * 1024U;

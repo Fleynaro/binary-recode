@@ -3895,6 +3895,104 @@ TEST(DecompilerServicePrototypeProvider, SynthesizesGlobalThisPointerWhenOnlyCal
     EXPECT_TRUE(projected->parameters.front().this_pointer);
 }
 
+/// Refines an explicit generic receiver using the unique class type already recovered for its namespace.
+TEST(DecompilerServicePrototypeProvider, RefinesPersistedVoidThisPointerWithoutChangingParameterOrder) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"persisted-generic-this"}, core::Address{code_space, 0x1000U}};
+    root.name = "get_raw_ptd";
+    root.namespace_name = "crt::cached_ptd_host";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "this", .type = core::DataTypeId{"type.receiver-alias"}, .ordinal = 0U});
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U});
+    root.signature = signature;
+
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    types->by_id.emplace(void_type.id, void_type);
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "type.void-pointer";
+    void_pointer.name = "void_t_ptr";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = void_type.id;
+    void_pointer.size = 8U;
+    types->by_id.emplace(void_pointer.id, void_pointer);
+    core::DataTypeDescriptor receiver_alias;
+    receiver_alias.id = "type.receiver-alias";
+    receiver_alias.name = "receiver_alias";
+    receiver_alias.kind = core::DataTypeKind::typedef_type;
+    receiver_alias.element_type = void_pointer.id;
+    types->by_id.emplace(receiver_alias.id, receiver_alias);
+    core::DataTypeDescriptor receiver_class;
+    receiver_class.id = "type.cached-ptd-host";
+    receiver_class.name = "cached_ptd_host";
+    receiver_class.namespace_name = "crt";
+    receiver_class.kind = core::DataTypeKind::structure;
+    receiver_class.size = 0x20U;
+    receiver_class.alignment = 8U;
+    types->by_id.emplace(receiver_class.id, receiver_class);
+    types->id_by_name.emplace(root.namespace_name, receiver_class.id);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(), types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 2U);
+    EXPECT_EQ(projected->parameters[0].name, "this");
+    EXPECT_EQ(projected->parameters[0].type_name, "crt::cached_ptd_host *");
+    EXPECT_TRUE(projected->parameters[0].this_pointer);
+    EXPECT_EQ(projected->parameters[1].name, "param_1");
+    EXPECT_EQ(projected->parameters[1].type_name, "type.int4");
+    EXPECT_FALSE(projected->parameters[1].this_pointer);
+}
+
+/// Retains an explicitly typed receiver instead of replacing it with the namespace-derived class pointer.
+TEST(DecompilerServicePrototypeProvider, PreservesConcretePersistedThisPointerType) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"typed-persisted-this"}, core::Address{code_space, 0x1000U}};
+    root.name = "method";
+    root.namespace_name = "engine::Object";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "this", .type = core::DataTypeId{"type.explicit-receiver"}, .ordinal = 0U});
+    root.signature = signature;
+
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor concrete_receiver;
+    concrete_receiver.id = "type.explicit-receiver";
+    concrete_receiver.name = "ObjectPointer";
+    concrete_receiver.kind = core::DataTypeKind::pointer;
+    concrete_receiver.element_type = "type.explicit-object";
+    concrete_receiver.size = 8U;
+    types->by_id.emplace(concrete_receiver.id, concrete_receiver);
+    core::DataTypeDescriptor receiver_class;
+    receiver_class.id = "type.engine-object";
+    receiver_class.name = "Object";
+    receiver_class.namespace_name = "engine";
+    receiver_class.kind = core::DataTypeKind::structure;
+    receiver_class.size = 8U;
+    types->by_id.emplace(receiver_class.id, receiver_class);
+    types->id_by_name.emplace(root.namespace_name, receiver_class.id);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(), types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 1U);
+    EXPECT_EQ(projected->parameters.front().type_name, concrete_receiver.id);
+    EXPECT_TRUE(projected->parameters.front().this_pointer);
+}
+
 /// Uses the stored ClassDataTypes qualified name when a projected method namespace maps to a Ghidra class datatype.
 TEST(DecompilerServicePrototypeProvider, ResolvesClassDataTypesNamespaceForSynthesizedReceiver) {
     const core::AddressSpaceId code_space{"ram"};
@@ -5915,6 +6013,56 @@ TEST(DecompilerServiceFlowProvider, AppliesSmallIndirectTailOverrideToRecoveredC
     EXPECT_EQ(migrated_flow->flow_overrides.front().address, AdjacentFallthroughMemoryProvider::entry + 16U);
     EXPECT_EQ(migrated_flow->flow_overrides.front().type, "call");
     EXPECT_TRUE(migrated_flow->jump_tables.empty());
+
+    // An exact unconditional JMP to another function entry is a tail call even when that target has a complete body.
+    constexpr std::uint64_t direct_root_entry = 0x1200U;
+    constexpr std::uint64_t direct_target_entry = 0x1220U;
+    core::FunctionSnapshot direct_root;
+    direct_root.key = core::FunctionKey{core::EntityId{"direct-local-flow-root"},
+                                        core::Address{ram, direct_root_entry}};
+    direct_root.source = "fixture";
+    direct_root.analysis_status = "ready";
+    direct_root.body.add(core::AddressRange{direct_root.key.entry, core::Address{ram, direct_root_entry + 4U}});
+    core::FunctionSnapshot direct_target;
+    direct_target.key = core::FunctionKey{core::EntityId{"direct-local-flow-target"},
+                                          core::Address{ram, direct_target_entry}};
+    direct_target.source = "fixture";
+    direct_target.analysis_status = "ready";
+    direct_target.body.add(core::AddressRange{direct_target.key.entry, direct_target.key.entry});
+    auto direct_jump = make_instruction("direct-local-flow-jump", direct_root_entry, 5U, "JMP", core::FlowKind::branch);
+    direct_jump.flow.target = direct_target.key.entry;
+    const auto make_return = make_instruction("direct-local-flow-return", direct_target_entry, 1U, "RET",
+                                              core::FlowKind::return_op);
+    const listing_storage::InstructionChunkHeader direct_listing_header{
+        ram, "direct-local-flow-image", listing_scope_start, listing_scope_start + listing_scope_size - 1U,
+        "direct-local-flow-decoder", "direct-local-flow-producer", std::string(64U, 'c'),
+        "direct-local-flow-decoder-v1-" + std::string(64U, 'd')};
+    const std::array direct_instructions{direct_jump, make_return};
+    auto direct_listing_draft = listing_storage::publish_instruction_chunk(
+        **object_store, project_id, direct_listing_header, direct_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(direct_listing_draft) << (direct_listing_draft ? "" : direct_listing_draft.error().message);
+    std::vector<core::events::EventDraft> direct_flow_drafts;
+    direct_flow_drafts.push_back(core::events::function_state_changed(project_id, direct_root, correlation));
+    direct_flow_drafts.push_back(core::events::function_state_changed(project_id, direct_target, correlation));
+    direct_flow_drafts.push_back(std::move(*direct_listing_draft));
+    const auto direct_flow_commit = coordinator.commit(project_id, direct_flow_drafts);
+    ASSERT_TRUE(direct_flow_commit) << (direct_flow_commit ? "" : direct_flow_commit.error().message);
+
+    auto direct_instruction_cache = std::make_shared<QueryInstructionSnapshotCache>(query);
+    const auto direct_root_instructions = direct_instruction_cache->instructions_for(direct_root);
+    ASSERT_TRUE(direct_root_instructions);
+    ASSERT_EQ((**direct_root_instructions).size(), 1U);
+    ASSERT_EQ((**direct_root_instructions).front().flow.target, std::optional{direct_target.key.entry});
+    const auto direct_target_instructions = direct_instruction_cache->instructions_for(direct_target);
+    ASSERT_TRUE(direct_target_instructions);
+    ASSERT_EQ((**direct_target_instructions).size(), 1U);
+    QueryFlowProvider direct_flow_provider{query, ram, direct_root, {}, direct_instruction_cache};
+    const auto direct_local_flow = direct_flow_provider.flow_at(direct_root_entry);
+    ASSERT_TRUE(direct_local_flow);
+    ASSERT_EQ(direct_local_flow->flow_overrides.size(), 1U);
+    EXPECT_EQ(direct_local_flow->flow_overrides.front().type, "callreturn")
+        << "A tail jump to an exact local function entry must preserve the callee boundary";
 }
 
 /// Keeps the complete small-body facts from one fallback scan so an imported wrapper remains a call edge.

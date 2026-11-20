@@ -1899,6 +1899,67 @@ public:
                     child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
             }
         }
+        // Directly reached bodies can themselves be one-instruction JMP wrappers. Follow only this exact bounded
+        // shape, matching Ghidra's ordinary branch flow without recursively importing arbitrary child CFGs.
+        constexpr std::size_t maximum_direct_jump_wrapper_chain_bodies{16U};
+        std::size_t followed_direct_jump_wrappers{};
+        for (auto current = callees.begin(); current != callees.end() &&
+                                                  followed_direct_jump_wrappers <
+                                                      maximum_direct_jump_wrapper_chain_bodies;
+             ++current) {
+            const auto& wrapper = current->second;
+            const auto& wrapper_ranges = wrapper.body.ranges();
+            if (wrapper.external || wrapper_ranges.size() != 1U || wrapper_ranges.front().start != wrapper.key.entry ||
+                wrapper_ranges.front().end.offset < wrapper_ranges.front().start.offset ||
+                wrapper_ranges.front().end.offset - wrapper_ranges.front().start.offset >= 15U ||
+                wrapper.instruction_starts.size() > 1U)
+                continue;
+            const auto wrapper_instructions = instruction_cache_->instructions_for(wrapper);
+            if (!wrapper_instructions || (*wrapper_instructions)->size() != 1U)
+                continue;
+            const auto& jump = (**wrapper_instructions).front();
+            if (jump.key.address != wrapper.key.entry || jump.length != wrapper_ranges.front().end.offset -
+                                                                            wrapper_ranges.front().start.offset +
+                                                                            1U ||
+                jump.flow.kind != core::FlowKind::branch || !is_unconditional_jump_mnemonic(jump.mnemonic) ||
+                !jump.flow.target || jump.flow.target->space != root_.key.entry.space ||
+                wrapper.body.contains(*jump.flow.target))
+                continue;
+            const auto next = query_->function_at(*jump.flow.target);
+            if (!next || next->external || next->body.empty() ||
+                !is_exact_out_of_body_function_target(wrapper, *jump.flow.target, *next) ||
+                callees.contains(next->key.entry))
+                continue;
+            const auto next_instructions = instruction_cache_->instructions_for(*next);
+            if (!next_instructions || (*next_instructions)->empty() ||
+                std::ranges::any_of(**next_instructions, [](const auto& instruction) {
+                    return instruction.flow.kind == core::FlowKind::indirect_branch;
+                }))
+                continue;
+            if (std::ranges::any_of(next->body.ranges(), [&](const auto& next_range) {
+                    const auto intersects = [](const core::AddressRange& left, const core::AddressRange& right) {
+                        return left.start.space == right.start.space && left.start.offset <= right.end.offset &&
+                               right.start.offset <= left.end.offset;
+                    };
+                    if (std::ranges::any_of(root_.body.ranges(), [&](const auto& root_range) {
+                            return intersects(root_range, next_range);
+                        }))
+                        return true;
+                    return std::ranges::any_of(callees, [&](const auto& known) {
+                        return known.first != next->key.entry &&
+                               std::ranges::any_of(known.second.body.ranges(), [&](const auto& known_range) {
+                                   return intersects(known_range, next_range);
+                               });
+                    });
+                }))
+                continue;
+            const auto [inserted, was_inserted] = callees.try_emplace(next->key.entry, *next);
+            static_cast<void>(inserted);
+            if (was_inserted) {
+                ++followed_direct_jump_wrappers;
+                child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
+            }
+        }
         std::vector<recode::decompiler::FunctionDescription> result;
         result.reserve(callees.size());
         for (const auto& [unused, function] : callees) {
@@ -1930,6 +1991,22 @@ public:
             result.push_back(std::move(description));
         }
         return result;
+    }
+
+    /// Resolves exact callee identities even when their bodies are not loaded into the root flow graph.
+    /// @param address Exact native code-space offset used by a direct call operation.
+    /// @return The named project function at that entry, or no result for an offcut or absent function.
+    [[nodiscard]] std::optional<recode::decompiler::FunctionDescription>
+    function_at(std::uint64_t address) const override {
+        if (!query_ || address == std::numeric_limits<std::uint64_t>::max())
+            return std::nullopt;
+        const core::Address target{root_.key.entry.space, address};
+        const auto function = query_->function_at(target);
+        if (!function || function->key.entry != target || function->name.empty())
+            return std::nullopt;
+        recode::decompiler::FunctionDescription description{function->name, address, address + 1U};
+        description.namespace_name = function->namespace_name;
+        return description;
     }
 
     /// Returns aggregate discovery decisions after native function inventory setup.
@@ -5187,6 +5264,13 @@ public:
             native_parameter.indirect_storage = parameter.indirect;
             native_parameter.this_pointer =
                 parameter.name == "this" || (signature.this_call && parameter_index == 0U);
+            if (native_parameter.this_pointer && is_void_object_pointer(parameter.type.value()) &&
+                has_recovered_receiver_class(*found)) {
+                // Some imported signatures persist the implicit receiver as an ordinary `void*` parameter instead
+                // of omitting it. Keep that ABI row and its ordinal, but use the class pointer already proven by the
+                // function namespace so field accesses can use the same recovered type as synthesized receivers.
+                native_parameter.type_name = receiver_pointer_type_name(*found);
+            }
             native_parameter.storage_pieces.reserve(parameter.storage.size());
             for (const auto& location : parameter.storage)
                 native_parameter.storage_pieces.push_back(
@@ -5419,6 +5503,39 @@ private:
         });
         const bool add_receiver = uses_this_pointer && !named_receiver && !signature.this_call;
         return uses_this_pointer && (signature.parameters.empty() || add_receiver);
+    }
+
+    /// Identifies a pointer whose pointee resolves through typedefs to the canonical void type.
+    /// @param type_id Stable identity of the saved parameter type.
+    /// @return True only for a structurally known single pointer to void; incomplete or cyclic types are left alone.
+    [[nodiscard]] bool is_void_object_pointer(std::string_view type_id) const {
+        if (!types_ || type_id.empty())
+            return false;
+        std::set<std::string, std::less<>> visited;
+        auto type = types_->type_by_id(type_id, query_.get());
+        while (type && type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty() &&
+               visited.emplace(type->id).second)
+            type = types_->type_by_id(type->element_type, query_.get());
+        if (!type || type->kind != core::DataTypeKind::pointer || type->element_type.empty() ||
+            !visited.emplace(type->id).second)
+            return false;
+        type = types_->type_by_id(type->element_type, query_.get());
+        while (type && type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty() &&
+               visited.emplace(type->id).second)
+            type = types_->type_by_id(type->element_type, query_.get());
+        return type && type->kind == core::DataTypeKind::void_type;
+    }
+
+    /// Confirms that the receiver's owning namespace maps to a recovered class datatype.
+    /// @param function Function whose first `this` parameter is being considered for type refinement.
+    /// @return True only when project type metadata resolves the inferred receiver class.
+    [[nodiscard]] bool has_recovered_receiver_class(const core::FunctionSnapshot& function) const {
+        if (!types_ || function.namespace_name.empty())
+            return false;
+        const auto object_type_name = receiver_object_type_name(function);
+        if (object_type_name.empty())
+            return false;
+        return types_->type_by_name(object_type_name, query_.get()).has_value();
     }
 
     /// Resolves the qualified class type used by the generated Ghidra class datatype, if it exists in this project.
@@ -7092,7 +7209,11 @@ public:
                     root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     return;
                 }
-                if (query_->function_at(*instruction.flow.target)) {
+                const auto target_function = query_->function_at(*instruction.flow.target);
+                if (target_function) {
+                    // An unconditional jump to another function's exact entry is a tail call. Preserve the callee
+                    // boundary as CALL_RETURN so Ghidra's normal call target and prototype recovery can render it
+                    // as a named call instead of folding the callee body into this function.
                     description.flow_overrides.push_back(
                         recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
                     accepted_override_count_.fetch_add(1U, std::memory_order_relaxed);

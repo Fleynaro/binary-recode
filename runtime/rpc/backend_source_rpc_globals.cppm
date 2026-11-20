@@ -1104,6 +1104,61 @@ void BackendSourceRpcService::append_generated_file_namespace_source_map_entries
 
 [[nodiscard]] std::map<std::string, std::string>
 BackendSourceRpcService::merge_project_global_symbols(std::map<std::string, GeneratedGlobalSymbol>& symbols, const SourceProjectMetadata& metadata) const {
+    // Older imported global-header artifacts can contain a code label at a function entry. Resolve those selected
+    // artifact identities by address and remove code aliases before merging them with true data symbols; otherwise
+    // a label such as `guard::check_icall` can be materialized beside a function with the same C++ name.
+    if (!symbols.empty() && context_.project_state.facade) {
+        const auto live_query = context_.project_state.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Unable to pin the project query while filtering generated code labels."};
+        std::vector<std::string> identities;
+        identities.reserve(symbols.size());
+        for (const auto& [id, symbol] : symbols) {
+            static_cast<void>(symbol);
+            identities.push_back(id);
+        }
+        std::map<std::string, core::Address, std::less<>> selected_label_addresses;
+        constexpr auto identity_batch_size =
+            core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+        for (std::size_t offset{}; offset < identities.size(); offset += identity_batch_size) {
+            const auto count = std::min(identity_batch_size, identities.size() - offset);
+            const auto selected = query->symbols_by_identity_checked(
+                std::span<const std::string>{identities}.subspan(offset, count));
+            if (!selected)
+                throw RpcError{-32001, "Unable to resolve cached generated-global identities: " +
+                                            selected.error().message};
+            for (const auto& symbol : *selected)
+                if (symbol.kind == core::SymbolKind::label && symbol.address)
+                    selected_label_addresses.insert_or_assign(symbol.id.value(), *symbol.address);
+        }
+        std::vector<core::Address> addresses;
+        addresses.reserve(selected_label_addresses.size());
+        std::set<std::pair<std::string, std::uint64_t>> unique_addresses;
+        for (const auto& [id, address] : selected_label_addresses) {
+            static_cast<void>(id);
+            if (unique_addresses.emplace(address.space.name(), address.offset).second)
+                addresses.push_back(address);
+        }
+        std::set<std::pair<std::string, std::uint64_t>> function_entries;
+        constexpr std::size_t function_entry_batch_size{64U};
+        for (std::size_t offset{}; offset < addresses.size(); offset += function_entry_batch_size) {
+            const auto count = std::min(function_entry_batch_size, addresses.size() - offset);
+            const auto functions = query->function_prototypes_at(
+                std::span<const core::Address>{addresses}.subspan(offset, count));
+            if (!functions)
+                throw RpcError{-32001, "Unable to resolve generated-global code labels: " +
+                                            functions.error().message};
+            for (const auto& function : *functions)
+                function_entries.emplace(function.entry.space.name(), function.entry.offset);
+        }
+        std::erase_if(symbols, [&](const auto& entry) {
+            const auto address = selected_label_addresses.find(entry.first);
+            return address != selected_label_addresses.end() &&
+                   function_entries.contains({address->second.space.name(), address->second.offset});
+        });
+    }
+
     auto merged = context_.materialization_service->merge_global_symbols(
         core::SourceMaterializationGlobalSymbolMergeRequest{
             .artifact_symbols = std::move(symbols),

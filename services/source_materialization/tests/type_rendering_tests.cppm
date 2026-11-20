@@ -4154,5 +4154,82 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
     EXPECT_LT(manual.find("global id=\"global.beta\""), manual.find("global id=\"global.alpha\""));
     EXPECT_LT(manual.find("global id=\"global.zeta\""), manual.find("global id=\"global.alpha\""));
 }
+/// Repairs a flattened member only when the parameter type graph identifies one unique nested aggregate path.
+TEST(SourceMaterializationTypeRendering, QualifiesFlattenedNestedAggregateMembersInFunctionBodies) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    types.emplace("bits", core::DataTypeDescriptor{
+                              .id = "bits",
+                              .name = "Flags",
+                              .kind = core::DataTypeKind::structure,
+                              .fields = {core::DataTypeField{.id = "has-alignment",
+                                                             .name = "HasAlignment",
+                                                             .type_id = "type.uint1",
+                                                             .offset = 0U,
+                                                             .length = 1U,
+                                                             .bit_offset = 2U,
+                                                             .bit_size = 1U}}});
+    types.emplace("storage", core::DataTypeDescriptor{
+                                 .id = "storage",
+                                 .name = "Storage",
+                                 .kind = core::DataTypeKind::union_type,
+                                 .fields = {core::DataTypeField{.id = "bits-member",
+                                                                .name = "Bits",
+                                                                .type_id = "bits",
+                                                                .length = 4U},
+                                            core::DataTypeField{.id = "cookie-offset",
+                                                                .name = "CookieOffset",
+                                                                .type_id = "type.int4",
+                                                                .length = 4U}}});
+    types.emplace("handler", core::DataTypeDescriptor{
+                                .id = "handler",
+                                .name = "HandlerData",
+                                .kind = core::DataTypeKind::structure,
+                                .fields = {core::DataTypeField{.id = "storage-member",
+                                                               .name = "u",
+                                                               .type_id = "storage",
+                                                               .length = 4U}}});
+    types.emplace("handler-pointer", core::DataTypeDescriptor{.id = "handler-pointer",
+                                                               .name = "HandlerDataPointer",
+                                                               .kind = core::DataTypeKind::pointer,
+                                                               .element_type = "handler"});
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+
+    core::FunctionSignature signature;
+    signature.parameters.push_back(core::FunctionParameter{.name = "param_3",
+                                                           .type = core::DataTypeId{"handler-pointer"}});
+    core::FunctionSnapshot function;
+    function.name = "inspect_handler";
+    function.signature = signature;
+    const std::string input =
+        "void inspect_handler(HandlerData* param_3) {\n"
+        "  if (param_3->HasAlignment != 0) { return; }\n"
+        "  // Keep a textual example unchanged: param_3->HasAlignment\n"
+        "}\n";
+    const source::GeneratedSourceTextContext context{.find_type = find_type};
+
+    const auto rendered = source::GeneratedSourceTextBuilder::render_function_definition(
+        function, input, signature, context);
+
+    EXPECT_NE(rendered.find("param_3->u.Bits.HasAlignment"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("// Keep a textual example unchanged: param_3->HasAlignment"), std::string::npos)
+        << rendered;
+    EXPECT_EQ(rendered.find("param_3->HasAlignment != 0"), std::string::npos) << rendered;
+
+    const std::string already_rendered =
+        "// <recode-function id=\"FUN_1\">\n"
+        "namespace recovered {\n"
+        "void inspect_handler(HandlerData* param_3) {\n"
+        "  if (param_3->HasAlignment != 0) { return; }\n"
+        "}\n"
+        "}\n";
+    const auto rewritten = source::GeneratedSourceTextBuilder::rewrite_nested_parameter_member_paths_in_function(
+        already_rendered, signature, context);
+    EXPECT_NE(rewritten.find("param_3->u.Bits.HasAlignment"), std::string::npos) << rewritten;
+    EXPECT_NE(rewritten.find("namespace recovered"), std::string::npos) << rewritten;
+}
+
 } // namespace
 } // namespace recode::services::source_materialization::tests

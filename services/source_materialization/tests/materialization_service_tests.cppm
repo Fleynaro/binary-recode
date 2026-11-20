@@ -171,6 +171,67 @@ TEST(SourceMaterializationService, TypeCommentAfterNamespaceOpenerDoesNotDuplica
     return input;
 }
 
+TEST(SourceMaterializationService, RepairsFlattenedMemberPathsInExistingFunctionArtifacts) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+
+    core::DataTypeDescriptor bits{
+        .id = "type.bits",
+        .name = "Flags",
+        .kind = core::DataTypeKind::structure,
+        .fields = {core::DataTypeField{.id = "field.alignment",
+                                       .name = "HasAlignment",
+                                       .type_id = "type.bool",
+                                       .offset = 0U,
+                                       .length = 1U,
+                                       .bit_offset = 2U,
+                                       .bit_size = 1U}}};
+    core::DataTypeDescriptor storage{
+        .id = "type.storage",
+        .name = "Storage",
+        .kind = core::DataTypeKind::union_type,
+        .fields = {core::DataTypeField{.id = "field.bits",
+                                       .name = "Bits",
+                                       .type_id = bits.id,
+                                       .length = 4U}}};
+    core::DataTypeDescriptor handler{
+        .id = "type.handler",
+        .name = "HandlerData",
+        .kind = core::DataTypeKind::structure,
+        .fields = {core::DataTypeField{.id = "field.storage",
+                                       .name = "u",
+                                       .type_id = storage.id,
+                                       .length = 4U}}};
+    core::DataTypeDescriptor handler_pointer{
+        .id = "type.handler-pointer",
+        .name = "HandlerDataPointer",
+        .kind = core::DataTypeKind::pointer,
+        .element_type = handler.id};
+    core::DataTypeDescriptor boolean{
+        .id = "type.bool", .name = "bool", .kind = core::DataTypeKind::boolean, .size = 1U};
+    input.types = {bits, storage, handler, handler_pointer, boolean};
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.parameters = {core::FunctionParameter{.name = "param_3",
+                                                    .type = core::DataTypeId{handler_pointer.id}}};
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        .function_id = input.functions.front().key.entity.value(),
+        .source = "void_t __cdecl update(HandlerData* param_3) {\n"
+                  "  if (param_3->HasAlignment != 0) { return; }\n"
+                  "}\n",
+        .signature = signature}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find("param_3->u.Bits.HasAlignment"), std::string::npos)
+        << output->files.front().content;
+    EXPECT_EQ(output->files.front().content.find("param_3->HasAlignment"), std::string::npos)
+        << output->files.front().content;
+}
+
 TEST(SourceMaterializationService, SelectsCollisionResolvedNativeTypeAliasFromFunctionNamespace) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);

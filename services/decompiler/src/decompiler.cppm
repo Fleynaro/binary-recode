@@ -614,6 +614,9 @@ struct ArchitectureDescription {
     std::string name = "provider-architecture";
     std::vector<SpaceDescription> spaces;
     std::vector<RegisterDescription> registers;
+    /// Processor state guaranteed at every function entry by the selected ABI/compiler specification.
+    /// These values seed the function's register SSA graph before its first instruction.
+    std::vector<std::pair<std::string, std::uint64_t>> entry_register_defaults;
     std::string code_space = "ram";
     std::string data_space = "ram";
     std::string stack_register = "RSP";
@@ -655,6 +658,8 @@ struct ArchitectureDescription {
     // The Windows compiler spec records these architectural effects by name; preserve their real Sleigh storage so
     // its global and unaffected lists can be validated by the provider-backed translation layer.
     result.registers.push_back({"DF", {"register", 0x20a, 1}});
+    // x86-64.pspec's <tracked_set> establishes the ABI-required clear direction flag at function entry.
+    result.entry_register_defaults.emplace_back("DF", 0U);
     result.registers.push_back({"GS_OFFSET", {"register", 0x118, 8}});
     result.registers.push_back({"MXCSR", {"register", 0x1094, 4}});
     // Windows x64 selects one XMM or GP register per argument slot based on the parameter type.
@@ -720,6 +725,8 @@ struct FunctionDescription {
     std::vector<FunctionCodeRange> body_ranges;
     /// Optional ordered instruction starts; when present, decoding is limited to these exact evidence locations.
     std::vector<std::uint64_t> instruction_starts;
+    /// Optional owning namespace used when this identity names an exact call target.
+    std::string namespace_name;
 };
 
 /// Holds the inspectable High P-Code snapshot and a decompiler-local handle to its native IR graph.
@@ -931,6 +938,13 @@ public:
 
     /// Returns bounded bodies that must be available to the native flow engine.
     [[nodiscard]] virtual std::vector<FunctionDescription> functions() const = 0;
+
+    /// Resolves an exact function identity when a call target has no symbol-provider entry.
+    /// Providers should use an indexed lookup and return only an exact entry match.
+    [[nodiscard]] virtual std::optional<FunctionDescription> function_at(std::uint64_t address) const {
+        static_cast<void>(address);
+        return std::nullopt;
+    }
 };
 
 /// Represents a native jump table recovered before its targets are filtered through a provider body.

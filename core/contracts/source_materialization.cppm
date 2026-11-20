@@ -8,6 +8,7 @@ import recode.core.generated_source;
 import recode.core.source_materialization_high_pcode;
 import recode.core.data_type;
 import recode.core.function;
+import recode.core.function_signature;
 import recode.core.source_map_entry;
 import recode.core.generated_global_symbol;
 import recode.core.diagnostics;
@@ -89,6 +90,13 @@ public:
     /// @return Updated source and whether normalized scoped globals require their generated header.
     [[nodiscard]] virtual Result<SourceMaterializationFunctionTextRewrite>
     rewrite_function_source(SourceMaterializationFunctionTextRewriteRequest request) const = 0;
+
+    /// Qualifies a flattened member access only when a parameter's recovered aggregate type has one unique nested path.
+    /// Runtime supplies exact type lookup from its revision-pinned artifact build context.
+    [[nodiscard]] virtual Result<std::string> rewrite_nested_parameter_member_paths(
+        std::string source, const std::optional<FunctionSignature>& signature,
+        std::function<const DataTypeDescriptor*(std::string_view)> find_type,
+        std::size_t maximum_source_bytes) const = 0;
 
     /// Composes one complete function translation unit from an already-rewritten definition and bounded paths.
     /// @param request Function text, resolved project header paths, call targets, and source limits.

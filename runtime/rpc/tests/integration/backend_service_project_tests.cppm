@@ -948,6 +948,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
     EXPECT_EQ(generated_global_text.find("extern uint1 _guard_dispatch_icall;"), std::string::npos)
         << "A data-symbol classification at a function entry must not emit an overlapping global declaration";
+    EXPECT_EQ(generated_global_text.find("inline uint8 check_icall{};"), std::string::npos)
+        << "A label at a function entry must not be materialized as a global beside the function definition";
     auto global_projection = storage::SqliteConnection::open_readonly(
         project_root / ".recode" / "runtime" / "projection.sqlite");
     ASSERT_TRUE(global_projection.has_value())

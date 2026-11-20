@@ -6226,7 +6226,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             continue;
         }
         const std::uint64_t address = symbol.address;
-        const std::string function_name = symbol.name.empty() ? "FUN_" + std::to_string(address) : symbol.name;
+        const std::string function_name = symbol.name.empty() ? "FUN_" + detail::hex_offset(address).substr(2U)
+                                                               : symbol.name;
         native_functions[address] = add_function_symbol(address, function_name, symbol.namespace_name);
     }
     auto install_external_function = [&](std::uint64_t address, const std::string& fallback_name) {
@@ -6240,6 +6241,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                    symbol && symbol->kind == SymbolKind::function && !symbol->name.empty()) {
             external_name = symbol->name;
             external_namespace = symbol->namespace_name;
+        } else if (state_->context.functions != nullptr) {
+            const std::optional<FunctionDescription> function = state_->context.functions->function_at(address);
+            if (function && function->entry == address && !function->name.empty()) {
+                external_name = function->name;
+                external_namespace = function->namespace_name;
+            } else {
+                ++function_symbol_synthesized_external_count;
+            }
         } else {
             ++function_symbol_synthesized_external_count;
         }
@@ -6255,7 +6264,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 break;
             }
         }
-        std::string name = supplied == nullptr ? "FUN_" + std::to_string(address) : supplied->name;
+        std::string name = supplied == nullptr ? "FUN_" + detail::hex_offset(address).substr(2U) : supplied->name;
         std::string namespace_name;
         if (const SymbolDescription* enumerated = find_enumerated_symbol(address, SymbolKind::function);
             enumerated != nullptr) {
@@ -6284,7 +6293,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 const std::uint64_t target = operation.inputs.front().offset;
                 metadata_function_addresses.insert(target);
                 if (native_functions.find(target) == native_functions.end()) {
-                    install_external_function(target, "FUN_" + std::to_string(target));
+            install_external_function(target, "FUN_" + detail::hex_offset(target).substr(2U));
                 }
             }
         }
@@ -6302,7 +6311,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         for (const IndirectCallTargetDescription& target : flow->indirect_call_targets) {
             metadata_function_addresses.insert(target.target_address);
             if (native_functions.find(target.target_address) == native_functions.end()) {
-                install_external_function(target.target_address, "FUN_" + std::to_string(target.target_address));
+                install_external_function(target.target_address,
+                                          "FUN_" + detail::hex_offset(target.target_address).substr(2U));
             }
         }
     }
@@ -6478,6 +6488,51 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         const auto native_ranges = owner_flow_ranges(body);
         body_data.followFlow(ghidra::Address(code_space, body.entry), native_ranges.back().end_exclusive,
                              native_ranges, reached_ranges);
+
+        // Mirror compiler-spec tracked register defaults at this function entry. A seed is an ordinary register
+        // definition in the SSA graph, so writes such as x86 STD/CLD still override it on their reachable paths.
+        if (state_->description.entry_register_defaults.empty()) {
+            return;
+        }
+        ghidra::FlowBlock* entry_flow = body_data.getBasicBlocks().getStartBlock();
+        if (entry_flow == nullptr || entry_flow->getType() != ghidra::FlowBlock::t_basic) {
+            return;
+        }
+        auto* entry_block = static_cast<ghidra::BlockBasic*>(entry_flow);
+        const auto first_operation = entry_block->beginOp();
+        if (first_operation == entry_block->endOp()) {
+            return;
+        }
+        for (const auto& [register_name, value] : state_->description.entry_register_defaults) {
+            const auto register_description =
+                std::find_if(state_->description.registers.begin(), state_->description.registers.end(),
+                             [&](const RegisterDescription& candidate) { return candidate.name == register_name; });
+            // Architecture descriptions can expose only the registers needed by a focused provider. A tracked
+            // compiler-spec default for a register omitted from that view has no corresponding native varnode,
+            // so leave it unapplied instead of making an otherwise valid decompilation fail.
+            if (register_description == state_->description.registers.end())
+                continue;
+            if (register_description->location.size == 0U ||
+                register_description->location.size > static_cast<std::uint32_t>(
+                                                          std::numeric_limits<ghidra::int4>::max())) {
+                throw std::invalid_argument("Entry register default has an invalid register width: " + register_name);
+            }
+            ghidra::AddrSpace* register_space =
+                state_->architecture->getSpaceByName(register_description->location.space.name());
+            if (register_space == nullptr) {
+                throw std::invalid_argument("Entry register default references an unknown address space: " +
+                                            register_description->location.space.name());
+            }
+            const ghidra::int4 size = static_cast<ghidra::int4>(register_description->location.size);
+            ghidra::PcodeOp* seed = body_data.newOp(1, (*first_operation)->getAddr());
+            body_data.opSetOpcode(seed, ghidra::CPUI_COPY);
+            body_data.opSetOutput(seed, body_data.newVarnodeOut(
+                                            size,
+                                            ghidra::Address(register_space, register_description->location.offset),
+                                            seed));
+            body_data.opSetInput(seed, body_data.newConstant(size, value), 0);
+            body_data.opInsertBefore(seed, *first_operation);
+        }
     };
 
     {
@@ -7529,7 +7584,7 @@ std::shared_ptr<const HighPcodeCache> Decompiler::deserialize_high_pcode_cache(s
                 return symbol;
             }
             if (name.empty())
-                name = "FUN_" + std::to_string(address);
+                name = "FUN_" + detail::hex_offset(address).substr(2U);
             ghidra::Scope* owner = global_scope;
             std::string basename = name;
             if (!namespace_name.empty())

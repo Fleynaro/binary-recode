@@ -2715,8 +2715,213 @@ public:
         std::string result{source.substr(0U, declaration_start)};
         result += declaration;
         result.push_back(' ');
-        result.append(source.substr(open_brace));
+        result += rewrite_nested_parameter_member_paths(source.substr(open_brace), signature, context);
         return result;
+    }
+
+    /// Applies type-verified nested-aggregate member repair to an already rendered function artifact.
+    /// @param source Complete function source, including any generated marker, namespace, and includes.
+    /// @param signature Recovered prototype used to associate parameter names with exact aggregate types.
+    /// @param context Pinned type lookup used to verify direct and nested member paths.
+    /// @return Source with only uniquely resolvable flattened parameter-member paths qualified.
+    [[nodiscard]] static std::string rewrite_nested_parameter_member_paths_in_function(
+        std::string_view source, const std::optional<core::FunctionSignature>& signature,
+        const GeneratedSourceTextContext& context) {
+        const auto body_start = function_body_start(source);
+        const auto open_brace = source.find('{', body_start);
+        if (open_brace == std::string_view::npos)
+            return std::string{source};
+        auto body = rewrite_nested_parameter_member_paths(source.substr(open_brace), signature, context);
+        if (body == source.substr(open_brace))
+            return std::string{source};
+        std::string rewritten{source.substr(0U, open_brace)};
+        rewritten += body;
+        return rewritten;
+    }
+
+    /// Finds a unique nested aggregate path for a member omitted from a pointer parameter's immediate pointee type.
+    /// @param context Type lookup for the pinned source-materialization request.
+    /// @param root_type_id Type of the parameter after pointer and typedef wrappers are removed.
+    /// @param member_name Member currently printed as though it belonged directly to the root aggregate.
+    /// @return Intermediate named fields followed by the member, or no path when direct/ambiguous/unresolvable.
+    [[nodiscard]] static std::optional<std::vector<std::string>> nested_member_path(
+        const GeneratedSourceTextContext& context, std::string root_type_id, std::string_view member_name) {
+        if (!context.find_type || root_type_id.empty() || member_name.empty())
+            return std::nullopt;
+        const auto resolve_aliases = [&](std::string& type_id) {
+            std::set<std::string> visited;
+            for (std::size_t depth{}; depth < 32U && visited.insert(type_id).second; ++depth) {
+                const auto* type = context.find_type(type_id);
+                if (type == nullptr)
+                    return static_cast<const core::DataTypeDescriptor*>(nullptr);
+                if ((type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::typedef_type) &&
+                    !type->element_type.empty()) {
+                    type_id = type->element_type;
+                    continue;
+                }
+                return type;
+            }
+            return static_cast<const core::DataTypeDescriptor*>(nullptr);
+        };
+        const auto* root = resolve_aliases(root_type_id);
+        if (root == nullptr || (root->kind != core::DataTypeKind::structure &&
+                                root->kind != core::DataTypeKind::union_type))
+            return std::nullopt;
+        if (std::ranges::any_of(root->fields, [&](const core::DataTypeField& field) {
+                return field.name == member_name;
+            }))
+            return std::nullopt;
+
+        std::vector<std::vector<std::string>> matches;
+        std::vector<std::string> path;
+        std::set<std::string> active_types;
+        const auto visit = [&](const auto& self, const core::DataTypeDescriptor& aggregate, std::size_t depth) -> void {
+            if (depth >= 32U || matches.size() > 1U || !active_types.insert(aggregate.id).second)
+                return;
+            for (const core::DataTypeField& field : aggregate.fields) {
+                if (field.name.empty())
+                    continue;
+                if (field.name == member_name) {
+                    auto candidate = path;
+                    candidate.push_back(field.name);
+                    matches.push_back(std::move(candidate));
+                    continue;
+                }
+                std::string child_id = field.type_id;
+                const auto* declared_child = context.find_type(child_id);
+                if (declared_child != nullptr && declared_child->kind == core::DataTypeKind::pointer)
+                    continue;
+                const auto* child = resolve_aliases(child_id);
+                if (child == nullptr || (child->kind != core::DataTypeKind::structure &&
+                                         child->kind != core::DataTypeKind::union_type))
+                    continue;
+                path.push_back(field.name);
+                self(self, *child, depth + 1U);
+                path.pop_back();
+                if (matches.size() > 1U)
+                    break;
+            }
+            active_types.erase(aggregate.id);
+        };
+        visit(visit, *root, 0U);
+        if (matches.size() != 1U)
+            return std::nullopt;
+        return std::move(matches.front());
+    }
+
+    /// Repairs only pointer-parameter member paths that the decompiler flattened across nested aggregates.
+    /// @param source Function body text beginning with its opening brace.
+    /// @param signature Recovered prototype used to associate parameter names with exact aggregate types.
+    /// @param context Pinned type lookup used to verify the direct and nested member paths.
+    /// @return Body text with unique, type-verified nested member paths made valid C++.
+    [[nodiscard]] static std::string rewrite_nested_parameter_member_paths(
+        std::string_view source, const std::optional<core::FunctionSignature>& signature,
+        const GeneratedSourceTextContext& context) {
+        if (!signature || !context.find_type || source.empty())
+            return std::string{source};
+        std::map<std::string, std::string, std::less<>> parameter_pointee_types;
+        for (const core::FunctionParameter& parameter : signature->parameters) {
+            if (parameter.name.empty())
+                continue;
+            std::string type_id = parameter.type.value();
+            const auto* type = context.find_type(type_id);
+            std::set<std::string> visited;
+            for (std::size_t depth{}; type != nullptr && depth < 32U && visited.insert(type_id).second; ++depth) {
+                if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::typedef_type) {
+                    if (type->element_type.empty())
+                        break;
+                    type_id = type->element_type;
+                    type = context.find_type(type_id);
+                    continue;
+                }
+                break;
+            }
+            if (type != nullptr && (type->kind == core::DataTypeKind::structure ||
+                                    type->kind == core::DataTypeKind::union_type))
+                parameter_pointee_types.emplace(parameter.name, type_id);
+        }
+        if (parameter_pointee_types.empty())
+            return std::string{source};
+
+        enum class LexicalState { code, line_comment, block_comment, string_literal, character_literal };
+        LexicalState state = LexicalState::code;
+        std::string output;
+        output.reserve(source.size());
+        for (std::size_t index{}; index < source.size();) {
+            const char character = source[index];
+            if (state == LexicalState::code) {
+                if (character == '/' && index + 1U < source.size() && source[index + 1U] == '/') {
+                    state = LexicalState::line_comment;
+                    output.append(source.substr(index, 2U));
+                    index += 2U;
+                    continue;
+                }
+                if (character == '/' && index + 1U < source.size() && source[index + 1U] == '*') {
+                    state = LexicalState::block_comment;
+                    output.append(source.substr(index, 2U));
+                    index += 2U;
+                    continue;
+                }
+                if (character == '"' || character == '\'') {
+                    state = character == '"' ? LexicalState::string_literal : LexicalState::character_literal;
+                    output.push_back(character);
+                    ++index;
+                    continue;
+                }
+                if (character == '-' && index + 1U < source.size() && source[index + 1U] == '>') {
+                    std::size_t base_end = output.size();
+                    while (base_end > 0U && std::isspace(static_cast<unsigned char>(output[base_end - 1U])))
+                        --base_end;
+                    std::size_t base_start = base_end;
+                    while (base_start > 0U &&
+                           (std::isalnum(static_cast<unsigned char>(output[base_start - 1U])) ||
+                            output[base_start - 1U] == '_'))
+                        --base_start;
+                    std::size_t member_end = index + 2U;
+                    while (member_end < source.size() &&
+                           (std::isalnum(static_cast<unsigned char>(source[member_end])) || source[member_end] == '_'))
+                        ++member_end;
+                    if (base_start < base_end && member_end > index + 2U) {
+                        const std::string base_name{output.substr(base_start, base_end - base_start)};
+                        const auto parameter = parameter_pointee_types.find(base_name);
+                        if (parameter != parameter_pointee_types.end()) {
+                            const std::string_view member = source.substr(index + 2U, member_end - index - 2U);
+                            const auto path = nested_member_path(context, parameter->second, member);
+                            if (path) {
+                                output.append(source.substr(index, 2U));
+                                for (std::size_t field_index{}; field_index + 1U < path->size(); ++field_index) {
+                                    output.append((*path)[field_index]);
+                                    output.push_back('.');
+                                }
+                                output.append(source.substr(index + 2U, member_end - index - 2U));
+                                index = member_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                output.push_back(character);
+                ++index;
+                continue;
+            }
+            output.push_back(character);
+            ++index;
+            if (state == LexicalState::line_comment && character == '\n') {
+                state = LexicalState::code;
+            } else if (state == LexicalState::block_comment && character == '*' && index < source.size() &&
+                       source[index] == '/') {
+                output.push_back(source[index++]);
+                state = LexicalState::code;
+            } else if ((state == LexicalState::string_literal || state == LexicalState::character_literal) &&
+                       character == '\\' && index < source.size()) {
+                output.push_back(source[index++]);
+            } else if (state == LexicalState::string_literal && character == '"') {
+                state = LexicalState::code;
+            } else if (state == LexicalState::character_literal && character == '\'') {
+                state = LexicalState::code;
+            }
+        }
+        return output;
     }
 
     /// Finds the beginning of the decompiler-owned function body within the generated namespace wrapper.

@@ -294,6 +294,28 @@ private:
     std::vector<FunctionDescription> functions_;
 };
 
+/// Supplies exact function names separately from the bounded set of bodies loaded into native flow recovery.
+class FunctionIdentityTableProvider final : public FunctionProvider {
+public:
+    /// Stores immutable exact function identities that do not need their bodies loaded.
+    explicit FunctionIdentityTableProvider(std::vector<FunctionDescription> identities)
+        : identities_(std::move(identities)) {}
+
+    /// Names are metadata only; no additional bodies are required by these fixtures.
+    [[nodiscard]] std::vector<FunctionDescription> functions() const override {
+        return {};
+    }
+
+    /// Resolves only exact function entries from the fixture table.
+    [[nodiscard]] std::optional<FunctionDescription> function_at(std::uint64_t address) const override {
+        const auto found = std::ranges::find(identities_, address, &FunctionDescription::entry);
+        return found == identities_.end() ? std::nullopt : std::optional<FunctionDescription>{*found};
+    }
+
+private:
+    std::vector<FunctionDescription> identities_;
+};
+
 /// Supplies structured call-fixup and CALLOTHER payload records.
 class InjectionTableProvider final : public InjectionProvider {
 public:

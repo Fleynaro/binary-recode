@@ -114,9 +114,20 @@ public:
 
         const auto candidates = context_.query->function_candidates_containing(address);
         if (candidates) {
-            for (const auto& function : *candidates)
-                if (auto resolved = resolve_function(function))
-                    return std::move(*resolved);
+            // Overlapping recovered body ranges can contain bytes owned by a different function. The exact
+            // instruction-start index is stronger ownership evidence than range containment, so prefer those
+            // candidates before generating artifacts or source maps for broader overlapping ranges.
+            for (const bool prefer_exact_instruction_start : {true, false}) {
+                for (const auto& function : *candidates) {
+                    const bool owns_instruction =
+                        std::ranges::find(function.instruction_starts, address.offset) !=
+                        function.instruction_starts.end();
+                    if (owns_instruction != prefer_exact_instruction_start)
+                        continue;
+                    if (auto resolved = resolve_function(function))
+                        return std::move(*resolved);
+                }
+            }
         } else if (candidates.error().code == core::DiagnosticCode::unsupported) {
             // Non-SQLite providers retain the compatibility scan until they provide indexed containment lookup.
             for (const auto& function : context_.functions) {

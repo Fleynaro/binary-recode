@@ -26,7 +26,7 @@
 | Native SSA operations / Varnodes | 23 / 39 |
 | CFG blocks | 4 |
 | Decoder context | addrsize=2, opsize=1, rexprefix=0, longMode=1 |
-| C output size | 233 characters |
+| C output size | 232 characters |
 
 ### INPUT
 
@@ -156,14 +156,14 @@ Basic Block 0 0x000140333210-0x00014033323e
 0x000140333224:16:	u0x0000d700:10(0x000140333224:16) = %0x000013c0:10(free)
 0x000140333224:17:	*(ram,u0x00009d00(free)) = u0x0000d700:10(free)
 0x000140333229:18:	RSP(0x000140333229:18) = RSP(free) - #0x8
-0x000140333229:19:	call fFUN_14032b6f4(free)
+0x000140333229:19:	call ffirst_helper(free)
 0x00014033322e:1a:	RCX(0x00014033322e:1a) = RBX(free)
 0x000140333231:1b:	%0x000013c0:4(0x000140333231:1b) = %0x00001200:4(free)
 0x000140333231:1c:	%0x000013c4:4(0x000140333231:1c) = %0x00001204:4(free)
 0x000140333231:1d:	%0x000013c8:4(0x000140333231:1d) = %0x00001208:4(free)
 0x000140333231:1e:	%0x000013cc:4(0x000140333231:1e) = %0x0000120c:4(free)
 0x000140333234:1f:	RSP(0x000140333234:1f) = RSP(free) - #0x8
-0x000140333234:20:	call fFUN_14032b5e0(free)
+0x000140333234:20:	call fsecond_helper(free)
 0x000140333239:21:	%0x00001380:4(0x000140333239:21) = %0x00001200:4(free)
 0x000140333239:22:	%0x00001384:4(0x000140333239:22) = %0x00001204:4(free)
 0x000140333239:23:	%0x00001388:4(0x000140333239:23) = %0x00001208:4(free)
@@ -621,9 +621,9 @@ xunknown4 = r0x000141870478:4(0x000140333284:77) tied mapped persistent (consume
 xunknown4 = r0x000141870478:4(0x000140333298:76) tied mapped persistent addrforce (consumed=0xffffffff) (internal=<native-object-address>) (create=0x12d)
 xunknown4 = r0x000141870478:4(i) tied mapped persistent (consumed=0xffffffff) (internal=<native-object-address>) (create=0x30a)
 xunknown8 = #0x0 (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x110)
-xunknown8 = fFUN_14032b5e0(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x53)
-xunknown8 = fFUN_14032b6f4(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x44)
+xunknown8 = ffirst_helper(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x44)
 xunknown8 = frand(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0xf0)
+xunknown8 = fsecond_helper(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x53)
 xunknown8 = i0x000140333229:19(free) (consumed=0x0) (internal=<native-object-address>) (create=0x118)
 xunknown8 = i0x000140333229:19(free) (consumed=0x0) (internal=<native-object-address>) (create=0x126)
 xunknown8 = i0x000140333229:19(free) (consumed=0x0) (internal=<native-object-address>) (create=0x168)
@@ -646,8 +646,8 @@ int __fastcall FUN_140333210(undefined8 param_1,int param_2)
 {
   uint4 uVar1;
 
-  FUN_14032b6f4();
-  FUN_14032b5e0(param_1);
+  first_helper();
+  second_helper(param_1);
   if (param_2 == 0) {
     uVar1 = rand();
   }
@@ -699,9 +699,9 @@ xunknown4 = r0x000141870478:4(0x000140333284:77) tied mapped persistent (consume
 xunknown4 = r0x000141870478:4(0x000140333298:76) tied mapped persistent addrforce (consumed=0xffffffff) (internal=<native-object-address>) (create=0x12d)
 xunknown4 = r0x000141870478:4(i) tied mapped persistent (consumed=0xffffffff) (internal=<native-object-address>) (create=0x30a)
 xunknown8 = #0x0 (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x110)
-xunknown8 = fFUN_14032b5e0(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x53)
-xunknown8 = fFUN_14032b6f4(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x44)
+xunknown8 = ffirst_helper(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x44)
 xunknown8 = frand(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0xf0)
+xunknown8 = fsecond_helper(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x53)
 xunknown8 = i0x000140333229:19(free) (consumed=0x0) (internal=<native-object-address>) (create=0x118)
 xunknown8 = i0x000140333229:19(free) (consumed=0x0) (internal=<native-object-address>) (create=0x126)
 xunknown8 = i0x000140333229:19(free) (consumed=0x0) (internal=<native-object-address>) (create=0x168)
@@ -835,7 +835,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 42 | 41 | _none_ | syntax |  | yes | _none_ |  | _none_ |  | _none_ |
 | 43 | 41 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
 | 44 | 41 | 44 | statement |  | no | 25 | 25 | _none_ |  | `0x0000000140333229` |
-| 45 | 44 | 44 | funcname | FUN_14032b6f4 | yes | 25 | 25 | _none_ |  | `0x0000000140333229` |
+| 45 | 44 | 44 | funcname | first_helper | yes | 25 | 25 | _none_ |  | `0x0000000140333229` |
 | 46 | 44 | 44 | syntax |  | yes | _none_ | 25 | _none_ |  | `0x0000000140333229` |
 | 47 | 44 | 44 | syntax | ( | yes | _none_ | 25 | _none_ |  | `0x0000000140333229` |
 | 48 | 44 | 44 | syntax |  | yes | _none_ | 25 | _none_ |  | `0x0000000140333229` |
@@ -844,7 +844,7 @@ These debugger-oriented mappings associate each instruction with one source-line
 | 51 | 41 | _none_ | syntax | ; | yes | _none_ |  | _none_ |  | _none_ |
 | 52 | 41 | _none_ | break |  | no | _none_ |  | _none_ |  | _none_ |
 | 53 | 41 | 53 | statement |  | no | 32 | 32 | _none_ |  | `0x0000000140333234` |
-| 54 | 53 | 53 | funcname | FUN_14032b5e0 | yes | 32 | 32 | _none_ |  | `0x0000000140333234` |
+| 54 | 53 | 53 | funcname | second_helper | yes | 32 | 32 | _none_ |  | `0x0000000140333234` |
 | 55 | 53 | 53 | syntax |  | yes | _none_ | 32 | _none_ |  | `0x0000000140333234` |
 | 56 | 53 | 53 | syntax | ( | yes | _none_ | 32 | _none_ |  | `0x0000000140333234` |
 | 57 | 53 | 53 | syntax |  | yes | _none_ | 32 | _none_ |  | `0x0000000140333234` |
@@ -970,7 +970,7 @@ These debugger-oriented mappings associate each instruction with one source-line
       <syntax></syntax>
       <break indent="2"/>
       <statement opref="0x19">
-        <funcname color="0x3" opref="0x19">FUN_14032b6f4</funcname>
+        <funcname color="0x3" opref="0x19">first_helper</funcname>
         <syntax></syntax>
         <syntax open="53">(</syntax>
         <syntax></syntax>
@@ -980,7 +980,7 @@ These debugger-oriented mappings associate each instruction with one source-line
       <syntax>;</syntax>
       <break indent="2"/>
       <statement opref="0x20">
-        <funcname color="0x3" opref="0x20">FUN_14032b5e0</funcname>
+        <funcname color="0x3" opref="0x20">second_helper</funcname>
         <syntax></syntax>
         <syntax open="56">(</syntax>
         <syntax></syntax>

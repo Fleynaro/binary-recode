@@ -82,3 +82,5 @@ When a direct call expects a one-field structure or union whose sole field is an
 ## Dependencies, build, and tests
 
 Production modules depend on [ReCode::Core](../../core/CMakeLists.txt) and use C++23 modules. No environment variables or third-party dependencies are introduced. Run build.bat source_materialization for compilation and build.bat source_materialization --test for the service unit suite. RPC integration tests remain in the runtime target and are run with build.bat rpc --test.
+
+The function-artifact path also uses the materialization service's bounded nested-member repair before composing an implementation. It consults the current typed function signature and project type descriptors, and qualifies a flattened member only when one unambiguous nested aggregate path exists. This keeps generated member access valid after imported unions or nested structures are rendered while leaving ordinary direct members unchanged. The service-level regression `SourceMaterializationService.RepairsFlattenedMemberPathsInExistingFunctionArtifacts` covers that production transformation.

@@ -1538,6 +1538,13 @@ public:
         final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::scoped_msvc_global_names,
                                       {}, {}, {}});
         apply_source_edits(std::move(final_source_edits));
+        auto nested_member_rewrite = context.materialization_service->rewrite_nested_parameter_member_paths(
+            std::move(artifact.source), artifact.signature,
+            [&context](std::string_view type_id) { return type_descriptor(context, type_id); },
+            64U * 1024U * 1024U);
+        if (!nested_member_rewrite)
+            throw RpcError{-32001, "Could not qualify nested parameter members: " + nested_member_rewrite.error().message};
+        artifact.source = std::move(*nested_member_rewrite);
         if (context.timings != nullptr)
             context.timings->final_source_edits_elapsed_us = elapsed_us(stage_started_at);
         if (context.timings != nullptr)
