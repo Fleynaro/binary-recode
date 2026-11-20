@@ -1,9 +1,9 @@
-# Type `IPtoStateMapEntry4`
+# Type `FH4::IPtoStateMapEntry4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d03a3c8befcac78a92ed66a10beec88cf6d815d1be9524c205b7fd5d3b024930`
-- **Name:** `IPtoStateMapEntry4`
+- **Name:** `FH4::IPtoStateMapEntry4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`

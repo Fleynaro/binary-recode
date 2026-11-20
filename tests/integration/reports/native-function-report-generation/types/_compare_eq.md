@@ -1,9 +1,9 @@
-# Type `_Compare_eq`
+# Type `std::_Compare_eq`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2efa4334b5305b43109437b39d9a019dac577fccaa00f0e93b5f676d23ec5c28`
-- **Name:** `_Compare_eq`
+- **Name:** `std::_Compare_eq`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -1,10 +1,10 @@
-# Type `state_transition_pair`
+# Type `crt::stdio_output::state_transition_pair`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.6888ea6d8745fdde8ad6556776ceefc2dadec9c6db01438eb3b3714892e95834`
-- **Name:** `state_transition_pair`
-- **Namespace:** `__crt_stdio_output`
+- **Name:** `crt::stdio_output::state_transition_pair`
+- **Namespace:** `crt::stdio_output`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `2 bytes`
@@ -16,8 +16,8 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `next_state` | [`state`](state.md) | `1 bytes` |  |
-| 1 | `0x1` | `current_class` | [`character_type`](character_type.md) | `1 bytes` |  |
+| 0 | `0x0` | `next_state` | [`crt::stdio_output::state`](state.md) | `1 bytes` |  |
+| 1 | `0x1` | `current_class` | [`crt::stdio_output::character_type`](character_type.md) | `1 bytes` |  |
 
 ## Generated C++
 
@@ -28,14 +28,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 enum class character_type : ::std::uint8_t;
 enum class state : ::std::uint8_t;
 struct state_transition_pair;
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 // <recode-type id="type.pdb.named.6888ea6d8745fdde8ad6556776ceefc2dadec9c6db01438eb3b3714892e95834">
 #ifndef RECODE_TYPE_DECL_c5f664961d7548f7
 #define RECODE_TYPE_DECL_c5f664961d7548f7
@@ -49,6 +52,7 @@ struct alignas(1) state_transition_pair {
 
 #endif // RECODE_TYPE_DECL_c5f664961d7548f7
 
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 ```

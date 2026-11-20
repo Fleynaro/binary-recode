@@ -1,9 +1,9 @@
-# Type `_lambda_38ce7e780aa69e748d6df282ebc68efe`
+# Type `_commit::__l2::_lambda_38ce7e780aa69e748d6df282ebc68efe`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d98aeaaabdbd2e0e05024c66b3654f18f93dec512e8394ecc7e9cfe6f54ccd03`
-- **Name:** `_lambda_38ce7e780aa69e748d6df282ebc68efe`
+- **Name:** `_commit::__l2::_lambda_38ce7e780aa69e748d6df282ebc68efe`
 - **Namespace:** `_commit::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

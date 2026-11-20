@@ -545,7 +545,7 @@ TEST(SourceMaterializationService, ExpandsOmittedTypedefBehindPointerDescriptors
     ASSERT_EQ(result->files.size(), 1U);
     const auto& header = result->files.front().content;
     EXPECT_EQ(header.find("#include \"types/z_target.h\""), std::string::npos) << header;
-    EXPECT_NE(header.find("using VisiblePointerAlias = Target**;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using VisiblePointerAlias = ::Target**;"), std::string::npos) << header;
     EXPECT_EQ(header.find("OmittedTargetPointer"), std::string::npos) << header;
 }
 
@@ -648,6 +648,15 @@ TEST(SourceMaterializationService, EmitsIncludesOutsideRecoveredNamespaces) {
     metadata_array.size = 16U;
     metadata_array.source_archive = "ghidra.gzf";
 
+    core::DataTypeDescriptor metadata_pointer;
+    metadata_pointer.id = "type.namespace-include.metadata-pointer";
+    metadata_pointer.name = "PointerMetadata";
+    metadata_pointer.namespace_name = "engine";
+    metadata_pointer.kind = core::DataTypeKind::pointer;
+    metadata_pointer.element_type = uint4.id;
+    metadata_pointer.size = 8U;
+    metadata_pointer.source_archive = "ghidra.gzf";
+
     core::DataTypeDescriptor entity;
     entity.id = "type.namespace-include.entity";
     entity.name = "Entity";
@@ -662,7 +671,7 @@ TEST(SourceMaterializationService, EmitsIncludesOutsideRecoveredNamespaces) {
                                          .length = 4U,
                                          .ordinal = 0U}};
 
-    const std::array engine_type_ids{metadata_array.id, entity.id};
+    const std::array engine_type_ids{metadata_array.id, metadata_pointer.id, entity.id};
     const std::array primitive_type_ids{uint4.id};
     core::SourceMaterializationInput input;
     input.project_id = "project.namespace-include";
@@ -670,7 +679,7 @@ TEST(SourceMaterializationService, EmitsIncludesOutsideRecoveredNamespaces) {
     input.file_generation = 1U;
     input.file = type_source_file("types.engine", "types/engine.h", engine_type_ids);
     input.file.group_by_namespace = true;
-    input.types = {metadata_array, entity, uint4};
+    input.types = {metadata_array, metadata_pointer, entity, uint4};
     input.generated_source_files = {
         type_source_file("types.primitives", "types/primitives.h", primitive_type_ids), input.file};
 
@@ -682,12 +691,18 @@ TEST(SourceMaterializationService, EmitsIncludesOutsideRecoveredNamespaces) {
     const auto& header = result->files.front().content;
     const auto include = header.find("#include \"types/primitives.h\"");
     const auto standard_include = header.find("#include <cstdint>");
-    const auto recovered_namespace = header.find("namespace engine {");
+    const auto recovered_namespace = header.find("namespace engine {\n// <recode-type id=\"" + entity.id + "\">");
     ASSERT_NE(include, std::string::npos) << header;
     ASSERT_NE(standard_include, std::string::npos) << header;
     ASSERT_NE(recovered_namespace, std::string::npos) << header;
     EXPECT_LT(standard_include, recovered_namespace) << header;
     EXPECT_LT(include, recovered_namespace) << header;
+    EXPECT_EQ(header.find("// <recode-type id=\"" + metadata_array.id + "\">"), std::string::npos) << header;
+    EXPECT_EQ(header.find("// <recode-type id=\"" + metadata_pointer.id + "\">"), std::string::npos) << header;
+    EXPECT_EQ(header.find("array type wrapper"), std::string::npos) << header;
+    EXPECT_TRUE(std::ranges::none_of(result->files.front().source_map, [&](const auto& entry) {
+        return entry.entity_id == metadata_array.id || entry.entity_id == metadata_pointer.id;
+    }));
 }
 
 /// A bounded render input preserves the namespace spelling after creation-time normalization renamed its type owner.
@@ -923,7 +938,7 @@ TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThrough
     EXPECT_EQ(renderer.source_global_qualified_name("counter", "game", "global.counter"),
               "game::counter");
     EXPECT_EQ(renderer.source_function_declaration_name("update", "game", false), "update");
-    EXPECT_EQ(renderer.render_source_type_declaration("type.i32", "value", find_type), "int32 value");
+    EXPECT_EQ(renderer.render_source_type_declaration("type.i32", "value", find_type), "::int32 value");
     EXPECT_EQ(renderer.replace_source_identifier("counter; // counter", "counter", "count"),
               "count; // counter");
     EXPECT_EQ(renderer.qualified_function_name(function), "game::update");

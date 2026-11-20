@@ -1665,6 +1665,15 @@ private:
         std::size_t tail_branch_call_site_count{};
     };
 
+    /// Joins one entity's namespace and local spelling for human-readable Markdown output.
+    /// @param name_space Namespace path without a trailing separator; empty means project-global scope.
+    /// @param name Unqualified entity spelling.
+    /// @return Fully qualified display spelling, or the local spelling for global entities.
+    [[nodiscard]] static std::string report_qualified_name(std::string_view name_space, std::string_view name) {
+        return name_space.empty() ? std::string{name} : std::string{name_space} + "::" + std::string{name};
+    }
+
+
     /// Owns the selected call graph and any compact related-function snapshots needed by its stable pointers.
     struct FunctionCallRelationshipGraph final {
         /// Relationships keyed by the function IDs included in this report batch.
@@ -2451,9 +2460,10 @@ private:
             }
             for (const auto* related : related_functions) {
                 const auto filename = std::format("FUN_{:X}.md", related->key.entry.offset);
-                const auto name = related->name.empty()
-                                      ? std::format("FUN_{:X}", related->key.entry.offset)
-                                      : related->name;
+                const auto local_name = related->name.empty()
+                                            ? std::format("FUN_{:X}", related->key.entry.offset)
+                                            : related->name;
+                const auto name = report_qualified_name(related->namespace_name, local_name);
                 const auto export_note = exported_function_ids.contains(related->key.entity.value())
                                              ? std::string{}
                                              : std::string{" *(report not included in this sample)*"};
@@ -2498,6 +2508,7 @@ private:
                                         ? namespace_value->string()
                                         : function.namespace_name;
         const auto namespace_name = namespace_path.empty() ? std::string{"Global"} : namespace_path;
+        const auto qualified_name = report_qualified_name(namespace_path, rendered.name);
 
         std::uint64_t body_address_count{};
         std::vector<std::string> body_ranges;
@@ -2609,12 +2620,12 @@ private:
         rendered.original_instruction_count = low_pcode_rows.size();
 
         std::vector<std::string> lines{
-            "# Function " + report_inline_code(rendered.name) + " at " + report_inline_code(entry),
+            "# Function " + report_inline_code(qualified_name) + " at " + report_inline_code(entry),
             "",
             "## Function information",
             "",
             "- **Entry address:** " + report_inline_code(entry),
-            "- **Name:** " + report_inline_code(report_markdown_cell(rendered.name)),
+            "- **Name:** " + report_inline_code(report_markdown_cell(qualified_name)),
             "- **Namespace:** " + report_inline_code(report_markdown_cell(namespace_name)),
             "- **Signature:** " + report_inline_code(report_markdown_cell(signature)),
             "- **Body ranges:** " + report_inline_code(body_ranges_text),
@@ -2661,13 +2672,19 @@ private:
                 const auto resolved_name = type_names.find(type_id);
                 const bool type_is_current = resolved_name != type_names.end();
                 const auto type_name = type_is_current
-                                           ? TypeRendering::report_display_name(resolved_name->second.name)
+                                           ? report_qualified_name(
+                                                 resolved_name->second.namespace_name,
+                                                 TypeRendering::report_display_name(resolved_name->second.name))
                                            : std::string{"Unknown type"};
+                const auto type_filename = type_is_current
+                                               ? TypeRendering::report_filename(
+                                                     TypeRendering::report_display_name(resolved_name->second.name))
+                                               : std::string{};
                 const bool has_standalone_report = type_is_current && resolved_name->second.kind != "pointer" &&
                                                    resolved_name->second.kind != "array";
                 const auto reference = has_standalone_report
                                            ? "[" + report_inline_code(type_name) + "](types/" +
-                                                 TypeRendering::report_filename(type_name) + ")"
+                                                 type_filename + ")"
                                            : report_inline_code(type_name);
                 std::string usage_text;
                 for (const auto& role : roles) {

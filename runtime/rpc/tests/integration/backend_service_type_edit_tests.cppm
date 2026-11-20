@@ -384,9 +384,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerPara
     EXPECT_EQ(placeholder_type.at("size").integer(), placeholder_size);
     // The placeholder's stable ID must retain its spelling and storage width for subsequent user edits.
     EXPECT_TRUE(std::ranges::any_of(parameters, [&](const auto& parameter) {
-        return parameter.at("displayType").string() == *recovered_placeholder &&
+        return (parameter.at("displayType").string() == *recovered_placeholder ||
+                parameter.at("displayType").string() == "::" + *recovered_placeholder) &&
                parameter.at("typeId").string() == "type." + *recovered_placeholder;
-    }));
+    })) << "The recovered placeholder may be globally qualified in the rendered source spelling: "
+         << metadata.stringify();
     EXPECT_EQ(metadata.at("parameterCount").integer(), static_cast<std::int64_t>(parameters.size()));
 }
 

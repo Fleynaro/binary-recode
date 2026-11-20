@@ -67,12 +67,12 @@ static_assert(offsetof(Ped, health) == 24, "ReCode field offset mismatch: health
 
 ---
 
-# Type `Ped_`
+# Type `engine::Ped_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7e43585b3bcf6a62b6ea8243c1eada9b1fff09b13a6b1e7b6257d6849dd83c6b`
-- **Name:** `Ped_`
+- **Name:** `engine::Ped_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

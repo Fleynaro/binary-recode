@@ -1,9 +1,9 @@
-# Type `iterator`
+# Type `__FrameHandler3::TryBlockMap::iterator`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.1e65fe91b575d24cf113f9d1e1356093ed8c3cb012173dfd38a51bba1c66ce10`
-- **Name:** `iterator`
+- **Name:** `__FrameHandler3::TryBlockMap::iterator`
 - **Namespace:** `__FrameHandler3::TryBlockMap`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -45,7 +45,7 @@ namespace TryBlockMap {
 #define RECODE_TYPE_DECL_79ce525ec2209a41
 #pragma pack(push, 1)
 struct alignas(8) iterator {
-    FrameHandler3_ns::TryBlockMap_ *_tryBlockMap; // offset 0 | No comment
+    ::FrameHandler3_ns::TryBlockMap_ *_tryBlockMap; // offset 0 | No comment
     uint4 _index; // offset 8 | No comment
     ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };

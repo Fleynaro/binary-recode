@@ -1,9 +1,9 @@
-# Type `UWMap4`
+# Type `FH4::UWMap4`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.183460c4c3ed40c5eaa1d978f39bb075aa30fca4d50bac1fb6e663bda7ec7ddd`
-- **Name:** `UWMap4`
+- **Name:** `FH4::UWMap4`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -18,7 +18,7 @@
 | ---: | ---: | --- | --- | ---: | --- |
 | 0 | `0x0` | `_numEntries` | [`int4`](int4.md) | `4 bytes` |  |
 | 1 | `0x8` | `_bufferStart` | `PdbSimplePointer_3` | `8 bytes` |  |
-| 2 | `0x10` | `_UWEntry` | [`UnwindMapEntry4_`](unwindmapentry4.md) | `16 bytes` |  |
+| 2 | `0x10` | `_UWEntry` | [`FH4::UnwindMapEntry4_`](unwindmapentry4.md) | `16 bytes` |  |
 
 ## Generated C++
 
@@ -47,7 +47,7 @@ struct alignas(8) UWMap4 {
     int4 _numEntries; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_bufferStart; // offset 8 | No comment
-    FH4::UnwindMapEntry4_ _UWEntry; // offset 16 | No comment
+    ::FH4::UnwindMapEntry4_ _UWEntry; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -44,7 +44,7 @@ struct alignas(4) _s__RTTIClassHierarchyDescriptor_ {
     uint4 signature; // offset 0 | No comment
     uint4 attributes; // offset 4 | No comment
     uint4 numBaseClasses; // offset 8 | No comment
-    _s__RTTIBaseClassArray_ *pBaseClassArray; // offset 12 | No comment
+    ::_s__RTTIBaseClassArray_ *pBaseClassArray; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

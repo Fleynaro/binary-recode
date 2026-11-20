@@ -1,9 +1,9 @@
-# Type `_Compare_ncmp`
+# Type `std::_Compare_ncmp`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.f68c58e5bee68a0abe5e20efd4292188a0777e87d81f3d5b9813fea6646e999f`
-- **Name:** `_Compare_ncmp`
+- **Name:** `std::_Compare_ncmp`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

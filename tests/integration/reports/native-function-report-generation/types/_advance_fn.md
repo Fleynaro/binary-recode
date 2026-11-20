@@ -1,9 +1,9 @@
-# Type `_Advance_fn`
+# Type `std::ranges::_Advance_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d84bd3b532cb00fd8e38835d4a129300ac84e09cdc32249d40a8236b54031eac`
-- **Name:** `_Advance_fn`
+- **Name:** `std::ranges::_Advance_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

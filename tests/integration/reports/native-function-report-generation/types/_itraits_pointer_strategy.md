@@ -1,9 +1,9 @@
-# Type `_Itraits_pointer_strategy`
+# Type `std::_Itraits_pointer_strategy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.161c7b6241a582238e0685e8e302f8265ec44017a46bcd811b504a618ab18181`
-- **Name:** `_Itraits_pointer_strategy`
+- **Name:** `std::_Itraits_pointer_strategy`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

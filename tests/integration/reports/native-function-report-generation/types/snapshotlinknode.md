@@ -38,7 +38,7 @@ struct SnapshotLinkNode;
 #define RECODE_TYPE_DECL_205709bbf9d47cf5
 #pragma pack(push, 1)
 struct alignas(4) SnapshotLinkNode {
-    SnapshotLinkNode *next; // offset 0 | No comment
+    ::SnapshotLinkNode *next; // offset 0 | No comment
     uint4 value; // offset 8 | No comment
     ::std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };

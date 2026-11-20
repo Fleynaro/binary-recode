@@ -1,9 +1,9 @@
-# Type `contType`
+# Type `FH4::HandlerTypeHeader::contType`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fa0205681d870af9092d4c68125848afc6ebb9d48a3bf071035a4f334c620bf0`
-- **Name:** `contType`
+- **Name:** `FH4::HandlerTypeHeader::contType`
 - **Namespace:** `FH4::HandlerTypeHeader`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

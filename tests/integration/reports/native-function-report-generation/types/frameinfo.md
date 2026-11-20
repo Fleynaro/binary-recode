@@ -39,7 +39,7 @@ struct FrameInfo;
 #pragma pack(push, 1)
 struct alignas(8) FrameInfo {
     void_t *pExceptionObject; // offset 0 | No comment
-    FrameInfo *pNext; // offset 8 | No comment
+    ::FrameInfo *pNext; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

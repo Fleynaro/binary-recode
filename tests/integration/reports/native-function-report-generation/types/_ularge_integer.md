@@ -47,7 +47,7 @@ union alignas(8) _ULARGE_INTEGER {
         uint4 HighPart; // offset 4 | No comment
     };
     uint8 QuadPart; // offset 0 | No comment
-    PdbNestedType_7034 u; // offset 0 | No comment
+    ::PdbNestedType_7034 u; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

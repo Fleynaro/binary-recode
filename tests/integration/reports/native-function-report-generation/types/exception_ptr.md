@@ -1,9 +1,9 @@
-# Type `exception_ptr`
+# Type `std::exception_ptr`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.57beb24ed10e6c79000aa31def41d00114d912ae5a0fb4aabc2164f972402d1b`
-- **Name:** `exception_ptr`
+- **Name:** `std::exception_ptr`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

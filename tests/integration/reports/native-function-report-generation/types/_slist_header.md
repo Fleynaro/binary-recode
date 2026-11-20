@@ -45,7 +45,7 @@ union alignas(8) _SLIST_HEADER {
         uint8 Alignment; // offset 0 | No comment
         uint8 Region; // offset 8 | No comment
     };
-    PdbNestedType_7025 HeaderX64; // offset 0 | No comment
+    ::PdbNestedType_7025 HeaderX64; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -1,9 +1,9 @@
-# Type `_Unused_parameter`
+# Type `std::_Unused_parameter`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.da6930a91441c041b1b1069910898c7d6ca82c7e4a66cd1120b6caf034aea47e`
-- **Name:** `_Unused_parameter`
+- **Name:** `std::_Unused_parameter`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

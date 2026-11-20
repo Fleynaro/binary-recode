@@ -1,9 +1,9 @@
-# Type `RVAoffsets`
+# Type `FH4::Compress::RVAoffsets`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ce9234ad6ff0ec2be6a34b5589c32db1af5d5b7a6d66aa29caf41727bc311b62`
-- **Name:** `RVAoffsets`
+- **Name:** `FH4::Compress::RVAoffsets`
 - **Namespace:** `FH4::Compress`
 - **Kind:** `structure`
 - **Path:** `PDB`

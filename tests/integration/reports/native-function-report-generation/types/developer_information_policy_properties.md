@@ -1,10 +1,10 @@
-# Type `developer_information_policy_properties`
+# Type `acrt::get_developer_information_policy::__l2::developer_information_policy_properties`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.bab3691bfda8d381282f3a228a786368f984ba65df688d1851095493b0b98fcc`
-- **Name:** `developer_information_policy_properties`
-- **Namespace:** `__acrt_get_developer_information_policy::__l2`
+- **Name:** `acrt::get_developer_information_policy::__l2::developer_information_policy_properties`
+- **Namespace:** `acrt::get_developer_information_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,14 +21,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __acrt_get_developer_information_policy {
+namespace acrt {
+namespace get_developer_information_policy {
 namespace __l2 {
 struct developer_information_policy_properties;
 } // namespace __l2
-} // namespace __acrt_get_developer_information_policy
+} // namespace get_developer_information_policy
+} // namespace acrt
 
 
-namespace __acrt_get_developer_information_policy {
+namespace acrt {
+namespace get_developer_information_policy {
 namespace __l2 {
 // <recode-type id="type.pdb.named.bab3691bfda8d381282f3a228a786368f984ba65df688d1851095493b0b98fcc">
 #ifndef RECODE_TYPE_DECL_e0784106dedb27e5
@@ -47,6 +50,7 @@ static_assert(alignof(developer_information_policy_properties) == 1, "ReCode typ
 #endif // RECODE_TYPE_DECL_e0784106dedb27e5
 
 } // namespace __l2
-} // namespace __acrt_get_developer_information_policy
+} // namespace get_developer_information_policy
+} // namespace acrt
 
 ```

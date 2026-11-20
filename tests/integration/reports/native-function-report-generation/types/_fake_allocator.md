@@ -1,9 +1,9 @@
-# Type `_Fake_allocator`
+# Type `std::_Fake_allocator`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.39ffb5d08b1034451e5b93aa4b368fed997d1889640f482a615b6d1fc5a3da5d`
-- **Name:** `_Fake_allocator`
+- **Name:** `std::_Fake_allocator`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

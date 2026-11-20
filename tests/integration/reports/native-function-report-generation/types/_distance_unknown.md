@@ -1,9 +1,9 @@
-# Type `_Distance_unknown`
+# Type `std::_Distance_unknown`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e478740a5776e10db94710a21b3060304e1b9cefcddaaf98b0e242b834b7d063`
-- **Name:** `_Distance_unknown`
+- **Name:** `std::_Distance_unknown`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `_Leave_proxy_unbound`
+# Type `std::_Leave_proxy_unbound`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.75560a35efd62f670b0e2414903b4c20a8d49d4e3594d27237c393fbbe7abb96`
-- **Name:** `_Leave_proxy_unbound`
+- **Name:** `std::_Leave_proxy_unbound`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

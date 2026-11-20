@@ -1,9 +1,9 @@
-# Type `strong_ordering`
+# Type `std::strong_ordering`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.9f243ca193e2638f217a3b1a24d9d8503a1f225716cc097c51a8fec124c15e84`
-- **Name:** `strong_ordering`
+- **Name:** `std::strong_ordering`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

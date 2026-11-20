@@ -125,6 +125,8 @@ struct ProjectModelDataTypeName final {
     std::string type_id;
     /// Current unqualified source/display name.
     std::string name;
+    /// Current C++ namespace path, empty for project-global types.
+    std::string namespace_name;
     /// Stable data-type kind spelling from the indexed projection.
     std::string kind;
 

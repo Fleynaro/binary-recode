@@ -1,10 +1,10 @@
-# Type `_lambda_ad8af0d99a0adf03d037d7dffe354bb5`
+# Type `acrt::lowio_lock_fh_and_call::__l2::_lambda_ad8af0d99a0adf03d037d7dffe354bb5`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fab9a230f39fee9a1dd37c60ea9487f437d57f72214caa7581800a352ab18023`
-- **Name:** `_lambda_ad8af0d99a0adf03d037d7dffe354bb5`
-- **Namespace:** `__acrt_lowio_lock_fh_and_call::__l2`
+- **Name:** `acrt::lowio_lock_fh_and_call::__l2::_lambda_ad8af0d99a0adf03d037d7dffe354bb5`
+- **Namespace:** `acrt::lowio_lock_fh_and_call::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -27,16 +27,19 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __acrt_lowio_lock_fh_and_call {
+namespace acrt {
+namespace lowio_lock_fh_and_call {
 namespace __l2 {
 struct _lambda_ad8af0d99a0adf03d037d7dffe354bb5;
 } // namespace __l2
-} // namespace __acrt_lowio_lock_fh_and_call
+} // namespace lowio_lock_fh_and_call
+} // namespace acrt
 
 
 #include "types/builtins.h"
 
-namespace __acrt_lowio_lock_fh_and_call {
+namespace acrt {
+namespace lowio_lock_fh_and_call {
 namespace __l2 {
 // <recode-type id="type.pdb.named.fab9a230f39fee9a1dd37c60ea9487f437d57f72214caa7581800a352ab18023">
 #ifndef RECODE_TYPE_DECL_71f277df5ef4fc10
@@ -56,6 +59,7 @@ static_assert(offsetof(_lambda_ad8af0d99a0adf03d037d7dffe354bb5, fh) == 0, "ReCo
 #endif // RECODE_TYPE_DECL_71f277df5ef4fc10
 
 } // namespace __l2
-} // namespace __acrt_lowio_lock_fh_and_call
+} // namespace lowio_lock_fh_and_call
+} // namespace acrt
 
 ```

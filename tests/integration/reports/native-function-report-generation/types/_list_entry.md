@@ -36,8 +36,8 @@ struct _LIST_ENTRY;
 #define RECODE_TYPE_DECL_e1dc4bcbe2ca67d5
 #pragma pack(push, 1)
 struct alignas(1) _LIST_ENTRY {
-    _LIST_ENTRY *Flink; // offset 0 | No comment
-    _LIST_ENTRY *Blink; // offset 8 | No comment
+    ::_LIST_ENTRY *Flink; // offset 0 | No comment
+    ::_LIST_ENTRY *Blink; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -1,9 +1,9 @@
-# Type `TrackRecursion`
+# Type `UnDecorator::getDecoratedName::__l2::TrackRecursion`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5c111b727771957eca330ad4cb42cd40498a4d9b5f3f1345fb5821b9fc63fe28`
-- **Name:** `TrackRecursion`
+- **Name:** `UnDecorator::getDecoratedName::__l2::TrackRecursion`
 - **Namespace:** `UnDecorator::getDecoratedName::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`

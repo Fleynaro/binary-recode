@@ -1,9 +1,9 @@
-# Type `TryBlockMap_`
+# Type `__FrameHandler3::TryBlockMap_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8362fb73cbf8ccbb6c7b9c83e3f79714f9ce1bb542965c7807abbec516421761`
-- **Name:** `TryBlockMap_`
+- **Name:** `__FrameHandler3::TryBlockMap_`
 - **Namespace:** `__FrameHandler3`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -42,7 +42,7 @@ namespace FrameHandler3_ns {
 #define RECODE_TYPE_DECL_13a589dac20b9da5
 #pragma pack(push, 1)
 struct alignas(8) TryBlockMap_ {
-    _s_FuncInfo *_pFuncInfo; // offset 0 | No comment
+    ::_s_FuncInfo *_pFuncInfo; // offset 0 | No comment
     uint8 _imageBase; // offset 8 | No comment
 };
 #pragma pack(pop)

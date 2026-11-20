@@ -1,10 +1,10 @@
-# Type `length_modifier`
+# Type `crt::stdio_output::length_modifier`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0fb462e8a3147692742820d612f31273eb6dc0ac1b6a0d2be00de61346f29b23`
-- **Name:** `length_modifier`
-- **Namespace:** `__crt_stdio_output`
+- **Name:** `crt::stdio_output::length_modifier`
+- **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -42,14 +42,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 enum class length_modifier : ::std::int32_t;
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 // <recode-type id="type.pdb.named.0fb462e8a3147692742820d612f31273eb6dc0ac1b6a0d2be00de61346f29b23">
 #ifndef RECODE_TYPE_DECL_98bd5fa4f39487de
 #define RECODE_TYPE_DECL_98bd5fa4f39487de
@@ -78,6 +81,7 @@ static_assert(alignof(length_modifier) == 4, "ReCode enum alignment mismatch: le
 
 #endif // RECODE_TYPE_DECL_98bd5fa4f39487de
 
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 ```

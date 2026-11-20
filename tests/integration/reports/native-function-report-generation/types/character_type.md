@@ -1,10 +1,10 @@
-# Type `character_type`
+# Type `crt::stdio_output::character_type`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.4f5853fd4386b5520e06574b54de0f39a7ef10b325423092f699463936824106`
-- **Name:** `character_type`
-- **Namespace:** `__crt_stdio_output`
+- **Name:** `crt::stdio_output::character_type`
+- **Namespace:** `crt::stdio_output`
 - **Kind:** `enumeration`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -36,14 +36,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 enum class character_type : ::std::uint8_t;
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_stdio_output {
+namespace crt {
+namespace stdio_output {
 // <recode-type id="type.pdb.named.4f5853fd4386b5520e06574b54de0f39a7ef10b325423092f699463936824106">
 #ifndef RECODE_TYPE_DECL_afe59d1f3bfe8637
 #define RECODE_TYPE_DECL_afe59d1f3bfe8637
@@ -66,6 +69,7 @@ static_assert(alignof(character_type) == 1, "ReCode enum alignment mismatch: cha
 
 #endif // RECODE_TYPE_DECL_afe59d1f3bfe8637
 
-} // namespace __crt_stdio_output
+} // namespace stdio_output
+} // namespace crt
 
 ```

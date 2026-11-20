@@ -45,7 +45,7 @@ struct _s_CatchableType;
 struct alignas(4) _s_CatchableType {
     uint4 properties; // offset 0 | No comment
     int4 pType; // offset 4 | No comment
-    PMD thisDisplacement; // offset 8 | No comment
+    ::PMD thisDisplacement; // offset 8 | No comment
     int4 sizeOrOffset; // offset 20 | No comment
     int4 copyFunction; // offset 24 | No comment
 };

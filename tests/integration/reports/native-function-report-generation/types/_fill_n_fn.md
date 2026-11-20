@@ -1,9 +1,9 @@
-# Type `_Fill_n_fn`
+# Type `std::ranges::_Fill_n_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.9011a00814214f185151b268dd19e10f4fc1d558969102b7e8f74497f2fd5ca6`
-- **Name:** `_Fill_n_fn`
+- **Name:** `std::ranges::_Fill_n_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

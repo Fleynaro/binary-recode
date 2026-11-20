@@ -1,9 +1,9 @@
-# Type `_Find_if_not_fn`
+# Type `std::ranges::_Find_if_not_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5f01c26474a471bf30233c61e0f4bb0439d48eb558d6aa05b2960615d33fd8fa`
-- **Name:** `_Find_if_not_fn`
+- **Name:** `std::ranges::_Find_if_not_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

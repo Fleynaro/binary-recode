@@ -449,6 +449,42 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
         << "An analysis-only empty signature must leave decompiler parameter recovery available";
 }
 
+/// Verifies spelling-based PDB member signatures follow prefix namespaces inferred for named PDB types.
+TEST(ProjectRuntimeTest, ImportedPdbFallbackSignatureUsesInferredTypeNamespace) {
+    const std::vector<recode::core::EntityNamespaceInferenceObservation> observations{
+        {"__acrt_get_begin", {}, false}, {"__acrt_get_end", {}, false}, {"__acrt_get_current", {}, false},
+        {"__acrt_get_value", {}, false}, {"__acrt_get_state", {}, false}, {"__acrt_get_context", {}, false},
+    };
+    const auto namespace_plan = recode::core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("acrt"));
+
+    recode::core::DataTypeDescriptor imported_type;
+    imported_type.id = "type.pdb.named.acrt.ptd";
+    imported_type.name = "ptd";
+    imported_type.namespace_name = "acrt";
+    imported_type.kind = recode::core::DataTypeKind::structure;
+    imported_type.size = 16U;
+    imported_type.alignment = 8U;
+    const std::map<std::string, recode::core::DataTypeDescriptor> known_types{{imported_type.id, imported_type}};
+
+    recode::analyzer::Function member;
+    member.signature_committed = true;
+    member.signature_source = recode::analyzer::SymbolSource::imported;
+    member.calling_convention = "__thiscall";
+    member.return_type = "__acrt_ptd *";
+    member.parameters = {recode::analyzer::FunctionParameter{"this", "__acrt_ptd *", {}, 0U, 8U, false}};
+
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_legacy_signature(
+        member, known_types, 8U, "windows-x64", &namespace_plan);
+    ASSERT_TRUE(converted);
+    const auto return_pointer = converted->synthesized_types.find(converted->signature.return_type.value());
+    ASSERT_NE(return_pointer, converted->synthesized_types.end());
+    EXPECT_EQ(return_pointer->second.kind, recode::core::DataTypeKind::pointer);
+    EXPECT_EQ(return_pointer->second.element_type, imported_type.id);
+    ASSERT_EQ(converted->signature.parameters.size(), 1U);
+    EXPECT_EQ(converted->signature.parameters.front().type, converted->signature.return_type);
+}
+
 /// Verifies imported PDB signatures resolve primitive pointers and function-pointer returns from CodeView TPI indexes.
 TEST(ProjectRuntimeTest, ImportedPdbSignatureUsesExactTypeIndicesForPointerAndCallbackTypes) {
     recode::analyzer::Function imported;
@@ -621,6 +657,214 @@ TEST(ProjectRuntimeTest, ImportedPdbTypeHeadersFollowNamespacesAndLocalizePrivat
     ASSERT_EQ(generated_file.members.size(), 2U);
     EXPECT_EQ(generated_file.members[0].entity_id, callback_type->first);
     EXPECT_EQ(generated_file.members[1].entity_id, owner_type->first);
+}
+
+/// Verifies PDB type materialization normalizes an arbitrary frequent prefix without changing its source identity.
+TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedEntityNamespacePlanWithoutChangingItsIdentity) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"__acrt_get_actor", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_step", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_state", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_shape", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get_world", {}, false},
+        core::EntityNamespaceInferenceObservation{"__acrt_get", {}, true},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    EXPECT_TRUE(namespace_plan.supports("acrt"));
+    EXPECT_FALSE(namespace_plan.supports("get"));
+    EXPECT_FALSE(namespace_plan.supports("acrt_get"));
+
+    recode::analyzer::PdbTypeRecord material;
+    material.type_index = 0x1700U;
+    material.name = "__acrt_get_material";
+    material.kind = "struct";
+    material.size = 8U;
+    const std::array records{material};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex("__acrt_get_material");
+    const auto descriptor = imported.descriptors.find(type_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.name, "get_material");
+    EXPECT_EQ(descriptor->second.namespace_name, "acrt");
+    ASSERT_EQ(imported.generated_source_files.size(), 1U);
+    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/acrt/"), std::string::npos);
+}
+
+/// Verifies PDB type promotion moves a frequent case-delimited prefix into both the type scope and header path.
+TEST(ProjectRuntimeTest, ImportedPdbTypeUsesSharedPlanForUnseparatedCasePrefixes) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"tagBSTRBLOB", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagRECT", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagPOINT", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagWNDCLASS", {}, false},
+        core::EntityNamespaceInferenceObservation{"tagEvent", {}, true},
+        core::EntityNamespaceInferenceObservation{"tagMessage", {}, true},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("tag"));
+
+    recode::analyzer::PdbTypeRecord material;
+    material.type_index = 0x1710U;
+    material.name = "tagBSTRBLOB";
+    material.kind = "struct";
+    material.size = 16U;
+    const std::array records{material};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex("tagBSTRBLOB");
+    const auto descriptor = imported.descriptors.find(type_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.name, "BSTRBLOB");
+    EXPECT_EQ(descriptor->second.namespace_name, "tag");
+    ASSERT_EQ(imported.generated_source_files.size(), 1U);
+    EXPECT_NE(imported.generated_source_files.front().relative_path.find("types/pdb/tag/"), std::string::npos);
+}
+
+/// Verifies PDB import collapses a generated ordinal scope after leading entity prefixes are inferred.
+TEST(ProjectRuntimeTest, ImportedPdbTypeCollapsesRepeatedOrdinalScopePrefix) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_0_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_1_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_2_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_3_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_4_u_8", "tag::VARIANT::u_0", false},
+        core::EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_5_u_8", "tag::VARIANT::u_0", false},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("tag"));
+    ASSERT_TRUE(namespace_plan.supports("VARIANT"));
+
+    recode::analyzer::PdbTypeRecord material;
+    material.type_index = 0x1720U;
+    material.name = "tagVARIANT_u_0_s_0_u_8";
+    material.namespace_name = "tag::VARIANT::u_0";
+    material.kind = "union";
+    material.size = 16U;
+    const std::array records{material};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto descriptor = std::ranges::find_if(imported.descriptors, [](const auto& entry) {
+        return entry.second.name == "s_0_u_8" && entry.second.namespace_name == "tag::VARIANT";
+    });
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.name, "s_0_u_8");
+    EXPECT_EQ(descriptor->second.namespace_name, "tag::VARIANT");
+}
+
+/// Verifies PDB namespace components are normalized as one path so inference cannot duplicate scopes across segments.
+TEST(ProjectRuntimeTest, ImportedPdbNamespaceInferenceDoesNotRepeatComponentsAcrossQualifiedPath) {
+    std::vector<core::EntityNamespaceInferenceObservation> observations;
+    std::vector<std::string> observation_names;
+    observations.reserve(12U);
+    observation_names.reserve(12U);
+    for (std::size_t index{}; index < 6U; ++index) {
+        observation_names.push_back("__crt_stdio_output_entity_" + std::to_string(index));
+        observations.push_back({observation_names.back(), "__crt_stdio_output", false});
+        observation_names.push_back("stream_output_entity_" + std::to_string(index));
+        observations.push_back({observation_names.back(), "stream_output", false});
+    }
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("crt_stdio"));
+
+    recode::analyzer::PdbTypeRecord nested_type;
+    nested_type.type_index = 0x1820U;
+    nested_type.name = "FunctionSignature";
+    nested_type.namespace_name =
+        "__crt_stdio_output::output::processor_char___crt_stdio_output::stream_output::"
+        "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+        "stream_output::adapter_char____";
+    nested_type.kind = "struct";
+    nested_type.size = 1U;
+    const std::array records{nested_type};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex(
+        nested_type.namespace_name + "::" + nested_type.name);
+    const auto descriptor = imported.descriptors.find(type_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.namespace_name,
+              "crt::stdio::output::processor_char___crt_stdio_output::stream::"
+              "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+              "adapter_char____");
+}
+
+/// Verifies repeated members cannot turn a PDB class scope into a C++ namespace during path inference.
+TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesClassScopes) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"ChildType0", "rage_graphics", false},
+        core::EntityNamespaceInferenceObservation{"ChildType1", "rage_graphics", false},
+        core::EntityNamespaceInferenceObservation{"ChildType2", "rage_graphics", false},
+        core::EntityNamespaceInferenceObservation{"ChildType3", "rage_graphics", false},
+        core::EntityNamespaceInferenceObservation{"ChildType4", "rage_graphics", false},
+        core::EntityNamespaceInferenceObservation{"ChildType5", "rage_graphics", false},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_FALSE(namespace_plan.supports("rage_graphics"));
+
+    recode::analyzer::PdbTypeRecord class_scope;
+    class_scope.type_index = 0x1800U;
+    class_scope.name = "rage_graphics";
+    class_scope.kind = "struct";
+    class_scope.size = 1U;
+    recode::analyzer::PdbTypeRecord nested_type;
+    nested_type.type_index = 0x1801U;
+    nested_type.name = "ChildType0";
+    nested_type.namespace_name = "rage_graphics";
+    nested_type.kind = "struct";
+    nested_type.size = 1U;
+    const std::array records{class_scope, nested_type};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto nested_id = "type.pdb.named." + core::sha256_digest_hex("rage_graphics::ChildType0");
+    const auto descriptor = imported.descriptors.find(nested_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.namespace_name, "rage_graphics");
+    const auto class_type_id = "type.pdb.named." + core::sha256_digest_hex("rage_graphics");
+    const auto imported_class = imported.descriptors.find(class_type_id);
+    ASSERT_NE(imported_class, imported.descriptors.end());
+    EXPECT_EQ(imported_class->second.name, "rage_graphics");
+}
+
+/// Verifies normalizing a system CRT namespace does not make its type eligible for a duplicate generated header.
+TEST(ProjectRuntimeTest, ImportedPdbTypeNamespaceInferencePreservesSystemHeaderExclusions) {
+    const std::array observations{
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector0", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector1", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector2", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector3", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector4", {}, false},
+        core::EntityNamespaceInferenceObservation{"__crt_simd_Vector5", {}, false},
+    };
+    const auto namespace_plan = core::EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(namespace_plan.supports("crt_simd"));
+
+    recode::analyzer::PdbTypeRecord system_type;
+    system_type.type_index = 0x1810U;
+    system_type.name = "Vector";
+    system_type.namespace_name = "__crt_simd";
+    system_type.kind = "struct";
+    system_type.size = 16U;
+    const std::array records{system_type};
+    const auto imported = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_type_graph(
+        records, std::map<std::string, core::DataTypeDescriptor>{}, 8U,
+        std::span<const std::uint32_t>{}, std::span<const std::uint32_t>{}, &namespace_plan);
+
+    const auto type_id = "type.pdb.named." + core::sha256_digest_hex("__crt_simd::Vector");
+    const auto descriptor = imported.descriptors.find(type_id);
+    ASSERT_NE(descriptor, imported.descriptors.end());
+    EXPECT_EQ(descriptor->second.namespace_name, "crt::simd");
+    EXPECT_TRUE(imported.generated_source_files.empty());
 }
 
 /// Verifies CodeView primitive encodings preserve Windows widths while mapping to the project's established aliases.
@@ -936,7 +1180,7 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     ASSERT_FALSE(imported_signatures.empty())
         << "The checked-in fixture PDB must yield at least one canonical imported function signature";
     const auto engine_tick = std::ranges::find_if(first_functions, [](const core::FunctionSnapshot& function) {
-        return function.name == "engine_tick";
+        return function.name == "tick" && function.namespace_name == "engine";
     });
     ASSERT_NE(engine_tick, first_functions.end());
     // Only committed legacy stack locations represent the adapter's durable variable facts.

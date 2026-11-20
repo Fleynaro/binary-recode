@@ -72,24 +72,24 @@ struct _M128A;
 #pragma pack(push, 1)
 struct alignas(8) _KNONVOLATILE_CONTEXT_POINTERS {
     union {
-        _M128A *FloatingContext[16]; // offset 0 | No comment
+        ::_M128A *FloatingContext[16]; // offset 0 | No comment
         struct {
-            _M128A *Xmm0; // offset 0 | No comment
-            _M128A *Xmm1; // offset 8 | No comment
-            _M128A *Xmm2; // offset 16 | No comment
-            _M128A *Xmm3; // offset 24 | No comment
-            _M128A *Xmm4; // offset 32 | No comment
-            _M128A *Xmm5; // offset 40 | No comment
-            _M128A *Xmm6; // offset 48 | No comment
-            _M128A *Xmm7; // offset 56 | No comment
-            _M128A *Xmm8; // offset 64 | No comment
-            _M128A *Xmm9; // offset 72 | No comment
-            _M128A *Xmm10; // offset 80 | No comment
-            _M128A *Xmm11; // offset 88 | No comment
-            _M128A *Xmm12; // offset 96 | No comment
-            _M128A *Xmm13; // offset 104 | No comment
-            _M128A *Xmm14; // offset 112 | No comment
-            _M128A *Xmm15; // offset 120 | No comment
+            ::_M128A *Xmm0; // offset 0 | No comment
+            ::_M128A *Xmm1; // offset 8 | No comment
+            ::_M128A *Xmm2; // offset 16 | No comment
+            ::_M128A *Xmm3; // offset 24 | No comment
+            ::_M128A *Xmm4; // offset 32 | No comment
+            ::_M128A *Xmm5; // offset 40 | No comment
+            ::_M128A *Xmm6; // offset 48 | No comment
+            ::_M128A *Xmm7; // offset 56 | No comment
+            ::_M128A *Xmm8; // offset 64 | No comment
+            ::_M128A *Xmm9; // offset 72 | No comment
+            ::_M128A *Xmm10; // offset 80 | No comment
+            ::_M128A *Xmm11; // offset 88 | No comment
+            ::_M128A *Xmm12; // offset 96 | No comment
+            ::_M128A *Xmm13; // offset 104 | No comment
+            ::_M128A *Xmm14; // offset 112 | No comment
+            ::_M128A *Xmm15; // offset 120 | No comment
         };
     };
     union {

@@ -43,7 +43,7 @@ struct EHExceptionRecord_;
 // Parameter param_2: No comment
 #ifndef RECODE_TYPE_DECL_d2d93d3d402ba35b
 #define RECODE_TYPE_DECL_d2d93d3d402ba35b
-using PdbFunctionType_7582 = void_t(*) (EHExceptionRecord_ *param_1, uint1 param_2);
+using PdbFunctionType_7582 = void_t(*) (::EHExceptionRecord_ *param_1, uint1 param_2);
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_d2d93d3d402ba35b

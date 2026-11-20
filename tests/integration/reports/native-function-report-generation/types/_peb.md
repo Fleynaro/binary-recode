@@ -143,13 +143,15 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
+namespace RTL {
+struct BITMAP;
+struct CRITICAL_SECTION;
+struct USER_PROCESS_PARAMETERS;
+} // namespace RTL
 union _LARGE_INTEGER;
 struct _LIST_ENTRY;
 struct _PEB;
 struct _PEB_LDR_DATA;
-struct _RTL_BITMAP;
-struct _RTL_CRITICAL_SECTION;
-struct _RTL_USER_PROCESS_PARAMETERS;
 union _SLIST_HEADER;
 union _ULARGE_INTEGER;
 struct _UNICODE_STRING;
@@ -185,12 +187,12 @@ struct alignas(8) _PEB {
     uint1 Padding0[4]; // offset 4 | No comment
     void_t *Mutant; // offset 8 | No comment
     void_t *ImageBaseAddress; // offset 16 | No comment
-    _PEB_LDR_DATA *Ldr; // offset 24 | No comment
-    _RTL_USER_PROCESS_PARAMETERS *ProcessParameters; // offset 32 | No comment
+    ::_PEB_LDR_DATA *Ldr; // offset 24 | No comment
+    ::RTL::USER_PROCESS_PARAMETERS *ProcessParameters; // offset 32 | No comment
     void_t *SubSystemData; // offset 40 | No comment
     void_t *ProcessHeap; // offset 48 | No comment
-    _RTL_CRITICAL_SECTION *FastPebLock; // offset 56 | No comment
-    _SLIST_HEADER *AtlThunkSListPtr; // offset 64 | No comment
+    ::RTL::CRITICAL_SECTION *FastPebLock; // offset 56 | No comment
+    ::_SLIST_HEADER *AtlThunkSListPtr; // offset 64 | No comment
     void_t *IFEOKey; // offset 72 | No comment
     union {
         struct {
@@ -216,7 +218,7 @@ struct alignas(8) _PEB {
     void_t *ApiSetMap; // offset 104 | No comment
     uint4 TlsExpansionCounter; // offset 112 | No comment
     uint1 Padding2[4]; // offset 116 | No comment
-    _RTL_BITMAP *TlsBitmap; // offset 120 | No comment
+    ::RTL::BITMAP *TlsBitmap; // offset 120 | No comment
     uint4 TlsBitmapBits[2]; // offset 128 | No comment
     void_t *ReadOnlySharedMemoryBase; // offset 136 | No comment
     void_t *SharedData; // offset 144 | No comment
@@ -226,7 +228,7 @@ struct alignas(8) _PEB {
     void_t *UnicodeCaseTableData; // offset 176 | No comment
     uint4 NumberOfProcessors; // offset 184 | No comment
     uint4 NtGlobalFlag; // offset 188 | No comment
-    _LARGE_INTEGER CriticalSectionTimeout; // offset 192 | No comment
+    ::_LARGE_INTEGER CriticalSectionTimeout; // offset 192 | No comment
     uint8 HeapSegmentReserve; // offset 200 | No comment
     uint8 HeapSegmentCommit; // offset 208 | No comment
     uint8 HeapDeCommitTotalFreeThreshold; // offset 216 | No comment
@@ -238,7 +240,7 @@ struct alignas(8) _PEB {
     void_t *ProcessStarterHelper; // offset 256 | No comment
     uint4 GdiDCAttributeList; // offset 264 | No comment
     uint1 Padding3[4]; // offset 268 | No comment
-    _RTL_CRITICAL_SECTION *LoaderLock; // offset 272 | No comment
+    ::RTL::CRITICAL_SECTION *LoaderLock; // offset 272 | No comment
     uint4 OSMajorVersion; // offset 280 | No comment
     uint4 OSMinorVersion; // offset 284 | No comment
     uint2 OSBuildNumber; // offset 288 | No comment
@@ -250,17 +252,17 @@ struct alignas(8) _PEB {
     uint1 Padding4[4]; // offset 308 | No comment
     uint8 ActiveProcessAffinityMask; // offset 312 | No comment
     uint4 GdiHandleBuffer[60]; // offset 320 | No comment
-    // Prototype: PdbFunctionType_4196 *PostProcessInitRoutine
+    // Prototype: ::PdbFunctionType_4196 *PostProcessInitRoutine
     recode__PEB_prototype_1 PostProcessInitRoutine; // offset 560 | No comment
-    _RTL_BITMAP *TlsExpansionBitmap; // offset 568 | No comment
+    ::RTL::BITMAP *TlsExpansionBitmap; // offset 568 | No comment
     uint4 TlsExpansionBitmapBits[32]; // offset 576 | No comment
     uint4 SessionId; // offset 704 | No comment
     uint1 Padding5[4]; // offset 708 | No comment
-    _ULARGE_INTEGER AppCompatFlags; // offset 712 | No comment
-    _ULARGE_INTEGER AppCompatFlagsUser; // offset 720 | No comment
+    ::_ULARGE_INTEGER AppCompatFlags; // offset 712 | No comment
+    ::_ULARGE_INTEGER AppCompatFlagsUser; // offset 720 | No comment
     void_t *pShimData; // offset 728 | No comment
     void_t *AppCompatInfo; // offset 736 | No comment
-    _UNICODE_STRING CSDVersion; // offset 744 | No comment
+    ::_UNICODE_STRING CSDVersion; // offset 744 | No comment
     ::std::uint8_t recode_padding_0[32]; // layout gap (synthetic)
     uint8 MinimumStackCommit; // offset 792 | No comment
     void_t *SparePointers[2]; // offset 800 | No comment
@@ -289,7 +291,7 @@ struct alignas(8) _PEB {
     uint1 Padding6[4]; // offset 892 | No comment
     uint8 CsrServerReadOnlySharedMemoryBase; // offset 896 | No comment
     uint8 TppWorkerpListLock; // offset 904 | No comment
-    _LIST_ENTRY TppWorkerpList; // offset 912 | No comment
+    ::_LIST_ENTRY TppWorkerpList; // offset 912 | No comment
     void_t *WaitOnAddressHashTable[128]; // offset 928 | No comment
     void_t *TelemetryCoverageHeader; // offset 1952 | No comment
     uint4 CloudFileFlags; // offset 1960 | No comment

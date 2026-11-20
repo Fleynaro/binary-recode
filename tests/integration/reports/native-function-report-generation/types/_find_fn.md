@@ -1,9 +1,9 @@
-# Type `_Find_fn`
+# Type `std::ranges::_Find_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.9763ed306d3b3c810c24f8f7d04d19db337d666456082b25f7d83978a90300bb`
-- **Name:** `_Find_fn`
+- **Name:** `std::ranges::_Find_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

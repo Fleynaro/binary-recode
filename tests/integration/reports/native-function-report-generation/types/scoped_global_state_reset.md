@@ -1,10 +1,10 @@
-# Type `scoped_global_state_reset`
+# Type `crt::state_management::scoped_global_state_reset`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2e5086fb9d67f44fffaa6cc333e3592feb9ebe9529ef832aee2d5e4009e5e1d8`
-- **Name:** `scoped_global_state_reset`
-- **Namespace:** `__crt_state_management`
+- **Name:** `crt::state_management::scoped_global_state_reset`
+- **Namespace:** `crt::state_management`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,12 +21,15 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_state_management {
+namespace crt {
+namespace state_management {
 struct scoped_global_state_reset;
-} // namespace __crt_state_management
+} // namespace state_management
+} // namespace crt
 
 
-namespace __crt_state_management {
+namespace crt {
+namespace state_management {
 // <recode-type id="type.pdb.named.2e5086fb9d67f44fffaa6cc333e3592feb9ebe9529ef832aee2d5e4009e5e1d8">
 #ifndef RECODE_TYPE_DECL_6ac0991bcaaf8aae
 #define RECODE_TYPE_DECL_6ac0991bcaaf8aae
@@ -43,6 +46,7 @@ static_assert(alignof(scoped_global_state_reset) == 1, "ReCode type alignment mi
 
 #endif // RECODE_TYPE_DECL_6ac0991bcaaf8aae
 
-} // namespace __crt_state_management
+} // namespace state_management
+} // namespace crt
 
 ```

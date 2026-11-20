@@ -41,7 +41,7 @@ struct _FILETIME;
 #pragma pack(push, 1)
 union alignas(8) FT {
     uint8 ft_scalar; // offset 0 | No comment
-    _FILETIME ft_struct; // offset 0 | No comment
+    ::_FILETIME ft_struct; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

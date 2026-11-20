@@ -48,11 +48,11 @@ using recode__TP_CALLBACK_ENVIRON_V3_prototype_1 = void_t(*) (void_t *param_1, v
 struct alignas(8) _TP_CALLBACK_ENVIRON_V3 {
     uint4 Version; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[20]; // layout gap (synthetic)
-    // Prototype: PdbFunctionType_7588 *CleanupGroupCancelCallback
+    // Prototype: ::PdbFunctionType_7588 *CleanupGroupCancelCallback
     recode__TP_CALLBACK_ENVIRON_V3_prototype_1 CleanupGroupCancelCallback; // offset 24 | No comment
     void_t *RaceDll; // offset 32 | No comment
     ::std::uint8_t recode_padding_1[20]; // layout gap (synthetic)
-    _TP_CALLBACK_PRIORITY CallbackPriority; // offset 60 | No comment
+    ::_TP_CALLBACK_PRIORITY CallbackPriority; // offset 60 | No comment
     uint4 Size; // offset 64 | No comment
     ::std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };

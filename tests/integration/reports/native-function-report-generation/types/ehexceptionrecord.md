@@ -21,7 +21,7 @@
 | 2 | `0x8` | `ExceptionRecord` | `PdbFunctionType_4457` | `8 bytes` |  |
 | 3 | `0x10` | `ExceptionAddress` | `PdbVoidPointer` | `8 bytes` |  |
 | 4 | `0x18` | `NumberParameters` | [`uint4`](uint4.md) | `4 bytes` |  |
-| 5 | `0x20` | `params` | [`EHParameters`](ehparameters.md) | `32 bytes` |  |
+| 5 | `0x20` | `params` | [`EHExceptionRecord::EHParameters`](ehparameters.md) | `32 bytes` |  |
 
 ## Generated C++
 
@@ -48,7 +48,7 @@ struct _EXCEPTION_RECORD;
 struct alignas(8) EHExceptionRecord_ {
     uint4 ExceptionCode; // offset 0 | No comment
     uint4 ExceptionFlags; // offset 4 | No comment
-    _EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment
+    ::_EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment
     void_t *ExceptionAddress; // offset 16 | No comment
     uint4 NumberParameters; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)

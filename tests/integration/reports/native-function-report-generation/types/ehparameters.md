@@ -1,9 +1,9 @@
-# Type `EHParameters`
+# Type `EHExceptionRecord::EHParameters`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.26ce04e5e883c4109857e70246783decc73b33ff2fc3b4da2868f4274af00994`
-- **Name:** `EHParameters`
+- **Name:** `EHExceptionRecord::EHParameters`
 - **Namespace:** `EHExceptionRecord`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -47,7 +47,7 @@ struct alignas(8) EHParameters {
     uint4 magicNumber; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     void_t *pExceptionObject; // offset 8 | No comment
-    _s_ThrowInfo *pThrowInfo; // offset 16 | No comment
+    ::_s_ThrowInfo *pThrowInfo; // offset 16 | No comment
     void_t *pThrowImageBase; // offset 24 | No comment
 };
 #pragma pack(pop)

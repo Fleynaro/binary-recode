@@ -1,9 +1,9 @@
-# Type `_Basic_container_proxy_ptr12`
+# Type `std::_Basic_container_proxy_ptr12`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c59a997cb552e07c1cdcf411dc5684fbd0d40dd483d53f465aa8ea42ae2d1750`
-- **Name:** `_Basic_container_proxy_ptr12`
+- **Name:** `std::_Basic_container_proxy_ptr12`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -39,7 +39,7 @@ namespace std_ {
 #define RECODE_TYPE_DECL_627056a40f6a3a3b
 #pragma pack(push, 1)
 struct alignas(1) _Basic_container_proxy_ptr12 {
-    std_::_Container_proxy *_Ptr; // offset 0 | No comment
+    ::std_::_Container_proxy *_Ptr; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

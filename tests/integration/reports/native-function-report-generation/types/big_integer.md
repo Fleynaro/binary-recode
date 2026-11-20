@@ -1,10 +1,10 @@
-# Type `big_integer`
+# Type `crt::strtox::big_integer`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a9ac0168c9233c444565ea56314c75a1f516602b728cd7071783d36e5bd0c91c`
-- **Name:** `big_integer`
-- **Namespace:** `__crt_strtox`
+- **Name:** `crt::strtox::big_integer`
+- **Namespace:** `crt::strtox`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `464 bytes`
@@ -28,14 +28,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_strtox {
+namespace crt {
+namespace strtox {
 struct big_integer;
-} // namespace __crt_strtox
+} // namespace strtox
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_strtox {
+namespace crt {
+namespace strtox {
 // <recode-type id="type.pdb.named.a9ac0168c9233c444565ea56314c75a1f516602b728cd7071783d36e5bd0c91c">
 #ifndef RECODE_TYPE_DECL_05aa1d47cfb41144
 #define RECODE_TYPE_DECL_05aa1d47cfb41144
@@ -55,6 +58,7 @@ static_assert(offsetof(big_integer, _data) == 4, "ReCode field offset mismatch: 
 
 #endif // RECODE_TYPE_DECL_05aa1d47cfb41144
 
-} // namespace __crt_strtox
+} // namespace strtox
+} // namespace crt
 
 ```

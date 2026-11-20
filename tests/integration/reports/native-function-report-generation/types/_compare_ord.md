@@ -1,9 +1,9 @@
-# Type `_Compare_ord`
+# Type `std::_Compare_ord`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ffa26d3cafc1dd83316c528a3f3b2e68ad05ea0b003c2d30a1b871d2dcaf26c5`
-- **Name:** `_Compare_ord`
+- **Name:** `std::_Compare_ord`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

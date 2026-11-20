@@ -1,9 +1,9 @@
-# Type `_Invoker_strategy`
+# Type `std::_Invoker_strategy`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.20f49b731a88b7b2076a2b58b630e07cab53636591c413dfca820a5d52b47575`
-- **Name:** `_Invoker_strategy`
+- **Name:** `std::_Invoker_strategy`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

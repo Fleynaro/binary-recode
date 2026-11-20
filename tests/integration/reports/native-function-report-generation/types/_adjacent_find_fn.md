@@ -1,9 +1,9 @@
-# Type `_Adjacent_find_fn`
+# Type `std::ranges::_Adjacent_find_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.0ae85e3e6c2140be6c6bcd846a67be54a46305a3f6338fa29e975265aa49c61d`
-- **Name:** `_Adjacent_find_fn`
+- **Name:** `std::ranges::_Adjacent_find_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -737,7 +737,7 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
                   }),
                   1U) << "one canonical typed row should represent all symbols at the header address";
         stage = "checking the typed root fields";
-        EXPECT_EQ(root->at("dataTypeName").string(), "RpcListingHeader");
+        EXPECT_EQ(root->at("dataTypeName").string(), "::RpcListingHeader");
         EXPECT_EQ(root->at("byteLength").integer(), 8);
         EXPECT_EQ(root->at("bytes").string(), "4D 5A 90 00 03 00 00 00");
         EXPECT_TRUE(root->at("expandable").boolean());

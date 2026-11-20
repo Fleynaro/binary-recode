@@ -44,10 +44,10 @@ using recode__s__ThrowInfo__prototype_1 = void_t(*) (void_t *param_1);
 #pragma pack(push, 1)
 struct alignas(4) _s__ThrowInfo_ {
     uint4 attributes; // offset 0 | No comment
-    // Prototype: PdbFunctionType_4722 *pmfnUnwind
+    // Prototype: ::PdbFunctionType_4722 *pmfnUnwind
     recode__s__ThrowInfo__prototype_1 pmfnUnwind; // offset 4 | No comment
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    _s__CatchableTypeArray_ *pCatchableTypeArray; // offset 20 | No comment
+    ::_s__CatchableTypeArray_ *pCatchableTypeArray; // offset 20 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

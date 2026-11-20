@@ -1,9 +1,9 @@
-# Type `memory_order`
+# Type `std::memory_order`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.3a9952b01b24d6de64b884097c4b203d5c07ec83d7528f9ab1ceb69848ef0210`
-- **Name:** `memory_order`
+- **Name:** `std::memory_order`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

@@ -76,16 +76,16 @@ struct alignas(8) _JUMP_BUFFER_ {
     uint4 MxCsr; // offset 88 | No comment
     uint2 FpCsr; // offset 92 | No comment
     uint2 Spare; // offset 94 | No comment
-    _SETJMP_FLOAT128_ Xmm6; // offset 96 | No comment
-    _SETJMP_FLOAT128_ Xmm7; // offset 112 | No comment
-    _SETJMP_FLOAT128_ Xmm8; // offset 128 | No comment
-    _SETJMP_FLOAT128_ Xmm9; // offset 144 | No comment
-    _SETJMP_FLOAT128_ Xmm10; // offset 160 | No comment
-    _SETJMP_FLOAT128_ Xmm11; // offset 176 | No comment
-    _SETJMP_FLOAT128_ Xmm12; // offset 192 | No comment
-    _SETJMP_FLOAT128_ Xmm13; // offset 208 | No comment
-    _SETJMP_FLOAT128_ Xmm14; // offset 224 | No comment
-    _SETJMP_FLOAT128_ Xmm15; // offset 240 | No comment
+    ::_SETJMP_FLOAT128_ Xmm6; // offset 96 | No comment
+    ::_SETJMP_FLOAT128_ Xmm7; // offset 112 | No comment
+    ::_SETJMP_FLOAT128_ Xmm8; // offset 128 | No comment
+    ::_SETJMP_FLOAT128_ Xmm9; // offset 144 | No comment
+    ::_SETJMP_FLOAT128_ Xmm10; // offset 160 | No comment
+    ::_SETJMP_FLOAT128_ Xmm11; // offset 176 | No comment
+    ::_SETJMP_FLOAT128_ Xmm12; // offset 192 | No comment
+    ::_SETJMP_FLOAT128_ Xmm13; // offset 208 | No comment
+    ::_SETJMP_FLOAT128_ Xmm14; // offset 224 | No comment
+    ::_SETJMP_FLOAT128_ Xmm15; // offset 240 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

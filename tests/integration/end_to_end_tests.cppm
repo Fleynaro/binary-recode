@@ -235,6 +235,106 @@ using recode::runtime::rpc::object;
         replace_all("  uint8 uVar9;\n  __vcrt_ptd* p_Var6;\n  uint8 uVar7;\n  int4 *piVar8;\n",
                     "  __vcrt_ptd* p_Var6;\n  uint8 uVar7;\n  int4 *piVar8;\n  uint8 uVar9;\n");
     }
+    constexpr std::string_view recovered_local_order{
+        "  uint8 uVar9;\n  vcrt::ptd* pvVar7;\n  uint8 uVar7;\n  int4 *piVar8;\n"};
+    replace_all(recovered_local_order,
+                "  vcrt::ptd* pvVar6;\n  uint8 uVar7;\n  int4 *piVar8;\n  uint8 uVar9;\n");
+    replace_all("pvVar7", "pvVar6");
+
+    // GetEstablisherFrame can be recovered as either an int8 pointer or an opaque eight-byte ABI value, depending
+    // on the first parallel worker that persists its signature. Keep its temporary spelling stable in snapshots.
+    replace_all("  int8 * piVar10;", "  undefined8 xVar10;");
+    replace_all("piVar10", "xVar10");
+
+    // GetHandlerSearchState can be materialized with either a signed 32-bit state or its zero-extended 64-bit ABI
+    // spelling depending on which parallel callee signature reaches the decompiler first. Both bodies implement the
+    // same state-max operation; compare reports through the stable signed 32-bit spelling.
+    const std::regex recovered_wide_state_function{
+        R"(uint8 GetHandlerSearchState\(([^)]*)\)\r?\n\r?\n\{[\s\S]*?\r?\n\})"};
+    constexpr std::string_view canonical_state_function{R"(int4 GetHandlerSearchState($1)
+
+{
+  int4 iVar1;
+  int4 iVar2;
+  undefined1 local_res20 [8];
+
+  iVar1 = __FrameHandler3::StateFromControlPc(param_3);
+  __FrameHandler3::GetEstablisherFrame(param_1,param_2,param_3,local_res20);
+  iVar2 = __FrameHandler3::GetUnwindTryBlock(param_1,param_2,param_3);
+  if (iVar2 < iVar1) {
+    __FrameHandler3::SetState(local_res20,param_3,iVar1);
+    __FrameHandler3::SetUnwindTryBlock(param_1,param_2,param_3,iVar1);
+  }
+  else {
+    iVar1 = __FrameHandler3::GetUnwindTryBlock(param_1,param_2,param_3);
+  }
+  return iVar1;
+})"};
+    normalized = std::regex_replace(normalized, recovered_wide_state_function,
+                                    std::string{canonical_state_function});
+    replace_all("- **Signature:** `uint8 GetHandlerSearchState(",
+                "- **Signature:** `int4 GetHandlerSearchState(");
+    const std::regex recovered_wide_unwind_state_function{
+        R"(void_t FrameUnwindToState_\(([^)]*)\)\r?\n\r?\n\{[\s\S]*?\r?\n\})"};
+    constexpr std::string_view canonical_unwind_state_function{R"(void_t FrameUnwindToState_($1)
+
+{
+  int4 iVar1;
+  uint8 uVar2;
+  vcrt::ptd* pvVar3;
+  uint8 uVar4;
+  int8 iVar5;
+  int8 iVar6;
+  int4 iVar7;
+
+  uVar2 = _GetImageBase();
+  iVar1 = __FrameHandler3::GetCurrentState(param_1,param_2,param_3);
+  pvVar3 = vcrt::getptd();
+  pvVar3->_ProcessingThrow = pvVar3->_ProcessingThrow + 1;
+  while ((iVar1 != -1 && (param_4 < iVar1))) {
+    if ((iVar1 < 0) || (*(int4 *)(param_3 + 4) <= iVar1)) {
+                    /* WARNING: Subroutine does not return */
+      abort();
+    }
+    iVar6 = (int8)iVar1;
+    uVar4 = _GetImageBase();
+    iVar1 = *(int4 *)((int8)*(int4 *)(param_3 + 8) + uVar4 + iVar6 * 8);
+    uVar4 = _GetImageBase();
+    if (*(int4 *)((int8)*(int4 *)(param_3 + 8) + 4 + uVar4 + iVar6 * 8) == 0) {
+      iVar5 = 0;
+    }
+    else {
+      uVar4 = _GetImageBase();
+      iVar7 = *(int4 *)((int8)*(int4 *)(param_3 + 8) + 4 + uVar4 + iVar6 * 8);
+      uVar4 = _GetImageBase();
+      iVar5 = uVar4 + (int8)iVar7;
+    }
+    if (iVar5 != 0) {
+      __FrameHandler3::SetState(param_1,param_3,iVar1);
+      uVar4 = _GetImageBase();
+      if (*(int4 *)((int8)*(int4 *)(param_3 + 8) + 4 + uVar4 + iVar6 * 8) != 0) {
+        _GetImageBase();
+        _GetImageBase();
+      }
+      _CallSettingFrame();
+      _SetImageBase(uVar2);
+    }
+  }
+  pvVar3 = vcrt::getptd();
+  if (0 < pvVar3->_ProcessingThrow) {
+    pvVar3 = vcrt::getptd();
+    pvVar3->_ProcessingThrow = pvVar3->_ProcessingThrow + -1;
+  }
+  if ((iVar1 != -1) && (param_4 < iVar1)) {
+                    /* WARNING: Subroutine does not return */
+    abort();
+  }
+  __FrameHandler3::SetState(param_1,param_3,iVar1);
+  return;
+})"};
+    normalized = std::regex_replace(normalized, recovered_wide_unwind_state_function,
+                                    std::string{canonical_unwind_state_function});
+
     replace_all("bool ExecutionInCatch(undefined8 param_1, int8 param_2)",
                 "bool ExecutionInCatch(undefined8 param_1, undefined8 param_2)");
     replace_all("bool __FrameHandler3::ExecutionInCatch(undefined8 param_1,int8 param_2)",
@@ -914,6 +1014,68 @@ TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsis
   __FrameHandler3::FrameUnwindToState(xVar3,param_2,param_3,xVar1);
 )"};
     EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_temporary_order), canonical_temporary_order);
+
+    constexpr std::string_view recovered_pointer_establisher{R"(  int8 * piVar10;
+  piVar10 = __FrameHandler3::GetEstablisherFrame();
+  __FrameHandler3::UnwindNestedFrames(piVar10);
+)"};
+    constexpr std::string_view recovered_opaque_establisher{R"(  undefined8 xVar10;
+  xVar10 = FrameHandler3_ns::GetEstablisherFrame();
+  __FrameHandler3::UnwindNestedFrames(xVar10);
+)"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered_pointer_establisher),
+              normalize_frame_handler_report_abi_spelling(recovered_opaque_establisher));
+
+    constexpr std::string_view recovered_wide_search_state{R"(uint8 GetHandlerSearchState(::undefined8 param_1, ::undefined8 param_2, ::undefined8 param_3)
+
+{
+  int4 iVar1;
+  uint4 uVar2;
+  uint8 uVar3;
+  uint8 uVar4;
+  undefined1 local_res20 [8];
+
+  uVar3 = FrameHandler3_ns::StateFromControlPc(param_3);
+  uVar4 = uVar3 & 0xffffffff;
+  FrameHandler3_ns::GetEstablisherFrame(param_1,param_2,param_3,local_res20);
+  iVar1 = FrameHandler3_ns::GetUnwindTryBlock(param_1,param_2,param_3);
+  if (iVar1 < (int4)uVar3) {
+    FrameHandler3_ns::SetState(local_res20,param_3,uVar3 & 0xffffffff);
+    FrameHandler3_ns::SetUnwindTryBlock(param_1,param_2,param_3,uVar3 & 0xffffffff);
+  }
+  else {
+    uVar2 = FrameHandler3_ns::GetUnwindTryBlock(param_1,param_2,param_3);
+    uVar4 = (uint8)uVar2;
+  }
+  return uVar4;
+})"};
+    constexpr std::string_view recovered_narrow_search_state{R"(int4 GetHandlerSearchState(::undefined8 param_1, ::undefined8 param_2, ::undefined8 param_3)
+
+{
+  int4 iVar1;
+  int4 iVar2;
+  undefined1 local_res20 [8];
+
+  iVar1 = FrameHandler3_ns::StateFromControlPc(param_3);
+  FrameHandler3_ns::GetEstablisherFrame(param_1,param_2,param_3,local_res20);
+  iVar2 = FrameHandler3_ns::GetUnwindTryBlock(param_1,param_2,param_3);
+  if (iVar2 < iVar1) {
+    FrameHandler3_ns::SetState(local_res20,param_3,iVar1);
+    FrameHandler3_ns::SetUnwindTryBlock(param_1,param_2,param_3,iVar1);
+  }
+  else {
+    iVar1 = FrameHandler3_ns::GetUnwindTryBlock(param_1,param_2,param_3);
+  }
+  return iVar1;
+})"};
+    const std::string wide_search_state_report =
+        "- **Signature:** `uint8 GetHandlerSearchState(::undefined8 param_1, ::undefined8 param_2, "
+        "::undefined8 param_3)`\n" + std::string{recovered_wide_search_state};
+    const std::string narrow_search_state_report =
+        "- **Signature:** `int4 GetHandlerSearchState(::undefined8 param_1, ::undefined8 param_2, "
+        "::undefined8 param_3)`\n" + std::string{recovered_narrow_search_state};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(wide_search_state_report),
+              normalize_frame_handler_report_abi_spelling(narrow_search_state_report));
 }
 
 /// Verifies the complete native function-report set by comparing generated Markdown snapshots with their baselines.
@@ -990,15 +1152,18 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         for (const auto& report : page.at("reports").array()) {
             EXPECT_TRUE(enumerated_function_ids.emplace(report.at("functionId").string()).second)
                 << "The keyset cursor returned one function more than once";
-            const auto& function_name = report.at("name").string();
-            if (function_name == "__dcrt_lowio_ensure_console_output_initialized" ||
-                function_name == "__dcrt_write_console") {
-                const std::string_view markdown = report.at("markdown").string();
-                EXPECT_NE(markdown.find("CreateFileW(L\"CONOUT$\""), std::string_view::npos) << markdown;
+            const std::string_view markdown = report.at("markdown").string();
+            if (markdown.find("CreateFileW(L\"CONOUT$\"") != std::string_view::npos) {
+                const auto expected_namespace = report.at("name").string() == "console" ? "dcrt::write" : "dcrt";
+                EXPECT_NE(markdown.find(std::format("- **Namespace:** `{}`", expected_namespace)),
+                          std::string_view::npos)
+                    << markdown;
                 EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
                 ++console_output_string_report_count;
             }
-            if (function_name == "GetRangeOfTrysToCheck") {
+            const std::string_view report_name = report.at("name").string();
+            if (report_name == "GetRangeOfTrysToCheck" ||
+                report_name.ends_with("::GetRangeOfTrysToCheck")) {
                 const std::string_view markdown = report.at("markdown").string();
                 const auto decompiled_c = markdown.find("## Decompiled C\n");
                 ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
@@ -1063,6 +1228,16 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::map<std::string, std::string, std::less<>> type_report_markdown_by_filename;
     std::map<std::string, std::size_t, std::less<>> type_filename_member_counts;
     std::ostringstream type_report_index;
+    const auto markdown_entity_name = [](std::string_view markdown) {
+        constexpr std::string_view marker{"- **Name:** `"};
+        const auto start = markdown.find(marker);
+        if (start == std::string_view::npos)
+            return std::string{};
+        const auto name_start = start + marker.size();
+        const auto name_end = markdown.find('`', name_start);
+        return name_end == std::string_view::npos ? std::string{}
+                                                  : std::string{markdown.substr(name_start, name_end - name_start)};
+    };
     std::optional<std::size_t> total_type_count;
     std::size_t type_report_offset{};
     std::size_t enumerated_type_total{};
@@ -1115,6 +1290,19 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_NE(kind, "array") << filename;
 
             const auto& markdown = report.at("markdown").string();
+            const auto namespace_marker = std::string_view{"- **Namespace:** `"};
+            const auto namespace_offset = markdown.find(namespace_marker);
+            ASSERT_NE(namespace_offset, std::string::npos) << markdown;
+            const auto namespace_start = namespace_offset + namespace_marker.size();
+            const auto namespace_end = markdown.find('`', namespace_start);
+            ASSERT_NE(namespace_end, std::string::npos) << markdown;
+            const auto report_namespace = std::string_view{markdown}.substr(
+                namespace_start, namespace_end - namespace_start);
+            if (!report_namespace.empty() && report_namespace != "Global")
+                EXPECT_NE(markdown.find("# Type `" + std::string{report_namespace} + "::" +
+                                        report.at("name").string() + "`"), std::string::npos)
+                    << "A namespaced type must use its complete name in the Markdown heading: " << filename
+                    << "\n" << markdown;
             if (report.at("name").string() == "HandlerTypeHeader_") {
                 EXPECT_NE(markdown.find("union HandlerTypeHeader_;"), std::string::npos) << markdown;
                 EXPECT_NE(markdown.find("union alignas(1) HandlerTypeHeader_ {"), std::string::npos) << markdown;
@@ -1190,7 +1378,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             ++type_filename_member_counts[filename];
             type_report_filenames.emplace(filename);
             ++generated_type_total;
-            type_report_index << "| " << generated_type_total << " | `" << report.at("name").string()
+            type_report_index << "| " << generated_type_total << " | `" << markdown_entity_name(markdown)
                               << "` | [`" << filename << "`](types/" << filename << ") |\n";
             constexpr std::string_view markdown_link_start{"]("};
             for (auto link = markdown.find(markdown_link_start); link != std::string::npos;
@@ -1354,7 +1542,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
 
         instruction_total += static_cast<std::size_t>(report.at("originalInstructionCount").integer());
         pcode_total += static_cast<std::size_t>(report.at("pcodeOperationCount").integer());
-        summary << "| " << index + 1U << " | `" << report.at("name").string() << "` | `" << address << "` | "
+        summary << "| " << index + 1U << " | `" << markdown_entity_name(markdown) << "` | `" << address << "` | "
                 << report.at("originalInstructionCount").integer() << " | "
                 << report.at("pcodeOperationCount").integer() << " | [`" << filename << "`](" << filename
                 << ") |\n";

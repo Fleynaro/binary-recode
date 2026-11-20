@@ -834,16 +834,9 @@ public:
              ++current_definition_order) {
             const auto* type_pointer = ordered_types[current_definition_order];
             const auto& type = *type_pointer;
-            if (type.kind == core::DataTypeKind::pointer) {
-                // C++ expresses pointer wrappers in use-site declarators, so they have no standalone source block.
-                continue;
-            }
-            if (type.kind == core::DataTypeKind::array) {
-                // Arrays remain catalog metadata because their extents can carry information beyond a field's declarator.
-                result += "// <recode-type id=\"" + type.id + "\">\n// Ghidra " +
-                          "array type wrapper for " +
-                          (type.element_type.empty() ? std::string{"an unresolved element"} : type.element_type) +
-                          ".\n// </recode-type>\n\n";
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array) {
+                // C++ expresses pointer and array wrappers in use-site declarators, so neither has a standalone
+                // source declaration or materialized entity block.
                 continue;
             }
             const bool global_function_type = TypeRendering::uses_synthetic_ghidra_function_type_name(type);

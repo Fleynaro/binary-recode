@@ -1,9 +1,9 @@
-# Type `partial_ordering`
+# Type `std::partial_ordering`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.208355c231204a29c7149e283758b0406a46ff9dc2f36566e97fbb4ae084559f`
-- **Name:** `partial_ordering`
+- **Name:** `std::partial_ordering`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

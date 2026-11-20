@@ -1,10 +1,10 @@
-# Type `process_end_policy_properties`
+# Type `acrt::get_process_end_policy::__l2::process_end_policy_properties`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7815d7aa7c9b859e6b98aa868da96bc51dcd5a86edcccb10bcfca444698beb14`
-- **Name:** `process_end_policy_properties`
-- **Namespace:** `__acrt_get_process_end_policy::__l2`
+- **Name:** `acrt::get_process_end_policy::__l2::process_end_policy_properties`
+- **Namespace:** `acrt::get_process_end_policy::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `1 bytes`
@@ -21,14 +21,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __acrt_get_process_end_policy {
+namespace acrt {
+namespace get_process_end_policy {
 namespace __l2 {
 struct process_end_policy_properties;
 } // namespace __l2
-} // namespace __acrt_get_process_end_policy
+} // namespace get_process_end_policy
+} // namespace acrt
 
 
-namespace __acrt_get_process_end_policy {
+namespace acrt {
+namespace get_process_end_policy {
 namespace __l2 {
 // <recode-type id="type.pdb.named.7815d7aa7c9b859e6b98aa868da96bc51dcd5a86edcccb10bcfca444698beb14">
 #ifndef RECODE_TYPE_DECL_5d6a4fb5a8af9170
@@ -47,6 +50,7 @@ static_assert(alignof(process_end_policy_properties) == 1, "ReCode type alignmen
 #endif // RECODE_TYPE_DECL_5d6a4fb5a8af9170
 
 } // namespace __l2
-} // namespace __acrt_get_process_end_policy
+} // namespace get_process_end_policy
+} // namespace acrt
 
 ```

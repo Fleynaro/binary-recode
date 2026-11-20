@@ -45,7 +45,7 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     // Exercise the identity emitted by Global Search. Its row ID is the projected symbol identity used to open
     // source; `dependencyEntityId` is the address-based identity used by function references and overlays.
     const auto search = service().handle(
-        "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
+        "search/global", object({{"query", "state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
     // A preceding integration case may rename the fixture symbol while retaining its export address. Resolve
     // the address-backed dependency identity directly so this test does not depend on mutable display text.
     const auto image = service().handle("workspace/load", object({})).at("image");
@@ -87,7 +87,10 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
         return entry.at("entityType").string() == "type";
     });
     ASSERT_NE(type_definition, entries.end()) << mapped.stringify();
-    EXPECT_EQ(global_name->at("name").string(), result->at("name").string());
+    const auto& qualified_search_name = result->at("name").string();
+    const auto qualified_separator = qualified_search_name.rfind("::");
+    EXPECT_EQ(global_name->at("name").string(),
+              qualified_search_name.substr(qualified_separator == std::string::npos ? 0U : qualified_separator + 2U));
     ASSERT_FALSE(global_type->at("typeId").string().empty()) << mapped.stringify();
     EXPECT_EQ(type_definition->at("typeId").string(), global_type->at("typeId").string());
     EXPECT_EQ(type_definition->at("definitionTypePath").string(), "types/builtins.h");
@@ -1404,7 +1407,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
         const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
                                      std::istreambuf_iterator<char>());
         // Parameter names are analyzer-dependent; the stable ownership distinction is assignment versus return.
-        const auto add_assignment = add_source.find("engine_state =");
+        const auto add_assignment = add_source.find("engine::state =");
         const auto add_return = add_source.find("return ");
         ASSERT_NE(add_assignment, std::string::npos) << add_source;
         ASSERT_NE(add_return, std::string::npos) << add_source;

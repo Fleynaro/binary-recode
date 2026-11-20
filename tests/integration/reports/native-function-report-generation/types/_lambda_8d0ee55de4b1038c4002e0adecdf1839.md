@@ -1,9 +1,9 @@
-# Type `_lambda_8d0ee55de4b1038c4002e0adecdf1839`
+# Type `construct_ptd::__l2::_lambda_8d0ee55de4b1038c4002e0adecdf1839`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.581b8c848b2d07ea5b33d4919f5e2bfa6216570baf5a911feb4a1e01fcd5e1fa`
-- **Name:** `_lambda_8d0ee55de4b1038c4002e0adecdf1839`
+- **Name:** `construct_ptd::__l2::_lambda_8d0ee55de4b1038c4002e0adecdf1839`
 - **Namespace:** `construct_ptd::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -27,7 +27,9 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __acrt_ptd;
+namespace acrt {
+struct ptd;
+} // namespace acrt
 namespace construct_ptd {
 namespace __l2 {
 struct _lambda_8d0ee55de4b1038c4002e0adecdf1839;
@@ -42,7 +44,7 @@ namespace __l2 {
 #define RECODE_TYPE_DECL_a3e4e24c92dc6ec0
 #pragma pack(push, 1)
 struct alignas(8) _lambda_8d0ee55de4b1038c4002e0adecdf1839 {
-    __acrt_ptd **ptd; // offset 0 | No comment
+    ::acrt::ptd **ptd; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

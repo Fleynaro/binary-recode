@@ -1,9 +1,9 @@
-# Type `_Comparison_category`
+# Type `std::_Comparison_category`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.2b1a33c9f0d9bdb6c832d53f065533e65b57169b5246576a6ceca4c8c47c6e26`
-- **Name:** `_Comparison_category`
+- **Name:** `std::_Comparison_category`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

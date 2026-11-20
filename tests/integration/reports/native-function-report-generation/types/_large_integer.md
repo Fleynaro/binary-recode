@@ -47,7 +47,7 @@ union alignas(8) _LARGE_INTEGER {
         int4 HighPart; // offset 4 | No comment
     };
     int8 QuadPart; // offset 0 | No comment
-    PdbNestedType_7004 u; // offset 0 | No comment
+    ::PdbNestedType_7004 u; // offset 0 | No comment
     constexpr _LARGE_INTEGER() noexcept {}
     template <typename Value> requires (::std::is_integral_v<Value>)
     constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<winnt_h::LONGLONG>(value)) {}

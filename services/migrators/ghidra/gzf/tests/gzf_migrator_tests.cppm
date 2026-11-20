@@ -163,6 +163,27 @@ TEST(GzfSourceFileGroupingTest, GroupsByFullNamespaceAndBoundsLargeNamespaceHead
     EXPECT_TRUE(std::ranges::equal(first_allocation, second_allocation));
 }
 
+/// Verifies prefix support comes from declaration/entity records rather than field type wrappers or scope labels.
+TEST(GzfSourceFileGroupingTest, NamespaceInferenceCountsOnlyIndependentEntities) {
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Composite Data Types"));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Typedefs"));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Function Definitions"));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Enumeration Data Types"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Built-in datatypes"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Arrays"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Pointers"));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_type_table("Component Data Types"));
+
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(3U));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(5U));
+    EXPECT_TRUE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(8U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(0U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(1U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(4U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(6U));
+    EXPECT_FALSE(gzf::GzfSourceFileGrouping::is_namespace_inference_symbol(7U));
+}
+
 /// Verifies vfunction field types resolve through bounded pointer/array/typedef wrapper chains.
 TEST(GzfSourceFileGroupingTest, ResolvesFunctionDefinitionsThroughDatatypeWrappers) {
     const std::unordered_set<std::uint64_t> function_types{432345564227587997ULL};
@@ -1080,6 +1101,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::size_t default_return_sentinel_count{};
     bool generated_source_file_found{};
     std::size_t generated_source_file_members{};
+    bool inferred_crt_unique_namespace_type_found{};
+    bool inferred_crt_unique_namespace_header_found{};
+    bool singleton_generated_category_collapsed{};
     bool update_entity_pointer_parameters_found{};
     bool qsort_parameters_found{};
     bool direct_tail_target_found{};
@@ -1217,10 +1241,11 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(payload.at("source").is_string()) << entity.source_id;
             EXPECT_TRUE(payload.at("name_status") == "source_name" ||
                         payload.at("name_status") == "source_name_missing") << entity.source_id;
-            if (payload.value("name", std::string{}) == "engine_state")
+            const bool named_global_address = payload.value("address", std::string{}) == "0x140017ab4";
+            if (named_global_address && payload.at("name") == "engine_state") {
                 named_global_payload = payload.dump();
-            named_global_symbol_found |= payload.value("name", std::string{}) == "engine_state" &&
-                                         payload.value("address", std::string{}) == "0x140017ab4";
+                named_global_symbol_found = true;
+            }
         } else if (entity.kind == "data_type") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1230,6 +1255,11 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(model.at("id").is_string()) << entity.source_id;
             ASSERT_TRUE(model.at("name").is_string()) << entity.source_id;
             ASSERT_TRUE(model.at("kind").is_string()) << entity.source_id;
+            inferred_crt_unique_namespace_type_found |=
+                model.value("namespace_name", std::string{}).starts_with("crt::unique::");
+            singleton_generated_category_collapsed |=
+                model.value("name", std::string{}) == "s_0_u_8" &&
+                model.value("namespace_name", std::string{}) == "tag::PROPVARIANT";
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
@@ -1262,6 +1292,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_FALSE(model.at("members").empty()) << model.dump();
             const auto file_id = model.at("id").get<std::string>();
             const auto relative_path = model.at("relative_path").get<std::string>();
+            inferred_crt_unique_namespace_header_found |=
+                relative_path.starts_with("types/ghidra/crt/unique/");
             EXPECT_TRUE(file_id.starts_with("generated-source:")) << model.dump();
             EXPECT_TRUE(relative_path.starts_with("types/ghidra/")) << model.dump();
             EXPECT_TRUE(relative_path.ends_with(".h")) << model.dump();
@@ -1431,6 +1463,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(named_global_symbol_found) << named_global_payload;
     ASSERT_FALSE(named_global_payload.empty());
     const auto named_global = parse_json_with_context(named_global_payload, "named global symbol payload");
+    EXPECT_EQ(named_global.at("name"), "engine_state");
+    EXPECT_EQ(named_global.at("namespace"), "");
     ASSERT_TRUE(named_global.contains("data_type_id")) << named_global_payload;
     EXPECT_EQ(named_global.at("data_type_id"), "type.uint4") << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);
@@ -1493,11 +1527,79 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_GT(default_return_sentinel_count, 0U)
         << "The fixture must exercise Ghidra's ID-0 default return-type sentinel";
     EXPECT_TRUE(generated_source_file_found);
+    EXPECT_TRUE(inferred_crt_unique_namespace_type_found)
+        << "Long GZF namespace components sharing `__crt_unique` must be moved under `crt::unique`";
+    EXPECT_TRUE(inferred_crt_unique_namespace_header_found)
+        << "Generated GZF headers must use the inferred nested CRT namespace directory";
+    EXPECT_TRUE(singleton_generated_category_collapsed)
+        << "A generated `u_0` scope should collapse when the inferred type name repeats that component";
     EXPECT_LT(generated_source_file_members, data_type_ids.size());
     EXPECT_LE(generated_source_file_ids.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_file_ids_by_type_id.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_paths_by_type_id.size(), generated_source_file_members);
     EXPECT_EQ(generated_source_paths.size(), generated_source_file_ids.size());
+    // Ghidra stores TYPEDESC's generated union helper below a category named after the owner. This storage category
+    // must not become a C++ namespace when the owner structure is the only entity associated with its name.
+    constexpr std::string_view typedesc_owner_id{"ghidra.type.72057594037928245"};
+    constexpr std::string_view typedesc_union_id{"ghidra.type.72057594037928246"};
+    const auto composite_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Composite Data Types" && table.indexed_column == -1;
+    });
+    const auto component_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Component Data Types" && table.indexed_column == -1;
+    });
+    ASSERT_NE(composite_table, source_catalog->end());
+    ASSERT_NE(component_table, source_catalog->end());
+    const auto composite_rows = gzf::GzfDatabaseReader::read_table_records(output.path(), *composite_table);
+    const auto component_rows = gzf::GzfDatabaseReader::read_table_records(output.path(), *component_table);
+    ASSERT_TRUE(composite_rows.has_value());
+    ASSERT_TRUE(component_rows.has_value());
+    constexpr std::string_view ghidra_type_prefix{"ghidra.type."};
+    const auto owner_row = std::ranges::find(
+        *composite_rows, std::string{typedesc_owner_id.substr(ghidra_type_prefix.size())},
+        &gzf::GzfDatabaseRecord::key);
+    const auto nested_union_row = std::ranges::find(
+        *composite_rows, std::string{typedesc_union_id.substr(ghidra_type_prefix.size())},
+        &gzf::GzfDatabaseRecord::key);
+    ASSERT_NE(owner_row, composite_rows->end());
+    ASSERT_NE(nested_union_row, composite_rows->end());
+    EXPECT_EQ(field_value(owner_row->fields_json, "Name").get<std::string>(), "tagTYPEDESC");
+    EXPECT_EQ(field_value(nested_union_row->fields_json, "Name").get<std::string>(), "tagTYPEDESC_u_0");
+    EXPECT_TRUE(std::ranges::any_of(*component_rows, [&](const auto& component) {
+        return field_value(component.fields_json, "Parent") ==
+                   static_cast<std::uint64_t>(std::stoull(owner_row->key)) &&
+               field_value(component.fields_json, "Data Type ID") ==
+                   static_cast<std::uint64_t>(std::stoull(nested_union_row->key));
+    })) << "The fixture must preserve the owner-to-generated-union component relationship";
+    ASSERT_TRUE(data_type_models_by_id.contains(std::string{typedesc_owner_id}));
+    ASSERT_TRUE(data_type_models_by_id.contains(std::string{typedesc_union_id}));
+    EXPECT_EQ(data_type_models_by_id.at(std::string{typedesc_owner_id}).at("namespace_name").get<std::string>(), "tag");
+    EXPECT_EQ(data_type_models_by_id.at(std::string{typedesc_union_id}).at("namespace_name").get<std::string>(), "tag");
+    const auto typedesc_union_path = generated_source_paths_by_type_id.find(std::string{typedesc_union_id});
+    ASSERT_NE(typedesc_union_path, generated_source_paths_by_type_id.end());
+    EXPECT_TRUE(typedesc_union_path->second.starts_with("types/ghidra/tag/"));
+    EXPECT_EQ(typedesc_union_path->second.find("/TYPEDESC/"), std::string::npos)
+        << "The generated member type's Ghidra category must not become a source directory";
+    // This fixture also contains a repeated DEC family. Validate the complete GZF prepass and type-model path,
+    // not only the shared prefix planner: the namespace, sibling structures, and anonymous nested helpers must
+    // all agree on the consumed DEC prefix.
+    std::set<std::string, std::less<>> dec_namespace_type_names;
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        static_cast<void>(type_id);
+        if (model.value("namespace_name", std::string{}) == "tag::DEC")
+            dec_namespace_type_names.emplace(model.value("name", std::string{}));
+    }
+    std::string dec_namespace_diagnostic;
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        const auto name = model.value("name", std::string{});
+        const auto namespace_name = model.value("namespace_name", std::string{});
+        if (name.find("DEC") != std::string::npos || namespace_name.find("DEC") != std::string::npos)
+            dec_namespace_diagnostic += type_id + ": " + namespace_name + "::" + name + "\n";
+    }
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_2")) << dec_namespace_diagnostic;
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_8")) << dec_namespace_diagnostic;
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_2_s_0")) << dec_namespace_diagnostic;
+    EXPECT_TRUE(dec_namespace_type_names.contains("u_8_s_0")) << dec_namespace_diagnostic;
     EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
         const auto file = generated_source_file_ids_by_type_id.find(type_id);
         if (type_id.starts_with("type."))
@@ -1630,7 +1732,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto& callback_signature =
         data_type_models_by_id.at(callback_pointer.at("element_type").get<std::string>());
     EXPECT_EQ(callback_signature.at("kind"), "function_definition");
-    EXPECT_EQ(callback_signature.at("namespace_name"), "");
+    EXPECT_EQ(callback_signature.at("namespace_name"), "func")
+        << "Frequent `__func_*` / `func_*` source families are normalized by the generic prefix rule";
     ASSERT_TRUE(callback_signature.at("function_signature").is_object());
     EXPECT_EQ(callback_signature.at("function_signature").at("return_type"), "type.int4");
     EXPECT_EQ(callback_signature.at("function_signature").at("calling_convention"), "__cdecl");

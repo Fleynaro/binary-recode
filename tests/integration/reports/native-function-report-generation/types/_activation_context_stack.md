@@ -31,9 +31,11 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
+namespace RTL {
+struct ACTIVATION_CONTEXT_STACK_FRAME;
+} // namespace RTL
 struct _ACTIVATION_CONTEXT_STACK;
 struct _LIST_ENTRY;
-struct _RTL_ACTIVATION_CONTEXT_STACK_FRAME;
 
 
 #include "types/builtins.h"
@@ -44,8 +46,8 @@ struct _RTL_ACTIVATION_CONTEXT_STACK_FRAME;
 #define RECODE_TYPE_DECL_eb32c923a7eace02
 #pragma pack(push, 1)
 struct alignas(4) _ACTIVATION_CONTEXT_STACK {
-    _RTL_ACTIVATION_CONTEXT_STACK_FRAME *ActiveFrame; // offset 0 | No comment
-    _LIST_ENTRY FrameListCache; // offset 8 | No comment
+    ::RTL::ACTIVATION_CONTEXT_STACK_FRAME *ActiveFrame; // offset 0 | No comment
+    ::_LIST_ENTRY FrameListCache; // offset 8 | No comment
     uint4 Flags; // offset 24 | No comment
     uint4 NextCookieSequenceNumber; // offset 28 | No comment
     uint4 StackId; // offset 32 | No comment

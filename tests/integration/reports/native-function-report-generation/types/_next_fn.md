@@ -1,9 +1,9 @@
-# Type `_Next_fn`
+# Type `std::ranges::_Next_fn`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e305db191313c800c3845d0a745d1dcf0dbb7c5acf44bd2909c383768d81fb77`
-- **Name:** `_Next_fn`
+- **Name:** `std::ranges::_Next_fn`
 - **Namespace:** `std::ranges`
 - **Kind:** `structure`
 - **Path:** `PDB`

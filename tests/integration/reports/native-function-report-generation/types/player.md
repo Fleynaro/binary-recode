@@ -1,9 +1,9 @@
-# Type `Player_`
+# Type `engine::Player_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.425aecc36ca27da5241fe98162d8f1351dbbc16cfc9f3fe9e8ca5e66ea45688d`
-- **Name:** `Player_`
+- **Name:** `engine::Player_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -115,7 +115,7 @@ enum class PlayerKind : ::std::uint32_t;
 #pragma pack(push, 1)
 struct alignas(8) Player {
     uint32_t id; // offset 0 | Stable player ID
-    PlayerKind kind; // offset 4 | Player category
+    ::PlayerKind kind; // offset 4 | Player category
     uint64_t health; // offset 8 | Health points
 };
 #pragma pack(pop)

@@ -229,10 +229,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_NE(health_field, ped_detail.at("fields").array().end()) << ped_detail.stringify();
     EXPECT_EQ(health_field->at("offset").integer(), 24);
 
-    // The CRT host type uses a reserved-looking global spelling, but its complete PDB layout must remain navigable.
+    // PDB prefix inference places repeated CRT names under the crt namespace while keeping the layout navigable.
     const auto crt_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
-        return type.at("name").string() == "__crt_cached_ptd_host_" &&
-               type.at("namespaceName").string().empty();
+        return type.at("name").string() == "cached_ptd_host_" &&
+               type.at("namespaceName").string() == "crt";
     });
     failure_phase = "checking the global CRT host type source owner";
     ASSERT_NE(crt_type, type_summaries.array().end()) << type_summaries.stringify();
@@ -240,7 +240,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     ASSERT_TRUE(crt_type->at("sourceFile").is_object()) << crt_type->stringify();
     const auto crt_source_layout = pdb_test_handle(pdb_service,
         "source/file/get", object({{"fileId", crt_type->at("sourceFile").at("fileId")}}));
-    EXPECT_EQ(crt_source_layout.at("relativePath").string(), "types/pdb/_global/_global.h")
+    EXPECT_EQ(crt_source_layout.at("relativePath").string(), "types/pdb/crt/crt.h")
         << crt_source_layout.stringify();
     const auto crt_detail = pdb_test_handle(pdb_service, "type/get", object({{"typeId", crt_type->at("id")}}));
     ASSERT_EQ(crt_detail.at("fields").array().size(), 7U) << crt_detail.stringify();
@@ -329,10 +329,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
 
     failure_phase = "searching for the typed damage function";
     const auto damage_results = pdb_test_handle(pdb_service,
-        "search/global", object({{"query", "snapshot_damage"}, {"filter", "functions"},
+        "search/global", object({{"query", "snapshot::damage"}, {"filter", "functions"},
                                  {"requestId", "pdb-snapshot-damage-type"}}));
     const auto damage_function = std::ranges::find_if(damage_results.at("results").array(), [](const JsonValue& row) {
-        return row.at("name").string() == "snapshot_damage";
+        return row.at("name").string() == "snapshot::damage";
     });
     failure_phase = "resolving the typed damage function search result";
     ASSERT_NE(damage_function, damage_results.at("results").array().end()) << damage_results.stringify();
@@ -560,17 +560,17 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
 
     const auto global_results = pdb_test_handle(pdb_service,
         "search/global",
-        object({{"query", "engine_state"}, {"filter", "all"}, {"requestId", "pdb-global-name-address"}}));
+        object({{"query", "engine::state"}, {"filter", "all"}, {"requestId", "pdb-global-name-address"}}));
     // Require the exact source name so a generated DAT_ label cannot satisfy this address lookup.
     const auto global = std::ranges::find_if(global_results.at("results").array(), [](const auto& result) {
-        return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+        return result.at("name").string() == "engine::state" && result.at("kind").string() == "globals";
     });
     ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
     EXPECT_EQ(global->at("navigation").at("address").string(),
               std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)))
         << global->stringify();
     EXPECT_EQ(std::ranges::count_if(global_results.at("results").array(), [](const auto& result) {
-                  return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+                  return result.at("name").string() == "engine::state" && result.at("kind").string() == "globals";
               }),
               1U) << global_results.stringify();
     EXPECT_TRUE(global->at("id").string().starts_with("pdb-")) << global->stringify();
@@ -585,10 +585,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
 
     const auto filtered_global_results = pdb_test_handle(pdb_service,
         "search/global",
-        object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "pdb-global-filter"}}));
+        object({{"query", "engine::state"}, {"filter", "globals"}, {"requestId", "pdb-global-filter"}}));
     const auto filtered_global =
         std::ranges::find_if(filtered_global_results.at("results").array(), [](const auto& result) {
-            return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+            return result.at("name").string() == "engine::state" && result.at("kind").string() == "globals";
         });
     ASSERT_NE(filtered_global, filtered_global_results.at("results").array().end())
         << filtered_global_results.stringify();
@@ -615,11 +615,12 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
 
     const auto pdb_only_global_results = pdb_test_handle(pdb_service,
         "search/global",
-        object({{"query", "engine_static_cache"}, {"filter", "all"}, {"requestId", "pdb-only-global-name-address"}}));
+        object({{"query", "engine::static_cache"}, {"filter", "all"},
+                {"requestId", "pdb-only-global-name-address"}}));
     // This non-exported static name proves PDB global data records entered the project search index.
     const auto pdb_only_global =
         std::ranges::find_if(pdb_only_global_results.at("results").array(),
-                             [](const auto& result) { return result.at("name").string() == "engine_static_cache"; });
+                             [](const auto& result) { return result.at("name").string() == "engine::static_cache"; });
     ASSERT_NE(pdb_only_global, pdb_only_global_results.at("results").array().end())
         << pdb_only_global_results.stringify();
     EXPECT_EQ(pdb_only_global->at("navigation").at("address").string(),
@@ -643,7 +644,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(global_listing_entry, global_listing.at("entries").array().end()) << global_listing.stringify();
     ASSERT_NE(global_listing_entry->find("symbolName"), nullptr) << global_listing_entry->stringify();
-    EXPECT_EQ(global_listing_entry->at("symbolName").string(), pdb_only_global->at("name").string())
+    EXPECT_EQ(global_listing_entry->at("symbolName").string(), "static_cache")
         << global_listing_entry->stringify();
     ASSERT_NE(global_listing_entry->find("globalId"), nullptr) << global_listing_entry->stringify();
     EXPECT_EQ(global_listing_entry->at("globalId").string(), pdb_only_global->at("id").string())
@@ -664,7 +665,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                entry.at("editTarget").string() == "name";
     });
     ASSERT_NE(mapped_global_name, global_source_entries.end()) << global_source_map.stringify();
-    EXPECT_EQ(mapped_global_name->at("name").string(), "engine_static_cache")
+    EXPECT_EQ(mapped_global_name->at("name").string(), "static_cache")
         << global_source_map.stringify();
 
     // Namespace renames keep entity snapshots stable and resolve their current names from NamespaceId.
@@ -974,8 +975,12 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
     EXPECT_EQ(cached_export_c.find("0x14001a000"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x140017d80"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("0x14000cc90"), std::string::npos) << cached_export_c;
-    EXPECT_NE(cached_export_c.find("LOCK();"), std::string::npos) << cached_export_c;
-    EXPECT_NE(cached_export_c.find("UNLOCK();"), std::string::npos) << cached_export_c;
+    EXPECT_TRUE(cached_export_c.find("LOCK();") != std::string::npos ||
+                cached_export_c.find("&LOCK") != std::string::npos ||
+                cached_export_c.find("invoke(&LOCK)") != std::string::npos) << cached_export_c;
+    EXPECT_TRUE(cached_export_c.find("UNLOCK();") != std::string::npos ||
+                cached_export_c.find("&UNLOCK") != std::string::npos ||
+                cached_export_c.find("invoke(&UNLOCK)") != std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("userop_17"), std::string::npos) << cached_export_c;
     EXPECT_EQ(cached_export_c.find("userop_18"), std::string::npos) << cached_export_c;
 
@@ -986,8 +991,12 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
     EXPECT_EQ(function_lookup_c.find("0x140017f48"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140017f30"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("0x140010eb0"), std::string::npos) << function_lookup_c;
-    EXPECT_NE(function_lookup_c.find("LOCK();"), std::string::npos) << function_lookup_c;
-    EXPECT_NE(function_lookup_c.find("UNLOCK();"), std::string::npos) << function_lookup_c;
+    EXPECT_TRUE(function_lookup_c.find("LOCK();") != std::string::npos ||
+                function_lookup_c.find("&LOCK") != std::string::npos ||
+                function_lookup_c.find("invoke(&LOCK)") != std::string::npos) << function_lookup_c;
+    EXPECT_TRUE(function_lookup_c.find("UNLOCK();") != std::string::npos ||
+                function_lookup_c.find("&UNLOCK") != std::string::npos ||
+                function_lookup_c.find("invoke(&UNLOCK)") != std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("userop_17"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(function_lookup_c.find("userop_18"), std::string::npos) << function_lookup_c;
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");

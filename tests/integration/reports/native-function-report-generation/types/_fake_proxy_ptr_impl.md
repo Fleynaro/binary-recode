@@ -1,9 +1,9 @@
-# Type `_Fake_proxy_ptr_impl`
+# Type `std::_Fake_proxy_ptr_impl`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.06b8360749ff8640abc6a1afbe5fa44e4305746d974c39c1b63b74f80219c485`
-- **Name:** `_Fake_proxy_ptr_impl`
+- **Name:** `std::_Fake_proxy_ptr_impl`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

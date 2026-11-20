@@ -49,9 +49,9 @@ struct _WIN32_FIND_DATAW;
 #pragma pack(push, 1)
 struct alignas(4) _WIN32_FIND_DATAW {
     uint4 dwFileAttributes; // offset 0 | No comment
-    _FILETIME ftCreationTime; // offset 4 | No comment
-    _FILETIME ftLastAccessTime; // offset 12 | No comment
-    _FILETIME ftLastWriteTime; // offset 20 | No comment
+    ::_FILETIME ftCreationTime; // offset 4 | No comment
+    ::_FILETIME ftLastAccessTime; // offset 12 | No comment
+    ::_FILETIME ftLastWriteTime; // offset 20 | No comment
     uint4 nFileSizeHigh; // offset 28 | No comment
     uint4 nFileSizeLow; // offset 32 | No comment
     uint4 dwReserved0; // offset 36 | No comment

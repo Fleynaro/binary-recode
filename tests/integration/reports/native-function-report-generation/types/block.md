@@ -1,9 +1,9 @@
-# Type `Block`
+# Type `_HeapManager::Block`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8f1a588e3543f737f59d0c5c780eb0917aff0e7d46c9eb4b06c45085c39a5e3e`
-- **Name:** `Block`
+- **Name:** `_HeapManager::Block`
 - **Namespace:** `_HeapManager`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -41,7 +41,7 @@ namespace _HeapManager {
 #define RECODE_TYPE_DECL_acfc196e1b0b94fd
 #pragma pack(push, 1)
 struct alignas(1) Block {
-    _HeapManager::Block *next; // offset 0 | No comment
+    ::_HeapManager::Block *next; // offset 0 | No comment
     int1 memBlock[4096]; // offset 8 | No comment
 };
 #pragma pack(pop)

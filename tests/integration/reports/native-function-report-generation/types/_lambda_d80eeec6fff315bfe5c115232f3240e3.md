@@ -1,10 +1,10 @@
-# Type `_lambda_d80eeec6fff315bfe5c115232f3240e3`
+# Type `acrt::lock_and_call::__l2::_lambda_d80eeec6fff315bfe5c115232f3240e3`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.c2c96c588ff3554d1bd0605f41a4e9a420d3860d4902346c386b46f94cea1cfd`
-- **Name:** `_lambda_d80eeec6fff315bfe5c115232f3240e3`
-- **Namespace:** `__acrt_lock_and_call::__l2`
+- **Name:** `acrt::lock_and_call::__l2::_lambda_d80eeec6fff315bfe5c115232f3240e3`
+- **Namespace:** `acrt::lock_and_call::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `lock_id` | [`__acrt_lock_id`](__acrt_lock_id.md) | `4 bytes` |  |
+| 0 | `0x0` | `lock_id` | [`acrt::lock_id`](lock_id.md) | `4 bytes` |  |
 
 ## Generated C++
 
@@ -27,24 +27,27 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __acrt_lock_and_call {
+namespace acrt {
+namespace lock_and_call {
 namespace __l2 {
 struct _lambda_d80eeec6fff315bfe5c115232f3240e3;
 } // namespace __l2
-} // namespace __acrt_lock_and_call
-enum class __acrt_lock_id : ::std::int32_t;
+} // namespace lock_and_call
+enum class lock_id : ::std::int32_t;
+} // namespace acrt
 
 
-#include "types/pdb/_global/_global.h"
+#include "types/pdb/acrt/acrt.h"
 
-namespace __acrt_lock_and_call {
+namespace acrt {
+namespace lock_and_call {
 namespace __l2 {
 // <recode-type id="type.pdb.named.c2c96c588ff3554d1bd0605f41a4e9a420d3860d4902346c386b46f94cea1cfd">
 #ifndef RECODE_TYPE_DECL_24ab2a2e0eeaf69e
 #define RECODE_TYPE_DECL_24ab2a2e0eeaf69e
 #pragma pack(push, 1)
 struct alignas(4) _lambda_d80eeec6fff315bfe5c115232f3240e3 {
-    __acrt_lock_id lock_id; // offset 0 | No comment
+    ::acrt::lock_id lock_id; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -57,6 +60,7 @@ static_assert(offsetof(_lambda_d80eeec6fff315bfe5c115232f3240e3, lock_id) == 0, 
 #endif // RECODE_TYPE_DECL_24ab2a2e0eeaf69e
 
 } // namespace __l2
-} // namespace __acrt_lock_and_call
+} // namespace lock_and_call
+} // namespace acrt
 
 ```

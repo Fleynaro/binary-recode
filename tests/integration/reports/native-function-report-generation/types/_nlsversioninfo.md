@@ -47,7 +47,7 @@ struct alignas(4) _nlsversioninfo {
     uint4 dwNLSVersion; // offset 4 | No comment
     uint4 dwDefinedVersion; // offset 8 | No comment
     uint4 dwEffectiveId; // offset 12 | No comment
-    _GUID guidCustomVersion; // offset 16 | No comment
+    ::_GUID guidCustomVersion; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

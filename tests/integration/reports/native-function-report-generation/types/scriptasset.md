@@ -64,12 +64,12 @@ static_assert(offsetof(ScriptAsset, bytes) == 16, "ReCode field offset mismatch:
 
 ---
 
-# Type `ScriptAsset_`
+# Type `engine::ScriptAsset_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5daa0bcae89383248bedb7b66ca63ad373e0d7b71eb95594a0a265e7ee044231`
-- **Name:** `ScriptAsset_`
+- **Name:** `engine::ScriptAsset_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

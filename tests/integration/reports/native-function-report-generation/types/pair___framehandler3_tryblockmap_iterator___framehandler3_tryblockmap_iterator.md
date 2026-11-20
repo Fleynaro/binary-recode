@@ -1,9 +1,9 @@
-# Type `pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator`
+# Type `std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5403d127d2781cf5400e78fef2dc94f358cd9f0fcbffcf3360eb97cee199d7f5`
-- **Name:** `pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator`
+- **Name:** `std::pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,8 +16,8 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x0` | `first` | [`iterator`](iterator.md) | `16 bytes` |  |
-| 1 | `0x10` | `second` | [`iterator`](iterator.md) | `16 bytes` |  |
+| 0 | `0x0` | `first` | [`__FrameHandler3::TryBlockMap::iterator`](iterator.md) | `16 bytes` |  |
+| 1 | `0x10` | `second` | [`__FrameHandler3::TryBlockMap::iterator`](iterator.md) | `16 bytes` |  |
 
 ## Generated C++
 

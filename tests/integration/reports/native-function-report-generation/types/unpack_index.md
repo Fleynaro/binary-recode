@@ -1,10 +1,10 @@
-# Type `unpack_index`
+# Type `crt::strtox::multiply_by_power_of_ten::__l2::unpack_index`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fc2823e760fc364d9e2629046c2a8a15e70d358415bb325e50d0e5d591612818`
-- **Name:** `unpack_index`
-- **Namespace:** `__crt_strtox::multiply_by_power_of_ten::__l2`
+- **Name:** `crt::strtox::multiply_by_power_of_ten::__l2::unpack_index`
+- **Namespace:** `crt::strtox::multiply_by_power_of_ten::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -29,18 +29,21 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_strtox {
+namespace crt {
+namespace strtox {
 namespace multiply_by_power_of_ten {
 namespace __l2 {
 struct unpack_index;
 } // namespace __l2
 } // namespace multiply_by_power_of_ten
-} // namespace __crt_strtox
+} // namespace strtox
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_strtox {
+namespace crt {
+namespace strtox {
 namespace multiply_by_power_of_ten {
 namespace __l2 {
 // <recode-type id="type.pdb.named.fc2823e760fc364d9e2629046c2a8a15e70d358415bb325e50d0e5d591612818">
@@ -66,6 +69,7 @@ static_assert(offsetof(unpack_index, _size) == 3, "ReCode field offset mismatch:
 
 } // namespace __l2
 } // namespace multiply_by_power_of_ten
-} // namespace __crt_strtox
+} // namespace strtox
+} // namespace crt
 
 ```

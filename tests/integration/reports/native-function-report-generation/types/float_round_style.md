@@ -1,9 +1,9 @@
-# Type `float_round_style`
+# Type `std::float_round_style`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.a7dee240f19e5007c702004b5b96253aeb5baed46985ba8e9fbb54f88ed17303`
-- **Name:** `float_round_style`
+- **Name:** `std::float_round_style`
 - **Namespace:** `std`
 - **Kind:** `enumeration`
 - **Path:** `PDB`

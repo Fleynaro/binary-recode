@@ -53,7 +53,7 @@ struct alignas(8) _UNWIND_HISTORY_TABLE {
     uint1 Once; // offset 7 | No comment
     uint8 LowAddress; // offset 8 | No comment
     uint8 HighAddress; // offset 16 | No comment
-    _UNWIND_HISTORY_TABLE_ENTRY Entry[12]; // offset 24 | No comment
+    ::_UNWIND_HISTORY_TABLE_ENTRY Entry[12]; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

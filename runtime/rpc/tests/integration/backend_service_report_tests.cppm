@@ -64,7 +64,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         "search/global", object({{"query", "FlsGetValue"}, {"filter", "functions"}, {"requestId", "h6-import"}}));
     const auto wrapper_function = std::ranges::find_if(function_results.at("results").array(), [](const JsonValue& row) {
         const auto& name = row.at("name").string();
-        return name == "__acrt_FlsGetValue" && row.at("category").string() == "internal";
+        return name == "acrt::FlsGetValue" && row.at("category").string() == "internal";
     });
     ASSERT_NE(wrapper_function, function_results.at("results").array().end()) << function_results.stringify();
     EXPECT_EQ(wrapper_function->at("navigation").at("address").string(), "0x140003C8C");
@@ -79,14 +79,14 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << wrapper_instruction.stringify();
 
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 5> expectations{{
-        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl __acrt_FlsGetValue(uint4 param_1)"},
+        {"0x140003C8C", "FlsGetValue(param_1)", "void_t* __cdecl FlsGetValue(uint4 param_1)"},
         {"0x140003CA0", "FlsSetValue(param_1,param_2)",
-         "int4 __cdecl __acrt_FlsSetValue(uint4 param_1, void_t* param_2)"},
+         "int4 __cdecl FlsSetValue(uint4 param_1, void_t* param_2)"},
         {"0x140003CA8", "InitializeCriticalSectionEx(param_1,param_2,param_3)",
-         "int4 __cdecl __acrt_InitializeCriticalSectionEx(_RTL_CRITICAL_SECTION* param_1, uint4 param_2, "
+         "int4 __cdecl InitializeCriticalSectionEx(::RTL::CRITICAL_SECTION* param_1, uint4 param_2, "
          "uint4 param_3)"},
-        {"0x140009884", "EnterCriticalSection(param_1 + 6)", "void_t __cdecl _lock_file(_iobuf* param_1)"},
-        {"0x140009890", "LeaveCriticalSection(param_1 + 6)", "void_t __cdecl _unlock_file(_iobuf* param_1)"},
+        {"0x140009884", "EnterCriticalSection(param_1 + 6)", "void_t __cdecl _lock_file(::_iobuf* param_1)"},
+        {"0x140009890", "LeaveCriticalSection(param_1 + 6)", "void_t __cdecl _unlock_file(::_iobuf* param_1)"},
     }};
     JsonValue::Array function_ids;
     for (const auto& expectation : expectations)
@@ -133,7 +133,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     const auto c_source_end = named_markdown.find("```", c_source_start);
     ASSERT_NE(c_source_end, std::string::npos) << named_markdown;
     const auto named_c_source = std::string_view{named_markdown}.substr(c_source_start, c_source_end - c_source_start);
-    EXPECT_NE(named_c_source.find("__acrt_errno_map_os_error_ptd("), std::string_view::npos) << named_markdown;
+    EXPECT_NE(named_c_source.find("errno_map_os_error_ptd("), std::string_view::npos) << named_markdown;
     EXPECT_EQ(named_c_source.find("FUN_140002AB4("), std::string_view::npos) << named_markdown;
 
     // The eight-argument fixture wraps its native declaration, so this RPC check protects name propagation across lines.
@@ -146,7 +146,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << multiline_named_function.stringify();
     const auto& multiline_named_markdown = multiline_named_function.at("reports").array().front().at("markdown").string();
     EXPECT_EQ(multiline_named_function.at("reports").array().front().at("name").string(),
-              "snapshot_eight_argument_caller")
+              "eight_argument_caller")
+        << multiline_named_markdown;
+    EXPECT_NE(multiline_named_markdown.find("- **Namespace:** `snapshot`"), std::string::npos)
         << multiline_named_markdown;
     const auto multiline_c_fence_start =
         multiline_named_markdown.find("```c", multiline_named_markdown.find("## Decompiled C"));
@@ -156,7 +158,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     ASSERT_NE(multiline_c_source_end, std::string::npos) << multiline_named_markdown;
     const auto multiline_named_c_source = std::string_view{multiline_named_markdown}.substr(
         multiline_c_source_start, multiline_c_source_end - multiline_c_source_start);
-    constexpr std::string_view multiline_function_name{"snapshot_eight_argument_caller"};
+    constexpr std::string_view multiline_function_name{"eight_argument_caller"};
     const auto multiline_function_name_offset = multiline_named_c_source.find(multiline_function_name);
     ASSERT_NE(multiline_function_name_offset, std::string_view::npos) << multiline_named_markdown;
     const auto parameter_list_offset = multiline_named_c_source.find_first_not_of(
@@ -264,7 +266,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         << invalid_parameter_markdown;
 }
 
-/// Verifies PDB-backed C++ methods retain namespace paths while function declarations use their short basenames.
+/// Verifies PDB-backed methods preserve qualified scopes unless independent entity names support a prefix split.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethodNamespaces) {
     const auto close_shared_project = [this](void*) noexcept {
         try {
@@ -292,6 +294,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
     ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+    // The `demangle_fixture` class scope occurs on fewer than six independent declarations; member names and
+    // CodeView nested records must not provide the missing support votes.
     constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 3> member_namespaces{{
         {"0x140001070", "add", "demangle_fixture::Calculator"},
         {"0x140001E90", "Asset", "engine::Asset"},
@@ -313,15 +317,17 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         ASSERT_NE(report, member_reports.at("reports").array().end()) << address;
         EXPECT_EQ(report->at("name").string(), expected_name) << address;
         const auto& markdown = report->at("markdown").string();
-        EXPECT_NE(markdown.find(std::string{"# Function `"} + std::string{expected_name} + "` at `" +
+        const auto qualified_name = std::string{expected_namespace} + "::" + std::string{expected_name};
+        EXPECT_NE(markdown.find(std::string{"# Function `"} + qualified_name + "` at `" +
                                 std::string{address} + "`"),
                   std::string::npos)
             << markdown;
+        EXPECT_NE(markdown.find("- **Name:** `" + qualified_name + "`"), std::string::npos) << markdown;
         EXPECT_NE(markdown.find(std::string{"- **Namespace:** `"} + std::string{expected_namespace} + "`"),
                   std::string::npos)
             << markdown;
         if (address == "0x140001E90")
-            EXPECT_NE(markdown.find("- **Signature:** `engine::Asset_* __thiscall Asset("),
+            EXPECT_NE(markdown.find("- **Signature:** `::engine::Asset_* __thiscall Asset("),
                       std::string::npos)
                 << markdown;
         const auto c_fence_start = markdown.find("```c", markdown.find("## Decompiled C"));

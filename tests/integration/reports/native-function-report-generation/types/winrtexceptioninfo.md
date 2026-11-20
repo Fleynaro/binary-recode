@@ -56,10 +56,10 @@ struct alignas(8) WinRTExceptionInfo {
     int4 hr; // offset 32 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     void_t *restrictedInfo; // offset 40 | No comment
-    _s_ThrowInfo *throwInfo; // offset 48 | No comment
+    ::_s_ThrowInfo *throwInfo; // offset 48 | No comment
     uint4 size; // offset 56 | No comment
     ::std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    // Prototype: PdbFunctionType_4722 *PrepareThrow
+    // Prototype: ::PdbFunctionType_4722 *PrepareThrow
     recode_WinRTExceptionInfo_prototype_1 PrepareThrow; // offset 64 | No comment
 };
 #pragma pack(pop)

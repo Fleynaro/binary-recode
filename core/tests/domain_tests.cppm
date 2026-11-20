@@ -23,6 +23,496 @@ TEST(CoreDomainTest, NamespaceIdentityIsIndependentOfCurrentName) {
     static_assert(!std::is_convertible_v<NamespaceId, EntityId>);
 }
 
+/// Verifies six logical entities sharing a prefix are organized, while five remain unchanged.
+TEST(CoreDomainTest, EntityNamespaceInferenceUsesSixEntityThreshold) {
+    const std::array supported_observations{
+        EntityNamespaceInferenceObservation{"physics_actor", {}, false},
+        EntityNamespaceInferenceObservation{"physics_scene", {}, false},
+        EntityNamespaceInferenceObservation{"physics_body", {}, false},
+        EntityNamespaceInferenceObservation{"physics_shape", {}, false},
+        EntityNamespaceInferenceObservation{"physics_world", {}, false},
+        EntityNamespaceInferenceObservation{"physics_material", {}, false},
+    };
+    const auto supported = EntityNamespaceInferencePlan::build(supported_observations);
+    EXPECT_EQ(supported.apply("physics_actor", {}).namespace_name, "physics");
+    EXPECT_EQ(supported.apply("physics_actor", {}).name, "actor");
+
+    const auto below_threshold = EntityNamespaceInferencePlan::build(
+        std::span<const EntityNamespaceInferenceObservation>{supported_observations}.first(5U));
+    EXPECT_EQ(below_threshold.apply("physics_actor", {}), (InferredEntityNamespace{"physics_actor", {}}));
+}
+
+/// Verifies recurring prefixes are inferred at case boundaries for types and namespace entities.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsUnseparatedCasePrefixes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"tagBSTRBLOB", {}, false},
+        EntityNamespaceInferenceObservation{"tagRECT", {}, false},
+        EntityNamespaceInferenceObservation{"tagPOINT", {}, false},
+        EntityNamespaceInferenceObservation{"tagWNDCLASS", {}, false},
+        EntityNamespaceInferenceObservation{"tagEvent", {}, true},
+        EntityNamespaceInferenceObservation{"tagMessage", {}, true},
+        EntityNamespaceInferenceObservation{"Member", "tagBSTRBLOB", false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_TRUE(plan.supports("tag"));
+    EXPECT_EQ(plan.apply("tagBSTRBLOB", {}), (InferredEntityNamespace{"BSTRBLOB", "tag"}));
+    EXPECT_EQ(plan.apply("tagEvent", {}, true), (InferredEntityNamespace{"Event", "tag"}));
+    EXPECT_EQ(plan.apply("Member", "tagBSTRBLOB").namespace_name, "tag::BSTRBLOB");
+
+    const auto acronym_observations = std::array{
+        EntityNamespaceInferenceObservation{"URLDownload", {}, false},
+        EntityNamespaceInferenceObservation{"URLProtocol", {}, false},
+        EntityNamespaceInferenceObservation{"URLMoniker", {}, false},
+        EntityNamespaceInferenceObservation{"URLRequest", {}, false},
+        EntityNamespaceInferenceObservation{"URLStream", {}, false},
+        EntityNamespaceInferenceObservation{"URLSession", {}, false},
+        EntityNamespaceInferenceObservation{"D3DDevice", {}, false},
+        EntityNamespaceInferenceObservation{"D3DResource", {}, false},
+        EntityNamespaceInferenceObservation{"D3DSurface", {}, false},
+        EntityNamespaceInferenceObservation{"D3DTexture", {}, false},
+        EntityNamespaceInferenceObservation{"D3DBuffer", {}, false},
+        EntityNamespaceInferenceObservation{"D3DContext", {}, false},
+    };
+    const auto acronym_plan = EntityNamespaceInferencePlan::build(acronym_observations);
+    EXPECT_EQ(acronym_plan.apply("URLDownload", {}), (InferredEntityNamespace{"Download", "URL"}));
+    EXPECT_EQ(acronym_plan.apply("D3DDevice", {}), (InferredEntityNamespace{"Device", "D3D"}));
+}
+
+/// Verifies one-character name prefixes never become inferred namespace components.
+TEST(CoreDomainTest, EntityNamespaceInferenceRequiresTwoCharacterComponents) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"xThing", {}, false},
+        EntityNamespaceInferenceObservation{"xWidget", {}, false},
+        EntityNamespaceInferenceObservation{"xObject", {}, false},
+        EntityNamespaceInferenceObservation{"xTarget", {}, false},
+        EntityNamespaceInferenceObservation{"xResult", {}, false},
+        EntityNamespaceInferenceObservation{"xEntry", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_one", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_two", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_three", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_four", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_five", {}, false},
+        EntityNamespaceInferenceObservation{"x_type_six", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("x"));
+    EXPECT_FALSE(plan.supports("x_type"));
+    EXPECT_EQ(plan.apply("xThing", {}), (InferredEntityNamespace{"xThing", {}}));
+    EXPECT_EQ(plan.apply("x_type_one", {}), (InferredEntityNamespace{"x_type_one", {}}));
+}
+
+/// Verifies member-only evidence cannot make one aggregate look like a frequent entity prefix.
+TEST(CoreDomainTest, EntityNamespaceInferenceIgnoresIneligibleMemberObservations) {
+    std::array<EntityNamespaceInferenceObservation, 9U> observations{
+        EntityNamespaceInferenceObservation{"TYPEDESC_", "tag", false, true},
+        EntityNamespaceInferenceObservation{"TYPEDESC_lptdesc", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_lpadesc", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_hreftype", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_field_0", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_vt", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_tdescAlias", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_tdescElem", "tag", false, false},
+        EntityNamespaceInferenceObservation{"TYPEDESC_tdesc", "tag", false, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("TYPEDESC"));
+    EXPECT_EQ(plan.apply("TYPEDESC_u_0", "tag"), (InferredEntityNamespace{"TYPEDESC_u_0", "tag"}));
+    EXPECT_TRUE(EntityNamespaceInferencePlan::candidate_prefixes(observations[1]).count == 0U);
+}
+
+/// Verifies ordinary PascalCase word boundaries do not turn repeated type-name words into namespace prefixes.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesPascalCaseEntityNames) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"ChildType0", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType1", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType2", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType3", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType4", {}, false},
+        EntityNamespaceInferenceObservation{"ChildType5", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("Child"));
+    EXPECT_EQ(plan.apply("ChildType0", {}), (InferredEntityNamespace{"ChildType0", {}}));
+}
+
+/// Verifies shared leading prefixes, nested CRT namespaces, and the two-component depth limit.
+TEST(CoreDomainTest, EntityNamespaceInferencePoolsPrefixSupportAndCapsNestedDepth) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"__crt_simd_element_traits_0", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_element_traits_1", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_pack_traits_0", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_pack_traits_1", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_element_traits_2", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_simd_pack_traits_2", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_void", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_short", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_ushort", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_int", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_uint", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_seh_guarded_call_long", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    const auto simd = plan.apply("__crt_simd_element_traits_0", {});
+    EXPECT_EQ(simd.namespace_name, "crt::simd");
+    EXPECT_EQ(simd.name, "element_traits_0");
+    const auto seh = plan.apply("__crt_seh_guarded_call_void", {});
+    EXPECT_EQ(seh.namespace_name, "crt::seh");
+    EXPECT_EQ(seh.name, "guarded_call_void");
+}
+
+/// Verifies arbitrary frequent prefixes are normalized after any leading underscore run, including namespace nodes.
+TEST(CoreDomainTest, EntityNamespaceInferenceNormalizesArbitraryFrequentPrefixesAndNamespaceNodes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_one", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_two", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_three", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_four", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_five", {}, false},
+        EntityNamespaceInferenceObservation{"_vendor_codec_entity_six", {}, false},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_node_one", {}, true},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_node_two", {}, true},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_node_three", {}, true},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_type_one", {}, false},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_type_two", {}, false},
+        EntityNamespaceInferenceObservation{"__acrt_get_policy_type_three", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_one", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_two", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_three", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_four", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_five", {}, false},
+        EntityNamespaceInferenceObservation{"___project_plugin_api_entity_six", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_alloc", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_free", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_realloc", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_memcpy", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_memset", {}, false},
+        EntityNamespaceInferenceObservation{"__imp_strlen", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_TRUE(plan.supports("vendor"));
+    EXPECT_TRUE(plan.supports("vendor_codec"));
+    EXPECT_TRUE(plan.supports("acrt"));
+    EXPECT_FALSE(plan.supports("get"));
+    EXPECT_FALSE(plan.supports("acrt_get"));
+    EXPECT_TRUE(plan.supports("project"));
+    EXPECT_TRUE(plan.supports("project_plugin"));
+    EXPECT_TRUE(plan.supports("imp"));
+
+    EXPECT_EQ(plan.apply("_vendor_codec_entity_one", {}),
+              (InferredEntityNamespace{"entity_one", "vendor::codec"}));
+    EXPECT_EQ(plan.apply("__acrt_get_policy_type_one", {}),
+              (InferredEntityNamespace{"get_policy_type_one", "acrt"}));
+    EXPECT_EQ(plan.apply("___project_plugin_api_entity_one", {}),
+              (InferredEntityNamespace{"api_entity_one", "project::plugin"}));
+    EXPECT_EQ(plan.apply("__imp_alloc", {}), (InferredEntityNamespace{"alloc", "imp"}));
+
+    const auto namespace_node = plan.apply("__acrt_get_policy_node_one", {}, true);
+    EXPECT_EQ(namespace_node.name, "get_policy_node_one");
+    EXPECT_EQ(namespace_node.namespace_name, "acrt");
+    EXPECT_EQ(plan.apply("Member", "__acrt_get_process_end_policy").namespace_name,
+              "acrt::get_process_end_policy");
+
+    std::array repeated_namespace_observations{
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_one", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_two", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_three", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_four", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_five", true},
+        EntityNamespaceInferenceObservation{"__acrt_get_process_end_policy", "parent_six", true},
+    };
+    const auto repeated_namespace_plan = EntityNamespaceInferencePlan::build(repeated_namespace_observations);
+    EXPECT_EQ(repeated_namespace_plan.apply("Member", "__acrt_get_process_end_policy").namespace_name,
+              "acrt::get_process_end_policy");
+}
+
+/// Verifies common operation verbs are never inferred as namespaces from camel-case or underscore name prefixes.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesOperationWordPrefixesAsEntityNames) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"getTime", {}, false},
+        EntityNamespaceInferenceObservation{"getDate", {}, false},
+        EntityNamespaceInferenceObservation{"getValue", {}, false},
+        EntityNamespaceInferenceObservation{"getName", {}, false},
+        EntityNamespaceInferenceObservation{"getState", {}, false},
+        EntityNamespaceInferenceObservation{"getCount", {}, false},
+        EntityNamespaceInferenceObservation{"setTime", {}, false},
+        EntityNamespaceInferenceObservation{"setDate", {}, false},
+        EntityNamespaceInferenceObservation{"setValue", {}, false},
+        EntityNamespaceInferenceObservation{"setName", {}, false},
+        EntityNamespaceInferenceObservation{"setState", {}, false},
+        EntityNamespaceInferenceObservation{"setCount", {}, false},
+        EntityNamespaceInferenceObservation{"findTime", {}, false},
+        EntityNamespaceInferenceObservation{"findDate", {}, false},
+        EntityNamespaceInferenceObservation{"findValue", {}, false},
+        EntityNamespaceInferenceObservation{"findName", {}, false},
+        EntityNamespaceInferenceObservation{"findState", {}, false},
+        EntityNamespaceInferenceObservation{"findCount", {}, false},
+        EntityNamespaceInferenceObservation{"is_ready", {}, false},
+        EntityNamespaceInferenceObservation{"is_valid", {}, false},
+        EntityNamespaceInferenceObservation{"is_active", {}, false},
+        EntityNamespaceInferenceObservation{"is_open", {}, false},
+        EntityNamespaceInferenceObservation{"is_empty", {}, false},
+        EntityNamespaceInferenceObservation{"is_enabled", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("get"));
+    EXPECT_FALSE(plan.supports("set"));
+    EXPECT_FALSE(plan.supports("find"));
+    EXPECT_FALSE(plan.supports("is"));
+    EXPECT_EQ(plan.apply("getTime", {}), (InferredEntityNamespace{"getTime", {}}));
+    EXPECT_EQ(plan.apply("setValue", {}), (InferredEntityNamespace{"setValue", {}}));
+    EXPECT_EQ(plan.apply("findUser", {}), (InferredEntityNamespace{"findUser", {}}));
+    EXPECT_EQ(plan.apply("isReady", {}), (InferredEntityNamespace{"isReady", {}}));
+
+    const std::array externally_supported_prefixes{
+        std::string{"get"}, std::string{"set"}, std::string{"find"}, std::string{"acrt_get"}};
+    const auto external_plan = EntityNamespaceInferencePlan::from_supported_prefixes(externally_supported_prefixes);
+    EXPECT_FALSE(external_plan.supports("get"));
+    EXPECT_FALSE(external_plan.supports("acrt_get"));
+    EXPECT_EQ(external_plan.apply("getTime", {}), (InferredEntityNamespace{"getTime", {}}));
+}
+
+/// Verifies inferred namespace prefixes do not reintroduce components already present on the same qualified path.
+TEST(CoreDomainTest, EntityNamespaceInferenceDoesNotRepeatInferredPathComponents) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_one", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_two", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_three", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_four", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_five", {}, false},
+        EntityNamespaceInferenceObservation{"__crt_stdio_output_entity_six", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_one", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_two", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_three", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_four", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_five", {}, false},
+        EntityNamespaceInferenceObservation{"stream_output_adapter_six", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_one", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_two", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_three", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_four", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_five", {}, false},
+        EntityNamespaceInferenceObservation{"output_member_six", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_EQ(plan.apply_namespace_path(
+                  "__crt_stdio_output::output::processor_char___crt_stdio_output::stream_output::"
+                  "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+                  "stream_output::adapter_char____::func"),
+              "crt::stdio::output::processor_char___crt_stdio_output::stream::"
+              "adapter_char___crt_stdio_output::positional::parameter::base_char___crt_stdio_output::"
+              "adapter_char____::func");
+    EXPECT_EQ(plan.apply_namespace_path("explicit::explicit"), "explicit::explicit");
+    EXPECT_EQ(plan.apply("output_processor", "crt::stdio::output"),
+              (InferredEntityNamespace{"processor", "crt::stdio::output"}));
+}
+
+/// Verifies namespace nodes and independently prefixed types contribute one vote each to shared support.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsSupportedExistingNamespaceSegments) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"rage_graphics_Actor", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Scene", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_RenderTarget", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Shader", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics_Texture", {}, false},
+        EntityNamespaceInferenceObservation{"rage_graphics", {}, true},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    EXPECT_EQ(plan.apply("Actor", "rage_graphics").namespace_name, "rage::graphics");
+    const auto namespace_record = plan.apply("rage_graphics", {}, true);
+    EXPECT_EQ(namespace_record.name, "graphics");
+    EXPECT_EQ(namespace_record.namespace_name, "rage");
+    const auto flattened_name = plan.apply("rage_graphics_draw", {});
+    EXPECT_EQ(flattened_name.name, "draw");
+    EXPECT_EQ(flattened_name.namespace_name, "rage::graphics");
+}
+
+/// Verifies a trailing-underscore owner contributes prefix evidence without losing its own name, allowing its
+/// generated siblings and nested helper types to share one namespace and avoid repeating the namespace prefix.
+TEST(CoreDomainTest, EntityNamespaceInferenceCountsTrailingOwnerPrefixAndStripsRepeatedTypePrefix) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"DEC_", "tag", false},
+        EntityNamespaceInferenceObservation{"DEC_u_2", "tag", false},
+        EntityNamespaceInferenceObservation{"DEC_u_8", "tag", false},
+        EntityNamespaceInferenceObservation{"DEC_u_2_s_0", "tag::DEC", false},
+        EntityNamespaceInferenceObservation{"DEC_u_8_s_0", "tag::DEC", false},
+        EntityNamespaceInferenceObservation{"DEC", "tag", true},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    ASSERT_TRUE(plan.supports("DEC"));
+    EXPECT_EQ(plan.apply("DEC_", "tag"), (InferredEntityNamespace{"DEC_", "tag"}));
+    EXPECT_EQ(plan.apply("DEC_u_2", "tag"), (InferredEntityNamespace{"u_2", "tag::DEC"}));
+    EXPECT_EQ(plan.apply("DEC_u_8", "tag"), (InferredEntityNamespace{"u_8", "tag::DEC"}));
+    EXPECT_EQ(plan.apply("DEC_u_2_s_0", "tag::DEC"),
+              (InferredEntityNamespace{"u_2_s_0", "tag::DEC"}));
+    EXPECT_EQ(plan.apply("DEC_u_8_s_0", "tag::DEC"),
+              (InferredEntityNamespace{"u_8_s_0", "tag::DEC"}));
+}
+
+/// Verifies flattened mixed-case prefixes are inferred as nested namespaces across GZF-style type names.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsRepeatedCaseAndUnderscorePrefixes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"tagDEC_u_2", "tag", false},
+        EntityNamespaceInferenceObservation{"tagDEC_u_8", "tag", false},
+        EntityNamespaceInferenceObservation{"tagDEC_u_2_s_0", "tag", false},
+        EntityNamespaceInferenceObservation{"tagDEC_u_8_s_0", "tag", false},
+        EntityNamespaceInferenceObservation{"tagDEC", "tag", true},
+        EntityNamespaceInferenceObservation{"tagDEC_owner", "tag", false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_TRUE(plan.supports("DEC"));
+    EXPECT_EQ(plan.apply("tagDEC_u_2", "tag"), (InferredEntityNamespace{"u_2", "tag::DEC"}));
+    EXPECT_EQ(plan.apply("tagDEC_u_2_s_0", "tag"),
+              (InferredEntityNamespace{"u_2_s_0", "tag::DEC"}));
+}
+
+/// Verifies a single namespace and its member types do not multiply namespace-prefix support.
+TEST(CoreDomainTest, EntityNamespaceInferenceDoesNotCountOneNamespaceOncePerMember) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"TYPEDESC", "tag", true},
+        EntityNamespaceInferenceObservation{"lptdesc", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"lpadesc", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"hreftype", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"field_0", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"vt", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"tdescAlias", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"tdescElem", "tag::TYPEDESC", false},
+        EntityNamespaceInferenceObservation{"tdesc", "tag::TYPEDESC", false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("TYPEDESC"));
+    EXPECT_EQ(plan.apply("TYPEDESC_u_0", "tag::TYPEDESC").namespace_name, "tag::TYPEDESC");
+}
+
+/// Verifies an existing source namespace component is removed from a repeated entity prefix, even when it is a
+/// singleton scope and does not qualify as a frequency-inferred prefix.
+TEST(CoreDomainTest, EntityNamespaceInferenceRemovesRepeatedExistingParentComponent) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"u_0_s_0_u_8", "tag::PROPVARIANT::u_0", false},
+        EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_1_u_8", "tag::VARIANT::u_0", false},
+        EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_2_u_8", "tag::VARIANT::u_0", false},
+        EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_3_u_8", "tag::VARIANT::u_0", false},
+        EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_4_u_8", "tag::VARIANT::u_0", false},
+        EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_5_u_8", "tag::VARIANT::u_0", false},
+        EntityNamespaceInferenceObservation{"tagVARIANT_u_0_s_6_u_8", "tag::VARIANT::u_0", false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+
+    EXPECT_FALSE(plan.supports("u_0"));
+    EXPECT_EQ(plan.apply("u_0_s_0_u_8", "tag::PROPVARIANT::u_0"),
+              (InferredEntityNamespace{"s_0_u_8", "tag::PROPVARIANT"}));
+    EXPECT_EQ(plan.apply("u_0_function", "tag::PROPVARIANT::u_0"),
+              (InferredEntityNamespace{"function", "tag::PROPVARIANT"}));
+    const auto flattened_ordinal_type = plan.apply("tagVARIANT_u_0_s_0_u_8", "tag::VARIANT::u_0");
+    EXPECT_EQ(flattened_ordinal_type.name, "s_0_u_8");
+    EXPECT_EQ(flattened_ordinal_type.namespace_name, "tag::VARIANT");
+    EXPECT_EQ(plan.apply("PROPVARIANT_", "tag::PROPVARIANT"),
+              (InferredEntityNamespace{"PROPVARIANT_", "tag::PROPVARIANT"}));
+}
+
+/// Verifies namespace entities with long flattened names use their supported leading prefixes even when the complete
+/// component contains repeated underscores that make it invalid as one C++ namespace candidate.
+TEST(CoreDomainTest, EntityNamespaceInferenceSplitsLongCrtNamespaceEntitiesAndPaths) {
+    const std::array namespace_components{
+        std::string_view{"__crt_unique_heap_ptr_char___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_lconv___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_long___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_unsigned_char___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_unsigned_short___crt_internal_free_policy"},
+        std::string_view{"__crt_unique_heap_ptr_void___crt_internal_free_policy"},
+        std::string_view{"__crt_simd_element_traits_0_unsigned_char___a46655c7"},
+        std::string_view{"__crt_simd_element_traits_0_unsigned_short___465205af"},
+        std::string_view{"__crt_simd_element_traits_1_unsigned_char___81a3c6a2"},
+        std::string_view{"__crt_simd_element_traits_1_unsigned_short___e10e7d78"},
+        std::string_view{"__crt_simd_traits_0_unsigned_char___b1d25fe4"},
+        std::string_view{"__crt_simd_traits_0_unsigned_short___562f24f2"},
+    };
+    std::vector<EntityNamespaceInferenceObservation> observations;
+    observations.reserve(namespace_components.size());
+    for (const auto component : namespace_components)
+        observations.push_back({component, {}, true});
+
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    ASSERT_TRUE(plan.supports("crt_unique"));
+    ASSERT_TRUE(plan.supports("crt_simd"));
+
+    const auto unique_path = plan.apply("FunctionPointer", namespace_components.front());
+    EXPECT_EQ(unique_path.namespace_name, "crt::unique::heap_ptr_char___crt_internal_free_policy");
+    const auto unique_namespace = plan.apply(namespace_components.front(), {}, true);
+    EXPECT_EQ(unique_namespace.name, "heap_ptr_char___crt_internal_free_policy");
+    EXPECT_EQ(unique_namespace.namespace_name, "crt::unique");
+
+    const auto simd_path = plan.apply("ElementTraits", namespace_components[6U]);
+    EXPECT_EQ(simd_path.namespace_name, "crt::simd::element_traits_0_unsigned_char___a46655c7");
+    const auto simd_namespace = plan.apply(namespace_components[6U], {}, true);
+    EXPECT_EQ(simd_namespace.name, "element_traits_0_unsigned_char___a46655c7");
+    EXPECT_EQ(simd_namespace.namespace_name, "crt::simd");
+}
+
+/// Verifies unsupported and invalid components preserve their original names and namespace paths.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesUnmatchedAndInvalidPrefixes) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"bad-prefix_one", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_two", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_three", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_four", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_five", {}, false},
+        EntityNamespaceInferenceObservation{"bad-prefix_six", {}, false},
+        EntityNamespaceInferenceObservation{"class_type", {}, false},
+        EntityNamespaceInferenceObservation{"class_object", {}, false},
+        EntityNamespaceInferenceObservation{"class_layout", {}, false},
+        EntityNamespaceInferenceObservation{"class_record", {}, false},
+        EntityNamespaceInferenceObservation{"class_symbol", {}, false},
+        EntityNamespaceInferenceObservation{"class_value", {}, false},
+        EntityNamespaceInferenceObservation{"concept_type", {}, false},
+        EntityNamespaceInferenceObservation{"concept_object", {}, false},
+        EntityNamespaceInferenceObservation{"concept_layout", {}, false},
+        EntityNamespaceInferenceObservation{"concept_record", {}, false},
+        EntityNamespaceInferenceObservation{"concept_symbol", {}, false},
+        EntityNamespaceInferenceObservation{"concept_value", {}, false},
+        EntityNamespaceInferenceObservation{"std_type", {}, false},
+        EntityNamespaceInferenceObservation{"std_object", {}, false},
+        EntityNamespaceInferenceObservation{"std_layout", {}, false},
+        EntityNamespaceInferenceObservation{"std_record", {}, false},
+        EntityNamespaceInferenceObservation{"std_symbol", {}, false},
+        EntityNamespaceInferenceObservation{"std_value", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    EXPECT_EQ(plan.apply("bad-prefix_one", "unchanged_scope"),
+              (InferredEntityNamespace{"bad-prefix_one", "unchanged_scope"}));
+    EXPECT_FALSE(plan.supports("class"));
+    EXPECT_EQ(plan.apply("class_type", {}).name, "class_type");
+    EXPECT_FALSE(plan.supports("concept"));
+    EXPECT_EQ(plan.apply("concept_type", {}).name, "concept_type");
+    EXPECT_FALSE(plan.supports("std"));
+    EXPECT_EQ(plan.apply("std_type", {}).name, "std_type");
+    EXPECT_EQ(plan.apply("Physics_actor", {}).name, "Physics_actor");
+}
+
+/// Keeps Ghidra PE export ordinal labels intact because their spelling carries export-category metadata.
+TEST(CoreDomainTest, EntityNamespaceInferencePreservesGhidraOrdinalExportMarkers) {
+    const std::array observations{
+        EntityNamespaceInferenceObservation{"Ordinal_1", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_2", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_3", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_4", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_5", {}, false},
+        EntityNamespaceInferenceObservation{"Ordinal_6", {}, false},
+    };
+    const auto plan = EntityNamespaceInferencePlan::build(observations);
+    EXPECT_FALSE(plan.supports("Ordinal"));
+    EXPECT_EQ(plan.apply("Ordinal_1", {}), (InferredEntityNamespace{"Ordinal_1", {}}));
+}
+
 /// Verifies reused old spellings resolve by ID and exact current paths stay attached to the new namespace.
 TEST(CoreDomainTest, ReusedNamespacePathDoesNotAliasStableNamespaceIds) {
     const std::array mappings{

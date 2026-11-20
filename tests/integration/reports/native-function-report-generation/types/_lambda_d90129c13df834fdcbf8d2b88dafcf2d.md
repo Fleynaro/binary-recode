@@ -1,10 +1,10 @@
-# Type `_lambda_d90129c13df834fdcbf8d2b88dafcf2d`
+# Type `acrt::lock_stream_and_call::__l2::_lambda_d90129c13df834fdcbf8d2b88dafcf2d`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.8b1b7971086e7ed91f8ca3c8b094c0ec13cb39228236c9719773516acf46bc78`
-- **Name:** `_lambda_d90129c13df834fdcbf8d2b88dafcf2d`
-- **Namespace:** `__acrt_lock_stream_and_call::__l2`
+- **Name:** `acrt::lock_stream_and_call::__l2::_lambda_d90129c13df834fdcbf8d2b88dafcf2d`
+- **Namespace:** `acrt::lock_stream_and_call::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `8 bytes`
@@ -27,22 +27,25 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __acrt_lock_stream_and_call {
+struct _iobuf_;
+namespace acrt {
+namespace lock_stream_and_call {
 namespace __l2 {
 struct _lambda_d90129c13df834fdcbf8d2b88dafcf2d;
 } // namespace __l2
-} // namespace __acrt_lock_stream_and_call
-struct _iobuf_;
+} // namespace lock_stream_and_call
+} // namespace acrt
 
 
-namespace __acrt_lock_stream_and_call {
+namespace acrt {
+namespace lock_stream_and_call {
 namespace __l2 {
 // <recode-type id="type.pdb.named.8b1b7971086e7ed91f8ca3c8b094c0ec13cb39228236c9719773516acf46bc78">
 #ifndef RECODE_TYPE_DECL_73a15badedbda05a
 #define RECODE_TYPE_DECL_73a15badedbda05a
 #pragma pack(push, 1)
 struct alignas(8) _lambda_d90129c13df834fdcbf8d2b88dafcf2d {
-    _iobuf_ *stream; // offset 0 | No comment
+    ::_iobuf_ *stream; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -55,6 +58,7 @@ static_assert(offsetof(_lambda_d90129c13df834fdcbf8d2b88dafcf2d, stream) == 0, "
 #endif // RECODE_TYPE_DECL_73a15badedbda05a
 
 } // namespace __l2
-} // namespace __acrt_lock_stream_and_call
+} // namespace lock_stream_and_call
+} // namespace acrt
 
 ```

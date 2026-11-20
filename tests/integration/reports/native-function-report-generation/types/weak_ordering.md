@@ -1,9 +1,9 @@
-# Type `weak_ordering`
+# Type `std::weak_ordering`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.b1d4d57cbc3b9bfffcb4a86a6e407d725dfd3ed8da2bb733a24429a5222d738f`
-- **Name:** `weak_ordering`
+- **Name:** `std::weak_ordering`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

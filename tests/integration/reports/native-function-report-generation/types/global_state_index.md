@@ -1,10 +1,10 @@
-# Type `global_state_index`
+# Type `crt::state_management::global_state_index`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.d2596195a36df59f32b0dd8a7fd8ee1e14573ea94085f5c372a2dfc1bea4886b`
-- **Name:** `global_state_index`
-- **Namespace:** `__crt_state_management`
+- **Name:** `crt::state_management::global_state_index`
+- **Namespace:** `crt::state_management`
 - **Kind:** `enumeration`
 - **Path:** `PDB`
 - **Size:** `4 bytes`
@@ -29,14 +29,17 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace __crt_state_management {
+namespace crt {
+namespace state_management {
 enum class global_state_index : ::std::uint32_t;
-} // namespace __crt_state_management
+} // namespace state_management
+} // namespace crt
 
 
 #include "types/builtins.h"
 
-namespace __crt_state_management {
+namespace crt {
+namespace state_management {
 // <recode-type id="type.pdb.named.d2596195a36df59f32b0dd8a7fd8ee1e14573ea94085f5c372a2dfc1bea4886b">
 #ifndef RECODE_TYPE_DECL_1ac55f53283c6fe5
 #define RECODE_TYPE_DECL_1ac55f53283c6fe5
@@ -52,6 +55,7 @@ static_assert(alignof(global_state_index) == 4, "ReCode enum alignment mismatch:
 
 #endif // RECODE_TYPE_DECL_1ac55f53283c6fe5
 
-} // namespace __crt_state_management
+} // namespace state_management
+} // namespace crt
 
 ```

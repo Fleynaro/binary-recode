@@ -48,10 +48,10 @@ using recode__s__CatchableType__prototype_1 = void_t(*) (void_t *param_1);
 #pragma pack(push, 1)
 struct alignas(8) _s__CatchableType_ {
     uint4 properties; // offset 0 | No comment
-    _TypeDescriptor_ *pType; // offset 4 | No comment
-    _PMD_ thisDisplacement; // offset 12 | No comment
+    ::_TypeDescriptor_ *pType; // offset 4 | No comment
+    ::_PMD_ thisDisplacement; // offset 12 | No comment
     int4 sizeOrOffset; // offset 24 | No comment
-    // Prototype: PdbFunctionType_4722 *copyFunction
+    // Prototype: ::PdbFunctionType_4722 *copyFunction
     recode__s__CatchableType__prototype_1 copyFunction; // offset 28 | No comment
 };
 #pragma pack(pop)

@@ -1,9 +1,9 @@
-# Type `__non_rtti_object`
+# Type `std::__non_rtti_object`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.fa6d04eb0696212a832affe4150112f97cc762e14a81b009564ea58fa9eab52c`
-- **Name:** `__non_rtti_object`
+- **Name:** `std::__non_rtti_object`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -42,7 +42,7 @@ namespace std_ {
 #pragma pack(push, 1)
 struct alignas(1) __non_rtti_object {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    __std_exception_data _Data; // offset 8 | No comment
+    ::__std_exception_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

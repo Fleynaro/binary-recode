@@ -1,9 +1,9 @@
-# Type `_Nontrivial_dummy_type`
+# Type `std::_Nontrivial_dummy_type`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.5525d0faa3c89d06b397fcc98db9a6a3dd9447438b43958bc101b8c3a03bf453`
-- **Name:** `_Nontrivial_dummy_type`
+- **Name:** `std::_Nontrivial_dummy_type`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

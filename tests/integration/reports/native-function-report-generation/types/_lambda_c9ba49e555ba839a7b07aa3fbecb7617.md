@@ -1,9 +1,9 @@
-# Type `_lambda_c9ba49e555ba839a7b07aa3fbecb7617`
+# Type `_close_internal::__l2::_lambda_c9ba49e555ba839a7b07aa3fbecb7617`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.924cf37b6f796a00eadd85279b2c24d339359cefc59642d97b3581cc71438e67`
-- **Name:** `_lambda_c9ba49e555ba839a7b07aa3fbecb7617`
+- **Name:** `_close_internal::__l2::_lambda_c9ba49e555ba839a7b07aa3fbecb7617`
 - **Namespace:** `_close_internal::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -28,12 +28,14 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-struct __crt_cached_ptd_host__;
 namespace _close_internal {
 namespace __l2 {
 struct _lambda_c9ba49e555ba839a7b07aa3fbecb7617;
 } // namespace __l2
 } // namespace _close_internal
+namespace crt {
+struct cached_ptd_host_;
+} // namespace crt
 
 
 #include "types/builtins.h"
@@ -46,7 +48,7 @@ namespace __l2 {
 #pragma pack(push, 1)
 struct alignas(8) _lambda_c9ba49e555ba839a7b07aa3fbecb7617 {
     int4 *fh; // offset 0 | No comment
-    __crt_cached_ptd_host__ *ptd; // offset 8 | No comment
+    ::crt::cached_ptd_host_ *ptd; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

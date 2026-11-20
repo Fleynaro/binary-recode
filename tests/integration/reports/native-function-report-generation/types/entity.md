@@ -63,12 +63,12 @@ static_assert(offsetof(Entity, name) == 16, "ReCode field offset mismatch: name"
 
 ---
 
-# Type `Entity_`
+# Type `engine::Entity_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.62cf01caba4381c1f350605df123ab8442ec84000ecf8ad56dd8d138f283d317`
-- **Name:** `Entity_`
+- **Name:** `engine::Entity_`
 - **Namespace:** `engine`
 - **Kind:** `structure`
 - **Path:** `PDB`

@@ -1,9 +1,9 @@
-# Type `nested_exception`
+# Type `std::nested_exception`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.e4f55487f3e176435f52f72206a603fb5efdaff1aae9b925b9ab77123ec0ba36`
-- **Name:** `nested_exception`
+- **Name:** `std::nested_exception`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -16,7 +16,7 @@
 
 | Ordinal | Offset | Field | Type | Storage | Comment |
 | ---: | ---: | --- | --- | ---: | --- |
-| 0 | `0x8` | `_Exc` | [`exception_ptr`](exception_ptr.md) | `16 bytes` |  |
+| 0 | `0x8` | `_Exc` | [`std::exception_ptr`](exception_ptr.md) | `16 bytes` |  |
 
 ## Generated C++
 

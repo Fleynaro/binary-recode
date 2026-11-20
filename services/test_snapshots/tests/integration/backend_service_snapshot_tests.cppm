@@ -451,7 +451,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataUsesPdbRecoveredMemb
     ASSERT_NE(parameters[0].find("displayType"), nullptr) << parameters[0].stringify();
     ASSERT_NE(parameters[0].find("typeId"), nullptr) << parameters[0].stringify();
     ASSERT_NE(parameters[0].find("ordinal"), nullptr) << parameters[0].stringify();
-    EXPECT_EQ(parameters[0].at("displayType").string(), "demangle_fixture::Calculator_*");
+    EXPECT_EQ(parameters[0].at("displayType").string(), "::demangle_fixture::Calculator_*");
     EXPECT_TRUE(parameters[0].at("typeId").string().starts_with("type.pdb.signature.pointer."))
         << parameters[0].stringify();
     EXPECT_EQ(parameters[0].at("ordinal").integer(), 0);

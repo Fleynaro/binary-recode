@@ -1,9 +1,9 @@
-# Type `_Iterator_base0`
+# Type `std::_Iterator_base0`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.7ae492c442d56fa2a4e67e3a5ef8c2bae573d7e9d9a16ccf6b38c3eff85711fb`
-- **Name:** `_Iterator_base0`
+- **Name:** `std::_Iterator_base0`
 - **Namespace:** `std`
 - **Kind:** `structure`
 - **Path:** `PDB`

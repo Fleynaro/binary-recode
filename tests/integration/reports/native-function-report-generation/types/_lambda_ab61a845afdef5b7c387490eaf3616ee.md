@@ -1,10 +1,10 @@
-# Type `_lambda_ab61a845afdef5b7c387490eaf3616ee`
+# Type `common::flush_all::__l2::_lambda_ab61a845afdef5b7c387490eaf3616ee`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.09fb15a7ac79624a1623a03eac6f84dc3df6f0f06958399f1c2ab62fb7940c5a`
-- **Name:** `_lambda_ab61a845afdef5b7c387490eaf3616ee`
-- **Namespace:** `common_flush_all::__l2`
+- **Name:** `common::flush_all::__l2::_lambda_ab61a845afdef5b7c387490eaf3616ee`
+- **Namespace:** `common::flush_all::__l2`
 - **Kind:** `structure`
 - **Path:** `PDB`
 - **Size:** `24 bytes`
@@ -29,16 +29,19 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
-namespace common_flush_all {
+namespace common {
+namespace flush_all {
 namespace __l2 {
 struct _lambda_ab61a845afdef5b7c387490eaf3616ee;
 } // namespace __l2
-} // namespace common_flush_all
+} // namespace flush_all
+} // namespace common
 
 
 #include "types/builtins.h"
 
-namespace common_flush_all {
+namespace common {
+namespace flush_all {
 namespace __l2 {
 // <recode-type id="type.pdb.named.09fb15a7ac79624a1623a03eac6f84dc3df6f0f06958399f1c2ab62fb7940c5a">
 #ifndef RECODE_TYPE_DECL_7b56d5ba41c82b22
@@ -62,6 +65,7 @@ static_assert(offsetof(_lambda_ab61a845afdef5b7c387490eaf3616ee, error) == 16, "
 #endif // RECODE_TYPE_DECL_7b56d5ba41c82b22
 
 } // namespace __l2
-} // namespace common_flush_all
+} // namespace flush_all
+} // namespace common
 
 ```

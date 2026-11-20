@@ -36,8 +36,10 @@
 #include <cstddef>
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
+namespace IMAGE {
+struct RUNTIME_FUNCTION_ENTRY;
+} // namespace IMAGE
 struct _CONTEXT;
-struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
 struct _UNWIND_HISTORY_TABLE;
 struct _xDISPATCHER_CONTEXT;
 
@@ -51,13 +53,13 @@ struct _xDISPATCHER_CONTEXT;
 struct alignas(8) _xDISPATCHER_CONTEXT {
     int8 ControlPc; // offset 0 | No comment
     int8 ImageBase; // offset 8 | No comment
-    _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 16 | No comment
+    ::IMAGE::RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 16 | No comment
     uint8 EstablisherFrame; // offset 24 | No comment
     uint8 TargetIp; // offset 32 | No comment
-    _CONTEXT *ContextRecord; // offset 40 | No comment
+    ::_CONTEXT *ContextRecord; // offset 40 | No comment
     void_t *LanguageHandler; // offset 48 | No comment
     void_t *HandlerData; // offset 56 | No comment
-    _UNWIND_HISTORY_TABLE *HistoryTable; // offset 64 | No comment
+    ::_UNWIND_HISTORY_TABLE *HistoryTable; // offset 64 | No comment
     uint4 ScopeIndex; // offset 72 | No comment
 };
 #pragma pack(pop)

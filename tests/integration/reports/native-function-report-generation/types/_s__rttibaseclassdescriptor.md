@@ -45,11 +45,11 @@ struct _s__RTTIClassHierarchyDescriptor_;
 #define RECODE_TYPE_DECL_b5cee15a37fed831
 #pragma pack(push, 1)
 struct alignas(8) _s__RTTIBaseClassDescriptor_ {
-    _TypeDescriptor_ *pTypeDescriptor; // offset 0 | No comment
+    ::_TypeDescriptor_ *pTypeDescriptor; // offset 0 | No comment
     uint4 numContainedBases; // offset 8 | No comment
-    _PMD_ where; // offset 12 | No comment
+    ::_PMD_ where; // offset 12 | No comment
     uint4 attributes; // offset 24 | No comment
-    _s__RTTIClassHierarchyDescriptor_ *pClassDescriptor; // offset 28 | No comment
+    ::_s__RTTIClassHierarchyDescriptor_ *pClassDescriptor; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -40,7 +40,7 @@ struct _UNICODE_STRING;
 #define RECODE_TYPE_DECL_5976b7280e89bb0e
 #pragma pack(push, 1)
 struct alignas(8) _CURDIR {
-    _UNICODE_STRING DosPath; // offset 0 | No comment
+    ::_UNICODE_STRING DosPath; // offset 0 | No comment
     void_t *Handle; // offset 16 | No comment
 };
 #pragma pack(pop)
