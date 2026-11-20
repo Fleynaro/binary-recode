@@ -50,6 +50,21 @@ TEST(SourceMaterializationTextRewrite, EmitsInlineCastsForErasedCallsAndPreserve
     EXPECT_EQ(text.find("invoke_unknown"), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RestoresDirectCallsToKnownSleighOperationsAfterErasure) {
+    std::string text =
+        "void f() { (*reinterpret_cast<void_t (__cdecl *)(...)>(&LOCK))(); "
+        "(*reinterpret_cast<void_t (__cdecl *)(...)>(&UNLOCK))(); "
+        "(*reinterpret_cast<void_t (__cdecl *)(...)>(unknown_target))(); }";
+    const std::vector<std::string> operations{"LOCK", "UNLOCK"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_erased_user_operation_calls(text, operations, 4096U));
+    EXPECT_NE(text.find("LOCK();"), std::string::npos) << text;
+    EXPECT_NE(text.find("UNLOCK();"), std::string::npos) << text;
+    EXPECT_NE(text.find("(*reinterpret_cast<void_t (__cdecl *)(...)>(unknown_target))();"),
+              std::string::npos)
+        << text;
+}
+
 TEST(SourceMaterializationTextRewrite, MapsReservedNativeTypeSpellingsToEmittedNames) {
     const std::vector<std::pair<std::string, std::string>> spellings{
         {"__crt_cached_ptd_host_", "__crt_cached_ptd_host__"},
@@ -126,10 +141,31 @@ TEST(SourceMaterializationTextRewrite, RewritesQualifiedNativeTypeNamespacesToEm
     EXPECT_NE(rewritten->find("\"std::literal\""), std::string::npos) << *rewritten;
 }
 
+TEST(SourceMaterializationTextRewrite, PreservesMaterializerBuiltinNamespaceDuringNativeNamespaceAdaptation) {
+    core::NamespacePathMappingIndex mappings;
+    mappings.current_by_original.emplace("re", "acrt");
+    std::string text = "auto value = re::subpiece<0U, 4U>(source);";
+
+    auto rewritten = source::SourceTextRewriter::rewrite_namespace_qualified_names_bounded(
+        std::move(text), mappings, [](std::string_view name_space) { return std::string{name_space}; }, 4096U);
+
+    ASSERT_TRUE(rewritten);
+    EXPECT_EQ(*rewritten, "auto value = re::subpiece<0U, 4U>(source);");
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsQualifiedGlobalOperandWhenLoweringRawSubpieces) {
+    std::string text = "auto value = acrt::initial_locale_pointers.locinfo._0_4_;";
+
+    ASSERT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
+
+    EXPECT_EQ(text,
+              "auto value = re::subpiece<0U, 4U>(acrt::initial_locale_pointers.locinfo);");
+}
+
 TEST(SourceMaterializationTextRewrite, QualifiesCStyleEnumValuesForScopedCppEnums) {
     const std::vector<std::pair<std::string, std::string>> spellings{
         {"ExceptionContinueSearch", "::_EXCEPTION_DISPOSITION::ExceptionContinueSearch"},
-        {"__acrt_heap_lock", "::__acrt_lock_id::__acrt_heap_lock"},
+        {"__acrt_heap_lock", "::acrt::lock_id::__acrt_heap_lock"},
     };
     std::string text =
         "auto disposition = ExceptionContinueSearch; __acrt_unlock(__acrt_heap_lock); "
@@ -137,7 +173,7 @@ TEST(SourceMaterializationTextRewrite, QualifiesCStyleEnumValuesForScopedCppEnum
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_type_spellings(text, spellings, 4096U));
     EXPECT_NE(text.find("::_EXCEPTION_DISPOSITION::ExceptionContinueSearch"), std::string::npos) << text;
-    EXPECT_NE(text.find("::__acrt_lock_id::__acrt_heap_lock"), std::string::npos) << text;
+    EXPECT_NE(text.find("::acrt::lock_id::__acrt_heap_lock"), std::string::npos) << text;
     EXPECT_NE(text.find("// ExceptionContinueSearch"), std::string::npos) << text;
     EXPECT_NE(text.find("\"__acrt_heap_lock\""), std::string::npos) << text;
 }
@@ -152,8 +188,8 @@ TEST(SourceMaterializationTextRewrite, QualifiesKnownMsvcEnumValuesOutsideTheSel
         "void already_scoped() { auto lock = ::__acrt_lock_id::__acrt_locale_lock; }\n";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_known_msvc_enum_values(text, 4096U));
-    EXPECT_NE(text.find("::__acrt_lock_id::__acrt_locale_lock"), std::string::npos) << text;
-    EXPECT_NE(text.find("::crt_cached_ptd_host_ns::locale_status::uninitialized"), std::string::npos) << text;
+    EXPECT_NE(text.find("::acrt::lock_id::__acrt_locale_lock"), std::string::npos) << text;
+    EXPECT_NE(text.find("::crt::cached_ptd_host::locale_status::uninitialized"), std::string::npos) << text;
     EXPECT_NE(text.find("::_anon_14174AEA::function_id::FlsGetValue_id"), std::string::npos) << text;
     EXPECT_NE(text.find("::AppPolicyProcessTerminationMethod::AppPolicyProcessTerminationMethod_ExitProcess"),
               std::string::npos)
@@ -171,7 +207,7 @@ TEST(SourceMaterializationTextRewrite, ConvertsRecoveredLocaleStatusAssignmentsT
         "// state._locale_status = false;\nconst char* note = \"_locale_status = true;\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_crt_locale_status_assignments(text, 4096U));
-    EXPECT_NE(text.find("state._locale_status = static_cast<::crt_cached_ptd_host_ns::locale_status>(locale_changed == 0);"),
+    EXPECT_NE(text.find("state._locale_status = static_cast<::crt::cached_ptd_host::locale_status>(locale_changed == 0);"),
               std::string::npos)
         << text;
     EXPECT_NE(text.find("state._locale_status == uninitialized"), std::string::npos) << text;
@@ -928,6 +964,20 @@ TEST(SourceMaterializationTextRewrite, QualifiesDirectCallsAndPreservesMembersAn
 
     EXPECT_EQ(text,
               "void caller() { engine::graphics::draw(); engine::graphics::draw(); obj.draw(); other::draw(); ~draw(); }");
+}
+
+TEST(SourceMaterializationTextRewrite, CollapsesRepeatedNamespaceQualificationOnSplitLines) {
+    core::FunctionSnapshot callee;
+    callee.name = "operator_lambda";
+    callee.namespace_name = "crt::seh::guarded_call_void";
+    std::string text =
+        "void caller() { crt::seh::guarded_call_void::\n"
+        "  crt::seh::guarded_call_void::operator_lambda(); }";
+
+    source::SourceTextRewriter::qualify_namespaced_calls(text, text.find('{') + 1U, callee);
+
+    EXPECT_NE(text.find("crt::seh::guarded_call_void::operator_lambda()"), std::string::npos) << text;
+    EXPECT_EQ(text.find("crt::seh::guarded_call_void::\n  crt::seh::"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, RetargetsRecoveredLambdaOperatorAddressToItsGeneratedNamespace) {

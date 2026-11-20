@@ -2950,6 +2950,8 @@ private:
             const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
             static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
                 definition, maximum_definition_bytes, typed_parameters));
+            static_cast<void>(SourceTextRewriter::rewrite_erased_user_operation_calls(
+                definition, input.builtin_user_operation_names, maximum_definition_bytes));
             // Native type-namespace adaptation can rewrite the owner path around lambda call operators after the
             // RPC artifact builder has already normalized them. Reapply the token-aware lambda rule at the final
             // materialization layer so a later type-name rewrite cannot restore an invalid `::::owner::` scope.
