@@ -5957,6 +5957,7 @@ TEST(DecompilerServiceFlowProvider, RecognizesExactSingleInstructionDirectTailTh
     core::FunctionSnapshot thunk;
     thunk.key = core::FunctionKey{core::EntityId{"direct-tail-thunk"}, core::Address{ram, 0x1000U}};
     thunk.body.add(core::AddressRange{thunk.key.entry, core::Address{ram, 0x1004U}});
+    thunk.instruction_starts = {thunk.key.entry.offset};
 
     core::Instruction jump;
     jump.key = core::InstructionKey{core::EntityId{"direct-tail-thunk-jump"}, thunk.key.entry};

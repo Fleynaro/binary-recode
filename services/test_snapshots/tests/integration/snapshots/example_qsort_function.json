@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "FUN_140002200",
   "schemaId": "target.enter",
-  "schemaFingerprint": "d1dcc90808d62305",
+  "schemaFingerprint": "0b0efe2f604b0b2c",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -175,6 +175,26 @@
       {
         "id": "callee.46144.leave.callee.46144.global_memory.0",
         "objectId": "target.memory.5",
+        "offset": 0
+      },
+      {
+        "id": "callee.5648.enter.callee.5648.arg_memory.0",
+        "objectId": "target.memory.0",
+        "offset": 4
+      },
+      {
+        "id": "callee.5648.enter.callee.5648.arg_memory.1",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "callee.5648.leave.callee.5648.arg_memory.0",
+        "objectId": "target.memory.0",
+        "offset": 4
+      },
+      {
+        "id": "callee.5648.leave.callee.5648.arg_memory.1",
+        "objectId": "target.memory.0",
         "offset": 0
       },
       {
@@ -1245,6 +1265,1179 @@
     },
     {
       "ordinal": 3,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 4
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 4,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 8
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "17"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "17"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 5,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 12
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "09"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "09"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 6,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 16
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "12"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "12"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "29"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 7,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "target.memory.0.cell.0",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.0",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.1",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.1",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.10",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.10",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.11",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.11",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.12",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.12",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.13",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.13",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.2",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.2",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.3",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.3",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.4",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.4",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.5",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.5",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.6",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.6",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.7",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.7",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.8",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.8",
+            "offset": 16,
+            "hex": "29"
+          },
+          {
+            "cellId": "target.memory.0.cell.9",
+            "offset": 0,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.9",
+            "offset": 16,
+            "hex": "29"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 4
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 8,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 8
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "17"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "01000000"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "17"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 9,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 12
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 8
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "09"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "17"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "09"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "17"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 10,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "target.memory.0.cell.0",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.0",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.1",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.1",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.10",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.10",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.11",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.11",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.12",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.12",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.13",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.13",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.2",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.2",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.3",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.3",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.4",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.4",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.5",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.5",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.6",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.6",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.7",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.7",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.8",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.8",
+            "offset": 12,
+            "hex": "17"
+          },
+          {
+            "cellId": "target.memory.0.cell.9",
+            "offset": 8,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.9",
+            "offset": 12,
+            "hex": "17"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 4
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 11,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 8
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "09"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "09"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "12"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 12,
+      "siteKey": "call.246",
+      "calleeKey": "callee.5648",
+      "callerDelta": {
+        "byteChanges": [
+          {
+            "cellId": "target.memory.0.cell.0",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.0",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.1",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.1",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.10",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.10",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.11",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.11",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.12",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.12",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.13",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.13",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.2",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.2",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.3",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.3",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.4",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.4",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.5",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.5",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.6",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.6",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.7",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.7",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.8",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.8",
+            "offset": 8,
+            "hex": "12"
+          },
+          {
+            "cellId": "target.memory.0.cell.9",
+            "offset": 0,
+            "hex": "09"
+          },
+          {
+            "cellId": "target.memory.0.cell.9",
+            "offset": 8,
+            "hex": "12"
+          }
+        ],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "callee.5648.arg.0",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 4
+            }
+          },
+          {
+            "id": "callee.5648.arg.1",
+            "typeId": "type.pdb.node.4216",
+            "value": {
+              "kind": "object_reference",
+              "objectId": "target.memory.0",
+              "offset": 0
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "09"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "callee.5648.result",
+            "typeId": "type.int4",
+            "value": {
+              "kind": "bytes",
+              "hex": "ffffffff"
+            }
+          }
+        ],
+        "values": [
+          {
+            "cellId": "callee.5648.arg_memory.0.value",
+            "hex": "07"
+          },
+          {
+            "cellId": "callee.5648.arg_memory.1.value",
+            "hex": "09"
+          }
+        ],
+        "writeCells": [
+          "callee.5648.arg_memory.0.value",
+          "callee.5648.arg_memory.1.value"
+        ]
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 13,
       "siteKey": "call.899",
       "calleeKey": "callee.46144",
       "callerDelta": {
@@ -1260,21 +2453,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.0",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.0",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.0",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.1",
             "offset": 0,
             "hex": "07"
@@ -1283,21 +2461,6 @@
             "cellId": "target.memory.0.cell.1",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.1",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.1",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.1",
-            "offset": 16,
-            "hex": "29"
           },
           {
             "cellId": "target.memory.0.cell.10",
@@ -1310,21 +2473,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.10",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.10",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.10",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.11",
             "offset": 0,
             "hex": "07"
@@ -1333,21 +2481,6 @@
             "cellId": "target.memory.0.cell.11",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.11",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.11",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.11",
-            "offset": 16,
-            "hex": "29"
           },
           {
             "cellId": "target.memory.0.cell.12",
@@ -1360,21 +2493,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.12",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.12",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.12",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.13",
             "offset": 0,
             "hex": "07"
@@ -1383,21 +2501,6 @@
             "cellId": "target.memory.0.cell.13",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.13",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.13",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.13",
-            "offset": 16,
-            "hex": "29"
           },
           {
             "cellId": "target.memory.0.cell.2",
@@ -1410,21 +2513,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.2",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.2",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.2",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.3",
             "offset": 0,
             "hex": "07"
@@ -1433,21 +2521,6 @@
             "cellId": "target.memory.0.cell.3",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.3",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.3",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.3",
-            "offset": 16,
-            "hex": "29"
           },
           {
             "cellId": "target.memory.0.cell.4",
@@ -1460,21 +2533,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.4",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.4",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.4",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.5",
             "offset": 0,
             "hex": "07"
@@ -1483,21 +2541,6 @@
             "cellId": "target.memory.0.cell.5",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.5",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.5",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.5",
-            "offset": 16,
-            "hex": "29"
           },
           {
             "cellId": "target.memory.0.cell.6",
@@ -1510,21 +2553,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.6",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.6",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.6",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.7",
             "offset": 0,
             "hex": "07"
@@ -1533,21 +2561,6 @@
             "cellId": "target.memory.0.cell.7",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.7",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.7",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.7",
-            "offset": 16,
-            "hex": "29"
           },
           {
             "cellId": "target.memory.0.cell.8",
@@ -1560,21 +2573,6 @@
             "hex": "09"
           },
           {
-            "cellId": "target.memory.0.cell.8",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.8",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.8",
-            "offset": 16,
-            "hex": "29"
-          },
-          {
             "cellId": "target.memory.0.cell.9",
             "offset": 0,
             "hex": "07"
@@ -1583,21 +2581,6 @@
             "cellId": "target.memory.0.cell.9",
             "offset": 4,
             "hex": "09"
-          },
-          {
-            "cellId": "target.memory.0.cell.9",
-            "offset": 8,
-            "hex": "12"
-          },
-          {
-            "cellId": "target.memory.0.cell.9",
-            "offset": 12,
-            "hex": "17"
-          },
-          {
-            "cellId": "target.memory.0.cell.9",
-            "offset": 16,
-            "hex": "29"
           }
         ],
         "referenceChanges": []
@@ -1784,5 +2767,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-070e5286e6055b18.schema.json"
+  "schemaPath": "schemas/recording-schema-3c1a20021a096f3b.schema.json"
 }

@@ -935,7 +935,7 @@ type.undefined8 abort_path_one(void)
   if (engine_selector == -1) {
     engine_abort();
     pcVar2 = (code *)swi(3);
-    tVar1 = (*reinterpret_cast<type.undefined8 (*)(void)>(pcVar2))();
+    tVar1 = (*::re::unverified_call_target(reinterpret_cast<type.undefined8 (*)(void)>(pcVar2)))();
     return tVar1;
   }
   engine_state = engine_state + 1;

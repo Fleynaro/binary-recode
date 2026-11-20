@@ -6875,6 +6875,8 @@ struct IndexedTailDispatchEvidence {
     return ranges.size() == 1U && ranges.front().start == function.key.entry &&
            ranges.front().end.offset >= ranges.front().start.offset &&
            ranges.front().end.offset - ranges.front().start.offset + 1U == instruction.length &&
+           function.instruction_starts.size() == 1U &&
+           function.instruction_starts.front() == function.key.entry.offset &&
            instruction.key.address == function.key.entry && can_apply_direct_tail_call_override(instruction.flow.kind) &&
            instruction.flow.target.has_value();
 }

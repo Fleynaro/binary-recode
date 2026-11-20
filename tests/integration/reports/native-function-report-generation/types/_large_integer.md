@@ -50,8 +50,8 @@ union alignas(8) _LARGE_INTEGER {
     ::PdbNestedType_7004 u; // offset 0 | No comment
     constexpr _LARGE_INTEGER() noexcept {}
     template <typename Value> requires (::std::is_integral_v<Value>)
-    constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<winnt_h::LONGLONG>(value)) {}
-    constexpr operator winnt_h::LONGLONG() const noexcept { return QuadPart; }
+    constexpr _LARGE_INTEGER(Value value) noexcept : QuadPart(static_cast<decltype(QuadPart)>(value)) {}
+    constexpr operator decltype(QuadPart)() const noexcept { return QuadPart; }
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

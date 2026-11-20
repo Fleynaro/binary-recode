@@ -224,7 +224,11 @@ namespace {
     std::map<std::string, std::string> parameter_symbol_names;
     // Stable test descriptors preserve the production builder's borrowed lookup lifetime without a project database.
     auto synthetic_types = std::make_shared<std::unordered_map<std::string, core::DataTypeDescriptor>>();
-    const auto find_type = [synthetic_types](std::string_view type_id) -> const core::DataTypeDescriptor* {
+    const auto find_type = [synthetic_types, data_types](std::string_view type_id)
+        -> const core::DataTypeDescriptor* {
+        const auto project_type = std::ranges::find(data_types, type_id, &core::DataTypeDescriptor::id);
+        if (project_type != data_types.end())
+            return std::addressof(*project_type);
         const auto key = std::string{type_id};
         auto [entry, inserted] = synthetic_types->try_emplace(key);
         if (inserted) {
@@ -234,8 +238,11 @@ namespace {
         return std::addressof(entry->second);
     };
     // The generated declaration only needs a predictable type token for these scalar test descriptors.
-    const auto source_type_declaration = [](std::string_view type_id, std::string declarator) {
-        std::string result{type_id};
+    const auto source_type_declaration = [data_types](std::string_view type_id, std::string declarator) {
+        const auto descriptor = std::ranges::find(data_types, type_id, &core::DataTypeDescriptor::id);
+        std::string result = descriptor != data_types.end() && !descriptor->name.empty()
+                                 ? descriptor->name
+                                 : std::string{type_id};
         if (!declarator.empty())
             result += " " + declarator;
         return result;

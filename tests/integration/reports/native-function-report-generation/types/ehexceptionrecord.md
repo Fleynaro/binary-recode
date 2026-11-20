@@ -52,6 +52,10 @@ struct alignas(8) EHExceptionRecord_ {
     void_t *ExceptionAddress; // offset 16 | No comment
     uint4 NumberParameters; // offset 24 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t params[32]; // offset 32 | No comment
 };
 #pragma pack(pop)

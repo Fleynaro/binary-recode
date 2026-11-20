@@ -47,6 +47,10 @@ namespace FH4 {
 #pragma pack(push, 1)
 struct alignas(4) UnwindMapEntry4_ {
     uint4 nextOffset; // offset 0 | No comment
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t type[4]; // offset 4 | No comment
     int4 action; // offset 8 | No comment
     uint4 object; // offset 12 | No comment

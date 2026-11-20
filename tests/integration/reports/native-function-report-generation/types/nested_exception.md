@@ -40,6 +40,10 @@ namespace std_ {
 #pragma pack(push, 1)
 struct alignas(8) nested_exception {
     ::std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t _Exc[16]; // offset 8 | No comment
 };
 #pragma pack(pop)

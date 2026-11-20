@@ -44,7 +44,15 @@ namespace std_ {
 #define RECODE_TYPE_DECL_3c905edd6a70b67a
 #pragma pack(push, 1)
 struct alignas(8) pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_iterator {
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t first[16]; // offset 0 | No comment
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t second[16]; // offset 16 | No comment
 };
 #pragma pack(pop)

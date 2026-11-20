@@ -44,7 +44,15 @@ namespace stdio_output {
 #define RECODE_TYPE_DECL_c5f664961d7548f7
 #pragma pack(push, 1)
 struct alignas(1) state_transition_pair {
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t next_state[1]; // offset 0 | No comment
+    
+#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
+#error ReCode could not recover a typed member with its required layout
+#endif
     ::std::uint8_t current_class[1]; // offset 1 | No comment
 };
 #pragma pack(pop)
