@@ -34,6 +34,14 @@ import recode.runtime.rpc.service.source.tree;
 import std;
 
 export namespace recode::runtime::rpc::service {
+namespace detail {
+/// Extracts exact imported-function addresses from call-site reference pages.
+/// @param pages Outgoing reference pages for machine-level call instructions.
+/// @return Sorted, unique targets only for references that are both call edges and external locations.
+[[nodiscard]] std::vector<core::Address>
+external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> pages);
+} // namespace detail
+
 namespace api = recode::runtime::api;
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;

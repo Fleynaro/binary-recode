@@ -37,7 +37,15 @@ namespace recode::runtime::rpc::service {
 
 [[nodiscard]] std::optional<core::FunctionSignature>
 BackendSourceRpcService::function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source, std::shared_ptr<const core::contracts::IProjectQuery> project_query, const SourceProjectMetadata* metadata, bool prefer_source_signature) const {
-    if (function.signature && !prefer_source_signature)
+    const auto signature_has_weak_origin = [](const core::FunctionSignature& signature) {
+        // Persisted source priority treats only user and imported/PDB signatures as authoritative. Any other
+        // origin, including archive snapshots, can be a stale or partial prototype and may be repaired from the
+        // generated native declaration when that declaration is available.
+        return signature.source != "user" && signature.source != "pdb" && signature.source != "imported";
+    };
+    const bool may_recover_from_native_source =
+        function.signature && !prefer_source_signature && signature_has_weak_origin(*function.signature);
+    if (function.signature && !prefer_source_signature && !may_recover_from_native_source)
         return function.signature;
     if (const auto preserved =
             context_.source_state.local_type_signature_overrides.find(function.key.entity.value());
@@ -52,7 +60,7 @@ BackendSourceRpcService::function_signature_for_source(const core::FunctionSnaps
         return signature;
     }
     if (!context_.project_state.facade || source.empty())
-        return std::nullopt;
+        return function.signature;
 
     const auto emitted_function_name = TypeRendering::source_function_declaration_name(
         function.name, function.namespace_name, function.signature && function.signature->this_call);
@@ -103,9 +111,31 @@ BackendSourceRpcService::function_signature_for_source(const core::FunctionSnaps
         });
     if (!recovered)
         throw RpcError{-32000, "Unable to recover generated function signature: " + recovered.error().message};
-    return recovered->has_value() ? std::optional<core::FunctionSignature>{
-                                       std::move(recovered->value().signature)}
-                                 : std::nullopt;
+    if (!recovered->has_value())
+        return function.signature;
+
+    auto recovered_signature = std::move(recovered->value().signature);
+    if (may_recover_from_native_source && function.signature) {
+        const auto& previous = *function.signature;
+        recovered_signature.comment = previous.comment;
+        recovered_signature.no_return = recovered_signature.no_return || previous.no_return;
+        recovered_signature.variadic = recovered_signature.variadic || previous.variadic;
+        recovered_signature.inline_hint = recovered_signature.inline_hint || previous.inline_hint;
+        recovered_signature.this_call = recovered_signature.this_call || previous.this_call;
+        if (recovered_signature.return_storage.empty())
+            recovered_signature.return_storage = previous.return_storage;
+        if (recovered_signature.calling_convention.name.empty())
+            recovered_signature.calling_convention = previous.calling_convention;
+        recovered_signature.source = previous.source;
+        for (std::size_t index{}; index < recovered_signature.parameters.size() &&
+                                  index < previous.parameters.size();
+             ++index) {
+            recovered_signature.parameters[index].id = previous.parameters[index].id;
+            recovered_signature.parameters[index].comment = previous.parameters[index].comment;
+            recovered_signature.parameters[index].storage = previous.parameters[index].storage;
+        }
+    }
+    return recovered_signature;
 }
 
 [[nodiscard]] std::optional<std::string_view>

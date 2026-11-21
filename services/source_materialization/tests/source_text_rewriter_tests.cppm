@@ -519,6 +519,27 @@ TEST(SourceMaterializationTextRewrite, WrapsFixedUndefinedByteArraysForVectorAss
     EXPECT_NE(text.find("\"undefined1 text[16];\""), std::string::npos) << text;
 }
 
+/// Normalizes decompiler byte-array pointer spellings into valid C++ pointer-to-wrapper declarations.
+TEST(SourceMaterializationTextRewrite, WrapsReversedFixedUndefinedByteArrayPointerDeclarations) {
+    std::string text =
+        "void f() { undefined1[32]* pauVar3; undefined1 [4] * pauVar4; "
+        "undefined1 matrix[4][2]; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
+    EXPECT_NE(text.find("re::array<undefined1, 32U>* pauVar3;"), std::string::npos) << text;
+    EXPECT_NE(text.find("re::array<undefined1, 4U>* pauVar4;"), std::string::npos) << text;
+    EXPECT_NE(text.find("undefined1 matrix[4][2]"), std::string::npos) << text;
+}
+
+/// Normalizes reversed array-pointer type spellings used in C-style casts before C++ parses the expression.
+TEST(SourceMaterializationTextRewrite, RewritesReversedFixedUndefinedByteArrayPointerCasts) {
+    std::string text =
+        "void f() { undefined1 bytes[32]; consume((undefined1[32]*) bytes); }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
+    EXPECT_NE(text.find("consume((re::array<undefined1, 32U>*) bytes.data())"), std::string::npos) << text;
+}
+
 /// Moves a non-lvalue integer reinterpret cast onto the pointer value being stored.
 TEST(SourceMaterializationTextRewrite, MovesIntegerReinterpretCastFromAssignmentTargetToValue) {
     std::string text =

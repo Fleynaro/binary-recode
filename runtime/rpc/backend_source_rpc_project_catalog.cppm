@@ -4,6 +4,25 @@ import std;
 
 namespace recode::runtime::rpc::service {
 
+namespace detail {
+[[nodiscard]] std::vector<core::Address>
+external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> pages) {
+    std::set<core::Address> unique_targets;
+    for (const auto& page : pages)
+        for (const auto& reference : page.references)
+            if (reference.external && reference.target && core::is_call_reference(reference.kind)) {
+                auto target = *reference.target;
+                // Migration preserves opaque ProgramDB keys on reference endpoints as `ghidra-key`, while the
+                // corresponding external FunctionSnapshot is indexed in `ghidra-external`. Both carry the same
+                // stable key; translate only this typed external-call relationship before function lookup.
+                if (target.space.name() == "ghidra-key")
+                    target.space = core::AddressSpaceId{"ghidra-external"};
+                unique_targets.emplace(std::move(target));
+            }
+    return {unique_targets.begin(), unique_targets.end()};
+}
+} // namespace detail
+
 [[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
 BackendSourceRpcService::cached_source_project_metadata(const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
     return source_project_metadata_repository_.cached(
@@ -45,9 +64,16 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
     // Collect distinct exact entries from this function's bounded body, then resolve them in indexed batches.
     constexpr std::size_t maximum_direct_targets{32'768U};
     std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> targets_by_space;
+    std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> callsites_by_space;
     /// Adds a direct target from one instruction when its flow metadata identifies a call or branch.
     /// @param instruction Instruction already owned by the function body query or decompiler snapshot.
     const auto add_callee = [&](const core::Instruction& instruction) {
+        const bool is_callsite = instruction.flow.kind == core::FlowKind::call ||
+                                 instruction.flow.kind == core::FlowKind::conditional_call ||
+                                 instruction.flow.kind == core::FlowKind::indirect_call;
+        if (is_callsite)
+            callsites_by_space[instruction.key.address.space.name()].try_emplace(
+                instruction.key.address.offset, instruction.key.address);
         const bool is_call = instruction.flow.kind == core::FlowKind::call ||
                              instruction.flow.kind == core::FlowKind::conditional_call ||
                              instruction.flow.kind == core::FlowKind::indirect_call ||
@@ -89,6 +115,59 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
     for (const auto& target : decompiler_call_targets)
         if (target != function.key.entry)
             targets_by_space[target.space.name()].try_emplace(target.offset, target);
+
+    // Some import records have a synthetic address in the external space, while the decoded CALL points at an IAT
+    // slot in RAM. Resolve those imports through the exact outgoing call references attached to each callsite, then
+    // feed their stable external addresses into the same prototype lookup used for ordinary callees.
+    std::size_t callsite_count{};
+    for (const auto& [unused_space, callsites] : callsites_by_space) {
+        static_cast<void>(unused_space);
+        callsite_count += callsites.size();
+    }
+    if (query && callsite_count != 0U) {
+        if (callsite_count > maximum_direct_targets)
+            throw RpcError{-32000, "Function source has more than 32768 distinct direct callsites"};
+        constexpr std::size_t reference_address_batch_size{1024U};
+        constexpr std::size_t reference_page_size{64U};
+        std::set<core::Address> unique_external_targets;
+        for (const auto& [unused_space, callsites] : callsites_by_space) {
+            static_cast<void>(unused_space);
+            std::vector<core::Address> addresses;
+            addresses.reserve(callsites.size());
+            for (const auto& [unused_offset, address] : callsites) {
+                static_cast<void>(unused_offset);
+                addresses.push_back(address);
+            }
+            for (std::size_t batch_offset{}; batch_offset < addresses.size();
+                 batch_offset += reference_address_batch_size) {
+                const auto batch_count = std::min(reference_address_batch_size, addresses.size() - batch_offset);
+                const auto batch = std::span<const core::Address>{addresses}.subspan(batch_offset, batch_count);
+                for (std::size_t reference_offset{};; reference_offset += reference_page_size) {
+                    const auto pages = query->control_flow_references_from_pages(
+                        batch, reference_offset, reference_page_size);
+                    if (!pages)
+                        throw RpcError{-32000, "Unable to resolve imported call references: " +
+                                                   pages.error().message};
+                    const auto external_targets = detail::external_call_targets_from_callsite_pages(*pages);
+                    unique_external_targets.insert(external_targets.begin(), external_targets.end());
+                    if (unique_external_targets.size() > maximum_direct_targets)
+                        throw RpcError{-32000, "Function source has more than 32768 distinct direct call targets"};
+                    for (const auto& target : external_targets)
+                        if (target != function.key.entry)
+                            targets_by_space[target.space.name()].try_emplace(target.offset, target);
+
+                    const bool has_more = std::ranges::any_of(*pages, [&](const auto& page) {
+                        return page.total_count > reference_offset + reference_page_size;
+                    });
+                    if (!has_more)
+                        break;
+                }
+            }
+        }
+        span.attribute("recode.function.callsite_reference_count", static_cast<std::int64_t>(callsite_count));
+        span.attribute("recode.function.external_callee_count",
+                       static_cast<std::int64_t>(unique_external_targets.size()));
+    }
 
     std::size_t target_count{};
     for (const auto& [unused_space, targets] : targets_by_space) {

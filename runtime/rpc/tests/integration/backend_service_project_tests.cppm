@@ -17,6 +17,7 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.backend_source_rpc;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.generated_source_repository;
@@ -39,6 +40,42 @@ namespace recode::runtime::rpc::tests {
 namespace telemetry = recode::observability::telemetry;
 namespace source = recode::runtime::rpc::service::source;
 namespace storage = recode::runtime::storage;
+
+TEST(RuntimeRpcSourceCallResolution, ExtractsOnlyExactExternalCallTargets) {
+    const core::Address callsite{core::AddressSpaceId{"ram"}, 0x14000147BU};
+    const core::Address imported_target{core::AddressSpaceId{"ghidra-external"}, 0x5000000000000002ULL};
+    const core::Address imported_reference_key{core::AddressSpaceId{"ghidra-key"}, imported_target.offset};
+    const core::Address in_image_target{core::AddressSpaceId{"ram"}, 0x1400014B0U};
+
+    core::Reference imported_call;
+    imported_call.source = callsite;
+    imported_call.target = imported_reference_key;
+    imported_call.kind = core::ReferenceKind::computed_call;
+    imported_call.location_kind = core::ReferenceLocationKind::external;
+    imported_call.external = true;
+
+    auto duplicate_imported_call = imported_call;
+    duplicate_imported_call.id = core::EntityId{"reference.duplicate"};
+
+    core::Reference in_image_call;
+    in_image_call.source = callsite;
+    in_image_call.target = in_image_target;
+    in_image_call.kind = core::ReferenceKind::unconditional_call;
+
+    core::Reference external_data;
+    external_data.source = callsite;
+    external_data.target = core::Address{core::AddressSpaceId{"ghidra-external"}, 0x5000000000000042ULL};
+    external_data.kind = core::ReferenceKind::data;
+    external_data.location_kind = core::ReferenceLocationKind::external;
+    external_data.external = true;
+
+    core::ReferencePage page;
+    page.references = {imported_call, duplicate_imported_call, in_image_call, external_data};
+    const std::array pages{page};
+
+    EXPECT_EQ(recode::runtime::rpc::service::detail::external_call_targets_from_callsite_pages(pages),
+              (std::vector<core::Address>{imported_target}));
+}
 namespace {
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
 /// The generic source-file list protects ordinary onboarding from test headers and function members.

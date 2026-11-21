@@ -3139,6 +3139,31 @@ public:
         std::unordered_set<std::string> wrapped_array_names;
         std::unordered_set<std::string> wrapped_array_pointer_names;
         const auto body = std::string_view{source}.substr(body_start);
+        const auto parse_fixed_array_extent = [body](std::size_t& position) -> std::optional<std::string_view> {
+            while (position < body.size() &&
+                   std::isspace(static_cast<unsigned char>(body[position])) != 0)
+                ++position;
+            if (position == body.size() || body[position++] != '[')
+                return std::nullopt;
+            const auto extent_start = position;
+            while (position < body.size() && std::isdigit(static_cast<unsigned char>(body[position])) != 0)
+                ++position;
+            if (extent_start == position)
+                return std::nullopt;
+            const auto extent_text = body.substr(extent_start, position - extent_start);
+            std::uint64_t extent{};
+            const auto [extent_end, extent_error] =
+                std::from_chars(extent_text.data(), extent_text.data() + extent_text.size(), extent);
+            if (extent_error != std::errc{} || extent_end != extent_text.data() + extent_text.size() || extent == 0U ||
+                extent > 64U)
+                return std::nullopt;
+            while (position < body.size() &&
+                   std::isspace(static_cast<unsigned char>(body[position])) != 0)
+                ++position;
+            if (position == body.size() || body[position++] != ']')
+                return std::nullopt;
+            return extent_text;
+        };
         const auto rewrite_type_arrays = [&](std::string_view element_type) {
           static_cast<void>(for_each_identifier_match(body, element_type, [&](std::size_t type_start,
                                                                                std::size_t type_end) {
@@ -3154,6 +3179,40 @@ public:
             const auto is_identifier_start = [](unsigned char character) {
                 return std::isalpha(character) != 0 || character == '_';
             };
+            if (body[declaration_cursor] == '[') {
+                const auto extent_text = parse_fixed_array_extent(declaration_cursor);
+                if (!extent_text)
+                    return true;
+                while (declaration_cursor < body.size() &&
+                       std::isspace(static_cast<unsigned char>(body[declaration_cursor])) != 0)
+                    ++declaration_cursor;
+                if (declaration_cursor == body.size() || body[declaration_cursor++] != '*')
+                    return true;
+                while (declaration_cursor < body.size() &&
+                       std::isspace(static_cast<unsigned char>(body[declaration_cursor])) != 0)
+                    ++declaration_cursor;
+                const auto name_start = declaration_cursor;
+                if (declaration_cursor == body.size() ||
+                    !is_identifier_start(static_cast<unsigned char>(body[declaration_cursor])))
+                    return true;
+                while (declaration_cursor < body.size() &&
+                       is_identifier_character(static_cast<unsigned char>(body[declaration_cursor])))
+                    ++declaration_cursor;
+                const auto name_end = declaration_cursor;
+                auto suffix_cursor = declaration_cursor;
+                while (suffix_cursor < body.size() &&
+                       std::isspace(static_cast<unsigned char>(body[suffix_cursor])) != 0)
+                    ++suffix_cursor;
+                const auto next = suffix_cursor < body.size() ? body[suffix_cursor] : '\0';
+                if (next != ';' && next != '=' && next != ',')
+                    return true;
+                const auto name = body.substr(name_start, name_end - name_start);
+                const auto replacement = "re::array<" + std::string{element_type} + ", " +
+                                         std::string{*extent_text} + "U>* " + std::string{name};
+                edits.push_back({body_start + type_start, body_start + name_end, replacement});
+                wrapped_array_pointer_names.emplace(name);
+                return true;
+            }
             bool pointer_to_array{};
             std::size_t name_start{};
             std::size_t name_end{};
@@ -3193,28 +3252,10 @@ public:
             while (declaration_cursor < body.size() &&
                    std::isspace(static_cast<unsigned char>(body[declaration_cursor])) != 0)
                 ++declaration_cursor;
-            if (declaration_cursor == body.size() || body[declaration_cursor] != '[')
+            const auto extent_text = parse_fixed_array_extent(declaration_cursor);
+            if (!extent_text)
                 return true;
-            ++declaration_cursor;
-            const auto extent_start = declaration_cursor;
-            while (declaration_cursor < body.size() &&
-                   std::isdigit(static_cast<unsigned char>(body[declaration_cursor])) != 0)
-                ++declaration_cursor;
-            if (extent_start == declaration_cursor)
-                return true;
-            const auto extent_text = body.substr(extent_start, declaration_cursor - extent_start);
-            std::uint64_t extent{};
-            const auto [extent_end, extent_error] =
-                std::from_chars(extent_text.data(), extent_text.data() + extent_text.size(), extent);
-            if (extent_error != std::errc{} || extent_end != extent_text.data() + extent_text.size() || extent == 0U ||
-                extent > 64U)
-                return true;
-            while (declaration_cursor < body.size() &&
-                   std::isspace(static_cast<unsigned char>(body[declaration_cursor])) != 0)
-                ++declaration_cursor;
-            if (declaration_cursor == body.size() || body[declaration_cursor] != ']')
-                return true;
-            const auto bracket_end = declaration_cursor + 1U;
+            const auto bracket_end = declaration_cursor;
             auto suffix_cursor = bracket_end;
             while (suffix_cursor < body.size() &&
                    std::isspace(static_cast<unsigned char>(body[suffix_cursor])) != 0)
@@ -3226,7 +3267,7 @@ public:
                 return true;
             const auto name = body.substr(name_start, name_end - name_start);
             const auto replacement = "re::array<" + std::string{element_type} + ", " +
-                                     std::string{extent_text} + "U>" + (pointer_to_array ? "* " : " ") +
+                                     std::string{*extent_text} + "U>" + (pointer_to_array ? "* " : " ") +
                                      std::string{name};
             edits.push_back({body_start + type_start, body_start + bracket_end, replacement});
             if (pointer_to_array)
@@ -3246,6 +3287,28 @@ public:
                         ++cursor;
                 };
                 skip_space();
+                if (cursor < body.size() && body[cursor] == '[') {
+                    const auto extent_text = parse_fixed_array_extent(cursor);
+                    if (!extent_text)
+                        return true;
+                    skip_space();
+                    if (cursor == body.size() || body[cursor++] != '*')
+                        return true;
+                    const auto pointer_end = cursor;
+                    skip_space();
+                    if (cursor == body.size() || body[cursor] != ')')
+                        return true;
+                    auto opening_paren = type_start;
+                    while (opening_paren > 0U &&
+                           std::isspace(static_cast<unsigned char>(body[opening_paren - 1U])) != 0)
+                        --opening_paren;
+                    if (opening_paren == 0U || body[opening_paren - 1U] != '(')
+                        return true;
+                    edits.push_back({body_start + type_start, body_start + pointer_end,
+                                     "re::array<" + std::string{element_type} + ", " +
+                                         std::string{*extent_text} + "U>*"});
+                    return true;
+                }
                 if (cursor == body.size() || body[cursor++] != '(')
                     return true;
                 skip_space();

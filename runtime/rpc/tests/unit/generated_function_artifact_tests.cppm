@@ -124,6 +124,65 @@ TEST(RuntimeRpcRecoveredSignatureSource, ParsesAllParametersFromNativeDecompiler
     EXPECT_EQ(signature->parameters[2].type, core::DataTypeId{"code*"});
 }
 
+/// Repairs non-authoritative placeholder prototypes but preserves explicit PDB prototypes.
+TEST(RuntimeRpcRecoveredSignatureSource, RecoversParametersMissingFromWeakSignatures) {
+    ScopedRpcProject project;
+    rpc_service::BackendProjectState project_state;
+    project_state.facade = project.facade();
+    rpc_service::BackendQueryState query_state;
+    rpc_service::BackendListingState listing_state;
+    rpc_service::BackendSourceState source_state;
+    std::jthread generation_worker;
+    std::shared_mutex state_mutex;
+    std::atomic_uint32_t queued_task_waiters{};
+    std::shared_mutex source_publication_mutex;
+    const auto materialization_service =
+        std::make_shared<const recode::services::source_materialization::SourceMaterializationService>();
+    rpc_service::BackendSourceRpcContext context{
+        .project_state = project_state,
+        .query_state = query_state,
+        .listing_state = listing_state,
+        .source_state = source_state,
+        .materialization_service = materialization_service,
+        .generation_worker = generation_worker,
+        .state_mutex = state_mutex,
+        .queued_task_waiters = queued_task_waiters,
+        .source_publication_mutex = source_publication_mutex,
+    };
+    rpc_service::BackendSourceRpcService source_rpc{std::move(context)};
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function-lock"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140003A44ULL}};
+    function.name = "lock";
+    constexpr std::string_view native_source{"void_t lock(int4 param_1) { return; }"};
+
+    for (const auto source : {"analysis", "ghidra.gzf"}) {
+        core::FunctionSignature placeholder;
+        placeholder.return_type = core::DataTypeId{"void_t"};
+        placeholder.source = source;
+        function.signature = std::move(placeholder);
+
+        const auto signature =
+            source_rpc.function_signature_for_source(function, native_source, project.facade()->query());
+
+        ASSERT_TRUE(signature) << source;
+        EXPECT_EQ(signature->return_type, core::DataTypeId{"type.void"}) << source;
+        ASSERT_EQ(signature->parameters.size(), 1U) << source;
+        EXPECT_EQ(signature->parameters.front().name, "param_1") << source;
+        EXPECT_EQ(signature->parameters.front().type, core::DataTypeId{"type.int4"}) << source;
+    }
+
+    core::FunctionSignature pdb_signature;
+    pdb_signature.return_type = core::DataTypeId{"type.void"};
+    pdb_signature.source = "pdb";
+    function.signature = std::move(pdb_signature);
+    const auto preserved_pdb_signature =
+        source_rpc.function_signature_for_source(function, native_source, project.facade()->query());
+    ASSERT_TRUE(preserved_pdb_signature);
+    EXPECT_TRUE(preserved_pdb_signature->parameters.empty());
+}
+
 /// Recovers a class receiver when generated source omits its unique archive namespace, while rejecting ambiguity.
 TEST(RuntimeRpcRecoveredSignatureSource, ResolvesUniqueUnqualifiedClassReceiverType) {
     ScopedRpcProject project;
