@@ -2053,7 +2053,8 @@ TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionComp
     float_type.size = sizeof(float);
     input.types = {float_type};
     input.globals = {core::GeneratedGlobalSymbol{
-        "global.sum_coefficient", "sum_coefficient", float_type.id, "ram", 0x14000c350U, sizeof(float)}};
+        "global.sum_coefficient", "sum_coefficient", float_type.id, "ram", 0x14000c350U, sizeof(float),
+        "std_::exception::RTTI"}};
     core::SourceMaterializationGlobalInitializer initializer;
     initializer.global_id = "global.sum_coefficient";
     initializer.bytes = {0x00U, 0x00U, 0xc0U, 0x3fU};
@@ -2068,6 +2069,9 @@ TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionComp
     ASSERT_EQ(result->files.size(), 2U);
     const auto declaration = std::ranges::find(result->files, "globals/default.h", &core::SourceMaterializedFile::relative_path);
     ASSERT_NE(declaration, result->files.end());
+    EXPECT_NE(declaration->content.find("namespace std_ {\nnamespace exception {\nnamespace RTTI {"),
+              std::string::npos)
+        << declaration->content;
     EXPECT_NE(declaration->content.find("extern float sum_coefficient;"), std::string::npos)
         << declaration->content;
     EXPECT_EQ(declaration->content.find("inline float sum_coefficient"), std::string::npos)
@@ -2077,6 +2081,9 @@ TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionComp
                                                &core::SourceMaterializedFile::relative_path);
     ASSERT_NE(definition, result->files.end());
     EXPECT_NE(definition->content.find("#include \"globals/default.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("namespace std_ {\nnamespace exception {\nnamespace RTTI {"),
+              std::string::npos)
         << definition->content;
     EXPECT_NE(definition->content.find("float sum_coefficient = 1.5f;"), std::string::npos)
         << definition->content;

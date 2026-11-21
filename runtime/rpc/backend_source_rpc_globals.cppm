@@ -2637,8 +2637,23 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     if (!declaration_files)
         throw RpcError{-32001, "Unable to read global declaration layouts: " + declaration_files.error().message};
 
+    std::vector<std::string> definition_global_ids;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            definition_global_ids.push_back(member.entity_id);
+    std::map<std::string, GeneratedGlobalSymbol, std::less<>> resolved_definition_globals;
+    constexpr auto global_identity_batch_size = core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+    for (std::size_t offset{}; offset < definition_global_ids.size(); offset += global_identity_batch_size) {
+        const auto count = std::min(global_identity_batch_size, definition_global_ids.size() - offset);
+        const auto batch = project_global_symbols_by_identity(
+            query, std::span<const std::string>{definition_global_ids}.subspan(offset, count));
+        resolved_definition_globals.insert(batch.begin(), batch.end());
+    }
+
     struct Block final {
         std::string bytes;
+        std::string namespace_name;
         std::uint32_t original_line{};
         std::vector<core::SourceMapEntry> mappings;
     };
@@ -2654,6 +2669,11 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     output.readiness = core::SourceMaterializationReadiness::current;
     output.dependency_coverage = core::SourceDependencyCoverage::complete;
 
+    // The block markers enclose only each declaration, not its surrounding namespace. Preserve the exact emitted
+    // scope when available, with the indexed symbol namespace as a fallback for source files whose declaration
+    // renderer did not leave namespace wrappers in the companion text.
+    std::map<std::string, std::string, std::less<>> namespace_by_global;
+
     for (const auto& declaration : *declaration_files) {
         if (declaration.kind != core::GeneratedSourceFileKind::header)
             throw RpcError{-32001, "A global declaration owner is not a generated header."};
@@ -2668,6 +2688,39 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
         if (companion == companions.end())
             throw RpcError{-32001, "Unable to materialize definitions for global declaration file " +
                                        declaration.relative_path};
+        std::vector<std::string> namespace_components;
+        std::size_t namespace_scan{};
+        while (namespace_scan < companion->content.size()) {
+            const auto line_end = companion->content.find('\n', namespace_scan);
+            const auto line_size = line_end == std::string::npos ? companion->content.size() - namespace_scan
+                                                                 : line_end - namespace_scan;
+            auto line = std::string_view{companion->content}.substr(namespace_scan, line_size);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                line.remove_prefix(1U);
+            constexpr std::string_view marker_prefix{"// <recode-global id=\""};
+            if (line.starts_with(marker_prefix)) {
+                const auto id_end = line.find("\">");
+                if (id_end != std::string_view::npos && id_end > marker_prefix.size()) {
+                    std::string namespace_name;
+                    for (const auto& component : namespace_components) {
+                        if (!namespace_name.empty())
+                            namespace_name += "::";
+                        namespace_name += component;
+                    }
+                    namespace_by_global.insert_or_assign(
+                        std::string{line.substr(marker_prefix.size(), id_end - marker_prefix.size())},
+                        std::move(namespace_name));
+                }
+            } else if (line.starts_with("namespace ") && line.ends_with(" {")) {
+                namespace_components.emplace_back(line.substr(10U, line.size() - 12U));
+            } else if (line.starts_with("} // namespace ")) {
+                const auto component = line.substr(std::string_view{"} // namespace "}.size());
+                if (const auto open = std::ranges::find(namespace_components, component);
+                    open != namespace_components.end())
+                    namespace_components.erase(open, namespace_components.end());
+            }
+            namespace_scan = line_end == std::string::npos ? companion->content.size() : line_end + 1U;
+        }
         std::size_t cursor{};
         while (cursor < companion->content.size()) {
             const auto line_end = companion->content.find('\n', cursor);
@@ -2697,6 +2750,13 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
             const auto block_end = close_line_end == std::string::npos ? companion->content.size() : close_line_end + 1U;
             Block block;
             block.bytes = companion->content.substr(start, block_end - start);
+            if (const auto name_space = namespace_by_global.find(member.entity_id);
+                name_space != namespace_by_global.end())
+                block.namespace_name = name_space->second;
+            if (block.namespace_name.empty())
+                if (const auto global = resolved_definition_globals.find(member.entity_id);
+                    global != resolved_definition_globals.end() && !global->second.namespace_name.empty())
+                    block.namespace_name = TypeRendering::source_namespace_name(global->second.namespace_name);
             block.original_line = static_cast<std::uint32_t>(
                 std::ranges::count(std::string_view{companion->content}.substr(0U, start), '\n'));
             for (const auto& mapping : companion->source_map)
@@ -2760,9 +2820,11 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
         const auto block = blocks_by_global.find(member.entity_id);
         if (block == blocks_by_global.end())
             throw RpcError{-32001, "Generated global definition file is missing member " + member.entity_id};
-        const auto new_start_line = static_cast<std::uint32_t>(std::ranges::count(output.content, '\n'));
+        output.content += TypeRendering::open_source_namespace(block->second.namespace_name);
+        const auto block_start_line = static_cast<std::uint32_t>(std::ranges::count(output.content, '\n'));
         output.content += block->second.bytes;
-        const auto line_delta = static_cast<std::int64_t>(new_start_line) - block->second.original_line;
+        output.content += TypeRendering::close_source_namespace(block->second.namespace_name);
+        const auto line_delta = static_cast<std::int64_t>(block_start_line) - block->second.original_line;
         for (auto mapping : block->second.mappings) {
             mapping.file_id = file.id;
             mapping.relative_path = file.relative_path;
