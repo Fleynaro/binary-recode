@@ -51,6 +51,22 @@ TEST(FunctionSignatureRecovery, AcceptsBoundedNativePointerToArrayParameterSpell
     EXPECT_EQ(recovered->value().signature.parameters[0].type.value(), "int4(*)[8]");
 }
 
+TEST(FunctionSignatureRecovery, PreservesPointerToArrayReturnInsteadOfElementType) {
+    SourceMaterializationService service;
+    const auto recovered = service.recover_function_signature(
+        {.source = "::undefined1 (*__fastcall select(int4 value))[32] { return 0; }",
+         .function_name = "select"});
+    ASSERT_TRUE(recovered && *recovered);
+    EXPECT_EQ((*recovered)->signature.return_type.value(), "::undefined1(*)[32]");
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 1U);
+    EXPECT_EQ((*recovered)->signature.parameters[0].type.value(), "type.int4");
+
+    const auto malformed = service.recover_function_signature(
+        {.source = "undefined1 (*select(int4 value))[0] { return 0; }", .function_name = "select"});
+    ASSERT_TRUE(malformed);
+    EXPECT_FALSE(*malformed);
+}
+
 TEST(FunctionSignatureRecovery, AcceptsTransientDecompilerCodePointerParameter) {
     SourceMaterializationService service;
     const auto recovered = service.recover_function_signature(
@@ -91,6 +107,33 @@ TEST(FunctionSignatureRecovery, RequiresEveryParameterTypeToResolve) {
 
     ASSERT_TRUE(recovered.has_value());
     EXPECT_FALSE(recovered->has_value());
+}
+
+TEST(FunctionSignatureRecovery, RecoversFixedAndEllipsisOnlyPrototypes) {
+    SourceMaterializationService service;
+    const auto fixed = service.recover_function_signature(
+        {.source = "int4 update(int4 value, ...) { return value; }", .function_name = "update"});
+    ASSERT_TRUE(fixed && *fixed);
+    EXPECT_TRUE((*fixed)->signature.variadic);
+    ASSERT_EQ((*fixed)->signature.parameters.size(), 1U);
+    EXPECT_EQ((*fixed)->signature.parameters.front().name, "value");
+
+    for (const auto* declaration : {"int4 update(...) { return 0; }",
+                                    "int4 update(void...) { return 0; }"}) {
+        const auto empty = service.recover_function_signature(
+            {.source = declaration, .function_name = "update"});
+        ASSERT_TRUE(empty && *empty) << declaration;
+        EXPECT_TRUE((*empty)->signature.variadic);
+        EXPECT_TRUE((*empty)->signature.parameters.empty());
+    }
+    for (const auto* declaration : {"int4 update(int4 value...) { return value; }",
+                                    "int4 update(, ...) { return 0; }",
+                                    "int4 update(void, ...) { return 0; }"}) {
+        const auto malformed = service.recover_function_signature(
+            {.source = declaration, .function_name = "update"});
+        ASSERT_TRUE(malformed);
+        EXPECT_FALSE(*malformed) << declaration;
+    }
 }
 
 TEST(FunctionSignatureRecovery, RejectsSourceAboveItsExplicitByteBudget) {

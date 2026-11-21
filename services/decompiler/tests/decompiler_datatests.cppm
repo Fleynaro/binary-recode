@@ -1172,6 +1172,18 @@ TEST(DecompilerDatatests, ProviderVariadicFunctionSignature) {
     expect_contains(result.c_source, "...");
 }
 
+TEST(DecompilerDatatests, CppFeaturesPrintsEllipsisOnlyPrototypeWithoutVoid) {
+    const std::uint64_t entry = 0x40b120;
+    const std::vector<std::uint8_t> bytes{0xc3};
+    auto prototype = make_prototype("__cdecl", "void", std::nullopt, {});
+    prototype.variadic = true;
+    auto metadata = make_metadata({{entry, "forward", ""}}, {}, {{entry, prototype}});
+    metadata.analysis_options.cpp_features_enabled = true;
+    const auto result = decompile_embedded(entry, bytes, bytes.size(), "forward", metadata);
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "forward(...)");
+}
+
 /// Keeps observed call arguments when an imported target has no-return evidence but no imported parameter signature.
 TEST(DecompilerDatatests, NoReturnVariadicImportPreservesCallArguments) {
     const std::uint64_t entry = 0x40b180;

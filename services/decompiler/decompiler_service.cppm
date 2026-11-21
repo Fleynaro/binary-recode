@@ -5104,7 +5104,9 @@ public:
         }
         // A missing projected signature can still exist in this function's already-published source artifact.
         // Recover only exact, indexed durable artifacts; never enqueue source reconstruction from a call-site query.
-        if (found && !found->signature && !is_root && !is_imported_tail_target) {
+        bool has_callee_artifact_signature{};
+        if (found && !found->external && !is_root && !is_imported_tail_target &&
+            (!found->signature || is_provisional_empty_signature(*found->signature))) {
             if (auto recovered = recover_existing_callee_signature(*found)) {
                 // A generated `void` header is only a prior decompiler guess when the project has no canonical
                 // signature. Preserve its recovered parameters, but keep the platform return register available to
@@ -5113,7 +5115,8 @@ public:
                     recovered->return_type = core::DataTypeId{inferred_unknown_return_type()};
                     recovered->return_storage.clear();
                 }
-                found->signature = *recovered;
+                found->signature = std::move(recovered);
+                has_callee_artifact_signature = true;
             }
         }
         // Function symbols can outlive or exist independently from FunctionSnapshot rows. Install the fixup onto
@@ -5262,8 +5265,14 @@ public:
             signature.source != "user" && signature.source != "pdb" &&
             (signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown" ||
              signature.calling_convention.name == "default") && signature.calling_convention.compiler_spec_id.empty();
+        // An exact durable native prototype with concrete parameters can retain its inputs at its callers.
+        // The architecture's default convention supplies the model when recovery did not name one.
+        const bool has_recovered_fixed_callee_inputs = has_callee_artifact_signature &&
+                                                        !signature.parameters.empty() &&
+                                                        !generated_signature_has_unclassified_parameters;
         result.infer_inputs = imported_empty_prototype || generated_signature_has_unclassified_parameters ||
-                              (non_authoritative_unknown_abi && !imported_thunk_has_fixed_parameters);
+                              (non_authoritative_unknown_abi && !imported_thunk_has_fixed_parameters &&
+                               !has_recovered_fixed_callee_inputs);
         if ((is_root && forwarded_root_signature_) || is_forwarded_direct_tail_target) {
             // A direct entry JMP must preserve the exact forwarded target ABI on both sides of the tail transfer.
             // Unlocking either prototype lets native recovery erase the call operands when the wrapper's bounded
@@ -5271,6 +5280,14 @@ public:
             result.infer_inputs = false;
         }
         result.return_type = signature.return_type.value();
+        if (is_root && !found->external && !result.no_return && !signature.no_return && result.infer_inputs &&
+            non_authoritative_unknown_abi && signature.return_storage.empty() &&
+            result.return_type == "type.void") {
+            // An incomplete imported ABI can also have a placeholder void return. Let the native root
+            // analysis inspect RETURN data flow before publishing an output type. Exact import, user, PDB,
+            // and forwarded thunk prototypes keep their declared returns.
+            result.return_type = inferred_unknown_return_type();
+        }
         result.return_storage_pieces.reserve(signature.return_storage.size());
         for (const auto& location : signature.return_storage)
             result.return_storage_pieces.push_back(
@@ -5390,7 +5407,9 @@ private:
         std::optional<core::FunctionSignature> recovered;
         try {
             // Hold the request-local lock so concurrent native prototype queries cannot repeat the same SQLite read.
-            recovered = recover_existing_signature_(function, query_, artifact_source_run_id_exclusive_ceiling_);
+            auto lookup = function;
+            lookup.signature.reset();
+            recovered = recover_existing_signature_(lookup, query_, artifact_source_run_id_exclusive_ceiling_);
         } catch (...) {
             // An optional durable ABI must not turn an otherwise valid native decompilation into a failed task.
         }

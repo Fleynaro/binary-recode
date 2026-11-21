@@ -13,11 +13,14 @@ namespace source = recode::services::source_materialization;
 
 TEST(SourceMaterializationTextRewrite, RewritesStableNativeTypeIdsToSourceTypes) {
     std::string text =
-        "void lookup() { auto value = (type.pdb.primitive.void_pointer)address; }\n";
+        "void lookup() { auto value = (type.pdb.primitive.void_pointer)address; "
+        "const char* name = \"type.pdb.primitive.void_pointer\"; "
+        "/* type.pdb.primitive.void_pointer */ }\n";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_native_type_id_spellings(text));
     EXPECT_NE(text.find("(void_t*)address"), std::string::npos) << text;
-    EXPECT_EQ(text.find("type.pdb.primitive.void_pointer"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"type.pdb.primitive.void_pointer\""), std::string::npos) << text;
+    EXPECT_NE(text.find("/* type.pdb.primitive.void_pointer */"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, EmitsInlineCastsForErasedCallsAndPreservesKnownFunctionPointers) {

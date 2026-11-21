@@ -2907,6 +2907,14 @@ private:
             mapped_function.signature = signature;
             const auto source = artifact != artifacts_by_id.end() ? std::string_view{artifact->second->source}
                                                                   : std::string_view{decompilation->second->c_source};
+            const bool uses_wrapped_array_signature = signature && !mapped_function.external &&
+                render_context.find_type &&
+                (TypeRendering::fixed_byte_array_pointer_extent(signature->return_type.value(),
+                                                                 render_context.find_type).has_value() ||
+                 std::ranges::any_of(signature->parameters, [&](const auto& parameter) {
+                     return TypeRendering::fixed_byte_array_pointer_extent(parameter.type.value(),
+                                                                            render_context.find_type).has_value();
+                 }));
             collect_source_includes(source, input.file.relative_path);
             if (artifact != artifacts_by_id.end()) {
                 for (const auto& imported_header : artifact->second->imported_library_header_paths) {
@@ -2919,12 +2927,18 @@ private:
                     includes.emplace("#include \"" + path.generic_string() + "\"");
                 }
             }
-            auto definition = artifact != artifacts_by_id.end()
+            const auto declaration_start = GeneratedSourceTextBuilder::function_body_start(source);
+            const auto definition_open = source.find('{', declaration_start);
+            const auto declaration = source.substr(declaration_start, definition_open - declaration_start);
+            const bool re_render_declaration = uses_wrapped_array_signature ||
+                                               declaration.find("(void...)") != std::string_view::npos;
+            const bool has_hidden_return =
+                (artifact != artifacts_by_id.end() && artifact->second->has_hidden_return_parameter) ||
+                (decompilation != decompilations_by_id.end() && decompilation->second->has_hidden_return_parameter);
+            auto definition = artifact != artifacts_by_id.end() && !re_render_declaration
                                   ? std::string{source}
-                                  : GeneratedSourceTextBuilder::render_function_definition(mapped_function, source,
-                                                                                           signature, render_context,
-                                                                                           decompilation != decompilations_by_id.end() &&
-                                                                                               decompilation->second->has_hidden_return_parameter);
+                                  : GeneratedSourceTextBuilder::render_function_definition(
+                                        mapped_function, source, signature, render_context, has_hidden_return);
             if (definition.empty()) {
                 result.native_refresh_entities.push_back(member.entity_id);
                 result.diagnostics.push_back("No complete native C function definition was available for " +
@@ -3341,7 +3355,7 @@ private:
             static_cast<void>(SourceTextRewriter::rewrite_raw_offset_members(
                 definition, maximum_definition_bytes, declared_member_names));
             static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
-                definition, maximum_definition_bytes));
+                definition, maximum_definition_bytes, GeneratedSourceTextBuilder::function_body_start(definition)));
             static_cast<void>(SourceTextRewriter::rewrite_integer_casted_assignment_targets(
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_enum_class_array_indices(

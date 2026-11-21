@@ -210,7 +210,7 @@ public:
                 };
 
                 if (!type.element_type.empty())
-                    add_dependency(type.element_type, true, false);
+                    add_dependency(type.element_type, type.kind != core::DataTypeKind::typedef_type, false);
                 for (const auto& field : type.fields) {
                     const auto* prototype = (type.kind == core::DataTypeKind::structure ||
                                              type.kind == core::DataTypeKind::union_type)
@@ -526,7 +526,7 @@ public:
             // every top-level pointer wrapper as a by-value declaration creates spurious cross-header includes.
             if (type.kind != core::DataTypeKind::pointer && type.kind != core::DataTypeKind::array &&
                 !type.element_type.empty())
-                add_dependency(type.element_type, true);
+                add_dependency(type.element_type, type.kind != core::DataTypeKind::typedef_type);
             for (const auto& field : type.fields) {
                 const auto* prototype = (type.kind == core::DataTypeKind::structure ||
                                          type.kind == core::DataTypeKind::union_type)
@@ -2565,11 +2565,18 @@ public:
     /// @param type_id Canonical type identity requested by the prototype.
     /// @param declarator Parameter name or function name to place after the pointer spelling.
     /// @param context Type lookup and spelling callbacks for the active project.
+    /// @param use_array_wrapper Whether this project definition shares the materialized byte-array representation.
     /// @return A readable pointer declaration or the general declarator result for a complex type.
     [[nodiscard]] static std::string render_signature_type_declaration(std::string_view type_id, std::string declarator,
-                                                                       const GeneratedSourceTextContext& context) {
+                                                                       const GeneratedSourceTextContext& context,
+                                                                       bool use_array_wrapper = false) {
         if (!context.source_type_declaration || !context.find_type)
             return {};
+        if (use_array_wrapper) {
+            if (const auto extent = TypeRendering::fixed_byte_array_pointer_extent(type_id, context.find_type))
+                return "::re::array<undefined1, " + std::to_string(*extent) + "U>*" +
+                       (declarator.empty() ? std::string{} : " " + declarator);
+        }
         const auto root = context.find_type(type_id);
         if (!root || root->kind != core::DataTypeKind::pointer)
             return context.source_type_declaration(type_id, std::move(declarator));
@@ -2633,6 +2640,11 @@ public:
                                         TypeRendering::requires_host_c_linkage(function.name);
         const auto with_host_c_linkage = [use_host_c_linkage, &function, has_hidden_return_parameter](
                                              std::string declaration) {
+            // A native definition can be published without recoverable prototype metadata.
+            static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(declaration));
+            const auto legacy_ellipsis = declaration.find("(void...)");
+            if (legacy_ellipsis != std::string::npos)
+                declaration.erase(legacy_ellipsis + 1U, 4U);
             static_cast<void>(SourceTextRewriter::add_hidden_return_pointer_parameter(
                 declaration, function.name, has_hidden_return_parameter));
             if (!use_host_c_linkage)
@@ -2879,7 +2891,7 @@ public:
                                                   ? constructor_receiver_pointer_type(function, *signature, context)
                                                   : std::nullopt;
                 function_declarator += render_signature_type_declaration(
-                    constructor_type.value_or(parameter.type.value()), parameter_name, context);
+                    constructor_type.value_or(parameter.type.value()), parameter_name, context, !function.external);
                 // C-callable imported APIs can be emitted with fewer actual arguments than their recovered
                 // prototypes (for example, indirect jumps that Ghidra prints as FlsGetValue()). Give external
                 // stubs value-initialized defaults so C++ accepts those source call sites while retaining the
@@ -2901,7 +2913,7 @@ public:
             // function returning a callback. Passing `name(function_args)` lets nested pointer/array precedence
             // render the valid form `(*name(function_args))(callback_args)`.
             auto result = render_signature_type_declaration(signature->return_type.value(),
-                                                            std::move(function_declarator), context);
+                                                            std::move(function_declarator), context, !function.external);
             if (result.empty()) {
                 // A missing type descriptor must not undo the name correction that remains possible from source text.
                 const auto replacement_name = !member_function && native_qualification_matches_function_namespace

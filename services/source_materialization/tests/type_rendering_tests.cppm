@@ -65,6 +65,57 @@ TEST(SourceMaterializationTypeRendering, PreservesRecoveredPointerToArrayDeclara
     EXPECT_EQ(source::TypeRendering::source_spelling("undefined1(*)[1048577]", resolve), "std::uint8_t");
 }
 
+TEST(SourceMaterializationTypeRendering, SharesFixedByteArrayPointerSpellingAcrossFunctionBoundaries) {
+    core::DataTypeDescriptor byte;
+    byte.id = "type.undefined1";
+    byte.name = "undefined1";
+    byte.kind = core::DataTypeKind::unsigned_integer;
+    byte.size = 1U;
+    core::DataTypeDescriptor array;
+    array.id = "test.array";
+    array.kind = core::DataTypeKind::array;
+    array.element_type = byte.id;
+    array.element_count = 32U;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "test.pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = array.id;
+    const auto resolve = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+        for (const auto* candidate : {&byte, &array, &pointer})
+            if (candidate->id == id)
+                return candidate;
+        return nullptr;
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_declaration = [&](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    using Builder = source::GeneratedSourceTextBuilder;
+    EXPECT_EQ(Builder::render_signature_type_declaration(pointer.id, "block", context, true),
+              "::re::array<undefined1, 32U>* block");
+    EXPECT_EQ(Builder::render_signature_type_declaration("undefined1(*)[32]", "select(int4 i)", context, true),
+              "::re::array<undefined1, 32U>* select(int4 i)");
+    EXPECT_EQ(Builder::render_signature_type_declaration("int4(*)[32]", "block", context, true),
+              "int4 (*block)[32]");
+    EXPECT_EQ(Builder::render_signature_type_declaration("undefined1(*)[32]", "block", context),
+              "undefined1 (*block)[32]");
+
+    core::FunctionSnapshot function;
+    function.name = "select_block";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"undefined1(*)[32]"};
+    signature.parameters.push_back({.name = "block", .type = core::DataTypeId{pointer.id}});
+    constexpr std::string_view native =
+        "::undefined1 (*select_block(undefined1 (*block)[32]))[32]\n{ return block; }";
+    const auto declaration = "::re::array<undefined1, 32U>* select_block(::re::array<undefined1, 32U>* block)";
+    const auto header = Builder::render_function_header(function, native, signature, context);
+    EXPECT_NE(header.find(std::string{declaration} + ";"), std::string::npos) << header;
+    EXPECT_EQ(Builder::render_function_definition(function, native, signature, context),
+              std::string{declaration} + " { return block; }");
+}
+
 TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWithoutReadingTheBody) {
     const auto names = source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(
         "#include \"types/builtins.h\"\nnamespace recovered {\n"
@@ -111,6 +162,22 @@ TEST(SourceMaterializationTypeRendering, ExtractsNativeThiscallReceiverPointeeIn
     EXPECT_FALSE(source::GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(
                      "void_t __cdecl api::Owner::run(api::Owner_* param_1) { return; }")
                      .has_value());
+}
+
+TEST(SourceMaterializationTypeRendering, RendersNativeCompilerTypeIdAndEllipsisWithoutMetadata) {
+    core::FunctionSnapshot function;
+    function.name = "forward";
+    const source::GeneratedSourceTextContext context{};
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, "void forward(type.pdb.primitive.void_pointer *out) { }", std::nullopt, context);
+    EXPECT_NE(header.find("void forward(void_t* *out);"), std::string::npos) << header;
+    const auto variadic = source::GeneratedSourceTextBuilder::render_function_definition(
+        function, "void forward(void...) { }", std::nullopt, context);
+    EXPECT_EQ(variadic, "void forward(...) { }");
+    const auto no_type = [](std::string_view) -> const core::DataTypeDescriptor* { return nullptr; };
+    EXPECT_EQ(source::TypeRendering::source_spelling("type.pdb.primitive.void_pointer", no_type), "void_t*");
+    EXPECT_EQ(source::TypeRendering::source_declaration("type.pdb.primitive.void_pointer", "arg", no_type),
+              "void_t* arg");
 }
 
 /// Verifies prototype recovery preserves nested pointer-to-array declarators and ignores their internal commas.
@@ -2398,9 +2465,23 @@ TEST(SourceMaterializationTypeRendering, PreservesEmbeddedLayoutWhenBreakingAlia
         type_source_file("embedded", "types/z.h", {embedded.id, back_reference.id}, 0U),
     };
     const auto plan = source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(files, types);
-    EXPECT_FALSE(plan.omitted_dependencies.contains("types/a.h"));
-    ASSERT_TRUE(plan.omitted_dependencies.contains("types/z.h"));
-    EXPECT_TRUE(plan.omitted_dependencies.at("types/z.h").contains("types/a.h"));
+    EXPECT_TRUE(plan.omitted_dependencies.empty());
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = files,
+        .find_type = resolve,
+        .source_type_spelling = [&](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+    };
+    const auto alias_header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        std::span<const core::DataTypeDescriptor>{types}.subspan(1U), "types/z.h", context);
+    EXPECT_NE(alias_header.find("struct Owner;"), std::string::npos) << alias_header;
+    EXPECT_NE(alias_header.find("using OwnerAlias = ::Owner;"), std::string::npos) << alias_header;
+    EXPECT_EQ(alias_header.find("#include \"types/a.h\""), std::string::npos) << alias_header;
 }
 
 /// Verifies an omitted imported pointer typedef is expanded to its forward-declarable aggregate target in fields.

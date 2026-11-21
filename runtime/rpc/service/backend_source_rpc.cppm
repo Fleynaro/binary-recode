@@ -39,7 +39,8 @@ namespace detail {
 /// @param pages Outgoing reference pages for machine-level call instructions.
 /// @return Sorted, unique targets only for references that are both call edges and external locations.
 [[nodiscard]] std::vector<core::Address>
-external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> pages);
+external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> pages,
+                                          bool include_migrated_import_links = false);
 } // namespace detail
 
 namespace api = recode::runtime::api;

@@ -44,6 +44,31 @@ public:
             return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
 
         auto return_type = declaration_prefix(request.source, name_offset);
+        const auto nested_return = return_type.rfind('(');
+        if (nested_return != std::string::npos) {
+            auto pointer = return_type.substr(nested_return + 1U);
+            trim(pointer);
+            if (pointer.empty() || pointer.front() != '*')
+                return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+            pointer.erase(0U, 1U);
+            strip_declaration_modifiers(pointer);
+            if (!pointer.empty())
+                return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+            const auto array_suffix = request.source.find_first_not_of(" \t\r\n", close + 1U);
+            if (array_suffix == std::string_view::npos || request.source[array_suffix] != ')')
+                return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+            const auto extent_start = request.source.find_first_not_of(" \t\r\n", array_suffix + 1U);
+            if (extent_start == std::string_view::npos || request.source[extent_start] != '[')
+                return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+            const auto extent_end = request.source.find(']', extent_start + 1U);
+            if (extent_end == std::string_view::npos ||
+                request.source.find_first_not_of(" \t\r\n", extent_end + 1U) !=
+                    request.source.find('{', close + 1U))
+                return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+            return_type.resize(nested_return);
+            return_type += "(*)";
+            return_type.append(request.source.substr(extent_start, extent_end - extent_start + 1U));
+        }
         strip_declaration_modifiers(return_type);
         if (return_type.empty())
             return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
@@ -147,16 +172,37 @@ public:
             return std::nullopt;
         };
 
-        const auto return_type_id = resolve_return_type(std::move(return_type));
+        const auto return_type_id = nested_return != std::string::npos ? resolve_type(return_type)
+                                                                      : resolve_return_type(std::move(return_type));
         if (!return_type_id)
             return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
-        const auto parsed_parameters = TypeRendering::parse_source_parameters(
-            request.source.substr(open + 1U, close - open - 1U));
+        auto parameter_text = request.source.substr(open + 1U, close - open - 1U);
+        const auto trim_view = [](std::string_view text) {
+            const auto first = text.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::string_view{};
+            return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1U);
+        };
+        parameter_text = trim_view(parameter_text);
+        const bool variadic = parameter_text.ends_with("...");
+        if (variadic) {
+            parameter_text = trim_view(parameter_text.substr(0U, parameter_text.size() - 3U));
+            if (parameter_text == "void")  // Legacy native spelling for an ellipsis-only signature.
+                parameter_text = {};
+            else if (parameter_text.ends_with(',')) {
+                parameter_text = trim_view(parameter_text.substr(0U, parameter_text.size() - 1U));
+                if (parameter_text.empty() || parameter_text == "void")
+                    return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+            } else if (!parameter_text.empty())
+                return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
+        }
+        const auto parsed_parameters = TypeRendering::parse_source_parameters(parameter_text);
         if (!parsed_parameters)
             return std::optional<core::SourceMaterializationFunctionSignatureRecovery>{};
 
         core::FunctionSignature signature;
         signature.return_type = *return_type_id;
+        signature.variadic = variadic;
         signature.source = "generated_source";
         signature.parameters.reserve(parsed_parameters->size());
         for (std::uint32_t ordinal{}; ordinal < parsed_parameters->size(); ++ordinal) {

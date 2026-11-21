@@ -32506,18 +32506,20 @@ void PrintC::emitPrototypeOutput(const FuncProto* proto, const Funcdata* fd) {
 void PrintC::emitPrototypeInputs(const FuncProto* proto) {
     int4 sz = proto->numParams();
 
-    if (sz == 0)
+    bool printed_parameter = false;
+    if (sz == 0 && !option_cpp_features)
         emit->print(KEYWORD_VOID, EmitMarkup::keyword_color);
     else {
-        bool printComma = false;
         for (int4 i = 0; i < sz; ++i) {
-            if (printComma)
+            if (!option_cpp_features && printed_parameter)
                 emit->print(COMMA);
             ProtoParameter* param = proto->getParam(i);
             if (isSet(hide_thisparam) && param->isThisPointer())
                 continue;
+            if (option_cpp_features && printed_parameter)
+                emit->print(COMMA);
             Symbol* sym = param->getSymbol();
-            printComma = true;
+            printed_parameter = true;
             if (sym != (Symbol*)0)
                 emitVarDecl(sym);
             else {
@@ -32530,9 +32532,11 @@ void PrintC::emitPrototypeInputs(const FuncProto* proto) {
         }
     }
     if (proto->isDotdotdot()) {
-        if (sz != 0)
+        if (option_cpp_features ? printed_parameter : sz != 0)
             emit->print(COMMA);
         emit->print(DOTDOTDOT);
+    } else if (option_cpp_features && !printed_parameter) {
+        emit->print(KEYWORD_VOID, EmitMarkup::keyword_color);
     }
 }
 

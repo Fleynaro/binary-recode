@@ -2069,14 +2069,24 @@ public:
     [[nodiscard]] static bool rewrite_native_type_id_spellings(std::string& source) {
         constexpr std::string_view native_void_pointer{"type.pdb.primitive.void_pointer"};
         constexpr std::string_view source_void_pointer{"void_t*"};
-        bool changed{};
-        for (std::size_t cursor{};
-             (cursor = source.find(native_void_pointer, cursor)) != std::string::npos;
-             cursor += source_void_pointer.size()) {
-            source.replace(cursor, native_void_pointer.size(), source_void_pointer);
-            changed = true;
-        }
-        return changed;
+        if (source.find(native_void_pointer) == std::string::npos)
+            return false;
+        std::vector<std::size_t> offsets;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t begin, std::size_t end) {
+            const auto view = std::string_view{source};
+            if (view.substr(begin, end - begin) != "type" ||
+                (begin != 0U && source[begin - 1U] == '.') ||
+                !view.substr(begin).starts_with(native_void_pointer))
+                return true;
+            const auto suffix = begin + native_void_pointer.size();
+            if (suffix == source.size() || (std::isalnum(static_cast<unsigned char>(source[suffix])) == 0 &&
+                source[suffix] != '_' && source[suffix] != '.'))
+                offsets.push_back(begin);
+            return true;
+        }));
+        for (auto offset = offsets.rbegin(); offset != offsets.rend(); ++offset)
+            source.replace(*offset, native_void_pointer.size(), source_void_pointer);
+        return !offsets.empty();
     }
 
     /// Rewrites native C type identifiers to the collision-resolved spellings emitted by this source project.
@@ -3093,10 +3103,12 @@ public:
     /// This makes whole-vector p-code reads and writes representable in C++ while preserving storage extent.
     /// @param source One generated function definition.
     /// @param maximum_output_bytes Hard output bound after declaration expansion.
+    /// @param declaration_start Offset past any generated namespace and storage declarations.
     /// @return True when one or more fixed byte-array declarations were rewritten.
     [[nodiscard]] static bool rewrite_fixed_undefined1_arrays(std::string& source,
-                                                               std::size_t maximum_output_bytes) {
-        std::size_t cursor{};
+                                                               std::size_t maximum_output_bytes,
+                                                               std::size_t declaration_start = 0U) {
+        std::size_t cursor = declaration_start;
         std::size_t body_start = std::string::npos;
         while (cursor < source.size()) {
             if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
@@ -3155,7 +3167,7 @@ public:
             const auto [extent_end, extent_error] =
                 std::from_chars(extent_text.data(), extent_text.data() + extent_text.size(), extent);
             if (extent_error != std::errc{} || extent_end != extent_text.data() + extent_text.size() || extent == 0U ||
-                extent > 64U)
+                extent > TypeRendering::maximum_wrapped_byte_array_extent || extent_text.starts_with('0'))
                 return std::nullopt;
             while (position < body.size() &&
                    std::isspace(static_cast<unsigned char>(body[position])) != 0)

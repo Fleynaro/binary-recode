@@ -16,6 +16,8 @@ When a native function artifact has no persisted signature, header regeneration 
 
 Function declaration rendering skips generated storage declarations and leading diagnostic comments before locating the definition. Signature recovery preserves verified native pointer depth and transient pointer-to-array declarators, keeping their extent and precedence in headers. The array rewriter also preserves the full indirection depth of reversed native pointer-to-array spellings. The generated prelude supplies exact-width storage for anonymous unknown-width byte scalars and exact integral subscript overloads for `re::array`.
 
+Internal function declarations and definitions share the `re::array` spelling for pointers to fixed native `undefined1` arrays of up to 64 elements. Other arrays and external signatures retain their ordinary declarators. A typedef that names a forward-declarable tag acquires the declaration of that tag. A user of the complete layout still acquires its defining header.
+
 For an address-resolved import with a concrete object-pointer parameter, an argument explicitly erased to `void*` can be converted back with `static_cast`. This rule requires the verified import spelling and an identifiable cast expression at the corresponding parameter position. The parameter type comes from the canonical type graph, including typedef chains.
 
 Function prototypes that return a pointer to a GZF function type use that type's generated alias. This keeps the callback return type readable and avoids nesting its pointer declarator inside an implicit `__thiscall` method declarator.

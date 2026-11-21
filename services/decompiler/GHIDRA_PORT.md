@@ -1,5 +1,9 @@
 # Ghidra Port Evidence
 
+## C++ variadic function declarations
+
+Ghidra's [`PrintC::emitPrototypeInputs`](../../Ghidra/Features/Decompiler/src/decompile/cpp/printc.cc) prints `void` for an empty fixed parameter list before printing the variadic marker. ReCode's [C printer](src/interface_runtime.cppm) retains the upstream path for native C output. C++ mode bases separators on the parameters it actually emitted and prints `(...)` for an ellipsis-only prototype. The [native data tests](tests/decompiler_datatests.cppm) cover the C++ spelling and a variadic prototype with one fixed parameter. The change affects declaration text and does not change native parameter storage or the function model.
+
 ## Mapped-Region Boundary Reads
 
 **Status: targeted compatibility fix, validated by GTA5 retry pending.** ReCode's project memory provider requires an

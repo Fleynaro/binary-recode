@@ -922,6 +922,8 @@ public:
             if (!type && is_ghidra_null_type_identity(current_id))
                 return "void_t";
             if (!type) {
+                if (current_id == "type.pdb.primitive.void_pointer")
+                    return "void_t*";
                 if (const auto array_pointer = unresolved_pointer_to_array(current_id))
                     return std::string{array_pointer->first} + " (*)[" + std::string{array_pointer->second} + "]";
                 if (const auto native = unresolved_source_type(current_id))
@@ -1009,6 +1011,8 @@ public:
             if (!type && is_ghidra_null_type_identity(current_id))
                 return append_declarator("void_t", current_declarator);
             if (!type) {
+                if (current_id == "type.pdb.primitive.void_pointer")
+                    return append_declarator("void_t*", current_declarator);
                 if (const auto array_pointer = unresolved_pointer_to_array(current_id))
                     return std::string{array_pointer->first} + " (*" + current_declarator + ")[" +
                            std::string{array_pointer->second} + "]";
@@ -1262,6 +1266,39 @@ public:
             return result;
         };
         return spelling(spelling, id).first;
+    }
+
+    static constexpr std::size_t maximum_wrapped_byte_array_extent = 64U;
+
+    /// Returns the extent of a native pointer to one fixed decompiler byte array.
+    /// This is the ABI form shared with the materializer's assignable local byte arrays.
+    template <typename Resolver>
+    [[nodiscard]] static std::optional<std::size_t>
+    fixed_byte_array_pointer_extent(std::string_view id, const Resolver& resolve) {
+        const auto is_byte_spelling = [](std::string_view name) {
+            if (name.starts_with("::"))
+                name.remove_prefix(2U);
+            return name == "undefined1";
+        };
+        if (const auto* pointer = resolve(id)) {
+            if (pointer->kind != core::DataTypeKind::pointer)
+                return std::nullopt;
+            const auto* array = resolve(pointer->element_type);
+            if (!array || array->kind != core::DataTypeKind::array ||
+                array->element_count == 0U || array->element_count > maximum_wrapped_byte_array_extent)
+                return std::nullopt;
+            const auto* element = resolve(array->element_type);
+            if (array->element_type == "type.undefined1" ||
+                (element && element->size == 1U && is_byte_spelling(element->name)))
+                return static_cast<std::size_t>(array->element_count);
+            return std::nullopt;
+        }
+        const auto native = unresolved_pointer_to_array(id);
+        if (!native || !is_byte_spelling(native->first))
+            return std::nullopt;
+        std::size_t extent{};
+        std::from_chars(native->second.data(), native->second.data() + native->second.size(), extent);
+        return extent <= maximum_wrapped_byte_array_extent ? std::optional{extent} : std::nullopt;
     }
 
 private:

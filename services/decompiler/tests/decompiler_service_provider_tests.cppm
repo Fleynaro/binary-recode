@@ -3581,6 +3581,7 @@ TEST(DecompilerServicePrototypeProvider, UnlocksImportedPartialPrototypeWithUnkn
 
     ASSERT_TRUE(imported);
     EXPECT_TRUE(imported->infer_inputs);
+    EXPECT_EQ(imported->return_type, "type.undefined8");
     ASSERT_EQ(imported->parameters.size(), 1U);
     EXPECT_EQ(imported->parameters.front().type_name, "type.int4");
 
@@ -3591,6 +3592,7 @@ TEST(DecompilerServicePrototypeProvider, UnlocksImportedPartialPrototypeWithUnkn
     const auto user = user_provider.prototype_at(root.key.entry.offset);
     ASSERT_TRUE(user);
     EXPECT_FALSE(user->infer_inputs);
+    EXPECT_EQ(user->return_type, "type.void");
 
     imported_signature.source = "pdb";
     root.signature = imported_signature;
@@ -3598,6 +3600,7 @@ TEST(DecompilerServicePrototypeProvider, UnlocksImportedPartialPrototypeWithUnkn
     const auto pdb = pdb_provider.prototype_at(root.key.entry.offset);
     ASSERT_TRUE(pdb);
     EXPECT_FALSE(pdb->infer_inputs);
+    EXPECT_EQ(pdb->return_type, "type.void");
 }
 
 /// Keeps a known non-empty imported thunk ABI fixed even when its saved convention label is unknown.
@@ -3829,6 +3832,7 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
     const auto recovered_ordinary_callee = inferred.prototype_at(ordinary_callee.key.entry.offset);
     ASSERT_TRUE(recovered_ordinary_callee);
     EXPECT_EQ(recovered_ordinary_callee->return_type, "type.undefined8");
+    EXPECT_FALSE(recovered_ordinary_callee->infer_inputs);
     ASSERT_EQ(recovered_ordinary_callee->parameters.size(), 6U);
     EXPECT_EQ(recovered_ordinary_callee->parameters[0].type_name, "type.int8");
     EXPECT_EQ(recovered_ordinary_callee->parameters[5].type_name, "type.float4");

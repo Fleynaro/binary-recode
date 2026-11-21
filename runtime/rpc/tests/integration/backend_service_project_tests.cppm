@@ -69,12 +69,19 @@ TEST(RuntimeRpcSourceCallResolution, ExtractsOnlyExactExternalCallTargets) {
     external_data.location_kind = core::ReferenceLocationKind::external;
     external_data.external = true;
 
+    auto migrated_import_link = imported_call;
+    migrated_import_link.target = core::Address{core::AddressSpaceId{"ghidra-key"}, 0x5000000000000043ULL};
+    migrated_import_link.kind = core::ReferenceKind::data;
+
     core::ReferencePage page;
-    page.references = {imported_call, duplicate_imported_call, in_image_call, external_data};
+    page.references = {imported_call, duplicate_imported_call, in_image_call, external_data, migrated_import_link};
     const std::array pages{page};
 
     EXPECT_EQ(recode::runtime::rpc::service::detail::external_call_targets_from_callsite_pages(pages),
               (std::vector<core::Address>{imported_target}));
+    EXPECT_EQ(recode::runtime::rpc::service::detail::external_call_targets_from_callsite_pages(pages, true),
+              (std::vector<core::Address>{imported_target,
+                                          {core::AddressSpaceId{"ghidra-external"}, 0x5000000000000043ULL}}));
 }
 namespace {
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
