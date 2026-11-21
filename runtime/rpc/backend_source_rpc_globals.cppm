@@ -2430,15 +2430,270 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     ArtifactChangeSet changes;
     changes.changed_files.push_back(file.relative_path);
     changes.invalidated_files.push_back(file.relative_path);
-    for (auto& companion : companion_outputs) {
-        publish_materialized_source_file(companion);
-        changes.changed_files.push_back(companion.relative_path);
-        changes.invalidated_files.push_back(companion.relative_path);
+    std::vector<core::GeneratedSourceFileMember> definition_members;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::declaration)
+            definition_members.push_back(
+                {core::GeneratedSourceEntityKind::global, member.entity_id,
+                 core::GeneratedSourceEntityRole::definition});
+    if (!definition_members.empty()) {
+        auto current_query = context_.project_state.facade->query();
+        std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
+        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
+            const auto count = std::min(owner_batch_size, definition_members.size() - offset);
+            const auto owners = current_query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve global definition ownership: " + owners.error().message};
+            for (const auto& owner : *owners)
+                owners_by_member.insert_or_assign(owner.member, owner.file_id);
+        }
+        std::vector<core::GeneratedSourceFileMember> unowned;
+        for (const auto& member : definition_members)
+            if (!owners_by_member.contains(member))
+                unowned.push_back(member);
+        if (!unowned.empty()) {
+            auto default_path = core::generated_global_definition_relative_path(file.relative_path).generic_string();
+            if (default_path.empty())
+                default_path = "globals/definitions/default.cpp";
+            const auto existing = current_query->generated_source_file_by_path(default_path);
+            if (!existing)
+                throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
+                                           existing.error().message};
+            core::GeneratedSourceFile layout;
+            if (existing->has_value()) {
+                layout = existing->value();
+            } else {
+                layout.id = core::generated_global_definition_source_identity(file.id).id;
+                layout.relative_path = default_path;
+                layout.kind = core::GeneratedSourceFileKind::implementation;
+            }
+            for (const auto& member : unowned)
+                if (std::ranges::find(layout.members, member) == layout.members.end())
+                    layout.members.push_back(member);
+            const auto committed = context_.project_state.facade->mutate_generated_source_files(
+                {layout}, {}, current_query->current_revision());
+            if (!committed)
+                throw RpcError{-32001, "Unable to persist the default global definition layout: " +
+                                           committed.error().message};
+            current_query = context_.project_state.facade->query();
+        }
+        std::set<std::string, std::less<>> definition_file_ids;
+        for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
+            const auto count = std::min(owner_batch_size, definition_members.size() - offset);
+            const auto owners = current_query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to reload global definition owners: " + owners.error().message};
+            for (const auto& owner : *owners)
+                definition_file_ids.emplace(owner.file_id);
+        }
+        const std::vector<std::string> ids{definition_file_ids.begin(), definition_file_ids.end()};
+        const auto layouts = current_query->generated_source_files_by_identity(ids);
+        if (!layouts)
+            throw RpcError{-32001, "Unable to read current global definition layouts: " + layouts.error().message};
+        for (const auto& definition_layout : *layouts) {
+            publish_function_file_layout(definition_layout);
+            changes.changed_files.push_back(definition_layout.relative_path);
+            changes.invalidated_files.push_back(definition_layout.relative_path);
+        }
+    } else {
+        for (auto& companion : companion_outputs) {
+            publish_materialized_source_file(companion);
+            changes.changed_files.push_back(companion.relative_path);
+            changes.invalidated_files.push_back(companion.relative_path);
+        }
     }
     changes.source_version = source_version();
     changes.revision = changes.source_version;
     return changes;
 }
+/// Rebuilds global definition blocks into the generic `.cpp` layout that owns their definition roles.
+core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definition_file_layout(
+    const core::GeneratedSourceFile& file) const {
+    if (file.kind != core::GeneratedSourceFileKind::implementation)
+        throw RpcError{-32602, "Global definitions require a generated .cpp file."};
+    if (!context_.project_state.facade)
+        throw RpcError{-32001, "A project must be open before publishing global definitions."};
+    const auto live_query = context_.project_state.facade->query();
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        throw RpcError{-32001, "Unable to pin the global definition layout snapshot."};
+
+    std::vector<core::GeneratedSourceFileMember> declaration_members;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            declaration_members.push_back(
+                {core::GeneratedSourceEntityKind::global, member.entity_id,
+                 core::GeneratedSourceEntityRole::declaration});
+    if (declaration_members.empty())
+        return {};
+
+    std::map<std::string, std::string, std::less<>> declaration_paths_by_id;
+    constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+    for (std::size_t offset{}; offset < declaration_members.size(); offset += owner_batch_size) {
+        const auto count = std::min(owner_batch_size, declaration_members.size() - offset);
+        const auto owners = query->generated_source_member_owners(
+            std::span<const core::GeneratedSourceFileMember>{declaration_members}.subspan(offset, count));
+        if (!owners)
+            throw RpcError{-32001, "Unable to resolve global declaration owners: " + owners.error().message};
+        for (const auto& owner : *owners)
+            declaration_paths_by_id.insert_or_assign(owner.file_id, owner.relative_path);
+    }
+    std::vector<std::string> declaration_file_ids;
+    declaration_file_ids.reserve(declaration_paths_by_id.size());
+    for (const auto& [id, unused_path] : declaration_paths_by_id) {
+        static_cast<void>(unused_path);
+        declaration_file_ids.push_back(id);
+    }
+    const auto declaration_files = query->generated_source_files_by_identity(declaration_file_ids);
+    if (!declaration_files)
+        throw RpcError{-32001, "Unable to read global declaration layouts: " + declaration_files.error().message};
+
+    struct Block final {
+        std::string bytes;
+        std::uint32_t original_line{};
+        std::vector<core::SourceMapEntry> mappings;
+    };
+    std::map<std::string, Block, std::less<>> blocks_by_global;
+    std::set<std::string, std::less<>> includes;
+    core::SourceMaterializedFile output;
+    output.file_id = file.id;
+    output.source_identity = {file.id};
+    output.relative_path = file.relative_path;
+    output.file_kind = core::GeneratedSourceFileKind::implementation;
+    output.generation = std::max<std::uint64_t>(1U, source_version());
+    output.project_revision = source_version();
+    output.readiness = core::SourceMaterializationReadiness::current;
+    output.dependency_coverage = core::SourceDependencyCoverage::complete;
+
+    for (const auto& declaration : *declaration_files) {
+        if (declaration.kind != core::GeneratedSourceFileKind::header)
+            throw RpcError{-32001, "A global declaration owner is not a generated header."};
+        std::vector<core::SourceMaterializedFile> companions;
+        static_cast<void>(materialize_generated_source_header_file(
+            declaration, std::nullopt, {}, false, nullptr, true, nullptr, nullptr, std::addressof(companions)));
+        const auto companion = std::ranges::find(
+            companions, core::generated_global_definition_source_identity(declaration.id).id,
+            &core::SourceMaterializedFile::file_id);
+        if (companion == companions.end())
+            throw RpcError{-32001, "Unable to materialize definitions for global declaration file " +
+                                       declaration.relative_path};
+        std::size_t cursor{};
+        while (cursor < companion->content.size()) {
+            const auto line_end = companion->content.find('\n', cursor);
+            const auto end = line_end == std::string::npos ? companion->content.size() : line_end;
+            auto line = std::string_view{companion->content}.substr(cursor, end - cursor);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                line.remove_prefix(1U);
+            if (line.starts_with("#include "))
+                includes.emplace(line);
+            cursor = line_end == std::string::npos ? companion->content.size() : line_end + 1U;
+        }
+        for (const auto& member : file.members) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                member.role != core::GeneratedSourceEntityRole::definition)
+                continue;
+            const std::string marker = "// <recode-global id=\"" + member.entity_id + "\">";
+            const auto marker_position = companion->content.find(marker);
+            if (marker_position == std::string::npos)
+                continue;
+            const auto previous_newline = companion->content.rfind('\n', marker_position);
+            const auto start = previous_newline == std::string::npos ? 0U : previous_newline + 1U;
+            constexpr std::string_view end_marker{"// </recode-global>"};
+            const auto close = companion->content.find(end_marker, marker_position + marker.size());
+            if (close == std::string::npos)
+                throw RpcError{-32001, "A generated global definition has an unclosed marker: " + member.entity_id};
+            const auto close_line_end = companion->content.find('\n', close);
+            const auto block_end = close_line_end == std::string::npos ? companion->content.size() : close_line_end + 1U;
+            Block block;
+            block.bytes = companion->content.substr(start, block_end - start);
+            block.original_line = static_cast<std::uint32_t>(
+                std::ranges::count(std::string_view{companion->content}.substr(0U, start), '\n'));
+            for (const auto& mapping : companion->source_map)
+                if (mapping.entity_kind == core::SourceMaterializationEntityKind::global &&
+                    mapping.entity_id == member.entity_id)
+                    block.mappings.push_back(mapping);
+            blocks_by_global.insert_or_assign(member.entity_id, std::move(block));
+        }
+        if (companion->readiness != core::SourceMaterializationReadiness::current)
+            output.readiness = core::SourceMaterializationReadiness::partial;
+        if (companion->dependency_coverage != core::SourceDependencyCoverage::complete)
+            output.dependency_coverage = core::SourceDependencyCoverage::partial;
+        for (const auto& dependency : companion->dependencies)
+            if (std::ranges::find(output.dependencies, dependency) == output.dependencies.end())
+                output.dependencies.push_back(dependency);
+        for (auto included : companion->included_source_files)
+            if (std::ranges::find(output.included_source_files, included) == output.included_source_files.end())
+                output.included_source_files.push_back(std::move(included));
+        const core::SourceFileIdentity declaration_identity{declaration.id};
+        if (std::ranges::find(output.included_source_files, declaration_identity) ==
+            output.included_source_files.end())
+            output.included_source_files.push_back(declaration_identity);
+    }
+
+    std::vector<core::GeneratedSourceFileMember> ordered_members;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            ordered_members.push_back(member);
+    if (file.order_mode == core::GeneratedSourceOrderMode::automatic && ordered_members.size() > 1U) {
+        std::vector<std::string> ids;
+        ids.reserve(ordered_members.size());
+        for (const auto& member : ordered_members)
+            ids.push_back(member.entity_id);
+        std::map<std::string, std::string, std::less<>> names;
+        constexpr auto name_batch_size = core::contracts::maximum_project_model_symbol_name_lookup_count;
+        for (std::size_t offset{}; offset < ids.size(); offset += name_batch_size) {
+            const auto count = std::min(name_batch_size, ids.size() - offset);
+            const auto page = query->symbol_names_checked(std::span<const std::string>{ids}.subspan(offset, count));
+            if (!page)
+                throw RpcError{-32001, "Unable to sort generated global definitions: " + page.error().message};
+            for (const auto& item : *page)
+                names.emplace(item.symbol_id, item.name);
+        }
+        std::ranges::stable_sort(ordered_members, [&](const auto& left, const auto& right) {
+            const auto left_name = names.find(left.entity_id);
+            const auto right_name = names.find(right.entity_id);
+            const auto left_key = left_name == names.end() ? std::string_view{left.entity_id}
+                                                            : std::string_view{left_name->second};
+            const auto right_key = right_name == names.end() ? std::string_view{right.entity_id}
+                                                              : std::string_view{right_name->second};
+            return std::tie(left_key, left.entity_id) < std::tie(right_key, right.entity_id);
+        });
+    }
+    output.content = "// Generated by ReCode C++23 source projection.\n";
+    for (const auto& include : includes)
+        output.content += include + "\n";
+    if (!includes.empty())
+        output.content.push_back('\n');
+    for (const auto& member : ordered_members) {
+        const auto block = blocks_by_global.find(member.entity_id);
+        if (block == blocks_by_global.end())
+            throw RpcError{-32001, "Generated global definition file is missing member " + member.entity_id};
+        const auto new_start_line = static_cast<std::uint32_t>(std::ranges::count(output.content, '\n'));
+        output.content += block->second.bytes;
+        const auto line_delta = static_cast<std::int64_t>(new_start_line) - block->second.original_line;
+        for (auto mapping : block->second.mappings) {
+            mapping.file_id = file.id;
+            mapping.relative_path = file.relative_path;
+            mapping.file_generation = output.generation;
+            const auto shift = [line_delta](std::uint32_t line) {
+                return static_cast<std::uint32_t>(std::max<std::int64_t>(
+                    0, static_cast<std::int64_t>(line) + line_delta));
+            };
+            mapping.start_line = shift(mapping.start_line);
+            mapping.end_line = shift(mapping.end_line);
+            output.source_map.push_back(std::move(mapping));
+        }
+    }
+    output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
+    return output;
+}
+
 [[nodiscard]] JsonValue BackendSourceRpcService::queue_global_source_file(std::string_view symbol_id) const {
     telemetry::Span span{"source.global_source_file.queue", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
@@ -2577,10 +2832,26 @@ JsonValue::Array BackendSourceRpcService::generated_global_source_entries(
         throw RpcError{-32001, "A current generated source-file record is required for global source mapping."};
     std::string composed_source;
     if (source_override.empty()) {
-        core::SourceMaterializedFile composed;
-        static_cast<void>(materialize_generated_source_header_file(*file_layout, std::nullopt, {}, false,
-                                                                   std::addressof(composed)));
-        composed_source = std::move(composed.content);
+        if (file_layout->kind == core::GeneratedSourceFileKind::header) {
+            core::SourceMaterializedFile composed;
+            static_cast<void>(materialize_generated_source_header_file(*file_layout, std::nullopt, {}, false,
+                                                                       std::addressof(composed)));
+            composed_source = std::move(composed.content);
+        } else {
+            constexpr std::uintmax_t maximum_global_map_source_bytes{64U * 1024U * 1024U};
+            const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                                std::filesystem::path{file_layout->relative_path};
+            std::error_code error;
+            const auto size = std::filesystem::file_size(target, error);
+            if (error || size > maximum_global_map_source_bytes)
+                throw RpcError{-32001, "Unable to read the bounded generated global-definition source."};
+            std::ifstream input{target, std::ios::binary};
+            if (!input)
+                throw RpcError{-32001, "Unable to open the generated global-definition source for mapping."};
+            composed_source.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+            if (composed_source.size() != size)
+                throw RpcError{-32001, "Generated global-definition source changed while being mapped."};
+        }
     }
     const auto source = source_override.empty() ? std::string_view{composed_source} : source_override;
     span.attribute("recode.source.global_header.entry_map.source_bytes", static_cast<std::int64_t>(source.size()));

@@ -797,6 +797,10 @@ public:
                                       const std::unordered_set<std::string>* superseded_function_header_paths =
                                           nullptr) const;
 
+    /// Rebuilds global definition blocks into their generic implementation layout.
+    [[nodiscard]] core::SourceMaterializedFile
+    materialize_global_definition_file_layout(const core::GeneratedSourceFile& file) const;
+
     /// Records a bounded recent marker after one complete function-owned file was published.
     /// Source-tree inventory still checks that both assigned role paths exist before reporting a function complete.
     void mark_function_file_members_materialized(const core::GeneratedSourceFile& file) const;

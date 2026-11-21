@@ -234,6 +234,7 @@ struct GeneratedSourceMemberMove final {
     if (!query)
         throw RpcError{-32001, "Unable to pin a consistent generated-source layout snapshot"};
     std::optional<core::GeneratedSourceFile> resolved;
+    std::string requested_path;
     if (const auto* id = params.find("fileId"); id != nullptr) {
         if (!id->is_string() || id->string().empty())
             throw RpcError{-32602, "fileId must be a nonempty string"};
@@ -244,12 +245,59 @@ struct GeneratedSourceMemberMove final {
     } else if (const auto* path = params.find("relativePath"); path != nullptr) {
         if (!path->is_string() || path->string().empty())
             throw RpcError{-32602, "relativePath must be a nonempty string"};
+        requested_path = path->string();
         const auto file = query->generated_source_file_by_path(path->string());
         if (!file)
             throw RpcError{-32001, "Unable to read generated source layout: " + file.error().message};
         resolved = *file;
     } else {
         throw RpcError{-32602, "fileId or relativePath is required"};
+    }
+    if (!resolved && !requested_path.empty() && requested_path.ends_with(".cpp")) {
+        core::GeneratedSourceFile candidate;
+        candidate.relative_path = requested_path;
+        candidate.kind = core::GeneratedSourceFileKind::implementation;
+        auto declaration_path = std::filesystem::path{requested_path};
+        const auto normalized = declaration_path.lexically_normal().generic_string();
+        constexpr std::string_view global_definition_root{"globals/definitions/"};
+        if (normalized.starts_with(global_definition_root)) {
+            declaration_path = std::filesystem::path{"globals"} /
+                               std::filesystem::path{normalized}.lexically_relative(global_definition_root);
+            declaration_path.replace_extension(".h");
+            const auto declaration = query->generated_source_file_by_path(declaration_path.generic_string());
+            if (!declaration)
+                throw RpcError{-32001, "Unable to read the global declaration layout: " + declaration.error().message};
+            if (declaration->has_value() && declaration->value().kind == core::GeneratedSourceFileKind::header) {
+                candidate.id = core::generated_global_definition_source_identity(declaration->value().id).id;
+                for (const auto& member : declaration->value().members)
+                    if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                        member.role == core::GeneratedSourceEntityRole::declaration)
+                        candidate.members.push_back({member.entity_kind, member.entity_id,
+                                                     core::GeneratedSourceEntityRole::definition});
+            }
+        }
+        if (candidate.id.empty())
+            candidate.id = "generated-source:" + normalized;
+        if (const auto invalid = core::validate_generated_source_file(candidate))
+            throw RpcError{-32602, *invalid};
+        std::scoped_lock publication_lock{context_.source_publication_mutex};
+        const auto current_query = context_.project_state.facade->query();
+        if (!current_query)
+            throw RpcError{-32001, "Unable to query the current generated-source layout."};
+        const auto raced = current_query->generated_source_file_by_path(requested_path);
+        if (!raced)
+            throw RpcError{-32001, "Unable to recheck the generated-source path: " + raced.error().message};
+        if (raced->has_value()) {
+            resolved = raced->value();
+        } else {
+            const auto committed = context_.project_state.facade->mutate_generated_source_files(
+                {candidate}, {}, current_query->current_revision());
+            if (!committed)
+                throw RpcError{-32001, "Unable to create generated implementation layout: " +
+                                           committed.error().message};
+            candidate.revision = committed->value;
+            resolved = std::move(candidate);
+        }
     }
     if (!resolved)
         throw RpcError{-32602, "Unknown generated source file"};
@@ -419,11 +467,27 @@ struct GeneratedSourceMemberMove final {
     std::string owner_member_id;
     if (const auto owner = generated_global_file_owner(query, entity_id, declaration_id, owner_member_id))
         relative_path = owner->relative_path;
+    std::string definition_path;
+    const core::GeneratedSourceFileMember definition_member{
+        core::GeneratedSourceEntityKind::global, declaration_id, core::GeneratedSourceEntityRole::definition};
+    const auto definition_owners = query->generated_source_member_owners(
+        std::span<const core::GeneratedSourceFileMember>{std::addressof(definition_member), 1U});
+    if (!definition_owners)
+        throw RpcError{-32001, "Unable to resolve the generated global definition file: " +
+                                   definition_owners.error().message};
+    if (!definition_owners->empty())
+        definition_path = definition_owners->front().relative_path;
+    else if (!relative_path.empty()) {
+        definition_path = core::generated_global_definition_relative_path(relative_path).generic_string();
+        if (definition_path.empty())
+            definition_path = "globals/definitions/default.cpp";
+    }
     return object({{"id", declaration_id},
                    {"name", std::move(name)},
                    {"namespaceName", namespace_name},
                    {"typeId", std::move(type_id)},
-                   {"relativePath", std::move(relative_path)}});
+                   {"relativePath", std::move(relative_path)},
+                   {"definitionPath", std::move(definition_path)}});
 }
 
 [[nodiscard]] JsonValue BackendSourceRpcService::generated_source_file_layout_set(const JsonValue& params) {
@@ -1293,8 +1357,115 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
     const auto entity_id = required_string(params, "entityId");
     const auto relative_path = required_string(params, "relativePath");
     const auto* role_value = params.find("role");
+    if (role_value != nullptr && role_value->is_string() && role_value->string() == "definition") {
+        core::GeneratedSourceFile validator;
+        validator.id = "generated-source:path-validation";
+        validator.relative_path = relative_path;
+        validator.kind = core::GeneratedSourceFileKind::implementation;
+        if (const auto invalid = core::validate_generated_source_file(validator))
+            throw RpcError{-32602, *invalid};
+        const auto live_query = context_.project_state.facade->query();
+        auto snapshot = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!snapshot)
+            throw RpcError{-32001, "Unable to pin the project query for global definition reassignment."};
+        std::scoped_lock publication_lock{context_.source_publication_mutex};
+        const auto declaration_id = canonical_global_symbol_id(snapshot, entity_id);
+        auto selected = snapshot->symbol_by_identity(declaration_id);
+        const auto is_global = [](const std::optional<core::Symbol>& symbol) {
+            return symbol && (symbol->kind == core::SymbolKind::data || symbol->kind == core::SymbolKind::label);
+        };
+        if (!is_global(selected))
+            selected = snapshot->symbol_by_identity(entity_id);
+        if (!is_global(selected) && !known_generated_global_symbol(live_query, entity_id))
+            throw RpcError{-32602, "Unknown global symbol identity: " + entity_id};
+        std::string declaration_member_id;
+        const auto declaration_owner = generated_global_file_owner(
+            snapshot, entity_id, declaration_id, declaration_member_id);
+        if (declaration_owner) {
+            auto default_path = core::generated_global_definition_relative_path(
+                                   declaration_owner->relative_path).generic_string();
+            if (default_path.empty())
+                default_path = "globals/definitions/default.cpp";
+            const auto existing_default = snapshot->generated_source_file_by_path(default_path);
+            if (!existing_default)
+                throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
+                                           existing_default.error().message};
+            core::GeneratedSourceFile default_layout;
+            if (existing_default->has_value()) {
+                default_layout = existing_default->value();
+            } else {
+                default_layout.id = core::generated_global_definition_source_identity(declaration_owner->id).id;
+                default_layout.relative_path = default_path;
+                default_layout.kind = core::GeneratedSourceFileKind::implementation;
+            }
+            for (const auto& declaration_member : declaration_owner->members)
+                if (declaration_member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                    declaration_member.role == core::GeneratedSourceEntityRole::declaration) {
+                    const core::GeneratedSourceFileMember definition_member{
+                        core::GeneratedSourceEntityKind::global, declaration_member.entity_id,
+                        core::GeneratedSourceEntityRole::definition};
+                    if (std::ranges::find(default_layout.members, definition_member) == default_layout.members.end())
+                        default_layout.members.push_back(definition_member);
+                }
+            if (!existing_default->has_value() ||
+                default_layout.members.size() != existing_default->value().members.size()) {
+                const auto committed = context_.project_state.facade->mutate_generated_source_files(
+                    {default_layout}, {}, snapshot->current_revision());
+                if (!committed)
+                    throw RpcError{-32001, "Unable to prepare the default global definition layout: " +
+                                               committed.error().message};
+                const auto refreshed_query = context_.project_state.facade->query();
+                snapshot = refreshed_query ? refreshed_query->pinned_snapshot() : nullptr;
+                if (!snapshot)
+                    throw RpcError{-32001, "Unable to reload the global definition layout after preparation."};
+            }
+        }
+        const core::GeneratedSourceFileMember member{
+            core::GeneratedSourceEntityKind::global, declaration_id, core::GeneratedSourceEntityRole::definition};
+        const auto owners = snapshot->generated_source_member_owners(
+            std::span<const core::GeneratedSourceFileMember>{std::addressof(member), 1U});
+        if (!owners)
+            throw RpcError{-32001, "Unable to read current global definition ownership: " + owners.error().message};
+        if (!owners->empty() && owners->front().relative_path == relative_path) {
+            ArtifactChangeSet unchanged;
+            unchanged.source_version = source_version();
+            unchanged.revision = unchanged.source_version;
+            auto result = unchanged.to_json().object();
+            result.emplace("entityId", entity_id);
+            result.emplace("fileId", owners->front().file_id);
+            return JsonValue{std::move(result)};
+        }
+        const auto moved = move_generated_source_member(
+            context_.project_state.facade, snapshot,
+            std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode", member,
+            relative_path, core::GeneratedSourceFileKind::implementation);
+        ArtifactChangeSet changes;
+        if (moved.changed) {
+            publish_function_file_layout(moved.target_file);
+            changes.changed_files.push_back(moved.target_file.relative_path);
+            changes.invalidated_files.push_back(moved.target_file.relative_path);
+            if (moved.previous_file) {
+                if (!moved.previous_file->members.empty()) {
+                    publish_function_file_layout(*moved.previous_file);
+                    changes.changed_files.push_back(moved.previous_file->relative_path);
+                    changes.invalidated_files.push_back(moved.previous_file->relative_path);
+                } else if (source::GeneratedSourceRepository::remove_generated_file(
+                               std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                               moved.previous_file->relative_path)) {
+                    changes.removed_files.push_back(moved.previous_file->relative_path);
+                    changes.invalidated_files.push_back(moved.previous_file->relative_path);
+                }
+            }
+        }
+        changes.source_version = source_version();
+        changes.revision = changes.source_version;
+        auto result = changes.to_json().object();
+        result.emplace("entityId", entity_id);
+        result.emplace("fileId", moved.target_file.id);
+        return JsonValue{std::move(result)};
+    }
     if (role_value == nullptr || !role_value->is_string() || role_value->string() != "declaration")
-        throw RpcError{-32602, "Global variables only support the declaration role."};
+        throw RpcError{-32602, "Global variables support declaration and definition roles."};
     core::GeneratedSourceFile validator;
     validator.id = "generated-source:path-validation";
     validator.relative_path = relative_path;
@@ -1450,10 +1621,12 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
         for (const auto& file : *files) {
             if (file.kind != core::GeneratedSourceFileKind::implementation ||
                 std::ranges::any_of(file.members, [](const auto& member) {
-                    return member.entity_kind != core::GeneratedSourceEntityKind::function ||
-                           member.role != core::GeneratedSourceEntityRole::definition;
+                    return member.role != core::GeneratedSourceEntityRole::definition ||
+                           (member.entity_kind != core::GeneratedSourceEntityKind::function &&
+                            member.entity_kind != core::GeneratedSourceEntityKind::global);
                 }))
-                throw RpcError{-32001, "A dependent function has an incompatible implementation layout."};
+                throw RpcError{-32001,
+                               "A dependent function belongs to an implementation with unsupported members."};
             if (file.members.size() > maximum_dependent_file_members - dependent_file_member_count)
                 throw RpcError{-32001,
                                "Dependent implementation layouts exceed the 10000-member synchronous limit; "

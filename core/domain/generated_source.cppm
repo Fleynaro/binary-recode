@@ -60,19 +60,41 @@ struct GeneratedSourceFile final {
     return {"global-definition:" + std::string{declaration_file_id}};
 }
 
-/// Maps one global declaration header to its exactly-once implementation file path.
-/// @param declaration_relative_path Project-relative header path below `globals/`.
-/// @return Companion path under `globals/definitions/`, retaining nested subdirectories.
+/// Maps one global declaration header to its default implementation path.
+/// @param declaration_relative_path Project-relative generated `.h` path with normalized components.
+/// @return Global headers use `globals/definitions/`; other headers pair with an adjacent `.cpp` file.
 [[nodiscard]] inline std::filesystem::path generated_global_definition_relative_path(
     std::string_view declaration_relative_path) {
     auto declaration_path = std::filesystem::path{declaration_relative_path};
     if (declaration_path.extension() != ".h")
         return {};
+    if (declaration_path.is_absolute() || declaration_path.has_root_name())
+        return {};
+    const auto raw_path = declaration_path.generic_string();
+    if (declaration_relative_path.find('\\') != std::string_view::npos)
+        return {};
+    std::size_t component_start{};
+    while (component_start <= raw_path.size()) {
+        const auto component_end = raw_path.find('/', component_start);
+        const auto component = std::string_view{raw_path}.substr(
+            component_start, component_end == std::string::npos ? std::string::npos : component_end - component_start);
+        if (component.empty() || component == "." || component == "..")
+            return {};
+        if (component_end == std::string::npos)
+            break;
+        component_start = component_end + 1U;
+    }
     const auto normalized = declaration_path.lexically_normal();
     const auto normalized_text = normalized.generic_string();
-    if (normalized.empty() || normalized.is_absolute() || normalized.has_root_name() ||
-        !normalized_text.starts_with("globals/"))
+    if (normalized_text != raw_path)
         return {};
+    if (normalized.empty() || normalized.is_absolute() || normalized.has_root_name())
+        return {};
+    if (!normalized_text.starts_with("globals/")) {
+        auto result = normalized;
+        result.replace_extension(".cpp");
+        return result;
+    }
     auto relative_parent = normalized.parent_path().lexically_relative("globals");
     if (relative_parent.generic_string() == ".")
         relative_parent.clear();

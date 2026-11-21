@@ -103,6 +103,8 @@ struct SourceTreeContext final {
     SourceTreeGenerationStatus function_generation;
     /// Renders one generic header using all of its indexed members.
     std::function<std::vector<core::SourceMaterializedFile>(const core::GeneratedSourceFile&)> render_header_file;
+    /// Renders one generic implementation file using all of its indexed members.
+    std::function<void(const core::GeneratedSourceFile&)> render_implementation_file;
     /// Writes one materialized file and commits its dependency snapshot around the exact output bytes.
     std::function<void(const core::SourceMaterializedFile&)> publish_source_file;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
@@ -155,7 +157,8 @@ public:
                 }
             }
         } outcome_guard{span, failure_stage};
-        if (!context.render_header_file || !context.publish_source_file || !context.function_artifact_available ||
+        if (!context.render_header_file || !context.render_implementation_file || !context.publish_source_file ||
+            !context.function_artifact_available ||
             !context.function_files_materialized || !context.prepare_global_sources)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
@@ -218,6 +221,12 @@ public:
                 }
             }
         };
+        std::unordered_set<std::string> owned_global_definition_ids;
+        for (const auto& source_file : context.source_files)
+            for (const auto& member : source_file.file.members)
+                if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                    member.role == core::GeneratedSourceEntityRole::definition)
+                    owned_global_definition_ids.emplace(member.entity_id);
         std::set<std::string> active_source_paths;
         std::size_t type_count{};
         bool source_output_paths_unique{true};
@@ -264,28 +273,6 @@ public:
                                 {"members", serialize_members(std::span<const core::GeneratedSourceFileMember>{
                                                  file.members})},
                                 {"language", "cpp"}}));
-            if (std::ranges::any_of(file.members, [](const auto& member) {
-                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
-                           member.role == core::GeneratedSourceEntityRole::declaration;
-                })) {
-                const auto definition_path = core::generated_global_definition_relative_path(file.relative_path);
-                if (!definition_path.empty()) {
-                    auto definition_members = file.members;
-                    std::erase_if(definition_members, [](const auto& member) {
-                        return member.entity_kind != core::GeneratedSourceEntityKind::global;
-                    });
-                    for (auto& member : definition_members)
-                        member.role = core::GeneratedSourceEntityRole::definition;
-                    const auto absolute_definition_path = root / definition_path;
-                    append_file(object({{"relativePath", definition_path.generic_string()},
-                                        {"absolutePath", absolute_definition_path.generic_string()},
-                                        {"kind", "implementation"},
-                                        {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
-                                        {"fileId", core::generated_global_definition_source_identity(file.id).id},
-                                        {"members", serialize_members(definition_members)},
-                                        {"language", "cpp"}}));
-                }
-            }
         }
 
         if (!context.source_files_are_current) {
@@ -324,6 +311,14 @@ public:
                         continue;
                     try {
                         const auto render_started_at = std::chrono::steady_clock::now();
+                        if (file.kind == core::GeneratedSourceFileKind::implementation) {
+                            context.render_implementation_file(file);
+                            metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                                             std::chrono::steady_clock::now() - render_started_at)
+                                                             .count();
+                            metrics.completed_file_count += 1;
+                            continue;
+                        }
                         auto materialized_files = context.render_header_file(file);
                         if (materialized_files.empty())
                             throw RpcError{-32001, "Generated-source renderer returned no file for " +
@@ -419,13 +414,6 @@ public:
                 !unique_global_paths.emplace(record.relative_path).second)
                 throw RpcError{-32001, "Global source preparation returned an invalid or duplicate shard path"};
             active_global_paths.emplace(record.relative_path);
-            const bool has_global_declarations = std::ranges::any_of(record.members, [](const auto& member) {
-                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
-                       member.role == core::GeneratedSourceEntityRole::declaration;
-            });
-            const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
-            if (has_global_declarations && !definition_path.empty())
-                active_global_paths.emplace(definition_path.generic_string());
         }
         if (!active_global_paths.contains(GeneratedSourceRepository::global_header_relative_path().generic_string()))
             throw RpcError{-32001, "Global source preparation omitted the default global-header path"};
@@ -454,34 +442,6 @@ public:
             if (GeneratedSourceRepository::remove_generated_file(path))
                 removed_files.emplace_back(relative_path);
         }
-        const auto definitions_root = globals_root / "definitions";
-        error.clear();
-        if (std::filesystem::is_directory(definitions_root, error) && !error) {
-            for (std::filesystem::recursive_directory_iterator iterator{definitions_root, error}, end;
-                 !error && iterator != end; iterator.increment(error)) {
-                if (!iterator->is_regular_file(error) || error || iterator->path().extension() != ".cpp")
-                    continue;
-                const auto relative_path = std::filesystem::relative(iterator->path(), root, error).generic_string();
-                if (error)
-                    throw RpcError{-32001, "Unable to resolve generated global definition path: " + error.message()};
-                auto declaration_path = std::filesystem::path{"globals"} /
-                                        std::filesystem::path{relative_path}.lexically_relative(
-                                            "globals/definitions");
-                declaration_path.replace_extension(".h");
-                if (!GeneratedSourceRepository::global_shard_index_from_path(declaration_path.generic_string(), {}) ||
-                    active_global_paths.contains(relative_path))
-                    continue;
-                if (GeneratedSourceRepository::remove_generated_file(iterator->path()))
-                    removed_files.emplace_back(relative_path);
-            }
-            if (error)
-                throw RpcError{-32001, "Unable to scan generated global definitions: " + error.message()};
-        } else if (error) {
-            if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory)
-                error.clear();
-            else
-                throw RpcError{-32001, "Unable to inspect generated global definition directory: " + error.message()};
-        }
         bool default_global_file_reused{};
         for (std::size_t index = 0U; index < global_files.size(); ++index) {
             const auto& file = global_files[index];
@@ -500,8 +460,18 @@ public:
                     throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
                                                record.relative_path};
                 context.publish_source_file(*file.materialized);
-                for (const auto& companion : file.companion_materialized)
-                    context.publish_source_file(companion);
+                const auto global_members = std::ranges::count_if(record.members, [](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration;
+                });
+                const auto owned_global_members = std::ranges::count_if(record.members, [&](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration &&
+                           owned_global_definition_ids.contains(member.entity_id);
+                });
+                if (global_members == 0U || owned_global_members != global_members)
+                    for (const auto& companion : file.companion_materialized)
+                        context.publish_source_file(companion);
             }
             append_file(object({{"relativePath", record.relative_path},
                                 {"absolutePath", global_path.generic_string()},
@@ -510,25 +480,31 @@ public:
                                 {"fileId", record.id},
                                 {"members", serialize_members(record.members)},
                                 {"language", "cpp"}}));
-            const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
             const bool has_global_declarations = std::ranges::any_of(record.members, [](const auto& member) {
                 return member.entity_kind == core::GeneratedSourceEntityKind::global &&
                        member.role == core::GeneratedSourceEntityRole::declaration;
             });
-            if (has_global_declarations && !definition_path.empty()) {
+            if (has_global_declarations) {
                 auto definition_members = record.members;
                 for (auto& member : definition_members)
                     if (member.entity_kind == core::GeneratedSourceEntityKind::global)
                         member.role = core::GeneratedSourceEntityRole::definition;
-                const auto definition_identity = core::generated_global_definition_source_identity(record.id);
-                const auto absolute_definition_path = root / definition_path;
-                append_file(object({{"relativePath", definition_path.generic_string()},
-                                    {"absolutePath", absolute_definition_path.generic_string()},
-                                    {"kind", "implementation"},
-                                    {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
-                                    {"fileId", definition_identity.id},
-                                    {"members", serialize_members(definition_members)},
-                                    {"language", "cpp"}}));
+                std::erase_if(definition_members, [&](const auto& member) {
+                    return member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                           owned_global_definition_ids.contains(member.entity_id);
+                });
+                const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
+                if (!definition_path.empty() && !definition_members.empty()) {
+                    const auto definition_identity = core::generated_global_definition_source_identity(record.id);
+                    const auto absolute_definition_path = root / definition_path;
+                    append_file(object({{"relativePath", definition_path.generic_string()},
+                                        {"absolutePath", absolute_definition_path.generic_string()},
+                                        {"kind", "implementation"},
+                                        {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
+                                        {"fileId", definition_identity.id},
+                                        {"members", serialize_members(definition_members)},
+                                        {"language", "cpp"}}));
+                }
             }
         }
         span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);

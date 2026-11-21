@@ -152,14 +152,18 @@ TEST(CoreGeneratedSourceTest, DeepNamespaceTypeHeaderPathsUseStableBoundedFallba
                                                          "long::namespace::identity"));
 }
 
-/// Verifies global declaration shards map to one stable, owned implementation path.
-TEST(CoreGeneratedSourceTest, GlobalDefinitionPathIsStableAndRejectsNonGlobalHeaders) {
+/// Verifies global declarations use the definitions folder while other headers pair beside their implementation.
+TEST(CoreGeneratedSourceTest, GlobalDefinitionPathPairsDefaultAndCustomHeaders) {
     EXPECT_EQ(generated_global_definition_relative_path("globals/default.h").generic_string(),
               "globals/definitions/default.cpp");
     EXPECT_EQ(generated_global_definition_relative_path("globals/shards/part_02.h").generic_string(),
               "globals/definitions/shards/part_02.cpp");
-    EXPECT_TRUE(generated_global_definition_relative_path("functions/main.h").empty());
+    EXPECT_EQ(generated_global_definition_relative_path("classes/Ped/Ped_.h").generic_string(),
+              "classes/Ped/Ped_.cpp");
+    EXPECT_EQ(generated_global_definition_relative_path("functions/main.h").generic_string(),
+              "functions/main.cpp");
     EXPECT_TRUE(generated_global_definition_relative_path("globals/../functions/main.h").empty());
+    EXPECT_TRUE(generated_global_definition_relative_path("../source/main.h").empty());
 }
 
 /// Verifies a private callback declaration moves into its sole owner's header while a shared one stays in place.

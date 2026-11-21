@@ -617,6 +617,9 @@ namespace recode::runtime::rpc::service {
                     outputs.push_back(std::move(companion));
                 return outputs;
             },
+        .render_implementation_file = [this](const core::GeneratedSourceFile& file) {
+            publish_function_file_layout(file);
+        },
         .publish_source_file = [this](const core::SourceMaterializedFile& file) {
             publish_materialized_source_file(file);
         },

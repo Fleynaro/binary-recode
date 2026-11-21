@@ -108,6 +108,50 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
     const auto type_detail = service().handle("type/get", object({{"typeId", "type.rpc.shared-header"}}));
     EXPECT_EQ(type_detail.at("sourceFile").at("fileId").string(), shared_file.at("fileId").string());
     EXPECT_EQ(type_detail.at("sourceFile").at("relativePath").string(), std::string{shared_path});
+
+    const auto global_detail = service().handle("global/get", object({{"globalId", global_id}}));
+    const auto definition_path = global_detail.at("definitionPath").string();
+    ASSERT_FALSE(definition_path.empty()) << global_detail.stringify();
+    const auto default_definition = service().handle(
+        "source/file/get", object({{"relativePath", definition_path}}));
+    EXPECT_EQ(default_definition.at("kind").string(), "implementation");
+    EXPECT_TRUE(source_file_has_member(default_definition, "global", global_id, "definition"))
+        << default_definition.stringify();
+
+    // A global implementation joins an ordinary function .cpp through the same physical-file membership model.
+    // This catches regressions where global definitions are published as synthetic globals-only companions.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto function_tree = wait_for_function_source_files(function_id);
+    const auto function_implementation = std::ranges::find_if(function_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "implementation" &&
+               source_file_has_member(file, "function", function_id, "definition");
+    });
+    ASSERT_NE(function_implementation, function_tree.at("files").array().end()) << function_tree.stringify();
+    const auto mixed_path = function_implementation->at("relativePath").string();
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                {"relativePath", mixed_path}})));
+
+    const auto mixed_file = service().handle("source/file/get", object({{"relativePath", mixed_path}}));
+    EXPECT_TRUE(source_file_has_member(mixed_file, "global", global_id, "definition"))
+        << mixed_file.stringify();
+    EXPECT_TRUE(source_file_has_member(mixed_file, "function", function_id, "definition"))
+        << mixed_file.stringify();
+    std::ifstream mixed_source{project_root_ / "recode" / mixed_path, std::ios::binary};
+    ASSERT_TRUE(mixed_source) << mixed_path;
+    const std::string mixed_text{std::istreambuf_iterator<char>{mixed_source},
+                                 std::istreambuf_iterator<char>{}};
+    EXPECT_NE(mixed_text.find("// <recode-global id=\"" + global_id + "\">"), std::string::npos)
+        << mixed_text;
+    EXPECT_NE(mixed_text.find("// <recode-function id=\"" + function_id + "\">"), std::string::npos)
+        << mixed_text;
+    const auto mapped_definition = service().handle(
+        "source/map", object({{"documentPath", (project_root_ / "recode" / mixed_path).string()},
+                               {"generatedFileRelativePath", mixed_path}}));
+    EXPECT_TRUE(std::ranges::any_of(mapped_definition.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
+    })) << mapped_definition.stringify();
 }
 
 TEST_F(BackendServiceIntegrationTest, GenericSourceFileLookupRequiresOneStoredFileRecord) {
