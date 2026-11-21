@@ -30,6 +30,69 @@ public:
         return literal;
     }
 
+    /// Infers a bounded storage width when an imported type omits its size (notably Ghidra void pointers).
+    /// The target pointer width is used only for pointer descriptors; arrays and aggregates derive widths from their
+    /// current element/field layout. Unknown, recursive by-value, or unbounded flexible layouts remain unresolved.
+    [[nodiscard]] static std::optional<std::size_t> infer_storage_extent(
+        std::string_view root_type_id, std::span<const core::DataTypeDescriptor> types,
+        std::uint32_t target_pointer_size, std::size_t maximum_extent = 4U * 1024U * 1024U) {
+        constexpr std::size_t maximum_nodes{65536U};
+        constexpr std::size_t maximum_depth{64U};
+        std::unordered_map<std::string_view, const core::DataTypeDescriptor*> by_id;
+        by_id.reserve(types.size());
+        for (const auto& type : types)
+            by_id.emplace(type.id, std::addressof(type));
+        std::unordered_set<std::string_view> active;
+        std::size_t visited{};
+        const auto infer = [&](auto&& self, std::string_view type_id) -> std::optional<std::size_t> {
+            if (++visited > maximum_nodes || active.size() >= maximum_depth)
+                return std::nullopt;
+            const auto found = by_id.find(type_id);
+            if (found == by_id.end())
+                return std::nullopt;
+            const auto& type = *found->second;
+            if (type.size != 0U)
+                return type.size <= maximum_extent ? std::optional<std::size_t>{type.size} : std::nullopt;
+            if (type.kind == core::DataTypeKind::pointer)
+                return target_pointer_size != 0U && target_pointer_size <= maximum_extent
+                           ? std::optional<std::size_t>{target_pointer_size}
+                           : std::nullopt;
+            if (!active.emplace(type.id).second)
+                return std::nullopt;
+            struct Guard final {
+                std::unordered_set<std::string_view>& active;
+                std::string_view id;
+                ~Guard() { active.erase(id); }
+            } guard{active, type.id};
+            if (type.kind == core::DataTypeKind::typedef_type)
+                return self(self, type.element_type);
+            if (type.kind == core::DataTypeKind::array) {
+                if (type.element_count == 0U)
+                    return std::nullopt;
+                const auto stride = self(self, type.element_type);
+                if (!stride || *stride == 0U || type.element_count > maximum_extent / *stride)
+                    return std::nullopt;
+                return static_cast<std::size_t>(type.element_count) * *stride;
+            }
+            if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type)
+                return std::nullopt;
+            std::size_t extent{};
+            for (const auto& field : type.fields) {
+                const auto field_extent = field.length != 0U ? std::optional<std::size_t>{field.length}
+                                                              : self(self, field.type_id);
+                if (!field_extent)
+                    continue;
+                const auto offset = type.kind == core::DataTypeKind::union_type ? 0U
+                                                                                 : static_cast<std::size_t>(field.offset);
+                if (offset > maximum_extent || *field_extent > maximum_extent - offset)
+                    return std::nullopt;
+                extent = std::max(extent, offset + *field_extent);
+            }
+            return extent == 0U ? std::nullopt : std::optional<std::size_t>{extent};
+        };
+        return infer(infer, root_type_id);
+    }
+
     /// Finds pointer-typed storage locations by walking one global's current by-value type layout.
     /// Pointer pointees are not traversed, so recursive linked structures terminate at the pointer field.
     [[nodiscard]] static std::vector<core::SourceMaterializationPointerSlot> collect_pointer_slots(
@@ -58,7 +121,8 @@ public:
                 return;
             }
             if (type.kind == core::DataTypeKind::typedef_type) {
-                self(self, type.element_type, offset, std::min(extent, static_cast<std::size_t>(type.size)));
+                self(self, type.element_type, offset,
+                     type.size == 0U ? extent : std::min(extent, static_cast<std::size_t>(type.size)));
                 return;
             }
             if (type.kind != core::DataTypeKind::array && type.kind != core::DataTypeKind::structure &&
@@ -75,11 +139,8 @@ public:
                 const auto element = by_id.find(type.element_type);
                 if (element == by_id.end())
                     return;
-                const auto stride = element->second->size != 0U
-                                        ? element->second->size
-                                        : (element->second->kind == core::DataTypeKind::pointer
-                                               ? target_pointer_size
-                                               : 0U);
+                const auto inferred_stride = infer_storage_extent(element->second->id, types, target_pointer_size);
+                const auto stride = inferred_stride.value_or(0U);
                 if (stride == 0U)
                     return;
                 const auto storage = type.size != 0U ? static_cast<std::size_t>(type.size) : extent;
@@ -94,7 +155,9 @@ public:
                 const auto field_type = by_id.find(field.type_id);
                 if (field_type == by_id.end())
                     continue;
-                const auto field_extent = field.length != 0U ? field.length : field_type->second->size;
+                const auto inferred_field_extent = infer_storage_extent(field_type->second->id, types,
+                                                                        target_pointer_size);
+                const auto field_extent = field.length != 0U ? field.length : inferred_field_extent.value_or(0U);
                 if (field_extent == 0U || field.offset > extent || field_extent > extent - field.offset)
                     continue;
                 self(self, field.type_id, offset + field.offset, field_extent);
@@ -131,11 +194,18 @@ public:
         output.expression = "{}";
         output.complete = true;
         output.diagnostics = snapshot.diagnostics;
+        for (const auto& unresolved : snapshot.unresolved_pointer_targets)
+            if (!unresolved.comment.empty())
+                output.comments.push_back(unresolved.comment);
         if (snapshot.global_id != global.id) {
             add_diagnostic(output, "Initializer snapshot identity does not match global " + global.id);
             return output;
         }
-        if (global.size > maximum_initializer_bytes || snapshot.bytes.size() > maximum_initializer_bytes) {
+        const auto inferred_extent = infer_storage_extent(global.type_id, types, snapshot.pointer_size,
+                                                           maximum_initializer_bytes);
+        const auto storage_extent = global.size != 0U ? std::optional<std::size_t>{global.size} : inferred_extent;
+        if ((storage_extent && *storage_extent > maximum_initializer_bytes) ||
+            snapshot.bytes.size() > maximum_initializer_bytes) {
             add_diagnostic(output, "Global " + global.id + " exceeds the 4 MiB initializer planning bound");
             return output;
         }
@@ -143,12 +213,13 @@ public:
             output.expression = "{}";
             return output;
         }
-        if (!snapshot.bytes_complete || snapshot.bytes.size() < global.size) {
-            add_diagnostic(output, "Initialized bytes are missing or short for global " + global.id);
+        if (!storage_extent) {
+            add_diagnostic(output, "Global " + global.id +
+                                       " has no declared storage extent and its current type layout cannot bound one");
             return output;
         }
-        if (global.size == 0U) {
-            add_diagnostic(output, "Global " + global.id + " has no known storage extent");
+        if (!snapshot.bytes_complete || snapshot.bytes.size() < *storage_extent) {
+            add_diagnostic(output, "Initialized bytes are missing or short for global " + global.id);
             return output;
         }
 
@@ -194,6 +265,11 @@ public:
         const auto unsigned_literal = [](std::uint64_t value) {
             std::array<char, 32U> buffer{};
             const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+            return error == std::errc{} ? std::string{buffer.data(), end} : std::string{"0"};
+        };
+        const auto hexadecimal_literal = [](std::uint64_t value) {
+            std::array<char, 32U> buffer{};
+            const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, 16);
             return error == std::errc{} ? std::string{buffer.data(), end} : std::string{"0"};
         };
         const auto signed_literal = [&unsigned_literal](std::uint64_t bits, std::size_t width) {
@@ -295,7 +371,9 @@ public:
                         return 0U;
                     return enclosing_extent;
                 }
-                return candidate.size;
+                if (candidate.size != 0U)
+                    return candidate.size;
+                return infer_storage_extent(candidate.id, types, snapshot.pointer_size).value_or(0U);
             };
             const auto width = storage_size(type);
             if (width == 0U || offset > snapshot.bytes.size() || width > snapshot.bytes.size() - offset ||
@@ -370,7 +448,7 @@ public:
                                                " in global " + global.id + " has no resolved project target");
                     const auto spelling = type_name(type.id);
                     return "reinterpret_cast<" + spelling + ">(std::uintptr_t{0x" +
-                           unsigned_literal(*raw_value) + "ULL})";
+                           hexadecimal_literal(*raw_value) + "ULL})";
                 }
                 const auto& resolved = *target->second;
                 const bool same_space = resolved.target_space == global.space;
@@ -388,7 +466,7 @@ public:
                     add_diagnostic(output, "Pointer bytes and reference destination disagree at offset " +
                                                std::to_string(offset) + " in global " + global.id);
                     return "reinterpret_cast<" + type_name(type.id) + ">(std::uintptr_t{0x" +
-                           unsigned_literal(*raw_value) + "ULL})";
+                           hexadecimal_literal(*raw_value) + "ULL})";
                 }
                 if (!resolved.type_compatible)
                     add_diagnostic(output, "Pointer target " + resolved.target_id +
@@ -434,11 +512,7 @@ public:
                     add_diagnostic(output, "Array " + type.id + " has no element descriptor");
                     return std::nullopt;
                 }
-                const auto stride = element->second->size != 0U
-                                        ? element->second->size
-                                        : (element->second->kind == core::DataTypeKind::pointer
-                                               ? snapshot.pointer_size
-                                               : 0U);
+                const auto stride = storage_size(*element->second);
                 if (stride == 0U) {
                     add_diagnostic(output, "Array " + type.id + " has an unknown element stride");
                     return std::nullopt;
@@ -475,7 +549,7 @@ public:
                         add_diagnostic(output, "Structure field " + field.id + " has no type descriptor");
                         return std::nullopt;
                     }
-                    const auto field_width = field.length != 0U ? field.length : field_type->second->size;
+                    const auto field_width = field.length != 0U ? field.length : storage_size(*field_type->second);
                     if (field_width == 0U || field.offset > width || field_width > width - field.offset) {
                         add_diagnostic(output, "Structure field " + field.id + " exceeds the recovered layout");
                         return std::nullopt;
@@ -495,7 +569,7 @@ public:
                 bool first{true};
                 for (const auto& field : fields) {
                     const auto field_type = types_by_id.find(field.type_id);
-                    const auto field_width = field.length != 0U ? field.length : field_type->second->size;
+                    const auto field_width = field.length != 0U ? field.length : storage_size(*field_type->second);
                     std::optional<std::string> field_expression;
                     if (field.bit_size != 0U) {
                         const auto storage_width = std::min<std::size_t>(field_width, sizeof(std::uint64_t));
@@ -535,7 +609,7 @@ public:
             return std::nullopt;
         };
 
-        const auto expression = lower(global.type_id, 0U, global.size);
+        const auto expression = lower(global.type_id, 0U, *storage_extent);
         if (expression)
             output.expression = *expression;
         else

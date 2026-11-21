@@ -1672,6 +1672,7 @@ private:
                 for (const auto& snapshot : input.global_initializers)
                     snapshots_by_global.try_emplace(snapshot.global_id, std::addressof(snapshot));
                 std::map<std::string, std::string> initializer_expressions;
+                std::map<std::string, std::vector<std::string>> initializer_comments;
                 std::set<std::string, std::less<>> initializer_headers;
                 initializer_plans.clear();
                 const auto is_string_global = [&types_by_id](const core::GeneratedGlobalSymbol& global) {
@@ -1721,6 +1722,8 @@ private:
                                                                   context.source_type_spelling);
                     for (const auto& path : planned.declaration_header_paths)
                         initializer_headers.emplace(path);
+                    if (!planned.comments.empty())
+                        initializer_comments.emplace(id, planned.comments);
                     // Keep the established `{}` spelling for globals whose mapped bytes are unavailable or
                     // loader-created zero-fill. Only render an explicit expression when this snapshot contains
                     // the actual initialized representation; the plan still carries diagnostics for incomplete
@@ -1733,7 +1736,7 @@ private:
                                                                     initializer_headers.end());
                 global_definition_source = GeneratedSourceTextBuilder::render_global_file(
                     selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
-                    sorted_initializer_headers, false, input.file.relative_path, false);
+                    sorted_initializer_headers, false, input.file.relative_path, false, initializer_comments);
                 return GeneratedSourceTextBuilder::render_global_file(
                     selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
                     {}, true);

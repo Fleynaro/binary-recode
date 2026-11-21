@@ -23,6 +23,8 @@ struct SourceMaterializationGlobalInitializerPlan final {
     std::vector<std::string> dependency_entity_ids;
     /// Typed entity kinds for semantic source-impact and navigation dependencies.
     std::vector<GeneratedSourceFileMember> dependency_members;
+    /// Explanatory source comments for known targets without an available generated declaration.
+    std::vector<std::string> comments;
     /// True when all bytes and symbolic targets needed by the current type were resolved.
     bool complete{};
     /// Bounded diagnostic strings retained for RPC and strict executable validation.

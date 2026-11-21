@@ -2036,7 +2036,8 @@ public:
         std::string_view renamed_symbol_name = {}, const core::GeneratedSourceFile* file_layout = nullptr,
         const std::map<std::string, std::string>& initializer_expressions = {},
         std::span<const std::string> initializer_header_paths = {}, bool declarations_only = false,
-        std::string_view definition_header_path = {}, bool inline_definitions = true) {
+        std::string_view definition_header_path = {}, bool inline_definitions = true,
+        const std::map<std::string, std::vector<std::string>>& initializer_comments = {}) {
         // Persisted string facts identify literal storage, while a user-selected current type takes precedence so
         // changing a string symbol to an array, pointer, or scalar immediately restores ordinary typed emission.
         const auto is_string_data_symbol = [&](const core::GeneratedGlobalSymbol& symbol) {
@@ -2235,6 +2236,16 @@ public:
                 grouped_namespace = emitted_namespace;
             }
             result += "// <recode-global id=\"" + symbol->id + "\">\n";
+            if (!declarations_only) {
+                const auto comments = initializer_comments.find(symbol->id);
+                if (comments != initializer_comments.end())
+                    for (const auto& comment : comments->second) {
+                        result += "// ";
+                        for (const auto character : comment)
+                            result.push_back(character == '\r' || character == '\n' ? ' ' : character);
+                        result.push_back('\n');
+                    }
+            }
             if (declarations_only)
                 result += "extern ";
             else if (inline_definitions)

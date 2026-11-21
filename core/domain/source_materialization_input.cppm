@@ -46,6 +46,14 @@ struct SourceMaterializationPointerTarget final {
     bool type_compatible{};
 };
 
+/// One initialized pointer whose project target is known but cannot be named by an available generated declaration.
+struct SourceMaterializationUnresolvedPointer final {
+    /// Byte offset of the pointer slot from the beginning of its owning global.
+    std::uint32_t slot_offset{};
+    /// A concise explanation, rendered as a source comment next to the owning definition.
+    std::string comment;
+};
+
 /// Bounded, revision-pinned bytes and pointer-resolution evidence for one generated global.
 struct SourceMaterializationGlobalInitializer final {
     /// Stable identity of the global described by this snapshot.
@@ -62,6 +70,8 @@ struct SourceMaterializationGlobalInitializer final {
     bool zero_fill{};
     /// Resolved pointer-slot destinations found from references or indexed address lookup.
     std::vector<SourceMaterializationPointerTarget> pointer_targets;
+    /// Known pointer references that cannot currently use generated declarations.
+    std::vector<SourceMaterializationUnresolvedPointer> unresolved_pointer_targets;
     /// Runtime findings which must remain visible even when a compileable fallback is emitted.
     std::vector<std::string> diagnostics;
 };

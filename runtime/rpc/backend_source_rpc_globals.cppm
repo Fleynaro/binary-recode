@@ -941,7 +941,13 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         input.global_initializers.reserve(input.globals.size());
         std::vector<PointerSlotBinding> pointer_slot_bindings;
         pointer_slot_bindings.reserve(std::min(maximum_pointer_slots_per_file, input.globals.size() * 4U));
+        telemetry::Span initializer_resolution_span{"source.global_initializer.capture_and_resolve",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "source"};
         std::size_t initializer_bytes_read{};
+        std::size_t inferred_initializer_extent_count{};
+        std::size_t resolved_pointer_target_count{};
+        std::size_t unresolved_pointer_target_count{};
         bool big_endian{};
         const auto& architecture = context_.project_state.descriptor.architecture;
         big_endian = architecture.find(":BE:") != std::string::npos || architecture.find("_BE") != std::string::npos;
@@ -963,9 +969,18 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             if (global.size == 0U) {
                 if (global_type != input.types.end())
                     global.size = global_type->size;
+                if (global.size == 0U) {
+                    const auto inferred = GlobalInitializerPlanner::infer_storage_extent(
+                        global.type_id, input.types, input.target_pointer_size, maximum_initializer_bytes_per_global);
+                    if (inferred && *inferred <= std::numeric_limits<std::uint32_t>::max()) {
+                        global.size = static_cast<std::uint32_t>(*inferred);
+                        ++inferred_initializer_extent_count;
+                    }
+                }
             }
             if (global.size == 0U && !terminated_c_string) {
-                snapshot.diagnostics.push_back("Global has no known storage extent");
+                snapshot.diagnostics.push_back(
+                    "Global has no declared storage extent and its current type layout does not provide a bounded extent");
                 input.global_initializers.push_back(std::move(snapshot));
                 continue;
             }
@@ -1384,12 +1399,26 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 target_functions.push_back(function);
         }
         std::ranges::sort(target_functions, {}, [](const auto& function) { return function.key.entity.value(); });
-        const auto target_function_paths = assigned_function_source_relative_paths(query, target_functions);
         std::unordered_map<std::string, std::string> function_headers_by_id;
-        for (std::size_t index{}; index < target_functions.size() && index < target_function_paths.size(); ++index)
-            if (!target_function_paths[index].empty())
-                function_headers_by_id.emplace(target_functions[index].key.entity.value(),
-                                               target_function_paths[index].generic_string());
+        std::vector<core::GeneratedSourceFileMember> target_function_declarations;
+        target_function_declarations.reserve(target_functions.size());
+        for (const auto& function : target_functions)
+            target_function_declarations.push_back({core::GeneratedSourceEntityKind::function,
+                                                    function.key.entity.value(),
+                                                    core::GeneratedSourceEntityRole::declaration});
+        constexpr auto function_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < target_function_declarations.size(); offset += function_owner_batch_size) {
+            const auto count = std::min(function_owner_batch_size, target_function_declarations.size() - offset);
+            const auto owners = query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{target_function_declarations}.subspan(offset,
+                                                                                                         count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve generated function declarations for global initializers: " +
+                                           owners.error().message};
+            for (const auto& owner : *owners)
+                if (!owner.relative_path.empty())
+                    function_headers_by_id.emplace(owner.member.entity_id, owner.relative_path);
+        }
 
         std::vector<core::GeneratedSourceFileMember> target_global_members;
         target_global_members.reserve(target_globals.size());
@@ -1471,6 +1500,21 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             }
             return true;
         };
+        const auto add_unresolved_pointer_comment = [&](const PointerSlotBinding& binding, std::string target_kind,
+                                                        std::string target_name, std::uint64_t target_address,
+                                                        std::string reason) {
+            const auto slot_offset = static_cast<std::uint32_t>(
+                binding.address.offset - input.globals[binding.initializer_index].address);
+            std::string comment{"Pointer at byte offset " + std::to_string(slot_offset) + " references " +
+                                std::move(target_kind)};
+            if (!target_name.empty())
+                comment += " " + std::move(target_name);
+            comment += " at " + core::format_address(core::Address{binding.address.space, target_address}) +
+                       ", but " + std::move(reason) + "; the original address is retained.";
+            input.global_initializers[binding.initializer_index].unresolved_pointer_targets.push_back(
+                {.slot_offset = slot_offset, .comment = std::move(comment)});
+            ++unresolved_pointer_target_count;
+        };
         for (std::size_t index{}; index < pointer_slot_bindings.size(); ++index) {
             const auto& binding = pointer_slot_bindings[index];
             if (conflicted_pointer_references[index] || !input.global_initializers[binding.initializer_index].bytes_complete)
@@ -1543,12 +1587,26 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 (!expects_function && !expects_data && function.has_value() == global_target.has_value())) {
                 input.global_initializers[binding.initializer_index].diagnostics.push_back(
                     "Pointer destination could not be resolved unambiguously at " + std::to_string(binding.address.offset));
+                if (target_address && expects_function) {
+                    std::string target_name;
+                    if (reference && reference->target_entity) {
+                        const auto symbol = symbols_by_id.find(reference->target_entity->value());
+                        if (symbol != symbols_by_id.end())
+                            target_name = symbol->second.name;
+                    }
+                    add_unresolved_pointer_comment(binding, "function", std::move(target_name),
+                                                   target_address->offset,
+                                                   "no materialized function declaration is available");
+                }
                 continue;
             }
             if (function) {
                 if (function->external) {
                     input.global_initializers[binding.initializer_index].diagnostics.push_back(
                         "External function pointer target has no generated in-image declaration");
+                    add_unresolved_pointer_comment(binding, "function", function->name,
+                                                   function->key.entry.offset,
+                                                   "the function is external and has no generated in-image declaration");
                     continue;
                 }
                 auto expression = TypeRendering::source_qualified_function_name(function->name,
@@ -1557,7 +1615,11 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 const auto header = function_headers_by_id.find(function->key.entity.value());
                 if (header == function_headers_by_id.end()) {
                     input.global_initializers[binding.initializer_index].diagnostics.push_back(
-                        "Function pointer target has no generated declaration header: " + function->key.entity.value());
+                        "Function pointer target is not materialized with a generated declaration: " +
+                        function->key.entity.value());
+                    add_unresolved_pointer_comment(binding, "function", function->name,
+                                                   function->key.entry.offset,
+                                                   "no generated declaration is available");
                     continue;
                 }
                 const auto compatible = compatible_function_pointer(
@@ -1575,6 +1637,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                      .target_space = function->key.entry.space.name(),
                      .target_address = function->key.entry.offset,
                      .type_compatible = compatible});
+                ++resolved_pointer_target_count;
                 continue;
             }
             if (global_target) {
@@ -1588,11 +1651,11 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 std::string header_path;
                 if (header != global_headers_by_id.end())
                     header_path = header->second;
-                else if (const auto path = generated_global_file_path(query, emitted_global))
-                    header_path = *path;
                 if (header_path.empty()) {
                     input.global_initializers[binding.initializer_index].diagnostics.push_back(
-                        "Data pointer target has no generated declaration header: " + target_id);
+                        "Data pointer target is not materialized with a generated declaration: " + target_id);
+                    add_unresolved_pointer_comment(binding, "global", emitted_global.name, emitted_global.address,
+                                                   "no generated declaration is available");
                     continue;
                 }
                 const auto target_address_value = target_address ? target_address->offset : emitted_global.address;
@@ -1631,6 +1694,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                                 canonical_pointee != nullptr &&
                                                 canonical_pointee->kind == core::DataTypeKind::array,
                      .type_compatible = compatible});
+                ++resolved_pointer_target_count;
             }
         }
 
@@ -1670,6 +1734,26 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     }))
                     input.dependency_files.push_back(dependency);
         }
+
+        initializer_resolution_span.attribute("recode.source.global_initializer.global_count",
+                                               static_cast<std::int64_t>(input.global_initializers.size()));
+        initializer_resolution_span.attribute("recode.source.global_initializer.inferred_extent_count",
+                                               static_cast<std::int64_t>(inferred_initializer_extent_count));
+        initializer_resolution_span.attribute("recode.source.global_initializer.bytes_read",
+                                               static_cast<std::int64_t>(initializer_bytes_read));
+        initializer_resolution_span.attribute("recode.source.global_initializer.pointer_slot_count",
+                                               static_cast<std::int64_t>(pointer_slot_bindings.size()));
+        initializer_resolution_span.attribute("recode.source.global_initializer.reference_count",
+                                               static_cast<std::int64_t>(std::ranges::count_if(
+                                                   selected_reference_scores,
+                                                   [](const auto score) { return score >= 0; })));
+        initializer_resolution_span.attribute("recode.source.global_initializer.resolved_target_count",
+                                               static_cast<std::int64_t>(resolved_pointer_target_count));
+        initializer_resolution_span.attribute("recode.source.global_initializer.unresolved_target_count",
+                                               static_cast<std::int64_t>(unresolved_pointer_target_count));
+        initializer_resolution_span.attribute("recode.source.global_initializer.declaration_header_count",
+                                               static_cast<std::int64_t>(pointer_declaration_paths.size()));
+        initializer_resolution_span.end();
 
         const auto cached_metadata = metadata != nullptr ? nullptr : cached_source_project_metadata(query);
         const auto* string_metadata = metadata != nullptr ? metadata : cached_metadata.get();

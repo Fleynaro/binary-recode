@@ -63,6 +63,96 @@ TEST(GlobalInitializerPlanner, EmitsTypedFiniteFloatArrayValuesFromBinaryBytes) 
     EXPECT_TRUE(plan.diagnostics.empty());
 }
 
+TEST(GlobalInitializerPlanner, InfersZeroSizedPointerStorageAndResolvesAFunctionReference) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.void_pointer";
+    pointer.name = "void *";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = void_type.id;
+    // Imported Ghidra void-pointer descriptors may omit their size even when the target is x64.
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "Symbols:871";
+    global.name = "xfg_check_icall_fptr";
+    global.type_id = pointer.id;
+    global.space = "ram";
+    global.address = 0x14000c1f0U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {0x40U, 0x50U, 0x00U, 0x40U, 0x01U, 0x00U, 0x00U, 0x00U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+    snapshot.pointer_targets = {{.slot_offset = 0U,
+                                 .target_id = "function.check_icall_nop",
+                                 .target_kind = core::GeneratedSourceEntityKind::function,
+                                 .target_expression = "engine::check_icall_nop",
+                                 .declaration_header_path = "functions/FUN_140005040/FUN_140005040.h",
+                                 .target_space = "ram",
+                                 .target_address = 0x140005040U,
+                                 .type_compatible = true}};
+
+    const std::array types{void_type, pointer};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [](std::string_view id) {
+        return id == "type.void_pointer" ? std::string{"void*"} : std::string{};
+    });
+
+    ASSERT_TRUE(plan.complete) << "diagnostic count: " << plan.diagnostics.size();
+    EXPECT_NE(plan.expression.find("&::engine::check_icall_nop"), std::string::npos) << plan.expression;
+    EXPECT_EQ(plan.declaration_header_paths,
+              (std::vector<std::string>{"functions/FUN_140005040/FUN_140005040.h"}));
+    EXPECT_EQ(plan.dependency_entity_ids, (std::vector<std::string>{"function.check_icall_nop"}));
+}
+
+TEST(GlobalInitializerPlanner, InfersNestedArrayPointerExtentsAndSlotsFromCurrentTypeLayout) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.u32";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.void_pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = void_type.id;
+
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "type.pointer_pair";
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.element_type = pointer.id;
+    pointer_array.element_count = 2U;
+
+    core::DataTypeDescriptor inner;
+    inner.id = "type.inner";
+    inner.kind = core::DataTypeKind::structure;
+    inner.fields = {{.id = "field.inner.pointers", .name = "pointers", .type_id = pointer_array.id,
+                     .offset = 4U, .length = 0U}};
+
+    core::DataTypeDescriptor outer;
+    outer.id = "type.outer";
+    outer.kind = core::DataTypeKind::structure;
+    outer.fields = {{.id = "field.outer.count", .name = "count", .type_id = integer.id,
+                     .offset = 0U, .length = 4U},
+                    {.id = "field.outer.inner", .name = "inner", .type_id = inner.id,
+                     .offset = 4U, .length = 0U}};
+
+    const std::array types{integer, void_type, pointer, pointer_array, inner, outer};
+    EXPECT_EQ(GlobalInitializerPlanner::infer_storage_extent(outer.id, types, 8U), std::optional<std::size_t>{24U});
+
+    const auto slots = GlobalInitializerPlanner::collect_pointer_slots(outer.id, 24U, types, 8U);
+    ASSERT_EQ(slots.size(), 2U);
+    EXPECT_EQ(slots[0].offset, 8U);
+    EXPECT_EQ(slots[1].offset, 16U);
+}
+
 TEST(GlobalInitializerPlanner, RecursesIntoStructureFieldsAndResolvesFunctionPointerArrays) {
     core::DataTypeDescriptor integer;
     integer.id = "type.u32";
@@ -249,6 +339,7 @@ TEST(GlobalInitializerPlanner, ReportsNonzeroUnresolvedPointersAndKeepsACompilea
 
     EXPECT_FALSE(plan.complete);
     EXPECT_NE(plan.expression.find("reinterpret_cast<std::uint32_t*>") , std::string::npos);
+    EXPECT_NE(plan.expression.find("0x40001234ULL"), std::string::npos) << plan.expression;
     ASSERT_FALSE(plan.diagnostics.empty());
     EXPECT_NE(plan.diagnostics.front().find("no resolved project target"), std::string::npos);
 }
