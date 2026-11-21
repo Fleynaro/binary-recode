@@ -4073,6 +4073,16 @@ public:
     [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
         if (!types_)
             return std::nullopt;
+        if (name == ghidra_default_data_type_id) {
+            // DataType.DEFAULT is a one-byte unknown object when used as a datatype reference. It has no
+            // Ghidra datatype table row and must never reach the native factory as a named integer type.
+            recode::decompiler::TypeDescription result;
+            result.name = "undefined1";
+            result.size = 1U;
+            result.alignment = 1U;
+            result.kind = recode::decompiler::TypeKind::unknown;
+            return result;
+        }
         if (const auto pointer = synthetic_pointer_type(name))
             return pointer;
         auto found = types_->cached_type_by_name(name);
@@ -4086,6 +4096,8 @@ public:
     }
 
 private:
+    static constexpr std::string_view ghidra_default_data_type_id{"ghidra.type.0"};
+
     /// Creates a structural pointer description for receiver spellings that have no stored pointer row.
     /// The underlying class lookup uses the shared bounded type cache and an indexed query only on a cache miss.
     /// @param source_name Qualified C++ type spelling ending in one pointer marker.
@@ -4142,6 +4154,8 @@ private:
     /// Wrapper descriptors keep stable IDs for RPC mutations, but their source spelling must remain
     /// structural so generated function declarations do not reference an undeclared `Ptr_*` alias.
     [[nodiscard]] std::string source_name(std::string_view type_id, std::set<std::string>& active) const {
+        if (type_id == ghidra_default_data_type_id)
+            return "undefined1";
         if (!types_)
             return std::string{type_id};
         const auto found = types_->type_by_id(type_id, query_.get());

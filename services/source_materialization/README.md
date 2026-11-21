@@ -14,6 +14,10 @@ Function declaration headers also inspect qualified type identifiers in the nati
 
 When a native function artifact has no persisted signature, header regeneration falls back to the analyzed function snapshot's signature so known parameter and return types survive materialization.
 
+Function declaration rendering skips generated storage declarations and leading diagnostic comments before locating the definition. Signature recovery preserves verified native pointer depth and transient pointer-to-array declarators, keeping their extent and precedence in headers. The array rewriter also preserves the full indirection depth of reversed native pointer-to-array spellings. The generated prelude supplies exact-width storage for anonymous unknown-width byte scalars and exact integral subscript overloads for `re::array`.
+
+For an address-resolved import with a concrete object-pointer parameter, an argument explicitly erased to `void*` can be converted back with `static_cast`. This rule requires the verified import spelling and an identifiable cast expression at the corresponding parameter position. The parameter type comes from the canonical type graph, including typedef chains.
+
 Function prototypes that return a pointer to a GZF function type use that type's generated alias. This keeps the callback return type readable and avoids nesting its pointer declarator inside an implicit `__thiscall` method declarator.
 
 The same bounded closure maps native qualified type namespaces to their collision-resolved emitted C++ namespaces and rewrites unqualified C-style enum constants to the matching scoped `enum class` member when the value name is unambiguous. Duplicate names across multiple scoped enums remain unchanged instead of being rebound to an arbitrary enum.

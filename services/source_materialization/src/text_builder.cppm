@@ -1851,12 +1851,28 @@ public:
                       "    return static_cast<::std::uint8_t>(static_cast<::std::uint64_t>(value) >> (byte_offset * 8U));\n"
                       "}\n";
             result += "\nnamespace re {\n"
+                      "// Stores an unknown-width scalar without widening its object representation.\n"
+                      "template <::std::size_t Width>\n"
+                      "struct unknown_bytes {\n"
+                      "    static_assert(Width > 0U && Width <= sizeof(::std::uint64_t));\n"
+                      "    ::std::uint8_t bytes[Width];\n"
+                      "    [[nodiscard]] explicit constexpr operator ::std::uint64_t() const noexcept {\n"
+                      "        ::std::uint64_t bits{};\n"
+                      "        for (::std::size_t index = 0; index < Width; ++index)\n"
+                      "            bits |= static_cast<::std::uint64_t>(bytes[index]) << (index * 8U);\n"
+                      "        return bits;\n"
+                      "    }\n"
+                      "};\n"
                       "// Layout-compatible wrapper for assignable vector-valued decompiler byte arrays.\n"
                       "template <typename Element, ::std::size_t Extent>\n"
                       "struct array {\n"
                       "    Element values[Extent];\n"
                       "    [[nodiscard]] constexpr Element& operator[](::std::size_t index) noexcept { return values[index]; }\n"
                       "    [[nodiscard]] constexpr const Element& operator[](::std::size_t index) const noexcept { return values[index]; }\n"
+                      "    template <typename Index> requires (::std::is_integral_v<Index>)\n"
+                      "    [[nodiscard]] constexpr Element& operator[](Index index) noexcept { return values[index]; }\n"
+                      "    template <typename Index> requires (::std::is_integral_v<Index>)\n"
+                      "    [[nodiscard]] constexpr const Element& operator[](Index index) const noexcept { return values[index]; }\n"
                       "    [[nodiscard]] constexpr Element* data() noexcept { return values; }\n"
                       "    [[nodiscard]] constexpr const Element* data() const noexcept { return values; }\n"
                       "    [[nodiscard]] static constexpr ::std::size_t size() noexcept { return Extent; }\n"
@@ -1901,6 +1917,18 @@ public:
                       "    }\n"
                       "};\n"
                       "} // namespace re\n";
+            // PrintC uses unkbyteN for anonymous unknown scalars. Standard widths already have a native
+            // machine type, while odd widths need exact byte storage for subpiece offsets and CONCAT operands.
+            for (const auto width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
+                const auto name = "unkbyte" + std::to_string(width);
+                if (std::ranges::any_of(types, [&](const auto& type) { return type.name == name; }))
+                    continue;
+                result += "using " + name + " = ";
+                if (std::has_single_bit(width))
+                    result += "::std::uint" + std::to_string(width * 8U) + "_t;\n";
+                else
+                    result += "::re::unknown_bytes<" + std::to_string(width) + "U>;\n";
+            }
             result += "\n// Preserves C-style integer promotion for arithmetic over scoped recovered enums.\n"
                       "template <typename Left, typename Right>\n"
                       "    requires (::std::is_enum_v<Left> && ::std::is_enum_v<Right>)\n"
@@ -3161,6 +3189,7 @@ public:
         // wrapper. Skip the leading preamble and every wrapper after that boundary so the first brace belongs to
         // the function definition rather than to a namespace.
         bool inside_generated_namespace{};
+        bool skipped_preamble{};
         while (line_start < source.size()) {
             const auto line_end = source.find('\n', line_start);
             const auto line_length = (line_end == std::string_view::npos ? source.size() : line_end) - line_start;
@@ -3171,6 +3200,30 @@ public:
                 trimmed.starts_with("//")) {
                 line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
                 continue;
+            }
+            // The source composer can insert generated storage declarations inside the function marker.
+            // Their brace initializer is not the function body and must not truncate its prototype.
+            constexpr std::string_view storage_prefix{"inline ::std::uintptr_t "};
+            const auto storage_line = trimmed.substr(0U, trimmed.find_last_not_of(" \t\r") + 1U);
+            if (storage_line.starts_with(storage_prefix) && storage_line.ends_with("{};")) {
+                const auto name = storage_line.substr(storage_prefix.size(),
+                                                      storage_line.size() - storage_prefix.size() - 3U);
+                if (!name.empty() && std::ranges::all_of(name, [](unsigned char character) {
+                        return std::isalnum(character) != 0 || character == '_';
+                    })) {
+                    skipped_preamble = true;
+                    line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                    continue;
+                }
+            }
+            if (trimmed.starts_with("/*")) {
+                const auto comment_start = line_start + first;
+                const auto comment_end = source.find("*/", comment_start + 2U);
+                if (comment_end != std::string_view::npos) {
+                    skipped_preamble = true;
+                    line_start = comment_end + 2U;
+                    continue;
+                }
             }
             if (trimmed.starts_with("namespace ")) {
                 const auto open_brace = trimmed.find('{');
@@ -3206,9 +3259,9 @@ public:
                 if (inside_generated_namespace)
                     continue;
             }
-            return inside_generated_namespace || has_marker ? line_start : 0U;
+            return inside_generated_namespace || has_marker || skipped_preamble ? line_start : 0U;
         }
-        return has_marker ? line_start : 0U;
+        return has_marker || skipped_preamble ? line_start : 0U;
     }
 
     /// Produces a compilable read-only declaration header corresponding to one generated function implementation.

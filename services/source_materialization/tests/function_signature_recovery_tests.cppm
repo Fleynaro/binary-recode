@@ -62,6 +62,28 @@ TEST(FunctionSignatureRecovery, AcceptsTransientDecompilerCodePointerParameter) 
     EXPECT_EQ(recovered->value().signature.parameters[0].type.value(), "code*");
 }
 
+TEST(FunctionSignatureRecovery, KeepsEveryIndirectionOfKnownQualifiedTypes) {
+    SourceMaterializationService service;
+    const auto resolve = [](std::string_view name) -> std::optional<core::DataTypeId> {
+        if (name == "api::Entry")
+            return core::DataTypeId{"type.entry"};
+        return std::nullopt;
+    };
+    const auto recovered = service.recover_function_signature(
+        {.source = "::api::Entry** update(::api::Entry ***entries, ::void_t **context) { return *entries; }",
+         .function_name = "update", .resolve_project_type_spelling = resolve});
+    ASSERT_TRUE(recovered && *recovered);
+    EXPECT_EQ((*recovered)->signature.return_type.value(), "::api::Entry**");
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 2U);
+    EXPECT_EQ((*recovered)->signature.parameters[0].type.value(), "::api::Entry***");
+    EXPECT_EQ((*recovered)->signature.parameters[1].type.value(), "::void_t**");
+
+    const auto unresolved = service.recover_function_signature(
+        {.source = "void update(Missing** value) { }", .function_name = "update"});
+    ASSERT_TRUE(unresolved);
+    EXPECT_FALSE(*unresolved);
+}
+
 TEST(FunctionSignatureRecovery, RequiresEveryParameterTypeToResolve) {
     SourceMaterializationService service;
     const auto recovered = service.recover_function_signature(

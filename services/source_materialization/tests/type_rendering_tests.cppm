@@ -53,6 +53,18 @@ TEST(SourceMaterializationTypeRendering, PreservesUnmodeledNativePointerTypeSpel
     EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "std::uint8_t");
 }
 
+TEST(SourceMaterializationTypeRendering, PreservesRecoveredPointerToArrayDeclarators) {
+    const auto resolve = [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; };
+
+    EXPECT_EQ(source::TypeRendering::source_spelling("undefined1(*)[32]", resolve), "undefined1 (*)[32]");
+    EXPECT_EQ(source::TypeRendering::source_declaration("undefined1(*)[32]", "block", resolve),
+              "undefined1 (*block)[32]");
+    EXPECT_EQ(source::TypeRendering::source_declaration("example::Value*(*)[8]", "make(int4 size)", resolve),
+              "example::Value* (*make(int4 size))[8]");
+    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing(*)[8]", resolve), "std::uint8_t");
+    EXPECT_EQ(source::TypeRendering::source_spelling("undefined1(*)[1048577]", resolve), "std::uint8_t");
+}
+
 TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWithoutReadingTheBody) {
     const auto names = source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(
         "#include \"types/builtins.h\"\nnamespace recovered {\n"
@@ -60,6 +72,28 @@ TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWitho
         "api::Result* process(const api::Input * input, Other ** output)\n"
         "{ return (LocalOnly*)input; }\n}");
     EXPECT_EQ(names, (std::set<std::string>{"Other", "api::Input", "api::Result"}));
+}
+
+TEST(SourceMaterializationTypeRendering, RendersHeaderFromDefinitionAfterGeneratedStorageAndComments) {
+    core::FunctionSnapshot function;
+    function.name = "update";
+    function.namespace_name = "example";
+    const std::string_view native_source =
+        "namespace example {\n// <recode-function id=\"test\">\n"
+        "inline ::std::uintptr_t slot{};\ninline ::std::uintptr_t another_slot{};\n\n"
+        "/* A diagnostic can include { braces } across\nmultiple lines. */\n"
+        "int4* update(int4* value, int4 index)\n{ return value + index; }\n"
+        "// </recode-function>\n}\n";
+    const source::GeneratedSourceTextContext context{};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, native_source, std::nullopt, context);
+
+    EXPECT_NE(header.find("int4* update(int4* value, int4 index);"), std::string::npos) << header;
+    EXPECT_EQ(header.find("void update()"), std::string::npos) << header;
+    EXPECT_EQ(header.find("uintptr_t"), std::string::npos) << header;
+    EXPECT_EQ(source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(native_source),
+              (std::set<std::string>{"int4"}));
 }
 
 TEST(SourceMaterializationTypeRendering, ExtractsNativeThiscallReceiverPointeeIncludingHiddenReturnStorage) {
@@ -736,6 +770,24 @@ TEST(SourceMaterializationTypeRendering, RendersMsvcIntrinsicIntegerAliasesWithS
     EXPECT_EQ(header.find("using __int64 ="), std::string::npos) << header;
     ASSERT_TRUE(source::TypeRendering::builtin_type_identity_from_source("__int64").has_value());
     EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("__int64")->value(), "type.int8");
+}
+
+TEST(SourceMaterializationTypeRendering, DeclaresNativeUnknownWidthsAndUnambiguousArrayIndexing) {
+    const std::array<core::DataTypeDescriptor, 0> types{};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(types, "types/builtins.h", {});
+
+    EXPECT_NE(header.find("using unkbyte1 = ::std::uint8_t;"), std::string::npos);
+    EXPECT_NE(header.find("using unkbyte8 = ::std::uint64_t;"), std::string::npos);
+    for (const auto width : {3U, 5U, 6U, 7U}) {
+        const auto extent = std::to_string(width);
+        EXPECT_NE(header.find("using unkbyte" + extent + " = ::re::unknown_bytes<" + extent + "U>;"),
+                  std::string::npos);
+    }
+    EXPECT_NE(header.find("::std::uint8_t bytes[Width];"), std::string::npos);
+    EXPECT_NE(header.find("explicit constexpr operator ::std::uint64_t() const"), std::string::npos);
+    EXPECT_NE(header.find("requires (::std::is_integral_v<Index>)\n"
+                          "    [[nodiscard]] constexpr Element& operator[](Index index)"), std::string::npos);
+    EXPECT_NE(header.find("constexpr const Element& operator[](Index index) const"), std::string::npos);
 }
 
 /// Keeps missing Ghidra floating-point primitive spellings available through the shared generated prelude.

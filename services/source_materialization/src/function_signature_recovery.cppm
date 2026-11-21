@@ -53,6 +53,8 @@ public:
             if (!request.resolve_project_type_spelling)
                 return std::nullopt;
             auto normalized = normalize_type_spelling(spelling);
+            if (normalized.starts_with("::"))
+                normalized.erase(0U, 2U);
             if (const auto cached = resolved_type_cache.find(normalized); cached != resolved_type_cache.end())
                 return cached->second;
             auto resolved = request.resolve_project_type_spelling(normalized);
@@ -95,9 +97,14 @@ public:
             if (normalized == "bool" || normalized == "float4" || normalized == "float8")
                 return core::DataTypeId{normalized};
 
-            // Native pointer spellings are transient identities. Accept them only when the pointee is a known type.
-            if (normalized.back() == '*' && normalized.find('*') == normalized.size() - 1U) {
-                const auto pointee = std::string_view{normalized}.substr(0U, normalized.size() - 1U);
+            // Preserve every indirection in a transient pointer spelling when its base is a known type.
+            // Peel the pointer operators in one pass so malformed input cannot drive recursive lookups.
+            const auto last_base_character = normalized.find_last_not_of('*');
+            if (normalized.back() == '*' && last_base_character != std::string::npos &&
+                normalized.size() - last_base_character - 1U <= 16U) {
+                auto pointee = std::string_view{normalized}.substr(0U, last_base_character + 1U);
+                if (pointee.starts_with("::"))
+                    pointee.remove_prefix(2U);
                 if (pointee == "bool" || pointee == "code" || pointee == "float4" || pointee == "float8" ||
                     TypeRendering::builtin_type_identity_from_source(pointee) || resolve_project_spelling(pointee) ||
                     TypeRendering::canonical_type_identity_from_source(pointee, resolve_project_identity))

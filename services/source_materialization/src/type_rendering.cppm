@@ -922,6 +922,8 @@ public:
             if (!type && is_ghidra_null_type_identity(current_id))
                 return "void_t";
             if (!type) {
+                if (const auto array_pointer = unresolved_pointer_to_array(current_id))
+                    return std::string{array_pointer->first} + " (*)[" + std::string{array_pointer->second} + "]";
                 if (const auto native = unresolved_source_type(current_id))
                     return std::string{native->base} + std::string(native->pointer_depth, '*');
                 return "std::uint8_t";
@@ -1007,6 +1009,9 @@ public:
             if (!type && is_ghidra_null_type_identity(current_id))
                 return append_declarator("void_t", current_declarator);
             if (!type) {
+                if (const auto array_pointer = unresolved_pointer_to_array(current_id))
+                    return std::string{array_pointer->first} + " (*" + current_declarator + ")[" +
+                           std::string{array_pointer->second} + "]";
                 if (const auto native = unresolved_source_type(current_id)) {
                     std::string result{native->base};
                     if (native->pointer_depth != 0U) {
@@ -1260,6 +1265,26 @@ public:
     }
 
 private:
+    /// Mirrors the bounded transient pointer-to-array identity accepted by signature recovery.
+    [[nodiscard]] static std::optional<std::pair<std::string_view, std::string_view>>
+    unresolved_pointer_to_array(std::string_view identity) {
+        constexpr std::string_view marker{"(*)["};
+        const auto marker_start = identity.find(marker);
+        if (marker_start == std::string_view::npos || marker_start == 0U || !identity.ends_with(']'))
+            return std::nullopt;
+        const auto element = identity.substr(0U, marker_start);
+        if (!unresolved_source_type(element))
+            return std::nullopt;
+        const auto extent = identity.substr(marker_start + marker.size(),
+                                            identity.size() - marker_start - marker.size() - 1U);
+        std::size_t count{};
+        const auto [end, error] = std::from_chars(extent.data(), extent.data() + extent.size(), count);
+        if (error != std::errc{} || end != extent.data() + extent.size() || count == 0U || count > 1'048'576U ||
+            extent.starts_with('0'))
+            return std::nullopt;
+        return std::pair{element, extent};
+    }
+
     struct UnresolvedSourceType final {
         std::string_view base;
         std::size_t pointer_depth{};

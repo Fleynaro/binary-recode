@@ -65,42 +65,48 @@ BackendSourceRpcService::function_signature_for_source(const core::FunctionSnaps
     const auto emitted_function_name = TypeRendering::source_function_declaration_name(
         function.name, function.namespace_name, function.signature && function.signature->this_call);
     std::shared_ptr<const core::contracts::IProjectQuery> fallback_type_query;
-    if (metadata == nullptr) {
-        const auto live_query = project_query ? std::move(project_query) : context_.project_state.facade->query();
-        fallback_type_query = live_query ? live_query->pinned_snapshot() : nullptr;
-        if (!fallback_type_query)
-            return std::nullopt;
-    }
-    const auto resolve_project_type_spelling = [metadata, fallback_type_query](
+    bool pinned_type_query{};
+    const auto type_query = [&]() -> const core::contracts::IProjectQuery* {
+        if (!pinned_type_query) {
+            const auto live_query = project_query ? project_query : context_.project_state.facade->query();
+            fallback_type_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            pinned_type_query = true;
+        }
+        return fallback_type_query.get();
+    };
+    const auto resolve_project_type_spelling = [metadata, &type_query](
                                                     std::string_view spelling)
         -> std::optional<core::DataTypeId> {
         if (metadata != nullptr) {
             const auto found = metadata->type_ids_by_source_spelling.find(std::string{spelling});
-            return found == metadata->type_ids_by_source_spelling.end()
-                       ? std::nullopt
-                       : std::optional<core::DataTypeId>{found->second};
+            if (found != metadata->type_ids_by_source_spelling.end())
+                return core::DataTypeId{found->second};
         }
-        if (!fallback_type_query)
+        // The artifact builder supplies a file-local metadata cache. A miss still needs the same indexed
+        // type-name lookup used when the function editor recovers a signature without that cache.
+        const auto* query = type_query();
+        if (query == nullptr)
             return std::nullopt;
         const auto separator = spelling.rfind("::");
         const auto name_space = separator == std::string_view::npos ? std::string_view{}
                                                                     : spelling.substr(0U, separator);
         const auto name = separator == std::string_view::npos ? spelling : spelling.substr(separator + 2U);
-        const auto exact = fallback_type_query->data_type_by_name(name_space, name);
+        const auto exact = query->data_type_by_name(name_space, name);
         if (exact && *exact)
             return core::DataTypeId{(**exact).id};
         if (name_space.empty()) {
             // Generated C can omit an archive namespace only when the project name index resolves it uniquely.
-            const auto unqualified = fallback_type_query->data_type_by_unqualified_name(name);
+            const auto unqualified = query->data_type_by_unqualified_name(name);
             if (unqualified && *unqualified)
                 return core::DataTypeId{(**unqualified).id};
         }
         return std::nullopt;
     };
-    const auto project_type_identity_exists = [metadata, fallback_type_query](std::string_view identity) {
-        if (metadata != nullptr)
-            return metadata->type_indices.contains(std::string{identity});
-        return fallback_type_query && fallback_type_query->data_type(identity).has_value();
+    const auto project_type_identity_exists = [metadata, &type_query](std::string_view identity) {
+        if (metadata != nullptr && metadata->type_indices.contains(std::string{identity}))
+            return true;
+        const auto* query = type_query();
+        return query != nullptr && query->data_type(identity).has_value();
     };
     const auto recovered = context_.materialization_service->recover_function_signature(
         core::SourceMaterializationFunctionSignatureRecoveryRequest{

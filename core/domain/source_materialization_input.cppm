@@ -30,6 +30,8 @@ struct SourceMaterializationImportedFunctionCall final {
     std::string library_header_path;
     /// Source spellings for the imported prototype's fixed parameters, used to cast generic native call operands.
     std::vector<std::string> parameter_type_spellings;
+    /// Parameter slots whose resolved type is a non-void object pointer, including pointer typedefs.
+    std::vector<bool> typed_object_pointer_parameters;
 };
 
 /// Carries the source and effective signature needed to render one declaration from a captured native artifact.

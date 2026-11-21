@@ -4492,6 +4492,29 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->size, 4U);
 }
 
+TEST(DecompilerServiceTypeProvider, MapsArchiveDefaultDataReferencesToOneUnknownByte) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.test.default_pointer";
+    pointer.name = "DefaultPointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.size = 8U;
+    pointer.element_type = "ghidra.type.0";
+    types->by_id.emplace(pointer.id, pointer);
+    QueryTypeProvider provider{types, {}};
+
+    const auto projected_pointer = provider.type_named(pointer.id);
+    ASSERT_TRUE(projected_pointer);
+    EXPECT_EQ(projected_pointer->name, "undefined1*");
+    EXPECT_EQ(projected_pointer->size, 8U);
+    const auto pointee = provider.type_named(projected_pointer->element_type);
+    ASSERT_TRUE(pointee);
+    EXPECT_EQ(pointee->name, "undefined1");
+    EXPECT_EQ(pointee->kind, recode::decompiler::TypeKind::unknown);
+    EXPECT_EQ(pointee->size, 1U);
+    EXPECT_FALSE(provider.type_named("ghidra.type.1"));
+}
+
 /// Resolves and renders namespace spellings already hydrated from stable namespace identities.
 TEST(DecompilerServiceTypeProvider, ResolvesAndRendersCurrentNamespaceIdentity) {
     auto types = std::make_shared<ProjectTypeSnapshot>();

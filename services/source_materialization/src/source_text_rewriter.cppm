@@ -3164,6 +3164,18 @@ public:
                 return std::nullopt;
             return extent_text;
         };
+        const auto parse_pointer_depth = [body](std::size_t& position) {
+            std::size_t depth{};
+            while (position < body.size()) {
+                const auto value = static_cast<unsigned char>(body[position]);
+                if (value == '*')
+                    ++depth;
+                else if (std::isspace(value) == 0)
+                    break;
+                ++position;
+            }
+            return depth;
+        };
         const auto rewrite_type_arrays = [&](std::string_view element_type) {
           static_cast<void>(for_each_identifier_match(body, element_type, [&](std::size_t type_start,
                                                                                std::size_t type_end) {
@@ -3183,14 +3195,9 @@ public:
                 const auto extent_text = parse_fixed_array_extent(declaration_cursor);
                 if (!extent_text)
                     return true;
-                while (declaration_cursor < body.size() &&
-                       std::isspace(static_cast<unsigned char>(body[declaration_cursor])) != 0)
-                    ++declaration_cursor;
-                if (declaration_cursor == body.size() || body[declaration_cursor++] != '*')
+                const auto pointer_depth = parse_pointer_depth(declaration_cursor);
+                if (pointer_depth == 0U)
                     return true;
-                while (declaration_cursor < body.size() &&
-                       std::isspace(static_cast<unsigned char>(body[declaration_cursor])) != 0)
-                    ++declaration_cursor;
                 const auto name_start = declaration_cursor;
                 if (declaration_cursor == body.size() ||
                     !is_identifier_start(static_cast<unsigned char>(body[declaration_cursor])))
@@ -3208,9 +3215,11 @@ public:
                     return true;
                 const auto name = body.substr(name_start, name_end - name_start);
                 const auto replacement = "re::array<" + std::string{element_type} + ", " +
-                                         std::string{*extent_text} + "U>* " + std::string{name};
+                                         std::string{*extent_text} + "U>" + std::string(pointer_depth, '*') +
+                                         " " + std::string{name};
                 edits.push_back({body_start + type_start, body_start + name_end, replacement});
-                wrapped_array_pointer_names.emplace(name);
+                if (pointer_depth == 1U)
+                    wrapped_array_pointer_names.emplace(name);
                 return true;
             }
             bool pointer_to_array{};
@@ -3291,11 +3300,9 @@ public:
                     const auto extent_text = parse_fixed_array_extent(cursor);
                     if (!extent_text)
                         return true;
-                    skip_space();
-                    if (cursor == body.size() || body[cursor++] != '*')
+                    const auto pointer_depth = parse_pointer_depth(cursor);
+                    if (pointer_depth == 0U)
                         return true;
-                    const auto pointer_end = cursor;
-                    skip_space();
                     if (cursor == body.size() || body[cursor] != ')')
                         return true;
                     auto opening_paren = type_start;
@@ -3304,9 +3311,9 @@ public:
                         --opening_paren;
                     if (opening_paren == 0U || body[opening_paren - 1U] != '(')
                         return true;
-                    edits.push_back({body_start + type_start, body_start + pointer_end,
+                    edits.push_back({body_start + type_start, body_start + cursor,
                                      "re::array<" + std::string{element_type} + ", " +
-                                         std::string{*extent_text} + "U>*"});
+                                         std::string{*extent_text} + "U>" + std::string(pointer_depth, '*')});
                     return true;
                 }
                 if (cursor == body.size() || body[cursor++] != '(')
@@ -4501,10 +4508,14 @@ public:
             return std::isalnum(character) != 0 || value == '_';
         };
         const auto cast_import_call_arguments = [&](std::size_t opening_parenthesis,
-                                                    const std::vector<std::string>& parameter_types) {
+                                                    const core::SourceMaterializationImportedFunctionCall& binding,
+                                                    bool erased_pointers_only) {
+            const auto& parameter_types = binding.parameter_type_spellings;
             if (parameter_types.empty() || opening_parenthesis >= source.size() ||
-                source[opening_parenthesis] != '(')
-                return;
+                source[opening_parenthesis] != '(' ||
+                (erased_pointers_only && std::ranges::none_of(binding.typed_object_pointer_parameters,
+                                                              [](bool typed_pointer) { return typed_pointer; })))
+                return false;
             std::vector<std::pair<std::size_t, std::size_t>> arguments;
             std::size_t argument_start = opening_parenthesis + 1U;
             std::size_t parenthesis_depth{1U};
@@ -4535,8 +4546,24 @@ public:
                 if (character == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
                     const auto comment_end = source.find("*/", cursor + 2U);
                     if (comment_end == std::string::npos)
-                        return;
+                        return false;
                     cursor = comment_end + 1U;
+                    continue;
+                }
+                if (erased_pointers_only && character == '<' && parenthesis_depth == 1U &&
+                    bracket_depth == 0U && brace_depth == 0U) {
+                    // A raw top-level '<' may begin a template argument list with its own commas.
+                    // Allow only the standard cast prefixes here, whose type has no nested template arguments.
+                    const auto cast_prefix = std::string_view{source}.substr(argument_start, cursor - argument_start);
+                    const auto first = cast_prefix.find_first_not_of(" \t\r\n");
+                    if (first == std::string_view::npos || !cast_prefix.substr(first).starts_with("static_cast") ||
+                        cast_prefix.find_first_not_of(" \t\r\n", first + std::string_view{"static_cast"}.size()) !=
+                            std::string_view::npos)
+                        return false;
+                    const auto cast_end = source.find('>', cursor + 1U);
+                    if (cast_end == std::string::npos || source.find_first_of("<,;", cursor + 1U) < cast_end)
+                        return false;
+                    cursor = cast_end;
                     continue;
                 }
                 if (character == '(') {
@@ -4562,28 +4589,100 @@ public:
                 }
             }
             if (closing_parenthesis == std::string::npos || arguments.empty() ||
-                arguments.size() < parameter_types.size())
-                return;
+                arguments.size() < parameter_types.size() ||
+                (erased_pointers_only && arguments.size() != parameter_types.size()))
+                return false;
+
+            const auto is_explicit_void_pointer = [](std::string_view expression) {
+                const auto first = expression.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos)
+                    return false;
+                expression.remove_prefix(first);
+                std::size_t type_start{};
+                char type_end{};
+                if (expression.starts_with('(')) {
+                    type_start = 1U;
+                    type_end = ')';
+                } else if (expression.starts_with("static_cast<")) {
+                    type_start = std::string_view{"static_cast<"}.size();
+                    type_end = '>';
+                } else {
+                    return false;
+                }
+                const auto end = expression.find(type_end, type_start);
+                if (end == std::string_view::npos || end - type_start > 32U)
+                    return false;
+                std::string type{expression.substr(type_start, end - type_start)};
+                std::erase_if(type, [](unsigned char character) { return std::isspace(character) != 0; });
+                if (type != "void*" && type != "void_t*" && type != "::void_t*")
+                    return false;
+                auto operand = expression.substr(end + 1U);
+                const auto operand_first = operand.find_first_not_of(" \t\r\n");
+                if (operand_first == std::string_view::npos)
+                    return false;
+                operand = operand.substr(operand_first, operand.find_last_not_of(" \t\r\n") - operand_first + 1U);
+                if (operand.starts_with('(')) {
+                    // Require the entire argument to be the cast result. For example `(void*)x != y`
+                    // is a comparison, and its result must never be wrapped in a pointer conversion.
+                    std::size_t depth{};
+                    for (std::size_t index{}; index < operand.size(); ++index) {
+                        const auto value = operand[index];
+                        if (value == '"' || value == '\'' || value == '/')
+                            return false;
+                        if (value == '(')
+                            ++depth;
+                        if (value == ')' && --depth == 0U)
+                            return index + 1U == operand.size();
+                    }
+                    return false;
+                }
+                if (type_end != ')')
+                    return false;
+                if (operand.starts_with('&') || operand.starts_with('*')) {
+                    operand.remove_prefix(1U);
+                    const auto first_name = operand.find_first_not_of(" \t\r\n");
+                    if (first_name == std::string_view::npos)
+                        return false;
+                    operand.remove_prefix(first_name);
+                }
+                return (std::isalpha(static_cast<unsigned char>(operand.front())) != 0 || operand.front() == '_') &&
+                       std::ranges::all_of(operand, [](unsigned char value) {
+                           return std::isalnum(value) != 0 || value == '_';
+                       });
+            };
 
             std::string rewritten_arguments;
+            bool converted{};
             rewritten_arguments.reserve(closing_parenthesis - opening_parenthesis);
             for (std::size_t index{}; index < arguments.size(); ++index) {
                 if (index != 0U)
                     rewritten_arguments.push_back(',');
                 const auto [begin, end] = arguments[index];
-                if (index < parameter_types.size() && !parameter_types[index].empty()) {
+                const auto expression = std::string_view{source}.substr(begin, end - begin);
+                if (erased_pointers_only && index < parameter_types.size() && !parameter_types[index].empty() &&
+                    index < binding.typed_object_pointer_parameters.size() &&
+                    binding.typed_object_pointer_parameters[index] && is_explicit_void_pointer(expression)) {
+                    const auto first = expression.find_first_not_of(" \t\r\n");
+                    rewritten_arguments.append(expression.substr(0U, first));
+                    rewritten_arguments += "static_cast<" + parameter_types[index] + ">(";
+                    rewritten_arguments.append(expression.substr(first));
+                    rewritten_arguments.push_back(')');
+                    converted = true;
+                } else if (!erased_pointers_only && index < parameter_types.size() && !parameter_types[index].empty()) {
                     rewritten_arguments.push_back('(');
                     rewritten_arguments += parameter_types[index];
                     rewritten_arguments += ")(";
                     rewritten_arguments.append(source, begin, end - begin);
                     rewritten_arguments.push_back(')');
+                    converted = true;
                 } else {
                     rewritten_arguments.append(source, begin, end - begin);
                 }
             }
-            source.replace(opening_parenthesis + 1U,
-                           closing_parenthesis - opening_parenthesis - 1U,
-                           rewritten_arguments);
+            if (converted)
+                source.replace(opening_parenthesis + 1U, closing_parenthesis - opening_parenthesis - 1U,
+                               rewritten_arguments);
+            return converted;
         };
         bool changed{};
         for (std::size_t cursor{}; cursor < source.size();) {
@@ -4676,8 +4775,8 @@ public:
                                                            &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
                     std::string replacement;
                     if (binding != bindings.end()) {
-                        cast_import_call_arguments(parenthesized_function_pointer ? indirect_call_open : call_start,
-                                                   binding->parameter_type_spellings);
+                        static_cast<void>(cast_import_call_arguments(
+                            parenthesized_function_pointer ? indirect_call_open : call_start, *binding, false));
                         replacement = binding->call_name;
                     } else {
                         // An unresolved import must not silently switch to a second, dynamically typed call path.
@@ -4716,15 +4815,26 @@ public:
                     (cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) ||
                     (cursor >= 2U && source.compare(cursor - 2U, 2U, "->") == 0) ||
                     (cursor >= 1U && source[cursor - 1U] == '.');
-                if (!already_qualified && call_start < source.size() && source[call_start] == '(') {
+                if (call_start < source.size() && source[call_start] == '(') {
                     const auto imported_name = std::string_view{source}.substr(cursor, name_end - cursor);
                     const auto binding = std::ranges::find(
                         bindings, imported_name,
                         &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
-                    if (binding != bindings.end() && binding->call_name != imported_name) {
-                        // Directly called imported functions already carry their real prototype in the generated
-                        // per-library project header. Qualify only the callee token; keep the recovered arguments
-                        // and expression unchanged so ordinary C++ type checking remains authoritative.
+                    auto qualified_start = cursor;
+                    if (cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) {
+                        while (qualified_start != 0U &&
+                               (is_identifier(source[qualified_start - 1U]) || source[qualified_start - 1U] == ':'))
+                            --qualified_start;
+                    }
+                    auto qualified_name = std::string_view{source}.substr(qualified_start, name_end - qualified_start);
+                    if (qualified_name.starts_with("::"))
+                        qualified_name.remove_prefix(2U);
+                    const bool qualify_call = !already_qualified && binding != bindings.end() &&
+                                              binding->call_name != imported_name;
+                    if (binding != bindings.end() && (!already_qualified || qualified_name == binding->call_name)) {
+                        changed |= cast_import_call_arguments(call_start, *binding, true);
+                    }
+                    if (qualify_call) {
                         source.replace(cursor, name_end - cursor, binding->call_name);
                         cursor += binding->call_name.size();
                         changed = true;

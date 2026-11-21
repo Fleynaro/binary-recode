@@ -11,6 +11,7 @@ import recode.runtime.rpc.tests.scoped_rpc_project;
 import recode.runtime.decompilation_index.snapshot;
 import recode.services.source_materialization;
 import recode.runtime.rpc.service.backend_source_rpc;
+import recode.runtime.rpc.service.source.project_metadata;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -238,6 +239,13 @@ TEST(RuntimeRpcRecoveredSignatureSource, ResolvesUniqueUnqualifiedClassReceiverT
     ASSERT_EQ(signature->parameters.size(), 1U);
     EXPECT_EQ(signature->parameters.front().name, "this");
     EXPECT_EQ(signature->parameters.front().type, core::DataTypeId{"CNetShopTransactionBase*"});
+    // Function artifact builds supply partial metadata without an index of every source spelling.
+    const source::SourceProjectMetadata partial_metadata;
+    const auto artifact_signature = source_rpc.function_signature_for_source(
+        function, receiver_source, project.facade()->query(), &partial_metadata);
+    ASSERT_TRUE(artifact_signature);
+    ASSERT_EQ(artifact_signature->parameters.size(), 1U);
+    EXPECT_EQ(artifact_signature->parameters.front().type, signature->parameters.front().type);
     const auto ambiguous = project.facade()->query()->data_type_by_unqualified_name("SharedReceiver");
     ASSERT_TRUE(ambiguous);
     EXPECT_FALSE(ambiguous->has_value());
@@ -245,7 +253,8 @@ TEST(RuntimeRpcRecoveredSignatureSource, ResolvesUniqueUnqualifiedClassReceiverT
         "void FUN_2000(SharedReceiver * this) { return; }"};
     function.name = "FUN_2000";
     const auto ambiguous_signature =
-        source_rpc.function_signature_for_source(function, ambiguous_source, project.facade()->query());
+        source_rpc.function_signature_for_source(function, ambiguous_source, project.facade()->query(),
+                                                 &partial_metadata);
     EXPECT_FALSE(ambiguous_signature);
 }
 

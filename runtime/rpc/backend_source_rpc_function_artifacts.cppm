@@ -75,13 +75,11 @@ namespace {
                     }
                 if (is_call) {
                     const auto name_start = cursor + (has_import_prefix ? prefix.size() : 0U);
-                    // Already-qualified C++ calls are handled by the ordinary callee qualification path. Here we
-                    // resolve only the raw unqualified spelling emitted for an imported function target.
-                    const bool qualified = !has_import_prefix &&
-                                           ((cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) ||
-                                            (cursor >= 1U && (source[cursor - 1U] == '.' ||
-                                                              source[cursor - 1U] == '>')));
-                    if (!qualified) {
+                    // Keep namespace-qualified calls too. The rewriter verifies the full spelling before
+                    // adapting a call that is already qualified.
+                    const bool member_access = !has_import_prefix && cursor >= 1U &&
+                                               (source[cursor - 1U] == '.' || source[cursor - 1U] == '>');
+                    if (!member_access) {
                         auto [entry, inserted] = names.try_emplace(
                             std::string{source.substr(name_start, end - name_start)}, has_import_prefix);
                         if (!inserted)
@@ -1088,7 +1086,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             [this, query, metadata](const auto& target, std::string_view source_text) {
                 return function_signature_for_source(target, source_text, query, metadata.get());
             },
-        .imported_function_calls = [&function_source_text_context](
+        .imported_function_calls = [&function_source_text_context, &find_function_type](
                                        const core::FunctionSnapshot&, std::string_view source_text,
                                        std::span<const core::FunctionSnapshot> called_functions) {
             const auto imported_names = imported_names_in_source(source_text);
@@ -1131,16 +1129,35 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 const auto library_end = match->namespace_name.find("::");
                 const auto library_name = match->namespace_name.substr(0U, library_end);
                 std::vector<std::string> parameter_type_spellings;
+                std::vector<bool> typed_object_pointer_parameters;
                 if (match->signature) {
+                    const auto resolve_aliases = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+                        for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
+                            const auto* type = find_function_type(id);
+                            if (type == nullptr || type->kind != core::DataTypeKind::typedef_type)
+                                return type;
+                            id = type->element_type;
+                        }
+                        return nullptr;
+                    };
                     parameter_type_spellings.reserve(match->signature->parameters.size());
+                    typed_object_pointer_parameters.reserve(match->signature->parameters.size());
                     for (const auto& parameter : match->signature->parameters) {
                         parameter_type_spellings.push_back(
                             source::GeneratedSourceTextBuilder::render_signature_type_declaration(
                                 parameter.type.value(), {}, function_source_text_context));
+                        const auto* type = resolve_aliases(parameter.type.value());
+                        const auto* pointee = type != nullptr && type->kind == core::DataTypeKind::pointer
+                                                  ? resolve_aliases(type->element_type)
+                                                  : nullptr;
+                        typed_object_pointer_parameters.push_back(
+                            pointee != nullptr && pointee->kind != core::DataTypeKind::void_type &&
+                            pointee->kind != core::DataTypeKind::function_definition);
                     }
                 }
                 bindings.push_back({name, function_namespace + "::" + function_name, library_name,
-                                    header.generic_string(), std::move(parameter_type_spellings)});
+                                    header.generic_string(), std::move(parameter_type_spellings),
+                                    std::move(typed_object_pointer_parameters)});
             }
             if (!bindings.empty() || !imported_names.empty()) {
                 telemetry::log(

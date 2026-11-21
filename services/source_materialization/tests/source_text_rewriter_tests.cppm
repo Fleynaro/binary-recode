@@ -312,6 +312,32 @@ TEST(SourceMaterializationTextRewrite, QualifiesVerifiedDirectImportedCallsWitho
     EXPECT_EQ(text.find("(WinDef_h::DWORD)("), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, RestoresOnlyExplicitlyErasedPointersAtVerifiedImportCalls) {
+    std::string text =
+        "void f() { store((void_t *)&value, count, (void*)context); "
+        "::Library::store(static_cast<void*>(value), count, context); "
+        "Library::store(value, count, context); Other::store((void*)value, count, context); "
+        "Library::store((void*)value != nullptr, count, context); "
+        "Library::store((const void*)value, count, context); "
+        "Library::store((void*)value, make<int, int>(), context); }";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"store", "Library::store", "LIBRARY.DLL", "types/libs/library.h",
+         {"::api::OutputPointer", "int4", "void*"}, {true, false, false}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("Library::store(static_cast<::api::OutputPointer>((void_t *)&value), count, (void*)context)"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("::Library::store(static_cast<::api::OutputPointer>(static_cast<void*>(value)), count, context)"),
+              std::string::npos) << text;
+    for (const auto unchanged : {"Library::store(value, count, context)",
+                                 "Other::store((void*)value, count, context)",
+                                 "Library::store((void*)value != nullptr, count, context)",
+                                 "Library::store((const void*)value, count, context)",
+                                 "Library::store((void*)value, make<int, int>(), context)"})
+        EXPECT_NE(text.find(unchanged), std::string::npos) << text;
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+}
+
 TEST(SourceMaterializationTextRewrite, AddsHiddenReturnParameterFromRecoveredAbiMetadata) {
     std::string declaration =
         "result_type __cdecl build_result(input_type* param_1, int4 param_2)";
@@ -538,6 +564,15 @@ TEST(SourceMaterializationTextRewrite, RewritesReversedFixedUndefinedByteArrayPo
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
     EXPECT_NE(text.find("consume((re::array<undefined1, 32U>*) bytes.data())"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, PreservesIndirectionInReversedPointerToArrayTypes) {
+    std::string text = "void f(void* raw) { undefined1[16]** slot; "
+                       "slot = (undefined1[16]* *)raw; consume((void*)slot); }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_fixed_undefined1_arrays(text, 4096U));
+    EXPECT_EQ(text, "void f(void* raw) { re::array<undefined1, 16U>** slot; "
+                    "slot = (re::array<undefined1, 16U>**)raw; consume((void*)slot); }");
 }
 
 /// Moves a non-lvalue integer reinterpret cast onto the pointer value being stored.
