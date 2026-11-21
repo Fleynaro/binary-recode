@@ -947,6 +947,70 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesFunctionScopedGlobalSymbolLookup) 
 
     ASSERT_EQ(artifact.high_pcode_values.size(), 1U);
     EXPECT_EQ(artifact.high_pcode_values.front().at("symbolName").string(), "global_counter");
+    EXPECT_NE(artifact.source.find("global_counter"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("inline ::std::uintptr_t DAT_140001100{};"), std::string::npos)
+        << artifact.source;
+}
+
+/// Ensures address globals with native auto-labels but no project symbol remain declared and shared by generated TUs.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DeclaresUnmodeledAddressGlobalsInTheTranslationUnitPreamble) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001100U};
+    constexpr std::string_view global_name{"DAT_140001100"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"unmodeled-address-global"},
+                                    core::Address{ram, 0x140001000U}};
+    function.name = "unmodeled_address_global";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001000(void) { DAT_140001100 = 0x140002000; }\n";
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 1U,
+        .space = "ram",
+        .offset = global_address,
+        .size = 8U,
+        .high_variable_name = std::string{global_name},
+    });
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+    const auto declaration = artifact.source.find("inline ::std::uintptr_t DAT_140001100{};");
+    const auto function_definition = artifact.source.find("void unmodeled_address_global(void)");
+
+    ASSERT_NE(declaration, std::string::npos) << artifact.source;
+    ASSERT_NE(function_definition, std::string::npos) << artifact.source;
+    EXPECT_LT(declaration, function_definition) << artifact.source;
+    EXPECT_NE(artifact.source.find("DAT_140001100 = 0x140002000;"), std::string::npos) << artifact.source;
+}
+
+TEST(RuntimeRpcGeneratedFunctionArtifact, AvoidsImplicitGlobalWhenNativeNameAlsoBelongsToLocalValue) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"ambiguous-address-label"}, core::Address{ram, 0x140001000U}};
+    function.name = "ambiguous_address_label";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001000(void) { int DAT_140001100 = 0; (void)DAT_140001100; }\n";
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 1U,
+        .space = "ram",
+        .offset = 0x140001100U,
+        .size = 8U,
+        .high_variable_name = "DAT_140001100",
+    });
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 2U,
+        .space = "register",
+        .offset = 1U,
+        .size = 4U,
+        .high_variable_name = "DAT_140001100",
+    });
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_EQ(artifact.source.find("inline ::std::uintptr_t DAT_140001100{};"), std::string::npos)
+        << artifact.source;
 }
 
 /// Ensures generated implementations include the assigned global header instead of the historical default file.

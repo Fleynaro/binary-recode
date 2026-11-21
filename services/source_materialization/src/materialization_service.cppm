@@ -141,6 +141,8 @@ public:
         auto source = std::move(request.source);
         std::size_t estimated_work_bytes{};
         bool has_scoped_msvc_global_names{};
+        std::size_t active_edit_index{};
+        std::string_view active_work_stage{"edit preprocessing"};
         const auto add_work = [&](std::size_t multiplier) {
             if (source.size() != 0U &&
                 multiplier > (request.maximum_rewrite_work_bytes - estimated_work_bytes) / source.size())
@@ -152,20 +154,163 @@ public:
             return source.size() <= request.maximum_output_bytes &&
                    inserted_bytes <= request.maximum_output_bytes - source.size();
         };
-        const auto work_limit_error = [] {
+        const auto work_limit_error = [&] {
+            const auto summarize_edit_text = [](std::string_view value) {
+                constexpr std::size_t maximum_summary_bytes = 96U;
+                std::string summary;
+                summary.reserve(std::min(value.size(), maximum_summary_bytes));
+                for (const auto character : value.substr(0U, maximum_summary_bytes)) {
+                    const auto byte = static_cast<unsigned char>(character);
+                    summary.push_back(std::isprint(byte) != 0 ? character : '?');
+                }
+                if (value.size() > maximum_summary_bytes)
+                    summary.append("...");
+                return summary;
+            };
+            const auto& active_edit = request.edits[active_edit_index];
             return std::unexpected(core::Error{
-                core::DiagnosticCode::invalid_argument, "Function text-rewrite estimated work exceeds its budget", {}});
+                core::DiagnosticCode::invalid_argument,
+                std::format("Function text-rewrite estimated work exceeds its budget (stage={}, edit={}/{}, "
+                            "source_bytes={}, estimated_work_bytes={}, work_budget_bytes={}, target='{}', "
+                            "replacement='{}')",
+                            active_work_stage, active_edit_index, request.edits.size(), source.size(),
+                            estimated_work_bytes, request.maximum_rewrite_work_bytes,
+                            summarize_edit_text(active_edit.target), summarize_edit_text(active_edit.replacement)), {}});
         };
         const auto output_limit_error = [] {
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function text-rewrite output exceeds its byte budget", {}});
         };
-        for (const auto& edit : request.edits) {
+        const auto is_simple_identifier = [](std::string_view value) {
+            if (value.empty())
+                return false;
+            const auto is_identifier_character = [](unsigned char character, bool first) {
+                return std::isalpha(character) != 0 || character == '_' ||
+                       (!first && std::isdigit(character) != 0);
+            };
+            if (!is_identifier_character(static_cast<unsigned char>(value.front()), true))
+                return false;
+            return std::ranges::all_of(value.substr(1U), [&](char character) {
+                return is_identifier_character(static_cast<unsigned char>(character), false);
+            });
+        };
+        for (std::size_t edit_index{}; edit_index < request.edits.size();) {
+            active_edit_index = edit_index;
+            const auto& edit = request.edits[edit_index];
+            if (edit.kind == core::SourceMaterializationFunctionTextEditKind::identifier &&
+                is_simple_identifier(edit.target) && is_simple_identifier(edit.replacement)) {
+                auto run_end = edit_index + 1U;
+                while (run_end < request.edits.size()) {
+                    const auto& next = request.edits[run_end];
+                    if (next.kind != core::SourceMaterializationFunctionTextEditKind::identifier ||
+                        !is_simple_identifier(next.target) || !is_simple_identifier(next.replacement))
+                        break;
+                    ++run_end;
+                }
+                if (run_end - edit_index > 1U) {
+                    active_work_stage = "identifier batch";
+                    if (!add_work(3U))
+                        return work_limit_error();
+                    auto rewritten = SourceTextRewriter::replace_identifiers_bounded(
+                        std::move(source),
+                        std::span<const core::SourceMaterializationFunctionTextEdit>{request.edits}.subspan(
+                            edit_index, run_end - edit_index),
+                        request.maximum_output_bytes);
+                    if (!rewritten)
+                        return output_limit_error();
+                    source = std::move(*rewritten);
+                    edit_index = run_end;
+                    continue;
+                }
+            }
+            if (edit.kind == core::SourceMaterializationFunctionTextEditKind::global_reference) {
+                auto run_end = edit_index + 1U;
+                while (run_end < request.edits.size() &&
+                       request.edits[run_end].kind == core::SourceMaterializationFunctionTextEditKind::global_reference)
+                    ++run_end;
+                const auto global_edits =
+                    std::span<const core::SourceMaterializationFunctionTextEdit>{request.edits}.subspan(
+                        edit_index, run_end - edit_index);
+                for (std::size_t offset{}; offset < global_edits.size();) {
+                    const auto current = global_edits.subspan(offset, 1U);
+                    if (SourceTextRewriter::can_rewrite_global_references_in_order(current)) {
+                        auto span_end = offset + 1U;
+                        while (span_end < global_edits.size() &&
+                               SourceTextRewriter::can_rewrite_global_references_in_order(
+                                   global_edits.subspan(span_end, 1U)))
+                            ++span_end;
+                        const auto ordered_span = global_edits.subspan(offset, span_end - offset);
+                        active_edit_index = edit_index + offset;
+                        active_work_stage = "ordered resolved-global pass";
+                        std::size_t stage_work_bytes{};
+                        bool stage_work_limit_exceeded{};
+                        auto rewritten = SourceTextRewriter::replace_global_references_in_order_bounded(
+                            std::move(source), ordered_span, request.maximum_output_bytes,
+                            request.maximum_rewrite_work_bytes - estimated_work_bytes,
+                            stage_work_bytes, stage_work_limit_exceeded);
+                        if (stage_work_limit_exceeded)
+                            return work_limit_error();
+                        if (!rewritten)
+                            return output_limit_error();
+                        estimated_work_bytes += stage_work_bytes;
+                        source = std::move(*rewritten);
+                        offset = span_end;
+                        continue;
+                    }
+
+                    const auto& single_edit = global_edits[offset];
+                    if (!single_edit.target.empty() && single_edit.target != single_edit.replacement) {
+                        active_edit_index = edit_index + offset;
+                        active_work_stage = "single global-reference edit";
+                        if (!add_work(3U))
+                            return work_limit_error();
+                        auto rewritten = SourceTextRewriter::replace_identifier_bounded(
+                            std::move(source), single_edit.target, single_edit.replacement,
+                            request.maximum_output_bytes, true);
+                        if (!rewritten)
+                            return output_limit_error();
+                        source = std::move(*rewritten);
+                    }
+                    ++offset;
+                }
+                edit_index = run_end;
+                continue;
+            }
+            if (edit.kind == core::SourceMaterializationFunctionTextEditKind::local_declaration) {
+                auto run_end = edit_index + 1U;
+                while (run_end < request.edits.size()) {
+                    const auto& next = request.edits[run_end];
+                    if (next.kind != core::SourceMaterializationFunctionTextEditKind::local_declaration ||
+                        next.function_name != edit.function_name)
+                        break;
+                    ++run_end;
+                }
+                if (run_end - edit_index > 1U) {
+                    active_work_stage = "local-declaration batch";
+                    if (!add_work(3U))
+                        return work_limit_error();
+                    auto rewritten = SourceTextRewriter::replace_local_declarations_bounded(
+                        std::move(source),
+                        std::span<const core::SourceMaterializationFunctionTextEdit>{request.edits}.subspan(
+                            edit_index, run_end - edit_index),
+                        request.maximum_output_bytes);
+                    if (!rewritten)
+                        return std::unexpected(core::Error{
+                            core::DiagnosticCode::invalid_argument,
+                            "Could not find a generated local declaration for " + edit.target, {}});
+                    source = std::move(*rewritten);
+                    edit_index = run_end;
+                    continue;
+                }
+            }
             switch (edit.kind) {
                 case core::SourceMaterializationFunctionTextEditKind::identifier:
                 case core::SourceMaterializationFunctionTextEditKind::global_reference: {
                     if (edit.target == edit.replacement)
                         break;
+                    active_work_stage = edit.kind == core::SourceMaterializationFunctionTextEditKind::global_reference
+                                            ? "single global-reference edit"
+                                            : "single identifier edit";
                     if (!add_work(3U))
                         return work_limit_error();
                     auto rewritten = SourceTextRewriter::replace_identifier_bounded(
@@ -180,6 +325,7 @@ public:
                     if (request.namespace_path_mappings == nullptr ||
                         request.namespace_path_mappings->current_by_original.empty())
                         break;
+                    active_work_stage = "namespace-qualified-name rewrite";
                     if (!add_work(8U))
                         return work_limit_error();
                     auto rewritten = SourceTextRewriter::rewrite_namespace_qualified_names_bounded(
@@ -191,6 +337,7 @@ public:
                     break;
                 }
                 case core::SourceMaterializationFunctionTextEditKind::local_declaration:
+                    active_work_stage = "single local-declaration edit";
                     if (!add_work(2U))
                         return work_limit_error();
                     if (!output_fits_after_single_insertion(edit.replacement.size()))
@@ -203,6 +350,7 @@ public:
                                         {}});
                     break;
                 case core::SourceMaterializationFunctionTextEditKind::function_declaration:
+                    active_work_stage = "function-declaration rewrite";
                     if (!add_work(2U))
                         return work_limit_error();
                     if (!output_fits_after_single_insertion(edit.replacement.size()))
@@ -218,6 +366,7 @@ public:
                     const auto emitted_name = TypeRendering::source_identifier(edit.target);
                     if (emitted_name == edit.target)
                         break;
+                    active_work_stage = "source-identifier rewrite";
                     if (!add_work(3U))
                         return work_limit_error();
                     auto rewritten = SourceTextRewriter::replace_identifier_bounded(
@@ -237,6 +386,7 @@ public:
                     const auto emitted_name = TypeRendering::source_function_identifier(edit.target);
                     if (emitted_name == edit.target)
                         break;
+                    active_work_stage = "function-identifier rewrite";
                     if (!add_work(3U))
                         return work_limit_error();
                     auto rewritten = SourceTextRewriter::replace_identifier_bounded(
@@ -247,6 +397,7 @@ public:
                     break;
                 }
                 case core::SourceMaterializationFunctionTextEditKind::scoped_msvc_global_names: {
+                    active_work_stage = "scoped MSVC global-name rewrite";
                     if (!add_work(8U))
                         return work_limit_error();
                     auto rewritten = SourceTextRewriter::sanitize_scoped_msvc_global_names_bounded(
@@ -260,13 +411,18 @@ public:
                     break;
                 }
             }
+            ++edit_index;
         }
         if (!request.imported_function_calls.empty()) {
+            active_edit_index = request.edits.size();
+            active_work_stage = "imported-function-call rewrite";
             if (!add_work(2U))
                 return work_limit_error();
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 source, request.imported_function_calls));
         }
+        active_edit_index = request.edits.size();
+        active_work_stage = "erased-indirect-call rewrite";
         if (!add_work(3U))
             return work_limit_error();
         static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
@@ -304,6 +460,8 @@ public:
         constexpr std::size_t maximum_output_bytes = 72U * mib;
         constexpr std::size_t maximum_include_count = 32768U;
         constexpr std::size_t maximum_include_text_bytes = 8U * mib;
+        constexpr std::size_t maximum_implicit_global_count = 32768U;
+        constexpr std::size_t maximum_implicit_global_name_bytes = 8U * mib;
         constexpr std::size_t maximum_name_bytes = 1024U * 1024U;
         constexpr std::size_t maximum_signature_parameters = 32768U;
         if (request.maximum_source_bytes == 0U || request.maximum_source_bytes > maximum_source_bytes ||
@@ -322,6 +480,10 @@ public:
         if (request.imported_function_calls.size() > 4096U)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function-source imported-call bindings exceed their 4096-entry limit",
+                                               {}});
+        if (request.implicit_global_integer_names.size() > maximum_implicit_global_count)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function-source implicit-global declarations exceed their 32768-entry limit",
                                                {}});
         if (!request.imported_function_calls.empty())
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
@@ -366,6 +528,19 @@ public:
         if (!request.own_header_path.empty() && !add_single_include(request.own_header_path))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source own header exceeds its include budget", {}});
+        std::ranges::sort(request.implicit_global_integer_names);
+        request.implicit_global_integer_names.erase(
+            std::unique(request.implicit_global_integer_names.begin(), request.implicit_global_integer_names.end()),
+            request.implicit_global_integer_names.end());
+        std::size_t implicit_global_name_bytes{};
+        for (const auto& name : request.implicit_global_integer_names) {
+            if (name.empty() || name.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes ||
+                TypeRendering::source_identifier(name) != name)
+                return std::unexpected(core::Error{
+                    core::DiagnosticCode::invalid_argument,
+                    "Function-source implicit-global declaration has an unsafe name or exceeds its text budget", {}});
+            implicit_global_name_bytes += name.size();
+        }
         std::set<std::string, std::less<>> emitted_include_lines;
         std::string includes;
         const auto append_project_header = [&](std::string_view path_text) -> bool {
@@ -404,7 +579,26 @@ public:
             !append_project_headers(request.imported_library_header_paths))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source project header path is invalid", {}});
+        if (!request.implicit_global_integer_names.empty() && emitted_include_lines.emplace("#include <cstdint>").second)
+            includes += "#include <cstdint>\n";
         includes.push_back('\n');
+
+        std::string implicit_global_declarations;
+        for (const auto& name : request.implicit_global_integer_names) {
+            constexpr std::string_view prefix{"inline ::std::uintptr_t "};
+            constexpr std::string_view suffix{"{};\n"};
+            const auto declaration_size = prefix.size() + name.size() + suffix.size();
+            if (declaration_size > request.maximum_output_bytes -
+                                       std::min(request.maximum_output_bytes, implicit_global_declarations.size()))
+                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                   "Function-source implicit-global declarations exceed the output byte budget",
+                                                   {}});
+            implicit_global_declarations.append(prefix);
+            implicit_global_declarations.append(name);
+            implicit_global_declarations.append(suffix);
+        }
+        if (!implicit_global_declarations.empty())
+            implicit_global_declarations.push_back('\n');
 
         constexpr std::size_t maximum_comment_bytes = 8U * mib;
         std::string comments;
@@ -450,7 +644,8 @@ public:
         const auto namespace_close = TypeRendering::close_source_namespace(function_namespace);
         std::size_t output_size{};
         for (const auto part_size :
-             {includes.size(), namespace_open.size(), request.source.size(), namespace_close.size(), comments.size()}) {
+             {includes.size(), implicit_global_declarations.size(), namespace_open.size(), request.source.size(),
+              namespace_close.size(), comments.size()}) {
             if (part_size > request.maximum_output_bytes - output_size)
                 return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                    "Function translation unit exceeds its output byte budget",
@@ -459,15 +654,16 @@ public:
         }
 
         core::SourceMaterializationFunctionSource result;
-        result.source_body_offset = includes.size() + namespace_open.size();
+        result.source_body_offset = includes.size() + implicit_global_declarations.size() + namespace_open.size();
         result.function_declaration_search_start = result.source_body_offset;
         // Take ownership of the large body and use its buffer for the completed translation unit.
         // The reserved capacity makes both prefix insertions and suffix appends bounded to one output allocation.
         result.source = std::move(request.source);
         result.source.reserve(output_size);
         std::string prefix;
-        prefix.reserve(includes.size() + namespace_open.size());
+        prefix.reserve(includes.size() + implicit_global_declarations.size() + namespace_open.size());
         prefix += includes;
+        prefix += implicit_global_declarations;
         prefix += namespace_open;
         result.source.insert(0U, prefix);
         result.source += namespace_close;

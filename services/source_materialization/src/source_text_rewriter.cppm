@@ -26,6 +26,12 @@ struct OmittedAggregateMemberAccess final {
     bool root_is_pointer{};
 };
 
+/// Half-open run in an ordered global-reference edit list. A single-edit run is an intentional cascade boundary.
+struct GlobalReferenceEditRun final {
+    std::size_t begin{};
+    std::size_t count{};
+};
+
 /// Provides deterministic lookup and replacement for one local declaration in generated C++ text.
 class SourceTextRewriter final {
 public:
@@ -813,6 +819,127 @@ public:
         return true;
     }
 
+    /// Replaces several local declarators by indexing the selected function body once and emitting one output buffer.
+    /// Duplicate variable names retain sequential-edit behavior: the final requested declaration wins for the first
+    /// matching declaration, just as repeated calls to replace_local_declaration would do.
+    [[nodiscard]] static std::optional<std::string> replace_local_declarations_bounded(
+        std::string source, std::span<const core::SourceMaterializationFunctionTextEdit> edits,
+        std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes)
+            return std::nullopt;
+        if (edits.empty())
+            return source;
+
+        const auto function_name = std::string_view{edits.front().function_name};
+        if (function_name.empty())
+            return std::nullopt;
+        std::map<std::string, std::string, std::less<>> declarations;
+        for (const auto& edit : edits) {
+            if (edit.kind != core::SourceMaterializationFunctionTextEditKind::local_declaration ||
+                edit.function_name != function_name || edit.target.empty() || edit.replacement.empty())
+                return std::nullopt;
+            declarations.insert_or_assign(edit.target, edit.replacement);
+        }
+
+        const auto emitted_function_name = TypeRendering::source_function_identifier(function_name);
+        const auto function_name_offset = source.find(emitted_function_name);
+        const auto body_open = function_name_offset == std::string::npos
+                                   ? std::string::npos
+                                   : source.find('{', function_name_offset + emitted_function_name.size());
+        if (body_open == std::string::npos)
+            return std::nullopt;
+
+        struct Replacement final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string_view text;
+        };
+        std::vector<Replacement> replacements;
+        replacements.reserve(declarations.size());
+        std::set<std::string, std::less<>> found_names;
+        const auto forbidden_prefix = [](std::string_view prefix) {
+            constexpr std::array<std::string_view, 8> statements{
+                "return", "if", "else", "for", "while", "switch", "case", "goto"};
+            return std::ranges::any_of(statements, [&](std::string_view keyword) {
+                return prefix == keyword ||
+                       (prefix.starts_with(keyword) && prefix.size() > keyword.size() &&
+                        (prefix[keyword.size()] == ' ' || prefix[keyword.size()] == '\t' ||
+                         prefix[keyword.size()] == '('));
+            });
+        };
+        const auto body_start = body_open + 1U;
+        static_cast<void>(for_each_code_identifier(std::string_view{source}.substr(body_start),
+                                                   [&](std::size_t relative_start, std::size_t relative_end) {
+            const auto start = body_start + relative_start;
+            const auto end = body_start + relative_end;
+            const auto name = std::string_view{source}.substr(start, end - start);
+            const auto declaration = declarations.find(name);
+            if (declaration == declarations.end() || found_names.contains(name))
+                return true;
+
+            const auto line_start = source.rfind('\n', start);
+            const auto prefix_start = line_start == std::string::npos ? body_start : line_start + 1U;
+            const auto prefix_end = start == 0U ? std::string::npos : source.find_last_not_of(" \t\r", start - 1U);
+            if (prefix_end == std::string::npos || prefix_end < prefix_start)
+                return true;
+            const auto prefix = std::string_view{source}.substr(prefix_start, prefix_end - prefix_start + 1U);
+            const auto first_nonspace = prefix.find_first_not_of(" \t");
+            const auto declaration_prefix = first_nonspace == std::string_view::npos
+                                                ? std::string_view{}
+                                                : prefix.substr(first_nonspace);
+            const auto suffix = find_local_declarator_suffix_range(source, end);
+            const auto declarator_end = source.find_first_not_of(" \t\r", suffix ? suffix->second : end);
+            if (declaration_prefix.empty() || forbidden_prefix(declaration_prefix) ||
+                declarator_end == std::string::npos ||
+                (source[declarator_end] != ';' && source[declarator_end] != '='))
+                return true;
+            const auto type_start = source.find_first_not_of(" \t\r", prefix_start);
+            const auto replacement_end = suffix ? suffix->second : end;
+            if (type_start == std::string::npos || type_start > start || replacement_end < type_start)
+                return true;
+
+            replacements.push_back({type_start, replacement_end, declaration->second});
+            found_names.emplace(name);
+            return true;
+        }));
+        if (found_names.size() != declarations.size())
+            return std::nullopt;
+
+        std::ranges::sort(replacements, [](const Replacement& left, const Replacement& right) {
+            return left.start < right.start;
+        });
+        std::size_t output_size = source.size();
+        std::size_t previous_end{};
+        for (const auto& replacement : replacements) {
+            if (replacement.start < previous_end || replacement.end < replacement.start ||
+                replacement.end > source.size())
+                return std::nullopt;
+            const auto removed = replacement.end - replacement.start;
+            if (replacement.text.size() >= removed) {
+                const auto growth = replacement.text.size() - removed;
+                if (growth > maximum_output_bytes - output_size)
+                    return std::nullopt;
+                output_size += growth;
+            } else {
+                output_size -= removed - replacement.text.size();
+            }
+            previous_end = replacement.end;
+        }
+
+        std::string rewritten;
+        rewritten.reserve(output_size);
+        std::size_t copied_until{};
+        for (const auto& replacement : replacements) {
+            rewritten.append(source, copied_until, replacement.start - copied_until);
+            rewritten.append(replacement.text);
+            copied_until = replacement.end;
+        }
+        rewritten.append(source, copied_until, std::string::npos);
+        if (rewritten.size() != output_size || rewritten.size() > maximum_output_bytes)
+            return std::nullopt;
+        return rewritten;
+    }
+
     /// Replaces identifier tokens without changing string, character, or comment contents.
     /// @param source Source text to inspect or transform.
     /// @param old_name Current name to replace.
@@ -977,6 +1104,797 @@ public:
         const bool completed = visit_matches([&](std::size_t start, std::size_t end) {
             rewritten.append(source, copied_until, start - copied_until);
             rewritten.append(stable_new_name);
+            copied_until = end;
+            return true;
+        });
+        if (!completed)
+            return std::nullopt;
+        rewritten.append(source, copied_until, std::string::npos);
+        if (rewritten.size() != output_size || rewritten.size() > maximum_output_bytes)
+            return std::nullopt;
+        return rewritten;
+    }
+
+    enum class GlobalReferenceTargetKind : std::uint8_t { invalid, simple, qualified };
+
+    /// Classifies the exact source spelling accepted by resolved-global edits. Qualified names are supported as
+    /// whole names because the global resolver can produce both source identifiers and already-qualified names.
+    [[nodiscard]] static GlobalReferenceTargetKind global_reference_target_kind(std::string_view value) {
+        if (value.empty())
+            return GlobalReferenceTargetKind::invalid;
+        bool rooted{};
+        if (value.starts_with("::")) {
+            rooted = true;
+            value.remove_prefix(2U);
+        }
+        const auto is_start = [](unsigned char character) {
+            return std::isalpha(character) != 0 || character == '_';
+        };
+        const auto is_continue = [](unsigned char character) {
+            return std::isalnum(character) != 0 || character == '_';
+        };
+        std::size_t component_count{};
+        while (!value.empty()) {
+            if (!is_start(static_cast<unsigned char>(value.front())))
+                return GlobalReferenceTargetKind::invalid;
+            ++component_count;
+            value.remove_prefix(1U);
+            while (!value.empty() && is_continue(static_cast<unsigned char>(value.front())))
+                value.remove_prefix(1U);
+            if (value.empty())
+                break;
+            if (!value.starts_with("::"))
+                return GlobalReferenceTargetKind::invalid;
+            value.remove_prefix(2U);
+            if (value.empty())
+                return GlobalReferenceTargetKind::invalid;
+        }
+        return component_count > 1U || rooted ? GlobalReferenceTargetKind::qualified
+                                               : GlobalReferenceTargetKind::simple;
+    }
+
+    /// Returns whether an ordered run can be applied in one resolved-global scan without changing sequential edit
+    /// semantics. Cascades and overlapping qualified paths remain sequential; repeated identical targets retain
+    /// the first effective replacement, as the first non-no-op edit consumes the original occurrences.
+    [[nodiscard]] static bool can_batch_global_references(
+        std::span<const core::SourceMaterializationFunctionTextEdit> edits) {
+        if (edits.empty())
+            return false;
+        const auto target_kind = global_reference_target_kind(edits.front().target);
+        if (target_kind == GlobalReferenceTargetKind::invalid)
+            return false;
+
+        std::unordered_map<std::string_view, std::string_view> replacement_by_target;
+        replacement_by_target.reserve(edits.size());
+        for (const auto& edit : edits) {
+            if (edit.kind != core::SourceMaterializationFunctionTextEditKind::global_reference ||
+                global_reference_target_kind(edit.target) != target_kind || edit.replacement.empty())
+                return false;
+            auto [selected, inserted] = replacement_by_target.emplace(edit.target, edit.target);
+            if (selected->second == edit.target)
+                selected->second = edit.replacement;
+            static_cast<void>(inserted);
+        }
+
+        if (target_kind == GlobalReferenceTargetKind::qualified) {
+            struct TargetHash final {
+                [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+                    return std::hash<std::string_view>{}(value);
+                }
+            };
+            std::unordered_set<std::string_view, TargetHash> qualified_prefixes;
+            std::unordered_set<std::string_view, TargetHash> normalized_targets;
+            qualified_prefixes.reserve(replacement_by_target.size() * 2U);
+            normalized_targets.reserve(replacement_by_target.size());
+            for (const auto& [target, unused] : replacement_by_target) {
+                static_cast<void>(unused);
+                auto normalized = target.starts_with("::") ? target.substr(2U) : target;
+                if (!normalized_targets.emplace(normalized).second)
+                    return false; // Rooted and unrooted spellings can match overlapping bytes in source text.
+                for (std::size_t separator = normalized.find("::"); separator != std::string_view::npos;
+                     separator = normalized.find("::", separator + 2U))
+                    qualified_prefixes.emplace(normalized.substr(0U, separator));
+                qualified_prefixes.emplace(normalized);
+            }
+            for (const auto& [target, unused] : replacement_by_target) {
+                static_cast<void>(unused);
+                const auto normalized = target.starts_with("::") ? target.substr(2U) : target;
+                for (auto separator = normalized.find("::"); separator != std::string_view::npos;
+                     separator = normalized.find("::", separator + 2U)) {
+                    if (qualified_prefixes.contains(normalized.substr(separator + 2U)))
+                        return false; // Two edits could rewrite overlapping components of a longer name.
+                }
+            }
+        }
+
+        for (const auto& [target, replacement] : replacement_by_target) {
+            if (target == replacement)
+                continue;
+            bool replacement_targets_another_edit{};
+            if (target_kind == GlobalReferenceTargetKind::simple) {
+                static_cast<void>(for_each_code_identifier(replacement, [&](std::size_t start, std::size_t end) {
+                    const auto introduced = std::string_view{replacement}.substr(start, end - start);
+                    replacement_targets_another_edit = introduced != target &&
+                                                       replacement_by_target.contains(introduced);
+                    return !replacement_targets_another_edit;
+                }));
+            } else {
+                static_cast<void>(for_each_code_identifier(replacement, [&](std::size_t start, std::size_t end) {
+                    auto candidate_start = start;
+                    while (candidate_start >= 2U && replacement.substr(candidate_start - 2U, 2U) == "::") {
+                        candidate_start -= 2U;
+                        while (candidate_start > 0U &&
+                               (std::isalnum(static_cast<unsigned char>(replacement[candidate_start - 1U])) != 0 ||
+                                replacement[candidate_start - 1U] == '_'))
+                            --candidate_start;
+                        auto candidate = replacement.substr(candidate_start, end - candidate_start);
+                        auto found = replacement_by_target.find(candidate);
+                        if (found == replacement_by_target.end() && candidate_start == 2U &&
+                            replacement.substr(0U, 2U) == "::") {
+                            candidate_start = 0U;
+                            candidate = replacement.substr(candidate_start, end - candidate_start);
+                            found = replacement_by_target.find(candidate);
+                        }
+                        if (found != replacement_by_target.end() && candidate != target) {
+                            replacement_targets_another_edit = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                }));
+            }
+            if (replacement_targets_another_edit)
+                return false;
+        }
+        return true;
+    }
+
+    /// Splits simple or qualified global-reference edits into independent batches and single-edit cascade boundaries.
+    /// A replacement that introduces an identifier targeted by a later edit must be applied on its own before the
+    /// later batch, preserving the same ordered result as the original sequential rewrite. This avoids disabling
+    /// batching for an entire large run because of one dependent rename.
+    [[nodiscard]] static std::optional<std::vector<GlobalReferenceEditRun>> plan_global_reference_batches(
+        std::span<const core::SourceMaterializationFunctionTextEdit> edits) {
+        struct LatestTargetEdit final {
+            std::string_view newest_replacement;
+            std::size_t newest_index{};
+            std::string_view alternate_replacement;
+            std::size_t alternate_index{};
+            bool has_newest{};
+            bool has_alternate{};
+        };
+        std::unordered_map<std::string_view, std::size_t> last_edit_by_target;
+        last_edit_by_target.reserve(edits.size());
+        for (std::size_t index{}; index < edits.size(); ++index) {
+            const auto& edit = edits[index];
+            if (edit.kind != core::SourceMaterializationFunctionTextEditKind::global_reference ||
+                edit.target.empty() || edit.replacement.empty())
+                return std::nullopt;
+            last_edit_by_target.insert_or_assign(edit.target, index);
+        }
+
+        std::vector<GlobalReferenceEditRun> runs;
+        runs.reserve(edits.size());
+        std::unordered_map<std::string_view, LatestTargetEdit> latest_edit_by_target;
+        latest_edit_by_target.reserve(edits.size());
+        for (std::size_t index{}; index < edits.size(); ++index) {
+            const auto& edit = edits[index];
+            auto& latest = latest_edit_by_target[edit.target];
+            if (!latest.has_newest) {
+                latest.newest_replacement = edit.replacement;
+                latest.newest_index = index;
+                latest.has_newest = true;
+            } else if (edit.replacement == latest.newest_replacement) {
+                latest.newest_index = index;
+            } else {
+                latest.alternate_replacement = latest.newest_replacement;
+                latest.alternate_index = latest.newest_index;
+                latest.has_alternate = true;
+                latest.newest_replacement = edit.replacement;
+                latest.newest_index = index;
+            }
+        }
+
+        std::size_t run_begin{};
+        for (std::size_t edit_index{}; edit_index < edits.size(); ++edit_index) {
+            const auto& edit = edits[edit_index];
+            bool introduces_later_target{};
+            const auto consider_replacement_target = [&](std::string_view introduced_target) {
+                const auto later_edit = last_edit_by_target.find(introduced_target);
+                if (later_edit == last_edit_by_target.end() || later_edit->second <= edit_index)
+                    return true;
+                if (introduced_target != edit.target) {
+                    introduces_later_target = true;
+                    return false;
+                }
+                const auto later_same_target = latest_edit_by_target.find(edit.target);
+                if (later_same_target == latest_edit_by_target.end())
+                    return true;
+                const auto& latest = later_same_target->second;
+                introduces_later_target = latest.newest_replacement != edit.replacement
+                                              ? latest.newest_index > edit_index
+                                              : latest.has_alternate && latest.alternate_index > edit_index;
+                return !introduces_later_target;
+            };
+            const std::string_view replacement{edit.replacement};
+            static_cast<void>(for_each_code_identifier(replacement,
+                [&](std::size_t token_start, std::size_t token_end) {
+                    auto qualified_end = token_end;
+                    const auto has_qualified_suffix = [&](std::size_t end) {
+                        return end < replacement.size() && replacement.substr(end).starts_with("::");
+                    };
+                    if (!has_qualified_suffix(qualified_end) &&
+                        !consider_replacement_target(replacement.substr(token_start, token_end - token_start)))
+                        return false;
+
+                    while (has_qualified_suffix(qualified_end)) {
+                        auto next_start = qualified_end + 2U;
+                        if (next_start >= replacement.size() ||
+                            !(std::isalpha(static_cast<unsigned char>(replacement[next_start])) != 0 ||
+                              replacement[next_start] == '_'))
+                            break;
+                        ++next_start;
+                        while (next_start < replacement.size() &&
+                               (std::isalnum(static_cast<unsigned char>(replacement[next_start])) != 0 ||
+                                replacement[next_start] == '_'))
+                            ++next_start;
+                        qualified_end = next_start;
+                        if (!consider_replacement_target(replacement.substr(token_start,
+                                                                              qualified_end - token_start)))
+                            return false;
+                        if (token_start >= 2U && replacement.substr(token_start - 2U, 2U) == "::" &&
+                            !consider_replacement_target(replacement.substr(token_start - 2U,
+                                                                              qualified_end - token_start + 2U)))
+                            return false;
+                    }
+                    return true;
+                }));
+            const auto target_kind = global_reference_target_kind(edit.target);
+            const auto run_kind = run_begin < edits.size()
+                                      ? global_reference_target_kind(edits[run_begin].target)
+                                      : GlobalReferenceTargetKind::invalid;
+            if (target_kind == GlobalReferenceTargetKind::invalid || introduces_later_target) {
+                if (edit_index > run_begin)
+                    runs.push_back({run_begin, edit_index - run_begin});
+                runs.push_back({edit_index, 1U});
+                run_begin = edit_index + 1U;
+            } else if (run_kind != GlobalReferenceTargetKind::invalid && target_kind != run_kind) {
+                runs.push_back({run_begin, edit_index - run_begin});
+                run_begin = edit_index;
+            }
+        }
+        if (run_begin < edits.size())
+            runs.push_back({run_begin, edits.size() - run_begin});
+        return runs;
+    }
+
+    /// Applies independent simple or qualified resolved-global edits in two lexical passes while retaining the
+    /// namespace/member checks used by sequential rewriting. Cascade and overlapping edits are excluded by
+    /// can_batch_global_references and continue through the ordered path.
+    [[nodiscard]] static std::optional<std::string> replace_global_references_bounded(
+        std::string source, std::span<const core::SourceMaterializationFunctionTextEdit> edits,
+        std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes || !can_batch_global_references(edits))
+            return std::nullopt;
+
+        struct TargetHash final {
+            using is_transparent = void;
+            [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+                return std::hash<std::string_view>{}(value);
+            }
+        };
+        struct TargetEqual final {
+            using is_transparent = void;
+            [[nodiscard]] bool operator()(std::string_view left, std::string_view right) const noexcept {
+                return left == right;
+            }
+        };
+        std::unordered_map<std::string_view, std::string_view, TargetHash, TargetEqual> replacement_by_target;
+        replacement_by_target.reserve(edits.size());
+        for (const auto& edit : edits) {
+            auto [selected, inserted] = replacement_by_target.emplace(edit.target, edit.target);
+            if (selected->second == edit.target)
+                selected->second = edit.replacement;
+            static_cast<void>(inserted);
+        }
+
+        const auto visit_matches = [&](auto&& visitor) {
+            return for_each_code_identifier(source, [&](std::size_t token_start, std::size_t token_end) {
+                const auto apply_candidate = [&](std::size_t match_start, std::string_view target,
+                                                 std::string_view replacement) {
+                    if (replacement == target || std::string_view{source}.substr(token_end).starts_with("::"))
+                        return true;
+
+                    auto start = match_start;
+                    while (start >= 2U && std::string_view{source}.substr(start - 2U, 2U) == "::") {
+                        start -= 2U;
+                        while (start > 0U &&
+                               (std::isalnum(static_cast<unsigned char>(source[start - 1U])) != 0 ||
+                                source[start - 1U] == '_'))
+                            --start;
+                    }
+                    if (start > 0U && (source[start - 1U] == '.' ||
+                                       (start >= 2U && std::string_view{source}.substr(start - 2U, 2U) == "->")))
+                        return true;
+
+                    auto current = std::string_view{source}.substr(start, token_end - start);
+                    auto canonical = replacement;
+                    const bool rooted = current.starts_with("::");
+                    if (rooted) {
+                        current.remove_prefix(2U);
+                        start += 2U;
+                        if (canonical.starts_with("::"))
+                            start -= 2U;
+                    }
+                    if (canonical.starts_with("::"))
+                        canonical.remove_prefix(2U);
+                    const auto current_separator = current.rfind("::");
+                    if (start < match_start && current_separator != std::string_view::npos) {
+                        const auto canonical_separator = canonical.rfind("::");
+                        if (canonical_separator == std::string_view::npos)
+                            return true;
+                        const auto current_scope = current.substr(0U, current_separator);
+                        const auto canonical_scope = canonical.substr(0U, canonical_separator);
+                        if (canonical_scope != current_scope &&
+                            canonical_scope != TypeRendering::source_namespace_name(current_scope) &&
+                            (rooted || canonical_scope.size() <= current_scope.size() ||
+                             !canonical_scope.ends_with(current_scope) ||
+                             !canonical_scope.substr(0U, canonical_scope.size() - current_scope.size())
+                                  .ends_with("::")))
+                            return true;
+                    }
+                    return visitor(start, token_end, replacement);
+                };
+
+                if (global_reference_target_kind(edits.front().target) == GlobalReferenceTargetKind::simple) {
+                    const auto token = std::string_view{source}.substr(token_start, token_end - token_start);
+                    const auto selected = replacement_by_target.find(token);
+                    return selected == replacement_by_target.end()
+                               ? true
+                               : apply_candidate(token_start, token, selected->second);
+                }
+
+                auto candidate_start = token_start;
+                while (candidate_start >= 2U && std::string_view{source}.substr(candidate_start - 2U, 2U) == "::") {
+                    candidate_start -= 2U;
+                    while (candidate_start > 0U &&
+                           (std::isalnum(static_cast<unsigned char>(source[candidate_start - 1U])) != 0 ||
+                            source[candidate_start - 1U] == '_'))
+                        --candidate_start;
+                    const auto target = std::string_view{source}.substr(candidate_start, token_end - candidate_start);
+                    const auto selected = replacement_by_target.find(target);
+                    if (selected != replacement_by_target.end())
+                        return apply_candidate(candidate_start, target, selected->second);
+                    if (candidate_start == 2U && std::string_view{source}.substr(0U, 2U) == "::") {
+                        candidate_start = 0U;
+                        const auto rooted_target = std::string_view{source}.substr(0U, token_end);
+                        const auto rooted = replacement_by_target.find(rooted_target);
+                        if (rooted != replacement_by_target.end())
+                            return apply_candidate(candidate_start, rooted_target, rooted->second);
+                    }
+                }
+                return true;
+            });
+        };
+
+        std::size_t output_size = source.size();
+        std::size_t previous_end{};
+        bool exceeds_output_budget{};
+        static_cast<void>(visit_matches([&](std::size_t start, std::size_t end, std::string_view replacement) {
+            if (start < previous_end || end < start) {
+                exceeds_output_budget = true;
+                return false;
+            }
+            previous_end = end;
+            const auto removed = end - start;
+            if (replacement.size() >= removed) {
+                const auto growth = replacement.size() - removed;
+                if (growth > maximum_output_bytes - output_size) {
+                    exceeds_output_budget = true;
+                    return false;
+                }
+                output_size += growth;
+            } else {
+                output_size -= removed - replacement.size();
+            }
+            return true;
+        }));
+        if (exceeds_output_budget)
+            return std::nullopt;
+
+        std::string rewritten;
+        rewritten.reserve(output_size);
+        std::size_t copied_until{};
+        const bool completed = visit_matches([&](std::size_t start, std::size_t end, std::string_view replacement) {
+            rewritten.append(source, copied_until, start - copied_until);
+            rewritten.append(replacement);
+            copied_until = end;
+            return true;
+        });
+        if (!completed)
+            return std::nullopt;
+        rewritten.append(source, copied_until, std::string::npos);
+        if (rewritten.size() != output_size || rewritten.size() > maximum_output_bytes)
+            return std::nullopt;
+        return rewritten;
+    }
+
+    /// Returns whether every ordered edit uses a source spelling handled by the local qualified-name rewrite.
+    [[nodiscard]] static bool can_rewrite_global_references_in_order(
+        std::span<const core::SourceMaterializationFunctionTextEdit> edits) {
+        return !edits.empty() && std::ranges::all_of(edits, [](const auto& edit) {
+            return edit.kind == core::SourceMaterializationFunctionTextEditKind::global_reference &&
+                   !edit.replacement.empty() &&
+                   global_reference_target_kind(edit.target) != GlobalReferenceTargetKind::invalid &&
+                   global_reference_target_kind(edit.replacement) != GlobalReferenceTargetKind::invalid;
+        });
+    }
+
+    /// Applies a sequence of identifier-shaped global renames by rewriting each qualified code name locally.
+    /// This preserves edit ordering and rename cascades while avoiding a whole-source scan for every edit.
+    [[nodiscard]] static std::optional<std::string> replace_global_references_in_order_bounded(
+        std::string source, std::span<const core::SourceMaterializationFunctionTextEdit> edits,
+        std::size_t maximum_output_bytes, std::size_t maximum_work_bytes,
+        std::size_t& estimated_work_bytes, bool& work_limit_exceeded) {
+        estimated_work_bytes = 0U;
+        work_limit_exceeded = false;
+        if (source.size() > maximum_output_bytes || edits.empty())
+            return std::nullopt;
+        if (!can_rewrite_global_references_in_order(edits))
+            return std::nullopt;
+        const auto add_work = [&](std::size_t bytes) {
+            if (bytes > maximum_work_bytes - estimated_work_bytes) {
+                work_limit_exceeded = true;
+                return false;
+            }
+            estimated_work_bytes += bytes;
+            return true;
+        };
+        if (!add_work(source.size()))
+            return std::nullopt; // One lexical pass locates all complete code names.
+
+        struct TargetHash final {
+            using is_transparent = void;
+            [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+                return std::hash<std::string_view>{}(value);
+            }
+        };
+        struct TargetEqual final {
+            using is_transparent = void;
+            [[nodiscard]] bool operator()(std::string_view left, std::string_view right) const noexcept {
+                return left == right;
+            }
+        };
+        std::unordered_map<std::string_view, std::vector<std::size_t>, TargetHash, TargetEqual> edit_indices_by_target;
+        edit_indices_by_target.reserve(edits.size());
+        for (std::size_t index{}; index < edits.size(); ++index) {
+            const auto& edit = edits[index];
+            if (edit.target.size() > std::numeric_limits<std::size_t>::max() - edit.replacement.size() -
+                                         sizeof(std::size_t) ||
+                !add_work(edit.target.size() + edit.replacement.size() + sizeof(std::size_t)))
+                return std::nullopt;
+            edit_indices_by_target[edit.target].push_back(index);
+        }
+
+        struct PendingEdit final {
+            std::size_t index{};
+        };
+        struct LaterEdit final {
+            [[nodiscard]] bool operator()(const PendingEdit& left, const PendingEdit& right) const noexcept {
+                return left.index > right.index;
+            }
+        };
+        struct TextReplacement final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string text;
+        };
+
+        std::vector<TextReplacement> replacements;
+        std::vector<std::size_t> queued_generation(edits.size());
+        std::size_t generation{};
+        bool output_limit_exceeded{};
+        const auto completed = for_each_code_identifier(source, [&](std::size_t token_start, std::size_t token_end) {
+            const std::string_view code{source};
+            if (code.substr(token_end).starts_with("::"))
+                return true; // This identifier is a namespace component; process the complete name at its tail.
+
+            auto chain_start = token_start;
+            while (chain_start >= 2U && code.substr(chain_start - 2U, 2U) == "::") {
+                chain_start -= 2U;
+                while (chain_start > 0U &&
+                       (std::isalnum(static_cast<unsigned char>(source[chain_start - 1U])) != 0 ||
+                        source[chain_start - 1U] == '_'))
+                    --chain_start;
+            }
+            if (chain_start >= 2U && code.substr(chain_start - 2U, 2U) == "::")
+                chain_start -= 2U; // Keep a leading global-scope qualifier in the local spelling.
+            if (chain_start > 0U &&
+                (source[chain_start - 1U] == '.' ||
+                 (chain_start >= 2U && code.substr(chain_start - 2U, 2U) == "->")))
+                return true; // Match the resolved-global member-access exclusion.
+
+            std::string rewritten_name{code.substr(chain_start, token_end - chain_start)};
+            if (!add_work(rewritten_name.size()))
+                return false;
+            ++generation;
+            if (generation == 0U) {
+                std::ranges::fill(queued_generation, 0U);
+                generation = 1U;
+            }
+            std::vector<PendingEdit> pending_edits;
+            const auto enqueue_target = [&](std::string_view target, std::size_t after_index) {
+                if (target.size() > std::numeric_limits<std::size_t>::max() - sizeof(std::size_t) * 2U ||
+                    !add_work(target.size() + sizeof(std::size_t) * 2U))
+                    return false;
+                const auto found = edit_indices_by_target.find(target);
+                if (found == edit_indices_by_target.end())
+                    return true;
+                const auto& candidates = found->second;
+                const auto candidate = after_index == std::numeric_limits<std::size_t>::max()
+                                           ? candidates.begin()
+                                           : std::upper_bound(candidates.begin(), candidates.end(), after_index);
+                if (candidate == candidates.end() || queued_generation[*candidate] == generation)
+                    return true;
+                queued_generation[*candidate] = generation;
+                pending_edits.push_back({.index = *candidate});
+                std::push_heap(pending_edits.begin(), pending_edits.end(), LaterEdit{});
+                return true;
+            };
+            const auto enqueue_name_suffixes = [&](std::string_view name, std::size_t after_index) {
+                if (!add_work(name.size()))
+                    return false;
+                if (name.starts_with("::"))
+                    if (!enqueue_target(name, after_index))
+                        return false;
+                for (std::size_t start{}; start < name.size();) {
+                    if (!enqueue_target(name.substr(start), after_index))
+                        return false;
+                    const auto separator = name.find("::", start);
+                    if (separator == std::string_view::npos)
+                        break;
+                    start = separator + 2U;
+                }
+                return true;
+            };
+            const auto is_name_suffix = [](std::string_view name, std::string_view target) {
+                if (name == target)
+                    return true;
+                if (name.starts_with("::") && name.substr(2U) == target)
+                    return true;
+                for (std::size_t separator = name.find("::"); separator != std::string_view::npos;
+                     separator = name.find("::", separator + 2U)) {
+                    if (name.substr(separator + 2U) == target)
+                        return true;
+                }
+                return false;
+            };
+
+            if (!enqueue_name_suffixes(rewritten_name, std::numeric_limits<std::size_t>::max()))
+                return false;
+            while (!pending_edits.empty()) {
+                std::pop_heap(pending_edits.begin(), pending_edits.end(), LaterEdit{});
+                const auto edit_index = pending_edits.back().index;
+                pending_edits.pop_back();
+                const auto& edit = edits[edit_index];
+                if (rewritten_name.size() > std::numeric_limits<std::size_t>::max() - edit.target.size() ||
+                    !add_work(rewritten_name.size() + edit.target.size()))
+                    return false;
+                const bool target_still_matches = is_name_suffix(rewritten_name, edit.target);
+                bool changed{};
+                if (target_still_matches && edit.target != edit.replacement) {
+                    if (rewritten_name.size() > std::numeric_limits<std::size_t>::max() / 3U ||
+                        rewritten_name.size() * 3U >
+                            std::numeric_limits<std::size_t>::max() - edit.replacement.size() ||
+                        !add_work(rewritten_name.size() * 3U + edit.replacement.size()))
+                        return false; // Two lexical visits and one output copy for the local qualified name.
+                    auto updated_name = replace_identifier_bounded(rewritten_name, edit.target, edit.replacement,
+                                                                   maximum_output_bytes, true);
+                    if (!updated_name) {
+                        output_limit_exceeded = true;
+                        return false;
+                    }
+                    changed = *updated_name != rewritten_name;
+                    rewritten_name = std::move(*updated_name);
+                }
+
+                if (target_still_matches && !enqueue_target(edit.target, edit_index))
+                    return false; // Preserve later edits for duplicate targets.
+                if (changed && !enqueue_name_suffixes(rewritten_name, edit_index))
+                    return false;
+            }
+
+            const auto original_name = code.substr(chain_start, token_end - chain_start);
+            if (rewritten_name == original_name)
+                return true;
+            replacements.push_back({.start = chain_start, .end = token_end, .text = std::move(rewritten_name)});
+            return true;
+        });
+        if (!completed || output_limit_exceeded)
+            return std::nullopt;
+
+        std::size_t output_size = source.size();
+        std::size_t previous_end{};
+        for (const auto& replacement : replacements) {
+            if (replacement.start < previous_end || replacement.end < replacement.start)
+                return std::nullopt;
+            previous_end = replacement.end;
+            const auto removed = replacement.end - replacement.start;
+            if (replacement.text.size() >= removed) {
+                const auto growth = replacement.text.size() - removed;
+                if (growth > maximum_output_bytes - output_size)
+                    return std::nullopt;
+                output_size += growth;
+            } else {
+                output_size -= removed - replacement.text.size();
+            }
+            if (!add_work(replacement.text.size()))
+                return std::nullopt;
+        }
+        if (!add_work(output_size))
+            return std::nullopt;
+
+        std::string rewritten;
+        rewritten.reserve(output_size);
+        std::size_t copied_until{};
+        for (const auto& replacement : replacements) {
+            rewritten.append(source, copied_until, replacement.start - copied_until);
+            rewritten.append(replacement.text);
+            copied_until = replacement.end;
+        }
+        rewritten.append(source, copied_until, std::string::npos);
+        if (rewritten.size() != output_size || rewritten.size() > maximum_output_bytes)
+            return std::nullopt;
+        return rewritten;
+    }
+
+    /// Applies an ordered run of simple identifier renames with bounded passes over the source.
+    /// The run is first composed as name substitutions, preserving the same cascading behavior as sequential edits,
+    /// then code identifiers are sized and emitted in two lexical passes. Comments, literals, and non-identifier
+    /// spellings are left to the existing specialized rewrite paths.
+    [[nodiscard]] static std::optional<std::string> replace_identifiers_bounded(
+        std::string source, std::span<const core::SourceMaterializationFunctionTextEdit> edits,
+        std::size_t maximum_output_bytes) {
+        if (source.size() > maximum_output_bytes)
+            return std::nullopt;
+        if (edits.empty())
+            return source;
+
+        const auto is_simple_identifier = [](std::string_view value) {
+            if (value.empty())
+                return false;
+            const auto is_start = [](unsigned char character) {
+                return std::isalpha(character) != 0 || character == '_';
+            };
+            const auto is_continue = [](unsigned char character) {
+                return std::isalnum(character) != 0 || character == '_';
+            };
+            if (!is_start(static_cast<unsigned char>(value.front())))
+                return false;
+            return std::ranges::all_of(value.substr(1U), [&](char character) {
+                return is_continue(static_cast<unsigned char>(character));
+            });
+        };
+        struct NameHash final {
+            using is_transparent = void;
+            [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+                return std::hash<std::string_view>{}(value);
+            }
+        };
+        struct NameEqual final {
+            using is_transparent = void;
+            [[nodiscard]] bool operator()(std::string_view left, std::string_view right) const noexcept {
+                return left == right;
+            }
+        };
+        using NameIndex = std::unordered_map<std::string, std::size_t, NameHash, NameEqual>;
+
+        NameIndex original_groups;
+        NameIndex active_groups;
+        std::vector<std::size_t> parents;
+        std::vector<std::string> current_names;
+        original_groups.reserve(edits.size() * 2U);
+        active_groups.reserve(edits.size() * 2U);
+        parents.reserve(edits.size() * 2U);
+        current_names.reserve(edits.size() * 2U);
+
+        const auto ensure_group = [&](std::string_view name) {
+            const auto found = original_groups.find(name);
+            if (found != original_groups.end())
+                return found->second;
+            const auto id = parents.size();
+            std::string owned_name{name};
+            original_groups.emplace(owned_name, id);
+            active_groups.emplace(owned_name, id);
+            parents.push_back(id);
+            current_names.push_back(std::move(owned_name));
+            return id;
+        };
+        for (const auto& edit : edits) {
+            if (!is_simple_identifier(edit.target) || !is_simple_identifier(edit.replacement))
+                return std::nullopt;
+            static_cast<void>(ensure_group(edit.target));
+            static_cast<void>(ensure_group(edit.replacement));
+        }
+
+        const auto find_root = [&](std::size_t id) {
+            auto root = id;
+            while (parents[root] != root)
+                root = parents[root];
+            while (parents[id] != id) {
+                const auto next = parents[id];
+                parents[id] = root;
+                id = next;
+            }
+            return root;
+        };
+        for (const auto& edit : edits) {
+            if (edit.target == edit.replacement)
+                continue;
+            const auto from = active_groups.find(edit.target);
+            if (from == active_groups.end())
+                continue;
+            const auto from_root = find_root(from->second);
+            const auto to = active_groups.find(edit.replacement);
+            if (to == active_groups.end()) {
+                active_groups.erase(from);
+                active_groups.emplace(edit.replacement, from_root);
+                current_names[from_root] = edit.replacement;
+                continue;
+            }
+
+            const auto to_root = find_root(to->second);
+            if (from_root != to_root) {
+                parents[from_root] = to_root;
+                current_names[from_root].clear();
+            }
+            active_groups.erase(from);
+            current_names[to_root] = edit.replacement;
+        }
+
+        std::size_t output_size = source.size();
+        bool has_matches{};
+        bool exceeds_output_budget{};
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            const auto original = original_groups.find(std::string_view{source}.substr(start, end - start));
+            if (original == original_groups.end())
+                return true;
+            const auto root = find_root(original->second);
+            const auto& replacement = current_names[root];
+            const auto old_size = end - start;
+            if (replacement.size() == old_size && source.compare(start, old_size, replacement) == 0)
+                return true;
+            has_matches = true;
+            if (replacement.size() >= old_size) {
+                const auto growth = replacement.size() - old_size;
+                if (growth > maximum_output_bytes - output_size) {
+                    exceeds_output_budget = true;
+                    return false;
+                }
+                output_size += growth;
+            } else {
+                output_size -= old_size - replacement.size();
+            }
+            return true;
+        }));
+        if (exceeds_output_budget)
+            return std::nullopt;
+        if (!has_matches)
+            return source;
+
+        std::string rewritten;
+        rewritten.reserve(output_size);
+        std::size_t copied_until{};
+        const auto completed = for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            const auto original = original_groups.find(std::string_view{source}.substr(start, end - start));
+            if (original == original_groups.end())
+                return true;
+            const auto& replacement = current_names[find_root(original->second)];
+            const auto old_size = end - start;
+            if (replacement.size() == old_size && source.compare(start, old_size, replacement) == 0)
+                return true;
+            rewritten.append(source, copied_until, start - copied_until);
+            rewritten.append(replacement);
             copied_until = end;
             return true;
         });

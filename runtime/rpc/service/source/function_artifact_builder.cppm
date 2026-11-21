@@ -1353,6 +1353,32 @@ public:
         std::map<std::string, std::string, std::less<>> global_qualified_names_by_native_name;
         std::set<std::string, std::less<>> ambiguous_global_qualified_native_names;
         std::set<std::string, std::less<>> non_global_native_names;
+        std::map<std::string, std::uint64_t, std::less<>> unmodeled_global_addresses_by_name;
+        std::set<std::string, std::less<>> ambiguous_unmodeled_global_names;
+        const auto is_native_address_label = [](std::string_view name) {
+            constexpr std::string_view data_prefix{"DAT_"};
+            constexpr std::string_view pointer_prefix{"PTR_DAT_"};
+            const auto prefix_size = name.starts_with(pointer_prefix) ? pointer_prefix.size()
+                                     : name.starts_with(data_prefix)   ? data_prefix.size()
+                                                                       : 0U;
+            if (prefix_size == 0U)
+                return false;
+            auto address_and_suffix = name.substr(prefix_size);
+            const auto collision_suffix = address_and_suffix.find('_');
+            const auto address = address_and_suffix.substr(0U, collision_suffix);
+            if (address.empty() || address.size() > 16U ||
+                !std::ranges::all_of(address, [](unsigned char character) {
+                    return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                           (character >= 'A' && character <= 'F');
+                }))
+                return false;
+            if (collision_suffix == std::string_view::npos)
+                return true;
+            const auto suffix = address_and_suffix.substr(collision_suffix + 1U);
+            return !suffix.empty() && std::ranges::all_of(suffix, [](unsigned char character) {
+                       return character >= '0' && character <= '9';
+                   });
+        };
         const auto global_address_space_for_varnode = [](const core::DecompilationVarnodeProvenance& varnode)
             -> std::string_view {
             // Ghidra can retain absolute program addresses as const-space varnodes in High P-Code.
@@ -1431,6 +1457,20 @@ public:
                                                           global_offset, global_size, namespace_name});
             return qualified_name;
         };
+        for (const auto& variable : function.variables)
+            if (!variable.name.empty())
+                non_global_native_names.emplace(variable.name);
+        if (artifact.signature) {
+            for (std::size_t index{}; index < artifact.signature->parameters.size(); ++index) {
+                const auto& parameter = artifact.signature->parameters[index];
+                if (!parameter.name.empty())
+                    non_global_native_names.emplace(parameter.name);
+                const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                if (const auto rename = context.variable_renames.find(parameter_id);
+                    rename != context.variable_renames.end() && !rename->second.second.empty())
+                    non_global_native_names.emplace(rename->second.second);
+            }
+        }
         // Native source can name a global without giving its token a Clang markup node. Resolve the bounded set of
         // this function's global varnodes as well, so those references still acquire their namespace and header.
         for (const auto& varnode : result->varnode_provenance) {
@@ -1443,7 +1483,29 @@ public:
             std::string native_qualified_source_name;
             const auto qualified_name = resolve_global_varnode(varnode, false, &native_source_name,
                                                                &native_qualified_source_name);
-            if (!qualified_name || native_source_name.empty())
+            if (!qualified_name) {
+                // Address-backed auto labels can be present in High-Pcode even when migration did not materialize
+                // a project symbol or data object for them. Keep their native identifier available to the C++ TU;
+                // do not invent a project-wide/global-header owner for data whose type and extent are unknown.
+                if (native_source_name.empty() && !varnode.high_variable_name.empty() &&
+                    is_native_address_label(varnode.high_variable_name) &&
+                    context.materialization_service->source_identifier(varnode.high_variable_name) ==
+                        varnode.high_variable_name &&
+                    typed_global_symbol_for(context, global_address_space_for_varnode(varnode), varnode.offset) ==
+                        nullptr &&
+                    named_global_symbol_for(context, global_address_space_for_varnode(varnode), varnode.offset) ==
+                        nullptr &&
+                    data_object_for(context, global_address_space_for_varnode(varnode), varnode.offset) == nullptr) {
+                    const auto [entry, inserted] = unmodeled_global_addresses_by_name.try_emplace(
+                        varnode.high_variable_name, varnode.offset);
+                    if (!inserted && entry->second != varnode.offset) {
+                        unmodeled_global_addresses_by_name.erase(entry);
+                        ambiguous_unmodeled_global_names.emplace(varnode.high_variable_name);
+                    }
+                }
+                continue;
+            }
+            if (native_source_name.empty())
                 continue;
             if (ambiguous_global_native_names.contains(native_source_name))
                 continue;
@@ -1465,6 +1527,15 @@ public:
         }
         for (const auto& name : non_global_native_names)
             global_names_by_native_name.erase(name);
+        std::vector<std::string> implicit_global_integer_names;
+        implicit_global_integer_names.reserve(unmodeled_global_addresses_by_name.size());
+        for (const auto& [name, unused_address] : unmodeled_global_addresses_by_name) {
+            static_cast<void>(unused_address);
+            if (ambiguous_unmodeled_global_names.contains(name) || non_global_native_names.contains(name) ||
+                global_names_by_native_name.contains(name) || ambiguous_global_native_names.contains(name))
+                continue;
+            implicit_global_integer_names.push_back(name);
+        }
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
@@ -1493,7 +1564,8 @@ public:
                 !varnode->high_variable_name.empty())
                 markup_global_names.emplace(varnode->high_variable_name);
             const auto rendered_name = global_names_by_markup.find(node.id);
-            if (rendered_name == global_names_by_markup.end() || rendered_name->second == node.content)
+            if (node.content.empty() || rendered_name == global_names_by_markup.end() ||
+                rendered_name->second == node.content)
                 continue;
             final_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
                                           node.content, rendered_name->second, {}});
@@ -1569,6 +1641,7 @@ public:
         }
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
+        source_request.implicit_global_integer_names = std::move(implicit_global_integer_names);
         source_request.function_name = function.name;
         if (context.timings != nullptr)
             stage_started_at = Clock::now();

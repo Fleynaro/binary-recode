@@ -873,6 +873,376 @@ TEST(SourceMaterializationTextRewrite, RejectsFunctionTextRewriteWorkAboveBudget
     EXPECT_EQ(rewritten.error().code, core::DiagnosticCode::invalid_argument);
 }
 
+TEST(SourceMaterializationTextRewrite, AppliesLargeOrderedIdentifierEditRunsWithinRewriteBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source.reserve(200000U);
+    for (std::size_t index{}; index < 20000U; ++index)
+        request.source += "alpha beta gamma delta;\n";
+    request.source += "// alpha beta gamma delta\nconst char* note = \"alpha beta gamma delta\";\n";
+    request.maximum_rewrite_work_bytes = 4U * 1024U * 1024U;
+    request.edits = {
+        {core::SourceMaterializationFunctionTextEditKind::identifier, "alpha", "beta", {}},
+        {core::SourceMaterializationFunctionTextEditKind::identifier, "beta", "gamma", {}},
+        {core::SourceMaterializationFunctionTextEditKind::identifier, "gamma", "delta", {}},
+        {core::SourceMaterializationFunctionTextEditKind::identifier, "delta", "renamed", {}},
+    };
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("// alpha beta gamma delta"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("\"alpha beta gamma delta\""), std::string::npos);
+    EXPECT_EQ(rewritten->source.find("alpha beta gamma delta;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("renamed renamed renamed renamed;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, AppliesManyLocalTypeOverridesWithinRewriteBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() {\nint alpha;\nint beta;\nint gamma;\nint delta;\n";
+    for (std::size_t index{}; index < 15000U; ++index)
+        request.source += "// padding remains unchanged\n";
+    request.source += "}\n";
+    request.maximum_rewrite_work_bytes = 4U * 1024U * 1024U;
+    request.edits = {
+        {core::SourceMaterializationFunctionTextEditKind::local_declaration, "alpha", "long alpha", "f"},
+        {core::SourceMaterializationFunctionTextEditKind::local_declaration, "beta", "long beta", "f"},
+        {core::SourceMaterializationFunctionTextEditKind::local_declaration, "gamma", "long gamma", "f"},
+        {core::SourceMaterializationFunctionTextEditKind::local_declaration, "delta", "long delta", "f"},
+    };
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("long alpha;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("long beta;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("long gamma;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("long delta;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, AppliesManyResolvedGlobalNamesWithinRewriteBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() {\n";
+    for (std::size_t index{}; index < 150U; ++index) {
+        const auto suffix = std::format("{:03}", index);
+        const auto name = "global_" + suffix;
+        const core::SourceMaterializationFunctionTextEdit edit{
+            core::SourceMaterializationFunctionTextEditKind::global_reference, name, "globals::" + name, {}};
+        // Each markup occurrence can produce an identical resolved-global edit. Keep the batch deliberately
+        // duplicate-heavy so the test reflects the shape of large materialized functions.
+        request.edits.push_back(edit);
+        request.edits.push_back(edit);
+        request.source += "    " + name + ";\n";
+    }
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference, "shared_global",
+                             "globals::first_owner", {}});
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference, "shared_global",
+                             "globals::second_owner", {}});
+    request.source += "    shared_global;\n";
+    for (std::size_t index{}; index < 16000U; ++index)
+        request.source += "    // bounded rewrite padding\n";
+    request.source += "    // global_000 remains in this comment\n";
+    request.source += "    const char* text = \"global_001 remains in this literal\";\n";
+    request.source += "    object.global_002;\n";
+    request.source += "    other::global_003;\n";
+    request.source += "}\n";
+    request.maximum_rewrite_work_bytes = 32U * 1024U * 1024U;
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("globals::global_000;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::first_owner;"), std::string::npos);
+    EXPECT_EQ(rewritten->source.find("globals::second_owner;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("// global_000 remains in this comment"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("\"global_001 remains in this literal\""), std::string::npos);
+    EXPECT_NE(rewritten->source.find("object.global_002;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("other::global_003;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, AppliesLargeOrderedGlobalRenameChainsWithinRewriteBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() { old_first; ";
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                             "old_first", "old_second", {}});
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                             "old_second", "globals::final_value", {}});
+    for (std::size_t index{}; index < 32766U; ++index) {
+        const auto suffix = std::format("{:05}", index);
+        const auto name = "global_" + suffix;
+        request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                 name, "globals::" + name, {}});
+        if (index < 3581U)
+            request.source += name + "; ";
+    }
+    request.source += std::string(60154U - request.source.size(), ' ');
+    request.maximum_rewrite_work_bytes = 512U * 1024U * 1024U;
+    ASSERT_FALSE(source::SourceTextRewriter::can_batch_global_references(request.edits));
+    const auto batch_plan = source::SourceTextRewriter::plan_global_reference_batches(request.edits);
+    ASSERT_TRUE(batch_plan.has_value());
+    ASSERT_EQ(batch_plan->size(), 2U);
+    EXPECT_EQ((*batch_plan)[0].begin, 0U);
+    EXPECT_EQ((*batch_plan)[0].count, 1U);
+    EXPECT_EQ((*batch_plan)[1].begin, 1U);
+    EXPECT_EQ((*batch_plan)[1].count, 32767U);
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("globals::final_value;"), std::string::npos);
+    EXPECT_EQ(rewritten->source.find("old_first;"), std::string::npos);
+    EXPECT_EQ(rewritten->source.find("old_second;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::global_00000;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::global_03580;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, AppliesLongResolvedGlobalRenameCascadeWithinRewriteBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() { global_0000; ";
+    constexpr std::size_t rename_count = 3000U;
+    for (std::size_t index{}; index < rename_count; ++index) {
+        const auto current = std::format("global_{:04}", index);
+        const auto next = index + 1U == rename_count ? std::string{"final_global"}
+                                                     : std::format("global_{:04}", index + 1U);
+        request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                 current, next, {}});
+    }
+    request.source += std::string(60154U - request.source.size(), ' ');
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("final_global;"), std::string::npos) << rewritten->source;
+    EXPECT_EQ(rewritten->source.find("global_0000;"), std::string::npos) << rewritten->source;
+}
+
+TEST(SourceMaterializationTextRewrite, BatchesGlobalRenameRunsAroundUnsupportedGlobalSpellings) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() { global_0000; special::item[0]; ";
+    constexpr std::size_t rename_count = 3000U;
+    for (std::size_t index{}; index < rename_count; ++index) {
+        const auto current = std::format("global_{:04}", index);
+        const auto next = index + 1U == rename_count ? std::string{"final_global"}
+                                                     : std::format("global_{:04}", index + 1U);
+        request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                 current, next, {}});
+        if (index == 1499U)
+            request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                     "special::item[0]", "renamed::item[0]", {}});
+    }
+    request.source += std::string(60154U - request.source.size(), ' ');
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("final_global;"), std::string::npos) << rewritten->source;
+    EXPECT_NE(rewritten->source.find("renamed::item[0];"), std::string::npos) << rewritten->source;
+}
+
+TEST(SourceMaterializationTextRewrite, SkipsEmptyGlobalReferenceTargetsBeforeChargingSourceWork) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() { global_0000; }";
+    request.source += std::string(40U * 1024U - request.source.size(), ' ');
+    request.maximum_rewrite_work_bytes = 256U * 1024U;
+    for (std::size_t index{}; index < 3000U; ++index)
+        request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                 {}, std::format("globals::unused_{:04}", index), {}});
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                             "global_0000", "final_global", {}});
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("final_global;"), std::string::npos) << rewritten->source;
+}
+
+TEST(SourceMaterializationTextRewrite, OrderedGlobalPassMatchesSequentialQualifiedReferenceSemantics) {
+    const source::SourceMaterializationService materializer;
+    const std::string original =
+        "void f() { a; b; a::value; ::a::value; other::value; obj.value; obj->value; "
+        "shared; outer::a::value; } // a::value\n"
+        "const char* text = \"shared a::value\";\n";
+    const std::vector<core::SourceMaterializationFunctionTextEdit> edits{
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "a", "b", {}},
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "b", "c", {}},
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "value", "scope::renamed", {}},
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "a::value", "root::first", {}},
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "root::first", "root::final", {}},
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "shared", "first_owner", {}},
+        {core::SourceMaterializationFunctionTextEditKind::global_reference, "shared", "second_owner", {}},
+    };
+    auto sequential = original;
+    for (const auto& edit : edits) {
+        auto rewritten = source::SourceTextRewriter::replace_identifier_bounded(
+            std::move(sequential), edit.target, edit.replacement, 4096U, true);
+        ASSERT_TRUE(rewritten.has_value());
+        sequential = std::move(*rewritten);
+    }
+
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = original;
+    request.edits = edits;
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_EQ(rewritten->source, sequential);
+}
+
+TEST(SourceMaterializationTextRewrite, BatchesSimpleGlobalsAroundQualifiedGlobalEdits) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() {\n";
+    for (std::size_t index{}; index < 220U; ++index) {
+        const auto suffix = std::format("{:03}", index);
+        const auto name = "global_" + suffix;
+        request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                 name, "globals::" + name, {}});
+        if (index == 110U)
+            request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                     "engine::legacy_global", "engine::current_global", {}});
+        request.source += "    " + name + ";\n";
+    }
+    request.source += "    engine::legacy_global;\n";
+    request.source += std::string(60154U - request.source.size(), ' ');
+    request.maximum_rewrite_work_bytes = 32U * 1024U * 1024U;
+
+    const auto batch_plan = source::SourceTextRewriter::plan_global_reference_batches(request.edits);
+    ASSERT_TRUE(batch_plan.has_value());
+    ASSERT_EQ(batch_plan->size(), 3U);
+    EXPECT_EQ((*batch_plan)[0].count, 111U);
+    EXPECT_EQ((*batch_plan)[1].count, 1U);
+    EXPECT_EQ((*batch_plan)[2].count, 109U);
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("globals::global_000;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::global_219;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("engine::current_global;"), std::string::npos);
+    EXPECT_EQ(rewritten->source.find("engine::legacy_global;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, BatchesManyQualifiedGlobalReferencesWithinRewriteBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() {\n";
+    for (std::size_t index{}; index < 300U; ++index) {
+        const auto suffix = std::format("{:04}", index);
+        const auto name = "global_" + suffix;
+        const auto target = "source_namespace::" + name;
+        request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::global_reference,
+                                 target, "globals::" + name, {}});
+        request.source += "    " + target + ";\n";
+    }
+    request.source += std::string(60000U - request.source.size(), ' ');
+    request.source += "\n    // source_namespace::global_0000 remains in a comment\n"
+                      "    const char* text = \"source_namespace::global_0001\";\n"
+                      "    object.source_namespace::global_0002;\n"
+                      "}\n";
+    request.maximum_rewrite_work_bytes = 2U * 1024U * 1024U;
+
+    const auto batch_plan = source::SourceTextRewriter::plan_global_reference_batches(request.edits);
+    ASSERT_TRUE(batch_plan.has_value());
+    ASSERT_EQ(batch_plan->size(), 1U);
+    EXPECT_EQ(batch_plan->front().count, request.edits.size());
+    EXPECT_TRUE(source::SourceTextRewriter::can_batch_global_references(request.edits));
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("globals::global_0000;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::global_0299;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("// source_namespace::global_0000 remains in a comment"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("\"source_namespace::global_0001\""), std::string::npos);
+    EXPECT_NE(rewritten->source.find("object.source_namespace::global_0002;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, PreservesQualifiedGlobalRenameCascadesAndBoundaries) {
+    using Edit = core::SourceMaterializationFunctionTextEdit;
+    using Kind = core::SourceMaterializationFunctionTextEditKind;
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() { old_scope::symbol; new_scope::symbol; independent::value; "
+                     "::engine::rooted; outer::engine::symbol; object.engine::member; "
+                     "engine::symbol::field; // old_scope::symbol\n"
+                     "const char* text = \"old_scope::symbol\"; }";
+    request.edits = {
+        {Kind::global_reference, "old_scope::symbol", "new_scope::symbol", {}},
+        {Kind::global_reference, "new_scope::symbol", "final_scope::symbol", {}},
+        {Kind::global_reference, "independent::value", "globals::value", {}},
+        {Kind::global_reference, "engine::rooted", "globals::rooted", {}},
+        {Kind::global_reference, "engine::symbol", "globals::symbol", {}},
+    };
+
+    const auto plan = source::SourceTextRewriter::plan_global_reference_batches(request.edits);
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->size(), 2U);
+    EXPECT_EQ((*plan)[0].count, 1U); // The first rename introduces the second target.
+    EXPECT_EQ((*plan)[1].count, 4U);
+    EXPECT_TRUE(source::SourceTextRewriter::can_batch_global_references(
+        std::span<const Edit>{request.edits}.subspan((*plan)[1].begin, (*plan)[1].count)));
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("final_scope::symbol; final_scope::symbol;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::value;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("::globals::rooted;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("outer::engine::symbol;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("object.engine::member;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("engine::symbol::field;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("// old_scope::symbol"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("\"old_scope::symbol\""), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsOverlappingQualifiedGlobalEditsOrdered) {
+    using Edit = core::SourceMaterializationFunctionTextEdit;
+    using Kind = core::SourceMaterializationFunctionTextEditKind;
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "void f() { a::b; b::c; independent::value; }";
+    request.edits = {
+        {Kind::global_reference, "a::b", "first::replacement", {}},
+        {Kind::global_reference, "b::c", "second::replacement", {}},
+        {Kind::global_reference, "independent::value", "globals::value", {}},
+    };
+
+    EXPECT_FALSE(source::SourceTextRewriter::can_batch_global_references(request.edits));
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value()) << (rewritten ? "" : rewritten.error().message);
+    EXPECT_NE(rewritten->source.find("first::replacement;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("second::replacement;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("globals::value;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsQualifiedAndSimpleGlobalRenameDependenciesOrdered) {
+    using Edit = core::SourceMaterializationFunctionTextEdit;
+    using Kind = core::SourceMaterializationFunctionTextEditKind;
+    const std::vector<Edit> edits{
+        {Kind::global_reference, "simple_name", "engine::qualified_name", {}},
+        {Kind::global_reference, "engine::qualified_name", "engine::renamed_name", {}},
+        {Kind::global_reference, "independent_name", "engine::independent_name", {}},
+    };
+
+    const auto plan = source::SourceTextRewriter::plan_global_reference_batches(edits);
+
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->size(), 3U);
+    EXPECT_EQ((*plan)[0].begin, 0U);
+    EXPECT_EQ((*plan)[0].count, 1U);
+    EXPECT_EQ((*plan)[1].begin, 1U);
+    EXPECT_EQ((*plan)[1].count, 1U);
+    EXPECT_EQ((*plan)[2].begin, 2U);
+    EXPECT_EQ((*plan)[2].count, 1U);
+}
+
 TEST(SourceMaterializationTextRewrite, RejectsRepeatedIdentifierExpansionAboveOutputBudget) {
     const source::SourceMaterializationService materializer;
     core::SourceMaterializationFunctionTextRewriteRequest request;
@@ -900,6 +1270,23 @@ TEST(SourceMaterializationTextRewrite, RejectsBudgetsAboveServiceHardLimits) {
 
     ASSERT_FALSE(rewritten.has_value());
     EXPECT_EQ(rewritten.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationTextRewrite, ReportsTheRewriteStageWhenWorkBudgetIsExceeded) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = std::string(1024U, 'x');
+    request.maximum_rewrite_work_bytes = 1024U;
+    request.edits.push_back(
+        {core::SourceMaterializationFunctionTextEditKind::identifier, "old_name", "new_name", {}});
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_FALSE(rewritten.has_value());
+    EXPECT_NE(rewritten.error().message.find("stage=single identifier edit"), std::string::npos);
+    EXPECT_NE(rewritten.error().message.find("edit=0/1"), std::string::npos);
+    EXPECT_NE(rewritten.error().message.find("source_bytes=1024"), std::string::npos);
+    EXPECT_NE(rewritten.error().message.find("work_budget_bytes=1024"), std::string::npos);
 }
 
 TEST(SourceMaterializationTextRewrite, ContinuesPastMsvcScopedGlobalNames) {

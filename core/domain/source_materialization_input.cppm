@@ -137,6 +137,9 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::vector<std::string> global_header_paths;
     /// Per-library stub/SDK adapter headers required by verified imported calls in this translation unit.
     std::vector<std::string> imported_library_header_paths;
+    /// Unresolved native address labels that have no project symbol or data-object declaration.
+    /// These receive one compile-only pointer-width definition in this translation unit, shared across TUs by ODR.
+    std::vector<std::string> implicit_global_integer_names;
     /// Maximum native source bytes admitted before composition.
     std::size_t maximum_source_bytes{64U * 1024U * 1024U};
     /// Maximum complete translation-unit bytes returned by composition.

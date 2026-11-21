@@ -1166,6 +1166,102 @@ TEST(RuntimeTaskQueue, PersistentSourceRefreshPagesReuseOneCoordinatorRun) {
     EXPECT_EQ(history->front().status, "completed");
 }
 
+/// A coordinator yielding after admitting child work must give an older same-priority child the next queue turn.
+TEST(RuntimeTaskQueue, YieldedCoordinatorDoesNotStarveSamePriorityRegenerationWork) {
+    ScopedTaskQueueDirectory directory{"yielded-coordinator-fairness"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    const task_queue::TaskRequest coordinator{
+        .queue_name = "decompilation",
+        .task_kind = "source_refresh",
+        .deduplication_key = "fairness-coordinator",
+        .payload_json = "{}",
+        .requested_revision = 1U,
+        .priority = 20,
+        .persistent = true,
+    };
+    const auto parent = (*store)->enqueue_page(std::span{&coordinator, 1U});
+    ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
+    const auto claimed_parent = (*store)->claim_next("decompilation", "fairness-worker",
+                                                      std::chrono::seconds{30});
+    ASSERT_TRUE(claimed_parent) << (claimed_parent ? "" : claimed_parent.error().message);
+    ASSERT_TRUE(claimed_parent->has_value());
+    EXPECT_EQ(claimed_parent->value().task_id, parent->front().task_id);
+
+    const task_queue::TaskRequest child{
+        .queue_name = "decompilation",
+        .task_kind = "regenerate_source_file",
+        .deduplication_key = "fairness-child-file",
+        .function_identity = "fairness-child-file",
+        .payload_json = "{}",
+        .input_fingerprint = "child-v1",
+        .requested_revision = 1U,
+        .priority = 20,
+    };
+    const auto admitted_child = (*store)->enqueue_page(std::span{&child, 1U});
+    ASSERT_TRUE(admitted_child) << (admitted_child ? "" : admitted_child.error().message);
+    ASSERT_TRUE((*store)->yield_task(parent->front().task_id, claimed_parent->value().active_run_id,
+                                     "fairness-worker", R"({"childrenAdmitted":true})", 0U, 0U));
+
+    const auto next = (*store)->claim_next("decompilation", "fairness-worker",
+                                           std::chrono::seconds{30});
+    ASSERT_TRUE(next) << (next ? "" : next.error().message);
+    ASSERT_TRUE(next->has_value());
+    EXPECT_EQ(next->value().task_id, admitted_child->front().task_id)
+        << "A zero-delay coordinator yield must not reclaim its slot ahead of newly admitted peer work";
+}
+
+/// The dispatcher uses batched claims, so yielded coordinators must also rotate behind newer same-priority task kinds.
+TEST(RuntimeTaskQueue, BatchedClaimLetsAdmittedWorkRunBeforeYieldedCoordinator) {
+    ScopedTaskQueueDirectory directory{"yielded-coordinator-batch-fairness"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+    ASSERT_TRUE((*store)->register_session("fairness-batch-session"));
+
+    const task_queue::TaskRequest coordinator{
+        .queue_name = "decompilation",
+        .task_kind = "source_refresh",
+        .deduplication_key = "fairness-batch-coordinator",
+        .payload_json = "{}",
+        .requested_revision = 1U,
+        .priority = 20,
+        .persistent = true,
+    };
+    const auto parent = (*store)->enqueue_page(std::span{&coordinator, 1U});
+    ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
+    const auto claimed_parent = (*store)->claim_next("decompilation", "fairness-batch-worker",
+                                                      std::chrono::seconds{30});
+    ASSERT_TRUE(claimed_parent) << (claimed_parent ? "" : claimed_parent.error().message);
+    ASSERT_TRUE(claimed_parent->has_value());
+
+    const task_queue::TaskRequest child{
+        .queue_name = "decompilation",
+        .task_kind = "regenerate_source_file",
+        .deduplication_key = "fairness-batch-child-file",
+        .function_identity = "fairness-batch-child-file",
+        .payload_json = "{}",
+        .input_fingerprint = "child-v1",
+        .requested_revision = 1U,
+        .priority = 20,
+    };
+    const auto admitted_child = (*store)->enqueue_page(std::span{&child, 1U});
+    ASSERT_TRUE(admitted_child) << (admitted_child ? "" : admitted_child.error().message);
+    ASSERT_TRUE((*store)->yield_task(parent->front().task_id, claimed_parent->value().active_run_id,
+                                     "fairness-batch-worker", R"({"childrenAdmitted":true})", 0U, 0U));
+
+    const auto next = (*store)->claim_next_batch("decompilation", "fairness-batch-session",
+                                                 "fairness-batch-worker", 0U, std::chrono::seconds{30});
+    ASSERT_TRUE(next) << (next ? "" : next.error().message);
+    ASSERT_TRUE(next->has_value());
+    ASSERT_EQ(next->value().tasks.size(), 1U);
+    EXPECT_EQ(next->value().tasks.front().task_id, admitted_child->front().task_id)
+        << "The production batch claim must not repeatedly select a zero-delay yielded coordinator";
+    ASSERT_TRUE((*store)->release_claim_batch(next->value().batch_id, "fairness-batch-worker"));
+}
+
 /// Distinct impact generations must not overwrite the durable seeds of another coordinator request in the same scope.
 TEST(RuntimeTaskQueue, ImpactRefreshIdentityIncludesMutationGeneration) {
     ScopedTaskQueueDirectory directory{"impact-refresh-generation-identity"};

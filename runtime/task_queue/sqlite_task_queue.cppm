@@ -996,7 +996,8 @@ public:
             "WHERE parent.task_id=t.parent_task_id AND parent.paused=0 AND parent.pause_requested=0 "
             "AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(t.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches b WHERE b.batch_id=t.gate_batch_id "
-            "AND b.state='released')) ORDER BY t.priority ASC, t.task_id ASC LIMIT 1;",
+            "AND b.state='released')) ORDER BY t.priority ASC,t.updated_at_ms ASC,t.attempt_count ASC,t.task_id ASC "
+            "LIMIT 1;",
             queue_values);
         if (!candidate)
             return std::unexpected(candidate.error());
@@ -1089,7 +1090,7 @@ public:
     }
 
     /// Atomically reserves a bounded same-kind task batch for one worker slot.
-    /// Selection follows the existing priority/FIFO order and stops at a kind boundary or work-unit budget.
+    /// Selection follows priority and fair requeue order, then stops at a kind boundary or work-unit budget.
     [[nodiscard]] core::Result<std::optional<TaskClaimBatch>>
     claim_next_batch(std::string_view queue_name, std::string_view session_id, std::string_view lease_owner,
                      std::size_t worker_slot, std::chrono::milliseconds lease_duration,
@@ -1199,7 +1200,7 @@ public:
             "AND parent.pause_requested=0 AND parent.status NOT IN ('cancelled','failed','superseded'))) AND "
             "(t.gate_batch_id IS NULL OR EXISTS(SELECT 1 FROM queue_batches g "
             "WHERE g.batch_id=t.gate_batch_id AND g.state='released')) "
-            "ORDER BY t.priority ASC,t.task_id ASC LIMIT ?;",
+            "ORDER BY t.priority ASC,t.updated_at_ms ASC,t.attempt_count ASC,t.task_id ASC LIMIT ?;",
             candidate_values);
         const auto candidate_query_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - candidate_query_started)
@@ -3427,8 +3428,6 @@ private:
                 "CREATE INDEX IF NOT EXISTS runtime_task_runs_task_history ON runtime_task_runs(task_id,run_id DESC);"
                 "CREATE INDEX IF NOT EXISTS runtime_task_runs_function_generation "
                 "ON runtime_task_runs(function_identity,run_id DESC);"
-                "CREATE INDEX IF NOT EXISTS runtime_tasks_dispatch "
-                "ON runtime_tasks(queue_name, status, priority, task_id);"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_lease ON runtime_tasks(status, lease_expires_at_ms);"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_function_history "
                 "ON runtime_tasks(queue_name,function_identity,task_id);"
@@ -3536,6 +3535,11 @@ private:
                 return std::unexpected(migrated.error());
         }
         if (const auto indexes = connection_->execute(
+                // Requeued/yielded tasks need FIFO fairness within one priority. Sorting by the old stable task ID
+                // repeatedly selected older zero-delay coordinators ahead of child work they had just admitted.
+                "DROP INDEX IF EXISTS runtime_tasks_dispatch;"
+                "CREATE INDEX IF NOT EXISTS runtime_tasks_fair_dispatch "
+                "ON runtime_tasks(queue_name,status,priority,updated_at_ms,attempt_count,task_id);"
                 "DROP INDEX IF EXISTS runtime_tasks_one_pending_resource;"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_identity_lookup "
                 "ON runtime_tasks(queue_name,task_kind,parameters_hash,task_id DESC);"

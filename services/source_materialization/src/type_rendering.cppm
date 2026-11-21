@@ -921,8 +921,11 @@ public:
             const auto type = resolve_type(current_id);
             if (!type && is_ghidra_null_type_identity(current_id))
                 return "void_t";
-            if (!type)
+            if (!type) {
+                if (const auto native = unresolved_source_type(current_id))
+                    return std::string{native->base} + std::string(native->pointer_depth, '*');
                 return "std::uint8_t";
+            }
             if (!active.insert(type->id).second)
                 return qualified_name(*type, render_namespace, render_type_name);
             std::string result;
@@ -1003,8 +1006,22 @@ public:
             const auto type = resolver(current_id);
             if (!type && is_ghidra_null_type_identity(current_id))
                 return append_declarator("void_t", current_declarator);
-            if (!type)
+            if (!type) {
+                if (const auto native = unresolved_source_type(current_id)) {
+                    std::string result{native->base};
+                    if (native->pointer_depth != 0U) {
+                        result.push_back(' ');
+                        result.append(native->pointer_depth, '*');
+                    }
+                    if (!current_declarator.empty()) {
+                        if (native->pointer_depth == 0U)
+                            result.push_back(' ');
+                        result += current_declarator;
+                    }
+                    return result;
+                }
                 return append_declarator("std::uint8_t", current_declarator);
+            }
             if (!active.insert(type->id).second)
                 return append_declarator(qualified_name(*type, render_namespace, render_type_name), current_declarator);
 
@@ -1243,6 +1260,116 @@ public:
     }
 
 private:
+    struct UnresolvedSourceType final {
+        std::string_view base;
+        std::size_t pointer_depth{};
+    };
+
+    /// Recognizes a source type spelling retained as a type identity when no catalog descriptor exists.
+    ///
+    /// Generated prototypes can preserve ABI types such as `undefined8*` as transient spellings. Treating those as
+    /// missing IDs and replacing them with a byte loses pointer semantics in every declaration and call. Accept only
+    /// a bounded base-type grammar plus trailing pointer operators; stable IDs and more complex unsupported syntax
+    /// keep using the existing byte fallback rather than being copied into C++ unchecked.
+    /// @param identity Stable type ID or an unresolved native source spelling.
+    /// @return The source base spelling and pointer depth for simple native declarators.
+    [[nodiscard]] static std::optional<UnresolvedSourceType> unresolved_source_type(std::string_view identity) {
+        const auto trim = [](std::string_view value) {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::string_view{};
+            const auto last = value.find_last_not_of(" \t\r\n");
+            return value.substr(first, last - first + 1U);
+        };
+        identity = trim(identity);
+        if (identity.empty() || identity.find('.') != std::string_view::npos)
+            return std::nullopt;
+
+        std::size_t pointer_depth{};
+        while (!identity.empty()) {
+            identity = trim(identity);
+            if (identity.empty() || identity.back() != '*')
+                break;
+            ++pointer_depth;
+            identity.remove_suffix(1U);
+        }
+        const auto base = trim(identity);
+        if (base.empty())
+            return std::nullopt;
+
+        const auto is_identifier = [](std::string_view token) {
+            if (token.empty())
+                return false;
+            const auto first = static_cast<unsigned char>(token.front());
+            if (std::isalpha(first) == 0 && token.front() != '_')
+                return false;
+            return std::ranges::all_of(token.substr(1U), [](char character) {
+                const auto value = static_cast<unsigned char>(character);
+                return std::isalnum(value) != 0 || character == '_';
+            });
+        };
+        const auto is_qualified_identifier = [&](std::string_view token) {
+            if (token.starts_with("::"))
+                token.remove_prefix(2U);
+            while (!token.empty()) {
+                const auto separator = token.find("::");
+                const auto component = token.substr(0U, separator);
+                if (!is_identifier(component))
+                    return false;
+                if (separator == std::string_view::npos)
+                    return true;
+                token.remove_prefix(separator + 2U);
+            }
+            return false;
+        };
+
+        // A qualified user-defined name is one token. Whitespace is accepted only for C/C++ built-in type words
+        // and elaborated type specifiers such as `const struct module::Record`.
+        std::vector<std::string_view> words;
+        for (std::size_t cursor{}; cursor < base.size();) {
+            cursor = base.find_first_not_of(" \t\r\n", cursor);
+            if (cursor == std::string_view::npos)
+                break;
+            const auto end = base.find_first_of(" \t\r\n", cursor);
+            words.push_back(base.substr(cursor, end == std::string_view::npos ? base.size() - cursor : end - cursor));
+            if (end == std::string_view::npos)
+                break;
+            cursor = end + 1U;
+        }
+        if (words.empty())
+            return std::nullopt;
+
+        std::size_t first_name{};
+        while (first_name < words.size() &&
+               (words[first_name] == "const" || words[first_name] == "volatile" ||
+                words[first_name] == "struct" || words[first_name] == "union" ||
+                words[first_name] == "class" || words[first_name] == "enum"))
+            ++first_name;
+        if (first_name == words.size())
+            return std::nullopt;
+        if (words.size() - first_name == 1U && is_qualified_identifier(words[first_name]))
+            return UnresolvedSourceType{base, pointer_depth};
+
+        static constexpr std::array builtin_words{
+            std::string_view{"signed"}, std::string_view{"unsigned"}, std::string_view{"short"},
+            std::string_view{"long"}, std::string_view{"int"}, std::string_view{"char"},
+            std::string_view{"wchar_t"}, std::string_view{"char8_t"}, std::string_view{"char16_t"},
+            std::string_view{"char32_t"}, std::string_view{"bool"}, std::string_view{"void"},
+            std::string_view{"float"}, std::string_view{"double"}, std::string_view{"__int8"},
+            std::string_view{"__int16"}, std::string_view{"__int32"}, std::string_view{"__int64"},
+            std::string_view{"undefined"}, std::string_view{"undefined1"}, std::string_view{"undefined2"},
+            std::string_view{"undefined4"}, std::string_view{"undefined8"}, std::string_view{"int1"},
+            std::string_view{"int2"}, std::string_view{"int4"}, std::string_view{"int8"},
+            std::string_view{"uint1"}, std::string_view{"uint2"}, std::string_view{"uint4"},
+            std::string_view{"uint8"}, std::string_view{"float4"}, std::string_view{"float8"}};
+        if (std::ranges::all_of(words.begin() + static_cast<std::ptrdiff_t>(first_name), words.end(),
+                                [&](std::string_view word) {
+                                    return std::ranges::find(builtin_words, word) != builtin_words.end();
+                                }))
+            return UnresolvedSourceType{base, pointer_depth};
+        return std::nullopt;
+    }
+
     /// Compares imported type names without allocating a normalized copy for each displayed data row.
     /// @param value Type name scanned for a string marker.
     /// @param marker ASCII marker compared case-insensitively.

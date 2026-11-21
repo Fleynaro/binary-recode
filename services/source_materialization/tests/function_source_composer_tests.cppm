@@ -67,6 +67,44 @@ TEST(SourceMaterializationFunctionSource, LeavesMemberFunctionOutsideNamespaceWr
     EXPECT_EQ(result->source_body_offset, result->source.find("void Asset::tick()"));
 }
 
+TEST(SourceMaterializationFunctionSource, DeclaresValidatedImplicitGlobalsBeforeNamespaceAndFunction) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void tick() { DAT_140001100 = 1; }\n";
+    request.function_name = "tick";
+    request.function_namespace = "engine";
+    request.implicit_global_integer_names = {"DAT_140001100", "DAT_140001100"};
+
+    const auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(result.has_value());
+    const auto include = result->source.find("#include <cstdint>");
+    const auto declaration = result->source.find("inline ::std::uintptr_t DAT_140001100{};");
+    const auto namespace_open = result->source.find("namespace engine {");
+    const auto function = result->source.find("void tick()");
+    ASSERT_NE(include, std::string::npos) << result->source;
+    ASSERT_NE(declaration, std::string::npos) << result->source;
+    ASSERT_NE(namespace_open, std::string::npos) << result->source;
+    ASSERT_NE(function, std::string::npos) << result->source;
+    EXPECT_LT(include, declaration);
+    EXPECT_LT(declaration, namespace_open);
+    EXPECT_LT(namespace_open, function);
+    EXPECT_EQ(declaration, result->source.rfind("inline ::std::uintptr_t DAT_140001100{};"));
+}
+
+TEST(SourceMaterializationFunctionSource, RejectsUnsafeImplicitGlobalNames) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void tick() {}\n";
+    request.function_name = "tick";
+    request.implicit_global_integer_names = {"DAT_140001100; int injected"};
+
+    const auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+}
+
 TEST(SourceMaterializationFunctionSource, RewritesVerifiedImportsAtTheTranslationUnitBoundary) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest request;

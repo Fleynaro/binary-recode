@@ -38,6 +38,21 @@ TEST(SourceMaterializationTypeRendering, ExtractsNamedBaseFromNativePointerSpell
     EXPECT_FALSE(source::TypeRendering::native_pointer_pointee_name("api::::Record*"));
 }
 
+TEST(SourceMaterializationTypeRendering, PreservesUnmodeledNativePointerTypeSpellings) {
+    const auto resolve = [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; };
+
+    // Native ABI spellings such as `undefined8*` can be retained as signature identities when the type catalog
+    // does not contain a first-class pointer descriptor. They still carry more information than the byte fallback.
+    EXPECT_EQ(source::TypeRendering::source_spelling("undefined8*", resolve), "undefined8*");
+    EXPECT_EQ(source::TypeRendering::source_declaration("undefined8*", "value", resolve), "undefined8 *value");
+    EXPECT_EQ(source::TypeRendering::source_spelling("engine::Opaque**", resolve), "engine::Opaque**");
+    EXPECT_EQ(source::TypeRendering::source_declaration("engine::Opaque**", "value", resolve),
+              "engine::Opaque **value");
+
+    // Stable unresolved catalog identities remain distinguishable from source-language type spellings.
+    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "std::uint8_t");
+}
+
 TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWithoutReadingTheBody) {
     const auto names = source::GeneratedSourceTextBuilder::native_function_pointer_pointee_names(
         "#include \"types/builtins.h\"\nnamespace recovered {\n"
