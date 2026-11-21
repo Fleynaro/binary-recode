@@ -1980,7 +1980,7 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
 
     const auto result = renderer.materialize(input, {});
 
-    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result.has_value()) << result.error().message;
     ASSERT_EQ(result->files.size(), 1U);
     const auto& file = result->files.front();
     const auto type_marker = file.content.find("// <recode-type id=\"type.player\">");
@@ -2032,6 +2032,54 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
         return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_id &&
                dependency.entity_id == "namespace.game";
     })) << "A generated file must index namespaces used by its declarations";
+}
+
+TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionCompanion) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.members = {core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.sum_coefficient",
+        core::GeneratedSourceEntityRole::declaration}};
+
+    core::DataTypeDescriptor float_type;
+    float_type.id = "type.float";
+    float_type.name = "float";
+    float_type.kind = core::DataTypeKind::floating_point;
+    float_type.size = sizeof(float);
+    input.types = {float_type};
+    input.globals = {core::GeneratedGlobalSymbol{
+        "global.sum_coefficient", "sum_coefficient", float_type.id, "ram", 0x14000c350U, sizeof(float)}};
+    core::SourceMaterializationGlobalInitializer initializer;
+    initializer.global_id = "global.sum_coefficient";
+    initializer.bytes = {0x00U, 0x00U, 0xc0U, 0x3fU};
+    initializer.bytes_complete = true;
+    initializer.pointer_size = 8U;
+    input.require_global_initializers = true;
+    input.global_initializers = {initializer};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 2U);
+    const auto declaration = std::ranges::find(result->files, "globals/default.h", &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(declaration, result->files.end());
+    EXPECT_NE(declaration->content.find("extern float sum_coefficient;"), std::string::npos)
+        << declaration->content;
+    EXPECT_EQ(declaration->content.find("inline float sum_coefficient"), std::string::npos)
+        << declaration->content;
+
+    const auto definition = std::ranges::find(result->files, "globals/definitions/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"globals/default.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("float sum_coefficient = 1.5f;"), std::string::npos)
+        << definition->content;
+    EXPECT_EQ(definition->file_kind, core::GeneratedSourceFileKind::implementation);
+    EXPECT_EQ(definition->source_identity,
+              core::generated_global_definition_source_identity("globals.default"));
 }
 
 TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunctionBodyDependencies) {
@@ -2267,7 +2315,7 @@ TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStabl
 
     const auto result = renderer.materialize(input, {});
 
-    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result.has_value()) << result.error().message;
     ASSERT_EQ(result->files.size(), 1U);
     EXPECT_NE(result->files.front().content.find("#include \"globals/default_0001.h\""), std::string::npos);
     const std::vector<core::SourceFileIdentity> expected_included_files{

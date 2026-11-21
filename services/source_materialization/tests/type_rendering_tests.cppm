@@ -3880,8 +3880,8 @@ TEST(SourceMaterializationTypeRendering, RendersGzfBitfieldsWithoutRedundantUnio
     EXPECT_NE(header.find("sizeof(PacketControlFlags) == 4"), std::string::npos) << header;
 }
 
-/// Verifies selected string addresses suppress both unresolved and misleadingly typed generated inline globals.
-TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
+/// Verifies string classification does not hide typed storage when no complete literal initializer is available.
+TEST(SourceMaterializationTypeRendering, EmitsStringBackedGlobalsWithoutLiteralInitializers) {
     core::DataTypeDescriptor unknown_string_type;
     unknown_string_type.id = "type.terminated-c-string";
     unknown_string_type.name = "TerminatedCString";
@@ -3922,8 +3922,8 @@ TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
 
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
 
-    EXPECT_EQ(header.find("s_format_string"), std::string::npos) << header;
-    EXPECT_EQ(header.find("s_saved_literal"), std::string::npos) << header;
+    EXPECT_NE(header.find("s_format_string"), std::string::npos) << header;
+    EXPECT_NE(header.find("s_saved_literal"), std::string::npos) << header;
     const auto emitted_counter = source::TypeRendering::source_global_identifier("counter", "global.counter");
     EXPECT_NE(header.find("inline uint4 " + emitted_counter + "{};"), std::string::npos) << header;
     EXPECT_TRUE(source::TypeRendering::is_string_type_name("TerminatedCString"));
@@ -3933,6 +3933,40 @@ TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     EXPECT_TRUE(source::TypeRendering::is_unicode_string_type_name("UTF-16 string"));
     EXPECT_FALSE(source::TypeRendering::is_unicode_string_type_name("TerminatedCString"));
     EXPECT_FALSE(source::TypeRendering::is_c_string_type_name("UnicodeString"));
+}
+
+TEST(SourceMaterializationTypeRendering, EmitsInitializedExternStringStorageWhenACompleteSnapshotExists) {
+    core::DataTypeDescriptor string_type;
+    string_type.id = "type.terminated-c-string";
+    string_type.name = "TerminatedCString";
+    string_type.kind = core::DataTypeKind::unknown;
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{string_type.id, string_type}};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("global.string", source::GeneratedGlobalSymbol{"global.string", "s__", string_type.id,
+                                                                   "ram", 0x1000U, 0U});
+    const std::map<std::string, std::string> initializers{{"global.string", "\"\\137\""}};
+
+    const auto declarations = source::GeneratedSourceTextBuilder::render_global_file(
+        symbols, context, {}, {}, {}, nullptr, initializers, {}, true);
+    const auto definitions = source::GeneratedSourceTextBuilder::render_global_file(
+        symbols, context, {}, {}, {}, nullptr, initializers, {}, false, "globals/default.h", false);
+
+    EXPECT_NE(declarations.find("extern const char s__[sizeof(\"\\137\")];"), std::string::npos) << declarations;
+    EXPECT_NE(definitions.find("const char s__[] = \"\\137\";"), std::string::npos) << definitions;
 }
 
 /// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.

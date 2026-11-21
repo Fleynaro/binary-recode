@@ -38,6 +38,8 @@ struct SourceTreeFile final {
     core::GeneratedSourceFile file;
     /// Exact renderer output when this pass needed to rebuild the physical file.
     std::optional<core::SourceMaterializedFile> materialized;
+    /// Exactly-once global definitions rendered from the same bounded header snapshot.
+    std::vector<core::SourceMaterializedFile> companion_materialized;
 };
 
 /// Reports one function whose source artifact could not be materialized in the current background pass.
@@ -100,7 +102,7 @@ struct SourceTreeContext final {
     /// Progress snapshot returned with the generated file inventory.
     SourceTreeGenerationStatus function_generation;
     /// Renders one generic header using all of its indexed members.
-    std::function<core::SourceMaterializedFile(const core::GeneratedSourceFile&)> render_header_file;
+    std::function<std::vector<core::SourceMaterializedFile>(const core::GeneratedSourceFile&)> render_header_file;
     /// Writes one materialized file and commits its dependency snapshot around the exact output bytes.
     std::function<void(const core::SourceMaterializedFile&)> publish_source_file;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
@@ -233,6 +235,15 @@ public:
             }));
             if (!file.members.empty() && !active_source_paths.insert(file.relative_path).second)
                 source_output_paths_unique = false;
+            if (std::ranges::any_of(file.members, [](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration;
+                })) {
+                const auto definition_path =
+                    core::generated_global_definition_relative_path(file.relative_path).generic_string();
+                if (!definition_path.empty() && !active_source_paths.insert(definition_path).second)
+                    source_output_paths_unique = false;
+            }
         }
         std::size_t source_file_render_worker_count{};
         std::int64_t source_file_render_wall_elapsed_us{};
@@ -253,6 +264,28 @@ public:
                                 {"members", serialize_members(std::span<const core::GeneratedSourceFileMember>{
                                                  file.members})},
                                 {"language", "cpp"}}));
+            if (std::ranges::any_of(file.members, [](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration;
+                })) {
+                const auto definition_path = core::generated_global_definition_relative_path(file.relative_path);
+                if (!definition_path.empty()) {
+                    auto definition_members = file.members;
+                    std::erase_if(definition_members, [](const auto& member) {
+                        return member.entity_kind != core::GeneratedSourceEntityKind::global;
+                    });
+                    for (auto& member : definition_members)
+                        member.role = core::GeneratedSourceEntityRole::definition;
+                    const auto absolute_definition_path = root / definition_path;
+                    append_file(object({{"relativePath", definition_path.generic_string()},
+                                        {"absolutePath", absolute_definition_path.generic_string()},
+                                        {"kind", "implementation"},
+                                        {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
+                                        {"fileId", core::generated_global_definition_source_identity(file.id).id},
+                                        {"members", serialize_members(definition_members)},
+                                        {"language", "cpp"}}));
+                }
+            }
         }
 
         if (!context.source_files_are_current) {
@@ -291,7 +324,11 @@ public:
                         continue;
                     try {
                         const auto render_started_at = std::chrono::steady_clock::now();
-                        auto materialized = context.render_header_file(file);
+                        auto materialized_files = context.render_header_file(file);
+                        if (materialized_files.empty())
+                            throw RpcError{-32001, "Generated-source renderer returned no file for " +
+                                                       file.relative_path};
+                        auto& materialized = materialized_files.front();
                         const auto& source_text = materialized.content;
                         metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                          std::chrono::steady_clock::now() - render_started_at)
@@ -299,10 +336,14 @@ public:
                         metrics.content_bytes += static_cast<std::int64_t>(source_text.size());
                         const auto write_started_at = std::chrono::steady_clock::now();
                         context.publish_source_file(materialized);
+                        for (std::size_t file_index = 1U; file_index < materialized_files.size(); ++file_index) {
+                            metrics.content_bytes += static_cast<std::int64_t>(materialized_files[file_index].content.size());
+                            context.publish_source_file(materialized_files[file_index]);
+                        }
                         metrics.write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                         std::chrono::steady_clock::now() - write_started_at)
                                                         .count();
-                        ++metrics.completed_file_count;
+                        metrics.completed_file_count += static_cast<std::int64_t>(materialized_files.size());
                     } catch (...) {
                         if (!metrics.error)
                             metrics.error = std::current_exception();
@@ -378,6 +419,13 @@ public:
                 !unique_global_paths.emplace(record.relative_path).second)
                 throw RpcError{-32001, "Global source preparation returned an invalid or duplicate shard path"};
             active_global_paths.emplace(record.relative_path);
+            const bool has_global_declarations = std::ranges::any_of(record.members, [](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                       member.role == core::GeneratedSourceEntityRole::declaration;
+            });
+            const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
+            if (has_global_declarations && !definition_path.empty())
+                active_global_paths.emplace(definition_path.generic_string());
         }
         if (!active_global_paths.contains(GeneratedSourceRepository::global_header_relative_path().generic_string()))
             throw RpcError{-32001, "Global source preparation omitted the default global-header path"};
@@ -406,6 +454,34 @@ public:
             if (GeneratedSourceRepository::remove_generated_file(path))
                 removed_files.emplace_back(relative_path);
         }
+        const auto definitions_root = globals_root / "definitions";
+        error.clear();
+        if (std::filesystem::is_directory(definitions_root, error) && !error) {
+            for (std::filesystem::recursive_directory_iterator iterator{definitions_root, error}, end;
+                 !error && iterator != end; iterator.increment(error)) {
+                if (!iterator->is_regular_file(error) || error || iterator->path().extension() != ".cpp")
+                    continue;
+                const auto relative_path = std::filesystem::relative(iterator->path(), root, error).generic_string();
+                if (error)
+                    throw RpcError{-32001, "Unable to resolve generated global definition path: " + error.message()};
+                auto declaration_path = std::filesystem::path{"globals"} /
+                                        std::filesystem::path{relative_path}.lexically_relative(
+                                            "globals/definitions");
+                declaration_path.replace_extension(".h");
+                if (!GeneratedSourceRepository::global_shard_index_from_path(declaration_path.generic_string(), {}) ||
+                    active_global_paths.contains(relative_path))
+                    continue;
+                if (GeneratedSourceRepository::remove_generated_file(iterator->path()))
+                    removed_files.emplace_back(relative_path);
+            }
+            if (error)
+                throw RpcError{-32001, "Unable to scan generated global definitions: " + error.message()};
+        } else if (error) {
+            if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory)
+                error.clear();
+            else
+                throw RpcError{-32001, "Unable to inspect generated global definition directory: " + error.message()};
+        }
         bool default_global_file_reused{};
         for (std::size_t index = 0U; index < global_files.size(); ++index) {
             const auto& file = global_files[index];
@@ -424,6 +500,8 @@ public:
                     throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
                                                record.relative_path};
                 context.publish_source_file(*file.materialized);
+                for (const auto& companion : file.companion_materialized)
+                    context.publish_source_file(companion);
             }
             append_file(object({{"relativePath", record.relative_path},
                                 {"absolutePath", global_path.generic_string()},
@@ -432,6 +510,26 @@ public:
                                 {"fileId", record.id},
                                 {"members", serialize_members(record.members)},
                                 {"language", "cpp"}}));
+            const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
+            const bool has_global_declarations = std::ranges::any_of(record.members, [](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                       member.role == core::GeneratedSourceEntityRole::declaration;
+            });
+            if (has_global_declarations && !definition_path.empty()) {
+                auto definition_members = record.members;
+                for (auto& member : definition_members)
+                    if (member.entity_kind == core::GeneratedSourceEntityKind::global)
+                        member.role = core::GeneratedSourceEntityRole::definition;
+                const auto definition_identity = core::generated_global_definition_source_identity(record.id);
+                const auto absolute_definition_path = root / definition_path;
+                append_file(object({{"relativePath", definition_path.generic_string()},
+                                    {"absolutePath", absolute_definition_path.generic_string()},
+                                    {"kind", "implementation"},
+                                    {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
+                                    {"fileId", definition_identity.id},
+                                    {"members", serialize_members(definition_members)},
+                                    {"language", "cpp"}}));
+            }
         }
         span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);
         const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(

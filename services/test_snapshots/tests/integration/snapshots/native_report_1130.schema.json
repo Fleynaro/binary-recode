@@ -29,42 +29,7 @@
       "id": "target.enter",
       "fingerprint": "high-pcode-enter-v1",
       "phase": "target_enter",
-      "objects": [
-        {
-          "id": "target.memory.0",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
-              "relativeAddress": 50068
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 4
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.1",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
-              "relativeAddress": 50072
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 4
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        }
-      ],
+      "objects": [],
       "bindings": [
         {
           "id": "target.arg.0",
@@ -93,77 +58,13 @@
           "argumentIndex": 1
         }
       ],
-      "cells": [
-        {
-          "id": "target.memory.0.cell.0",
-          "objectId": "target.memory.0",
-          "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": true,
-          "write": true
-        },
-        {
-          "id": "target.memory.1.cell.0",
-          "objectId": "target.memory.1",
-          "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": true,
-          "write": true
-        }
-      ]
+      "cells": []
     },
     {
       "id": "target.leave",
       "fingerprint": "high-pcode-leave-v1",
       "phase": "target_leave",
-      "objects": [
-        {
-          "id": "target.memory.0",
-          "base": {
-            "root": {
-              "kind": "bound_object",
-              "schemaId": "target.enter",
-              "objectId": "target.memory.0"
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 4
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.1",
-          "base": {
-            "root": {
-              "kind": "bound_object",
-              "schemaId": "target.enter",
-              "objectId": "target.memory.1"
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 4
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        }
-      ],
+      "objects": [],
       "bindings": [
         {
           "id": "target.result",
@@ -178,36 +79,7 @@
           }
         }
       ],
-      "cells": [
-        {
-          "id": "target.memory.0.cell.0",
-          "objectId": "target.memory.0",
-          "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": false,
-          "write": true
-        },
-        {
-          "id": "target.memory.1.cell.0",
-          "objectId": "target.memory.1",
-          "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": false,
-          "write": true
-        }
-      ]
+      "cells": []
     }
   ],
   "callSites": [],

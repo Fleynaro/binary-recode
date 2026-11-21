@@ -2,6 +2,7 @@
 export module recode.core.generated_source;
 
 import std;
+import recode.core.source_materialization;
 
 export namespace recode::core {
 
@@ -50,6 +51,36 @@ struct GeneratedSourceFile final {
     /// Monotonic revision used to fence concurrent file-layout and membership changes.
     std::uint64_t revision{};
 };
+
+/// Creates the stable dependency-index identity for one global-definition companion to a declaration header.
+/// @param declaration_file_id Stable identity of the generated header that owns the globals.
+/// @return Identity namespaced so it cannot collide with a project-owned generated layout ID.
+[[nodiscard]] inline SourceFileIdentity generated_global_definition_source_identity(
+    std::string_view declaration_file_id) {
+    return {"global-definition:" + std::string{declaration_file_id}};
+}
+
+/// Maps one global declaration header to its exactly-once implementation file path.
+/// @param declaration_relative_path Project-relative header path below `globals/`.
+/// @return Companion path under `globals/definitions/`, retaining nested subdirectories.
+[[nodiscard]] inline std::filesystem::path generated_global_definition_relative_path(
+    std::string_view declaration_relative_path) {
+    auto declaration_path = std::filesystem::path{declaration_relative_path};
+    if (declaration_path.extension() != ".h")
+        return {};
+    const auto normalized = declaration_path.lexically_normal();
+    const auto normalized_text = normalized.generic_string();
+    if (normalized.empty() || normalized.is_absolute() || normalized.has_root_name() ||
+        !normalized_text.starts_with("globals/"))
+        return {};
+    auto relative_parent = normalized.parent_path().lexically_relative("globals");
+    if (relative_parent.generic_string() == ".")
+        relative_parent.clear();
+    auto result = std::filesystem::path{"globals"} / "definitions" / relative_parent /
+                  normalized.filename();
+    result.replace_extension(".cpp");
+    return result.lexically_normal();
+}
 
 /// Identifies a function-signature type and the declaration type that uses it.
 /// These edges are captured from recovered aggregate fields before generated headers are published.

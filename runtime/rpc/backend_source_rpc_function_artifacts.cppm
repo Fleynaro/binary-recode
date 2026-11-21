@@ -1661,6 +1661,30 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     function_dependency_span.end();
     if (input.functions.size() != function_ids.size())
         throw RpcError{-32001, "A function assigned to the generated implementation no longer exists."};
+    constexpr std::size_t maximum_implementation_global_roots{16384U};
+    std::vector<std::string> global_dependency_ids;
+    std::unordered_set<std::string> global_dependency_ids_seen;
+    for (const auto& snapshot : input.function_dependencies)
+        for (const auto& dependency : snapshot.dependencies) {
+            if (dependency.entity_kind != core::SourceDependencyEntityKind::global_symbol ||
+                dependency.entity_id.empty() || !global_dependency_ids_seen.emplace(dependency.entity_id).second)
+                continue;
+            if (global_dependency_ids.size() >= maximum_implementation_global_roots)
+                throw RpcError{-32001, "Implementation global dependencies exceed the 16,384-symbol source budget."};
+            global_dependency_ids.push_back(dependency.entity_id);
+        }
+    constexpr auto global_lookup_batch_size =
+        core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+    for (std::size_t offset{}; offset < global_dependency_ids.size(); offset += global_lookup_batch_size) {
+        const auto count = std::min(global_lookup_batch_size, global_dependency_ids.size() - offset);
+        auto resolved = project_global_symbols_by_identity(
+            query, std::span<const std::string>{global_dependency_ids}.subspan(offset, count));
+        apply_global_symbol_overlays(resolved);
+        for (auto& [id, global] : resolved) {
+            static_cast<void>(id);
+            input.globals.push_back(std::move(global));
+        }
+    }
     const auto function_source_text_context = generated_source_text_context(query, {}, false);
     const auto resolved_function_namespace = [&function_source_text_context](
                                                  const core::FunctionSnapshot& function) {
@@ -1921,6 +1945,8 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         for (const auto& variable : function.variables)
             enqueue_type(variable.type.value());
     }
+    for (const auto& global : input.globals)
+        enqueue_type(global.type_id);
     {
         std::shared_lock local_type_lock{context_.source_state.symbol_names_mutex};
         for (const auto& function : input.functions) {

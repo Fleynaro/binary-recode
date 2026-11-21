@@ -11,6 +11,24 @@ import std;
 
 export namespace recode::core {
 
+/// Rendered static initializer for one selected global, plus its exact diagnostics and dependencies.
+struct SourceMaterializationGlobalInitializerPlan final {
+    /// Stable identity of the initialized global.
+    std::string global_id;
+    /// C++ expression used after `=` in the global definition.
+    std::string expression;
+    /// Generated headers required by symbolic pointer expressions in this initializer.
+    std::vector<std::string> declaration_header_paths;
+    /// Stable function/global identities referenced by this initializer.
+    std::vector<std::string> dependency_entity_ids;
+    /// Typed entity kinds for semantic source-impact and navigation dependencies.
+    std::vector<GeneratedSourceFileMember> dependency_members;
+    /// True when all bytes and symbolic targets needed by the current type were resolved.
+    bool complete{};
+    /// Bounded diagnostic strings retained for RPC and strict executable validation.
+    std::vector<std::string> diagnostics;
+};
+
 /// Half-open byte range in an exact generated function-source buffer.
 using SourceMaterializationTextRange = std::pair<std::size_t, std::size_t>;
 
@@ -136,6 +154,8 @@ struct SourceMaterializationOutput final {
     std::vector<std::string> native_refresh_entities;
     /// Human-readable, bounded diagnostics for unavailable or degraded recovered facts.
     std::vector<std::string> diagnostics;
+    /// Initializer plans produced from the exact bounded global byte snapshots supplied by runtime.
+    std::vector<SourceMaterializationGlobalInitializerPlan> global_initializers;
 };
 
 /// Stable generated-file paths chosen for one structure and its grouped methods.

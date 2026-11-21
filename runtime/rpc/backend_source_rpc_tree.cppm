@@ -602,13 +602,20 @@ namespace recode::runtime::rpc::service {
         .render_header_file =
             [this, project_metadata, &source_tree_type_dependency_plan](const core::GeneratedSourceFile& file) {
                 core::SourceMaterializedFile materialized;
+                std::vector<core::SourceMaterializedFile> companions;
                 static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
                                                                           std::addressof(materialized), false,
                                                                           project_metadata.get(),
                                                                           std::addressof(
                                                                               source_tree_type_dependency_plan
-                                                                                  .omitted_dependencies)));
-                return materialized;
+                                                                                  .omitted_dependencies),
+                                                                          std::addressof(companions)));
+                std::vector<core::SourceMaterializedFile> outputs;
+                outputs.reserve(1U + companions.size());
+                outputs.push_back(std::move(materialized));
+                for (auto& companion : companions)
+                    outputs.push_back(std::move(companion));
+                return outputs;
             },
         .publish_source_file = [this](const core::SourceMaterializedFile& file) {
             publish_materialized_source_file(file);
@@ -670,10 +677,17 @@ namespace recode::runtime::rpc::service {
                                 all_files_exist = false;
                                 continue;
                             }
-                            files.push_back({layout, std::nullopt});
+                            files.push_back({layout, std::nullopt, {}});
                             std::error_code status_error;
                             if (!std::filesystem::is_regular_file(generated_root / path->second, status_error) ||
                                 status_error)
+                                all_files_exist = false;
+                            const auto definition_path =
+                                core::generated_global_definition_relative_path(path->second);
+                            status_error.clear();
+                            if (!definition_path.empty() &&
+                                (!std::filesystem::is_regular_file(generated_root / definition_path, status_error) ||
+                                 status_error))
                                 all_files_exist = false;
                         }
                     }

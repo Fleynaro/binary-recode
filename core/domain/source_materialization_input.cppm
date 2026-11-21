@@ -18,6 +18,62 @@ import std;
 
 export namespace recode::core {
 
+/// Byte order used to decode the initialized bytes of one materialized global.
+enum class SourceMaterializationByteOrder : std::uint8_t { little, big };
+
+/// Describes one already-resolved address found in a typed pointer slot.
+struct SourceMaterializationPointerTarget final {
+    /// Byte offset of the pointer slot from the beginning of its owning global.
+    std::uint32_t slot_offset{};
+    /// Stable project identity of the referenced function or data global.
+    std::string target_id;
+    /// `function` selects a function declaration; `global` selects an addressable data object.
+    GeneratedSourceEntityKind target_kind{GeneratedSourceEntityKind::global};
+    /// Fully-qualified C++ spelling, rooted at global scope, after source-name collision handling.
+    std::string target_expression;
+    /// Generated declaration header which makes `target_expression` visible in a definition file.
+    std::string declaration_header_path;
+    /// Address-space name and offset used to check the reference against the initialized bytes.
+    std::string target_space;
+    std::uint64_t target_address{};
+    /// Offset within the referenced object when the pointer addresses an interior element or field.
+    std::int64_t interior_offset{};
+    /// True when the referenced global is emitted as an array object and the address can use array decay.
+    bool target_is_array{};
+    /// True when the stored pointer is to the whole array object rather than its first element.
+    bool target_pointer_to_array{};
+    /// True only when runtime verified that the declaration and pointer type are ABI-compatible.
+    bool type_compatible{};
+};
+
+/// Bounded, revision-pinned bytes and pointer-resolution evidence for one generated global.
+struct SourceMaterializationGlobalInitializer final {
+    /// Stable identity of the global described by this snapshot.
+    std::string global_id;
+    /// Exact bytes read from the project's mapped address space.
+    std::vector<std::uint8_t> bytes;
+    /// Target byte order used for integer and floating-point decoding.
+    SourceMaterializationByteOrder byte_order{SourceMaterializationByteOrder::little};
+    /// Pointer width in bytes, captured from the target architecture.
+    std::uint32_t pointer_size{};
+    /// True when every byte in the declared storage extent was read.
+    bool bytes_complete{};
+    /// True when the loader proves this object is zero-fill storage with no file-backed bytes.
+    bool zero_fill{};
+    /// Resolved pointer-slot destinations found from references or indexed address lookup.
+    std::vector<SourceMaterializationPointerTarget> pointer_targets;
+    /// Runtime findings which must remain visible even when a compileable fallback is emitted.
+    std::vector<std::string> diagnostics;
+};
+
+/// Identifies one typed pointer field/array element within a bounded global layout.
+struct SourceMaterializationPointerSlot final {
+    /// Byte offset from the beginning of the global.
+    std::uint32_t offset{};
+    /// Stable type identity of this pointer descriptor.
+    std::string pointer_type_id;
+};
+
 /// Binds one decompiler IAT spelling to a verified imported function and its per-library generated adapter header.
 struct SourceMaterializationImportedFunctionCall final {
     /// Exact source identifier after `__imp_`, retained so text rewriting cannot guess by prefix alone.
@@ -494,6 +550,10 @@ struct SourceMaterializationInput final {
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
     /// Globals assigned to this physical file or shard.
     std::vector<GeneratedGlobalSymbol> globals;
+    /// Current mapped bytes and resolved pointer targets for the bounded globals selected by this file.
+    std::vector<SourceMaterializationGlobalInitializer> global_initializers;
+    /// When true, every selected global must have a current snapshot or receive an explicit missing-input diagnostic.
+    bool require_global_initializers{};
     /// Function snapshots assigned to this physical file.
     std::vector<FunctionSnapshot> functions;
     /// Durable native dependency snapshots for function members, loaded in bounded identity batches by runtime.

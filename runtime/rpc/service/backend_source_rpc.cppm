@@ -27,6 +27,7 @@ import recode.services.source_materialization.generated_source_layout_scanner;
 import recode.services.source_materialization.type_dependency_closure;
 import recode.services.source_materialization.global_source_map_builder;
 import recode.services.source_materialization.global_symbol_policy;
+import recode.services.source_materialization.global_initializer_planner;
 import recode.runtime.rpc.service.source.resolution;
 import recode.runtime.rpc.service.source.text_builder;
 import recode.runtime.rpc.service.source.type_rendering;
@@ -58,6 +59,7 @@ using recode::runtime::rpc::service::source::SourceResolutionService;
 using recode::runtime::rpc::service::source::TypeRendering;
 using recode::services::source_materialization::GeneratedSourceLayoutScanner;
 using recode::services::source_materialization::GlobalSourceMapBuilder;
+using recode::services::source_materialization::GlobalInitializerPlanner;
 using recode::services::source_materialization::GlobalSymbolPolicy;
 using recode::services::source_materialization::TypeDependencyClosure;
 
@@ -591,7 +593,8 @@ public:
         bool queue_missing_function_artifacts = true,
         const SourceProjectMetadata* metadata = nullptr,
         const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies =
-            nullptr) const;
+            nullptr,
+        std::vector<core::SourceMaterializedFile>* companion_outputs = nullptr) const;
 
     /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
     void append_generated_file_namespace_source_map_entries(

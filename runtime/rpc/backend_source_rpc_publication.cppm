@@ -812,13 +812,14 @@ BackendSourceRpcService::load_data_types_for_source_file(std::span<const std::st
 }
 
 void BackendSourceRpcService::populate_function_dependency_snapshots(core::SourceMaterializationInput& input, const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
-    static_cast<void>(query);
     // A generated header contains declarations only. Body references and local-variable types belong to its
     // implementation file and querying them here only adds index contention without affecting the header.
     if (input.file.kind != core::GeneratedSourceFileKind::implementation || input.functions.empty()) {
         input.function_dependencies.clear();
         return;
     }
+    if (!query)
+        throw RpcError{-32001, "Function source dependencies require a pinned project query."};
     const auto facade = context_.project_state.facade;
     const auto dependency_index = facade ? facade->dependency_index() : nullptr;
     if (!dependency_index)
@@ -839,6 +840,88 @@ void BackendSourceRpcService::populate_function_dependency_snapshots(core::Sourc
                                        snapshots.error().message};
         input.function_dependencies.insert(input.function_dependencies.end(), snapshots->begin(),
                                            snapshots->end());
+    }
+
+    // Some decompiler outputs retain a data address as a memory-region dependency rather than a typed global-symbol
+    // dependency (for example, the migration-profile Ped vptr store). Resolve those exact, bounded addresses through
+    // the indexed symbol table so the materializer can emit the current global name and record the source edge. This
+    // works for string globals as well and does not scan the global catalog.
+    struct FunctionAddressUse final {
+        std::size_t function_index{};
+        core::Address address;
+    };
+    constexpr std::size_t maximum_address_resolutions{16384U};
+    std::vector<FunctionAddressUse> uses;
+    std::map<std::pair<std::string, std::uint64_t>, core::Address> unique_addresses;
+    bool address_budget_exceeded{};
+    for (std::size_t function_index{}; function_index < input.function_dependencies.size(); ++function_index) {
+        auto& snapshot = input.function_dependencies[function_index];
+        for (const auto& dependency : snapshot.dependencies) {
+            if (dependency.entity_kind != core::SourceDependencyEntityKind::memory_region)
+                continue;
+            const auto separator = dependency.entity_id.find(':');
+            if (separator == std::string::npos || separator == 0U || separator + 1U >= dependency.entity_id.size())
+                continue;
+            const auto space = std::string_view{dependency.entity_id}.substr(0U, separator);
+            auto number = std::string_view{dependency.entity_id}.substr(separator + 1U);
+            if (number.starts_with("0x") || number.starts_with("0X"))
+                number.remove_prefix(2U);
+            if (number.empty())
+                continue;
+            std::uint64_t offset{};
+            const auto [parsed_end, parse_error] = std::from_chars(number.data(), number.data() + number.size(), offset, 16);
+            if (parse_error != std::errc{} || parsed_end != number.data() + number.size())
+                continue;
+            const auto key = std::pair{std::string{space}, offset};
+            auto found = unique_addresses.find(key);
+            if (found == unique_addresses.end()) {
+                if (unique_addresses.size() >= maximum_address_resolutions) {
+                    address_budget_exceeded = true;
+                    snapshot.coverage = core::SourceDependencyCoverage::partial;
+                    break;
+                }
+                found = unique_addresses.emplace(
+                    key, core::Address{core::AddressSpaceId{std::string{space}}, offset}).first;
+            }
+            uses.push_back({function_index, found->second});
+        }
+        if (address_budget_exceeded)
+            break;
+    }
+    if (uses.empty())
+        return;
+
+    std::vector<core::AddressRange> ranges;
+    ranges.reserve(unique_addresses.size());
+    for (const auto& [key, address] : unique_addresses) {
+        static_cast<void>(key);
+        ranges.emplace_back(address, address);
+    }
+    std::map<std::pair<std::string, std::uint64_t>, std::set<std::string, std::less<>>> symbol_ids_by_address;
+    for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+        const auto symbols = query->symbols_of_kind_in_address_ranges(kind, ranges);
+        if (!symbols)
+            throw RpcError{-32001, "Unable to resolve address-backed function globals: " + symbols.error().message};
+        for (const auto& symbol : *symbols)
+            if (symbol.address && !symbol.id.value().empty())
+                symbol_ids_by_address[{symbol.address->space.name(), symbol.address->offset}].emplace(
+                    symbol.id.value());
+    }
+    for (const auto& use : uses) {
+        const auto found = symbol_ids_by_address.find({use.address.space.name(), use.address.offset});
+        if (found == symbol_ids_by_address.end())
+            continue;
+        auto& dependencies = input.function_dependencies[use.function_index].dependencies;
+        // An address can carry multiple imported aliases. Preserve every stable identity as an include/dependency
+        // candidate; the native source's actual identifier selects the right one during token-aware rewriting, so
+        // no alias is chosen just because it sorts first.
+        for (const auto& symbol_id : found->second)
+            if (std::ranges::none_of(dependencies, [&](const core::SourceEntityDependency& dependency) {
+                    return dependency.entity_kind == core::SourceDependencyEntityKind::global_symbol &&
+                           dependency.entity_id == symbol_id;
+                }))
+                dependencies.push_back({.entity_kind = core::SourceDependencyEntityKind::global_symbol,
+                                        .entity_id = symbol_id});
     }
 }
 

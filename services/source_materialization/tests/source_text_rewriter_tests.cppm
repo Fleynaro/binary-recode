@@ -1141,6 +1141,48 @@ TEST(SourceMaterializationTextRewrite, ValueInitializesOnlyDirectZeroAssignments
     EXPECT_NE(text.find("\"internal_state = 0;\""), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, TypesPointerStoresFromPointerArrayGlobals) {
+    std::string text = "void ctor() { *(undefined1 **)this_ = __7Ped_engine_6B; "
+                       "*(void_t* **)other_ = &__7Ped_engine_6B; }";
+    const std::vector<std::pair<std::string, std::string>> globals{{"__7Ped_engine_6B", "::__7Ped_engine_6B"}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_pointer_array_global_assignment_targets(text, globals, 4096U));
+    EXPECT_NE(text.find("*(decltype(&::__7Ped_engine_6B[0])*)this_ = __7Ped_engine_6B;"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("*(decltype(&::__7Ped_engine_6B[0])*)other_ = __7Ped_engine_6B;"), std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, AdaptsStringGlobalAddressReferencesToConstStorage) {
+    std::string text = "void f() { auto p = static_cast<void *>(&s__); auto q = s__; }";
+    const std::vector<std::pair<std::string, std::string>> globals{{"s__", "::s__"}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_string_global_references(text, globals, 4096U));
+    EXPECT_NE(text.find("static_cast<void *>(const_cast<char (*)[sizeof(::s__)]>(&::s__))"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("auto q = const_cast<char*>(::s__);"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, SelectsTheSingleFunctionPointerFieldThroughAWrapperPointer) {
+    std::string text = "void set() { *pcVar8 = callback; *other = callback; }";
+    const std::vector<std::pair<std::string, std::string>> locals{{"pcVar8", "_value"}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_single_field_pointer_aggregate_assignments(
+        text, locals, 4096U));
+    EXPECT_NE(text.find("pcVar8->_value[0] = callback;"), std::string::npos) << text;
+    EXPECT_NE(text.find("*other = callback;"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, InfersFunctionPointerWrapperSlotFromExistingArrayAccess) {
+    std::string text = "void set() { auto current = pcVar8->_value[0]; *pcVar8 = callback; }";
+    const std::vector<std::pair<std::string, std::string>> locals;
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_single_field_pointer_aggregate_assignments(
+        text, locals, 4096U));
+    EXPECT_NE(text.find("auto current = pcVar8->_value[0];"), std::string::npos) << text;
+    EXPECT_NE(text.find("pcVar8->_value[0] = callback;"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, AdaptsStringLiteralsForMutableCharacterPointerParametersOnly) {
     core::FunctionSnapshot callee;
     callee.name = "try_get_function_slow";

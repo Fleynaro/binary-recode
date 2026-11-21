@@ -152,6 +152,16 @@ TEST(CoreGeneratedSourceTest, DeepNamespaceTypeHeaderPathsUseStableBoundedFallba
                                                          "long::namespace::identity"));
 }
 
+/// Verifies global declaration shards map to one stable, owned implementation path.
+TEST(CoreGeneratedSourceTest, GlobalDefinitionPathIsStableAndRejectsNonGlobalHeaders) {
+    EXPECT_EQ(generated_global_definition_relative_path("globals/default.h").generic_string(),
+              "globals/definitions/default.cpp");
+    EXPECT_EQ(generated_global_definition_relative_path("globals/shards/part_02.h").generic_string(),
+              "globals/definitions/shards/part_02.cpp");
+    EXPECT_TRUE(generated_global_definition_relative_path("functions/main.h").empty());
+    EXPECT_TRUE(generated_global_definition_relative_path("globals/../functions/main.h").empty());
+}
+
 /// Verifies a private callback declaration moves into its sole owner's header while a shared one stays in place.
 TEST(CoreGeneratedSourceTest, UniqueFunctionTypesStayBesideTheirOnlyOwningType) {
     GeneratedSourceFile owner_file;

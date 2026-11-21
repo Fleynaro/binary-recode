@@ -737,7 +737,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssig
     std::ifstream input(source_file.at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(input) << source_file.at("absolutePath").string();
     const std::string source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    const auto assignment = source.find("*(undefined8 *)this_ = 0x14000c378;");
+    const auto assignment = source.find("= &__7Asset_engine_6B;");
     ASSERT_NE(assignment, std::string::npos) << source;
     const auto expected_line = static_cast<std::int64_t>(std::ranges::count(
         std::string_view{source}.substr(0U, assignment), '\n'));
@@ -756,7 +756,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationMapsVtableStoreToBodyAssig
         << "\nmap=" << mov_mapping->stringify();
     const auto mapped_assignment = source_text_for_range(source, mov_mapping->at("range"));
     EXPECT_NE(mapped_assignment.find("this_"), std::string::npos) << mapped_assignment;
-    EXPECT_NE(source.find("0x14000c378"), std::string::npos) << source;
+    EXPECT_NE(source.find("__7Asset_engine_6B"), std::string::npos) << source;
+    EXPECT_EQ(source.find("0x14000c378"), std::string::npos) << source;
 }
 
 /// Carries field dependencies from an automatic receiver into materialized C++.
@@ -1131,13 +1132,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         generated_global_header.close();
     }
     EXPECT_GT(generated_global_shard_count, 0U);
-    EXPECT_EQ(generated_global_text.find("extern "), std::string::npos)
-        << "Generated global headers define inline variables and do not retain extern declarations";
+    EXPECT_NE(generated_global_text.find("extern "), std::string::npos)
+        << "Generated global headers declare storage that is defined in companion source files";
     EXPECT_NE(generated_global_text.find(canonical_uint4_name + " engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
     EXPECT_EQ(generated_global_text.find("extern uint1 _guard_dispatch_icall;"), std::string::npos)
         << "A data-symbol classification at a function entry must not emit an overlapping global declaration";
-    EXPECT_EQ(generated_global_text.find("inline uint8 check_icall{};"), std::string::npos)
+    EXPECT_EQ(generated_global_text.find("extern uint8 check_icall;"), std::string::npos)
         << "A label at a function entry must not be materialized as a global beside the function definition";
     auto global_projection = storage::SqliteConnection::open_readonly(
         project_root / ".recode" / "runtime" / "projection.sqlite");
@@ -1179,7 +1180,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     std::string engine_state_declaration;
     std::istringstream global_header_lines{generated_global_text};
     for (std::string line; std::getline(global_header_lines, line);) {
-        if (line.find("inline ") == std::string::npos ||
+        if (line.find("extern ") == std::string::npos ||
             line.find(canonical_uint4_name + " engine_state") == std::string::npos)
             continue;
         ++engine_state_declaration_count;
@@ -1194,7 +1195,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     std::string disable_flags_declaration;
     std::istringstream disable_flags_header_lines{generated_global_text};
     for (std::string line; std::getline(disable_flags_header_lines, line);) {
-        if (line.find("inline ") == std::string::npos || line.find("disableFlags") == std::string::npos)
+        if (line.find("extern ") == std::string::npos || line.find("disableFlags") == std::string::npos)
             continue;
         ++disable_flags_declaration_count;
         disable_flags_declaration = std::move(line);
@@ -1205,15 +1206,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "The primary Ghidra symbol must supply the generated C++ name";
     EXPECT_EQ(generated_global_text.find("_disableFlags_UnDecorator_0KA"), std::string::npos)
         << "A decorated alias must not be emitted as a second variable";
-    EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
-        << "A string-backed symbol remains addressable in the project but is not a generated global variable";
+    EXPECT_NE(generated_global_text.find("engine_banner"), std::string::npos)
+        << "String-backed storage must remain declared when generated code refers to it";
     const auto global_header_manifest_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
     std::ifstream generated_global_manifest_file{global_header_manifest_path, std::ios::binary};
     ASSERT_TRUE(generated_global_manifest_file.is_open());
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 12);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 13);
     const auto c_exit_declaration_position = generated_global_text.find("exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -1478,12 +1479,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             (ctrlc_declaration_line_start == std::string::npos ? 0U : ctrlc_declaration_line_start + 1U));
     const auto ctrlc_name_in_declaration = ctrlc_declaration_line.find("ctrlc_action");
     ASSERT_NE(ctrlc_name_in_declaration, std::string::npos) << ctrlc_declaration_line;
-    ASSERT_TRUE(ctrlc_declaration_line.starts_with("inline ")) << ctrlc_declaration_line;
+    ASSERT_TRUE(ctrlc_declaration_line.starts_with("extern ")) << ctrlc_declaration_line;
     auto ctrlc_type_spelling = ctrlc_declaration_line.substr(0U, ctrlc_name_in_declaration);
     while (!ctrlc_type_spelling.empty() &&
            (ctrlc_type_spelling.back() == ' ' || ctrlc_type_spelling.back() == '\t'))
         ctrlc_type_spelling.pop_back();
-    ctrlc_type_spelling.erase(0U, std::string_view{"inline "}.size());
+    ctrlc_type_spelling.erase(0U, std::string_view{"extern "}.size());
     EXPECT_EQ(ctrlc_type_name, ctrlc_type_spelling)
         << "Listing must show the same full type spelling as the generated global declaration";
 
@@ -2876,6 +2877,73 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             throw std::runtime_error("No migrated function exists at " + std::string{address});
         return function->at("id").string();
     };
+
+    // An address-backed memory-region dependency must recover the named vtable global before the function source is
+    // published. The GZF import retains this vptr address but does not always retain a global_symbol dependency row.
+    const auto vtable_symbols = (*database)->query_text_rows(
+        "SELECT entity_id,name FROM symbols WHERE kind='data' AND space='ram' AND address=0x14000c348 "
+        "AND name='__7Ped_engine_6B';");
+    ASSERT_TRUE(vtable_symbols.has_value()) << (vtable_symbols ? "" : vtable_symbols.error().message);
+    ASSERT_EQ(vtable_symbols->size(), 1U) << "The vptr address must resolve to one stable data symbol";
+    ASSERT_EQ(vtable_symbols->front().size(), 2U);
+    const auto vtable_global_id = vtable_symbols->front()[0];
+    EXPECT_EQ(vtable_symbols->front()[1], "__7Ped_engine_6B");
+    ASSERT_EQ(migration_service.handle("source/tree", object({{"backgroundGeneration", true}}))
+                  .at("generationPending").boolean(), false);
+    static_cast<void>(migration_service.handle(
+        "source/renameSymbol", object({{"symbolId", vtable_global_id}, {"newName", "__7Ped_engine_6B"}})));
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"id", "type.materialized_vtable_test_void_pointer"},
+                               {"name", "materialized_vtable_test_void_pointer"},
+                               {"kind", "pointer"}, {"targetTypeId", "type.void"},
+                               {"size", std::int64_t{8}}, {"alignment", std::int64_t{8}}})));
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"id", "type.materialized_vtable_test_pair"},
+                               {"name", "materialized_vtable_test_pair"}, {"kind", "array"},
+                               {"elementTypeId", "type.materialized_vtable_test_void_pointer"},
+                               {"elementCount", std::int64_t{2}}, {"size", std::int64_t{16}},
+                               {"alignment", std::int64_t{8}}})));
+    static_cast<void>(migration_service.handle(
+        "source/setSymbolType", object({{"symbolId", vtable_global_id},
+                                        {"typeId", "type.materialized_vtable_test_pair"},
+                                        {"targetKind", "global"}})));
+    const auto ped_constructor_id = function_id_for_address("0x140001ED0");
+    static_cast<void>(decompiler_get_when_ready(migration_service, ped_constructor_id));
+    static_cast<void>(migration_service.handle(
+        "source/refreshEntity", object({{"entityId", ped_constructor_id}})));
+    const auto ped_constructor_tree = wait_for_function_source_files(migration_service, ped_constructor_id);
+    const auto ped_constructor_implementation = std::ranges::find_if(
+        ped_constructor_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "implementation" &&
+                   source_file_has_member(file, "function", ped_constructor_id, "definition");
+        });
+    ASSERT_NE(ped_constructor_implementation, ped_constructor_tree.at("files").array().end())
+        << ped_constructor_tree.stringify();
+    std::ifstream ped_constructor_source_file{ped_constructor_implementation->at("absolutePath").string(),
+                                             std::ios::binary};
+    ASSERT_TRUE(ped_constructor_source_file.is_open()) << ped_constructor_implementation->stringify();
+    const std::string ped_constructor_source{std::istreambuf_iterator<char>{ped_constructor_source_file},
+                                             std::istreambuf_iterator<char>{}};
+    EXPECT_NE(ped_constructor_source.find("__7Ped_engine_6B"), std::string::npos) << ped_constructor_source;
+    EXPECT_EQ(ped_constructor_source.find("0x14000c348"), std::string::npos) << ped_constructor_source;
+    EXPECT_NE(ped_constructor_source.find("= __7Ped_engine_6B;"), std::string::npos)
+        << ped_constructor_source;
+    EXPECT_EQ(ped_constructor_source.find("= &__7Ped_engine_6B;"), std::string::npos)
+        << ped_constructor_source;
+    const auto runtime_database = storage::SqliteConnection::open_readonly(
+        project_root / ".recode" / "runtime" / "runtime.sqlite");
+    ASSERT_TRUE(runtime_database.has_value()) << (runtime_database ? "" : runtime_database.error().message);
+    const std::array<std::string, 3U> vtable_dependency_parameters{
+        imported.at("project").at("id").string(),
+        "generated-source:functions/FUN_140001ED0/FUN_140001ED0.cpp", vtable_global_id};
+    const auto vtable_dependency = (*runtime_database)->scalar_u64(
+        "SELECT COUNT(*) FROM source_file_dependencies WHERE project_id=? AND source_id=? "
+        "AND edge_kind='entity' AND entity_kind='global_symbol' AND entity_id=?;",
+        vtable_dependency_parameters);
+    ASSERT_TRUE(vtable_dependency.has_value())
+        << (vtable_dependency ? "" : vtable_dependency.error().message);
+    EXPECT_EQ(*vtable_dependency, 1U) << "A vtable type edit must invalidate the constructor source";
+
     // The generated constructor call must use the same projected locale-pointer type as the callee declaration.
     // Test the typed null so a stale cast to Ghidra's original CRT type cannot pass.
     const auto locale_update_caller_id = function_id_for_address("0x140004074");
@@ -3423,7 +3491,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         mutated_global_headers.append(std::istreambuf_iterator<char>{header},
                                       std::istreambuf_iterator<char>{});
     }
-    EXPECT_NE(mutated_global_headers.find("inline bool migration_engine_state{};"), std::string::npos)
+    EXPECT_NE(mutated_global_headers.find("extern bool migration_engine_state;"), std::string::npos)
         << mutated_global_headers;
 
     const auto reopened_close = reopened_service.handle("project/close", object({}));
