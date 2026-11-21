@@ -29168,6 +29168,43 @@ void ActionReturnRecovery::buildReturnOutput(ParamActive* active, PcodeOp* retop
     }
 }
 
+/// Recognizes a typed call result that is tested before the only normal return, with an explicit nonreturning
+/// alternative. A bare call followed by RET can leave an incidental value in the ABI result register.
+static bool forwardsGuardedCallResult(Funcdata& data, const PcodeOp* ret, const Varnode* value,
+                                     const ParamTrial& trial) {
+    if (!value->isWritten() || value->getAddr() != trial.getAddress() || value->getSize() != trial.getSize())
+        return false;
+    const PcodeOp* call = value->getDef();
+    if (call->code() != CPUI_CALL && call->code() != CPUI_CALLIND)
+        return false;
+    const auto* call_proto = data.getCallSpecs(call);
+    if (call_proto == nullptr || !call_proto->isOutputLocked())
+        return false;
+    const auto* output = call_proto->getOutput();
+    if (output == nullptr || output->getAddress() != trial.getAddress() || output->getSize() != trial.getSize() ||
+        output->getType()->getMetatype() == TYPE_VOID || output->getType()->getMetatype() == TYPE_UNKNOWN)
+        return false;
+
+    const auto* guard = call->getParent();
+    const auto* success = ret->getParent();
+    if (guard->sizeOut() != 2 || success->sizeIn() != 1 || success->getIn(0) != guard)
+        return false;
+    const auto* failure = guard->getOut(guard->getOut(0) == success ? 1 : 0);
+    if (failure == success || failure->sizeOut() != 0 || (failure->getHaltType() & PcodeOp::noreturn) == 0)
+        return false;
+    const auto* branch = guard->lastOp();
+    if (branch == nullptr || branch->code() != CPUI_CBRANCH || branch->numInput() != 2 ||
+        !branch->getIn(1)->isWritten())
+        return false;
+    const auto* comparison = branch->getIn(1)->getDef();
+    if ((comparison->code() != CPUI_INT_EQUAL && comparison->code() != CPUI_INT_NOTEQUAL) ||
+        comparison->numInput() != 2)
+        return false;
+    const auto* other = comparison->getIn(0) == value ? comparison->getIn(1)
+                      : comparison->getIn(1) == value ? comparison->getIn(0) : nullptr;
+    return other != nullptr && other->isConstant() && other->getOffset() == 0;
+}
+
 int4 ActionReturnRecovery::apply(Funcdata& data) {
     ParamActive* active = data.getActiveOutput();
     if (active != (ParamActive*)0) {
@@ -29178,6 +29215,20 @@ int4 ActionReturnRecovery::apply(Funcdata& data) {
 
         int4 maxancestor = data.getArch()->trim_recurse_max;
         iterend = data.endOp(CPUI_RETURN);
+        const PcodeOp* only_normal_return = nullptr;
+        const auto* printer = dynamic_cast<const PrintC*>(data.getArch()->print);
+        if (printer != nullptr && printer->hasCppFeaturesEnabled()) {
+            for (iter = data.beginOp(CPUI_RETURN); iter != iterend; ++iter) {
+                const auto* candidate = *iter;
+                if (candidate->isDead() || candidate->getHaltType() != 0)
+                    continue;
+                if (only_normal_return != nullptr) {
+                    only_normal_return = nullptr;
+                    break;
+                }
+                only_normal_return = candidate;
+            }
+        }
         AncestorRealistic ancestorReal;
         for (iter = data.beginOp(CPUI_RETURN); iter != iterend; ++iter) {
             op = *iter;
@@ -29191,9 +29242,11 @@ int4 ActionReturnRecovery::apply(Funcdata& data) {
                     continue; // Already checked
                 int4 slot = trial.getSlot();
                 vn = op->getIn(slot);
-                if (ancestorReal.execute(op, slot, &trial, false))
-                    if (data.ancestorOpUse(maxancestor, vn, op, trial, 0, 0))
-                        trial.markActive(); // This varnode sees active use as a parameter
+                if (op == only_normal_return && forwardsGuardedCallResult(data, op, vn, trial))
+                    trial.markActive();
+                else if (ancestorReal.execute(op, slot, &trial, false) &&
+                         data.ancestorOpUse(maxancestor, vn, op, trial, 0, 0))
+                    trial.markActive(); // This varnode sees active use as a parameter
                 count += 1;
             }
         }

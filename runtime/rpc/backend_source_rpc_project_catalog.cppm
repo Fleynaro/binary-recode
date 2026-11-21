@@ -25,6 +25,20 @@ external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> p
             }
     return {unique_targets.begin(), unique_targets.end()};
 }
+
+[[nodiscard]] std::vector<core::Address>
+indirect_call_pointer_cells(std::span<const core::ReferencePage> pages,
+                            const std::set<core::Address>& indirect_callsites) {
+    std::set<core::Address> cells;
+    for (const auto& page : pages)
+        for (const auto& reference : page.references)
+            if (reference.target && !reference.external && reference.source != *reference.target &&
+                reference.source.space == reference.target->space &&
+                core::effective_reference_kind(reference) == core::ReferenceKind::read &&
+                indirect_callsites.contains(reference.source))
+                cells.insert(*reference.target);
+    return {cells.begin(), cells.end()};
+}
 } // namespace detail
 
 [[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
@@ -70,6 +84,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
     std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> targets_by_space;
     std::map<std::string, std::map<std::uint64_t, core::Address>, std::less<>> callsites_by_space;
     std::set<core::Address> indirect_import_reference_sources;
+    std::set<core::Address> indirect_callsites;
     /// Adds a direct target from one instruction when its flow metadata identifies a call or branch.
     /// @param instruction Instruction already owned by the function body query or decompiler snapshot.
     const auto add_callee = [&](const core::Instruction& instruction) {
@@ -81,6 +96,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
                 instruction.key.address.offset, instruction.key.address);
         if (instruction.flow.kind == core::FlowKind::indirect_call ||
             (is_callsite && instruction.flow.indirect_target)) {
+            indirect_callsites.insert(instruction.key.address);
             indirect_import_reference_sources.insert(instruction.key.address);
             if (const auto& slot = instruction.flow.indirect_target; slot && slot->space == instruction.key.address.space)
                 indirect_import_reference_sources.emplace(core::Address{slot->space, slot->offset});
@@ -123,9 +139,15 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
                 add_callee(context_.query_state.instructions[instruction_index]);
     }
     // Native call-target provenance supplements instruction flow metadata when restoring durable decompilation.
-    for (const auto& target : decompiler_call_targets)
-        if (target != function.key.entry)
+    for (const auto& target : decompiler_call_targets) {
+        if (target != function.key.entry) {
             targets_by_space[target.space.name()].try_emplace(target.offset, target);
+            // Native CALL provenance binds promoted IAT calls to the slot itself even when a source-text read
+            // did not load the decoded instruction. Require a typed external archive link at this exact address.
+            if (target.space == function.key.entry.space)
+                indirect_import_reference_sources.insert(target);
+        }
+    }
 
     // Some import records have a synthetic address in the external space, while the decoded CALL points at an IAT
     // slot in RAM. Resolve those imports through the exact outgoing call references attached to each callsite, then
@@ -135,7 +157,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
         static_cast<void>(unused_space);
         callsite_count += callsites.size();
     }
-    if (query && callsite_count != 0U) {
+    if (query && (callsite_count != 0U || !indirect_import_reference_sources.empty())) {
         if (callsite_count > maximum_direct_targets)
             throw RpcError{-32000, "Function source has more than 32768 distinct direct callsites"};
         constexpr std::size_t reference_address_batch_size{1024U};
@@ -180,28 +202,45 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
         // resulting ghidra-external identity. Ordinary data references never enter the call-target set.
         if (indirect_import_reference_sources.size() > maximum_direct_targets)
             throw RpcError{-32000, "Function source has more than 32768 indirect import reference sources"};
-        const std::vector<core::Address> import_sources(indirect_import_reference_sources.begin(),
-                                                        indirect_import_reference_sources.end());
-        for (std::size_t start{}; start < import_sources.size(); start += reference_address_batch_size) {
-            const auto batch = std::span<const core::Address>{import_sources}.subspan(
-                start, std::min(reference_address_batch_size, import_sources.size() - start));
-            for (std::size_t offset{};; offset += reference_page_size) {
-                const auto pages = query->references_from_pages(batch, offset, reference_page_size);
-                if (!pages)
-                    throw RpcError{-32000, "Unable to resolve migrated import links: " + pages.error().message};
-                const auto targets = detail::external_call_targets_from_callsite_pages(*pages, true);
-                unique_external_targets.insert(targets.begin(), targets.end());
-                if (unique_external_targets.size() > maximum_direct_targets)
-                    throw RpcError{-32000, "Function source has more than 32768 distinct external call targets"};
-                for (const auto& target : targets)
-                    if (target != function.key.entry)
-                        targets_by_space[target.space.name()].try_emplace(target.offset, target);
-                if (std::ranges::none_of(*pages, [&](const auto& page) {
-                        return page.total_count > offset + reference_page_size;
-                    }))
-                    break;
+        std::set<core::Address> reference_pointer_cells;
+        const auto collect_import_targets = [&](const std::set<core::Address>& sources, bool collect_pointer_cells) {
+            const std::vector<core::Address> addresses(sources.begin(), sources.end());
+            for (std::size_t start{}; start < addresses.size(); start += reference_address_batch_size) {
+                const auto batch = std::span<const core::Address>{addresses}.subspan(
+                    start, std::min(reference_address_batch_size, addresses.size() - start));
+                for (std::size_t offset{};; offset += reference_page_size) {
+                    const auto pages = query->references_from_pages(batch, offset, reference_page_size);
+                    if (!pages)
+                        throw RpcError{-32000, "Unable to resolve migrated import links: " + pages.error().message};
+                    const auto targets = detail::external_call_targets_from_callsite_pages(*pages, true);
+                    unique_external_targets.insert(targets.begin(), targets.end());
+                    if (unique_external_targets.size() > maximum_direct_targets)
+                        throw RpcError{-32000, "Function source has more than 32768 distinct external call targets"};
+                    for (const auto& target : targets)
+                        if (target != function.key.entry)
+                            targets_by_space[target.space.name()].try_emplace(target.offset, target);
+                    if (collect_pointer_cells) {
+                        for (const auto& cell : detail::indirect_call_pointer_cells(*pages, indirect_callsites)) {
+                            if (!indirect_import_reference_sources.contains(cell))
+                                reference_pointer_cells.insert(cell);
+                            if (reference_pointer_cells.size() >
+                                maximum_direct_targets - indirect_import_reference_sources.size())
+                                throw RpcError{-32000, "Function source has more than 32768 indirect import reference sources"};
+                        }
+                    }
+                    if (std::ranges::none_of(*pages, [&](const auto& page) {
+                            return page.total_count > offset + reference_page_size;
+                        }))
+                        break;
+                }
             }
-        }
+        };
+        // Migrated listing rows can store the pointer cell only in a READ reference, with no flow.indirect_target.
+        // Follow exactly one such cell from a decoded indirect call, then require an external import link there.
+        collect_import_targets(indirect_import_reference_sources, true);
+        collect_import_targets(reference_pointer_cells, false);
+        span.attribute("recode.function.import_cells_from_read_reference",
+                       static_cast<std::int64_t>(reference_pointer_cells.size()));
         span.attribute("recode.function.callsite_reference_count", static_cast<std::int64_t>(callsite_count));
         span.attribute("recode.function.external_callee_count",
                        static_cast<std::int64_t>(unique_external_targets.size()));

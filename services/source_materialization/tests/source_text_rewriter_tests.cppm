@@ -318,6 +318,7 @@ TEST(SourceMaterializationTextRewrite, QualifiesVerifiedDirectImportedCallsWitho
 TEST(SourceMaterializationTextRewrite, RestoresOnlyExplicitlyErasedPointersAtVerifiedImportCalls) {
     std::string text =
         "void f() { store((void_t *)&value, count, (void*)context); "
+        "Library::store((type.pdb.primitive.void_pointer)&native_value, count, context); "
         "::Library::store(static_cast<void*>(value), count, context); "
         "Library::store(value, count, context); Other::store((void*)value, count, context); "
         "Library::store((void*)value != nullptr, count, context); "
@@ -329,6 +330,9 @@ TEST(SourceMaterializationTextRewrite, RestoresOnlyExplicitlyErasedPointersAtVer
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
     EXPECT_NE(text.find("Library::store(static_cast<::api::OutputPointer>((void_t *)&value), count, (void*)context)"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("Library::store(static_cast<::api::OutputPointer>"
+                        "((type.pdb.primitive.void_pointer)&native_value), count, context)"),
               std::string::npos) << text;
     EXPECT_NE(text.find("::Library::store(static_cast<::api::OutputPointer>(static_cast<void*>(value)), count, context)"),
               std::string::npos) << text;
@@ -410,7 +414,7 @@ TEST(SourceMaterializationTextRewrite, UsesScalarCastForIntegralMaterializedSubp
         "const char* note = \"reinterpret_cast<uint8>(ignored._0_4_)\"; }";
 
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_subpiece_accesses(text, 4096U));
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_integral_casts_of_materialized_subpieces(text, 4096U));
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_invalid_integral_reinterpret_casts(text, 4096U));
     EXPECT_NE(text.find("static_cast<uint8>(re::subpiece<0U, 4U>(record))"), std::string::npos)
         << text;
     EXPECT_NE(text.find("reinterpret_cast<void_t*>(re::subpiece<0U, 4U>(record))"),
@@ -421,6 +425,20 @@ TEST(SourceMaterializationTextRewrite, UsesScalarCastForIntegralMaterializedSubp
         << text;
     EXPECT_NE(text.find("// reinterpret_cast<uint8>(ignored._0_4_)"), std::string::npos) << text;
     EXPECT_NE(text.find("\"reinterpret_cast<uint8>(ignored._0_4_)\""), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, WidensAnExplicitIntegerWithStaticCast) {
+    std::string text = "void f() { consume(reinterpret_cast<uint8>((uint4)word)); "
+                       "consume(reinterpret_cast<uint8>((uint4*)word)); "
+                       "consume(reinterpret_cast<uint8>((uint4)count + pointer)); "
+                       "consume(reinterpret_cast<uint8>((other::uint4)pointer)); "
+                       "consume(custom_reinterpret_cast<uint8>((uint4)word)); }";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_invalid_integral_reinterpret_casts(text, 4096U));
+    EXPECT_NE(text.find("static_cast<uint8>((uint4)word)"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<uint8>((uint4*)word)"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<uint8>((uint4)count + pointer)"), std::string::npos) << text;
+    EXPECT_NE(text.find("reinterpret_cast<uint8>((other::uint4)pointer)"), std::string::npos) << text;
+    EXPECT_NE(text.find("custom_reinterpret_cast<uint8>((uint4)word)"), std::string::npos) << text;
 }
 
 TEST(SourceMaterializationTextRewrite, RewritesSixteenByteVectorLanesAsSubpieceViews) {

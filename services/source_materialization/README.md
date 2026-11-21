@@ -20,6 +20,8 @@ Internal function declarations and definitions share the `re::array` spelling fo
 
 For an address-resolved import with a concrete object-pointer parameter, an argument explicitly erased to `void*` can be converted back with `static_cast`. This rule requires the verified import spelling and an identifiable cast expression at the corresponding parameter position. The parameter type comes from the canonical type graph, including typedef chains.
 
+Grouped function files keep the composer's implicit address-backed storage at file scope and emit one declaration per name within the translation unit. Recovered address labels accept either hexadecimal case when locating a native prototype. Callback header dependencies follow the same imported alias expansion as the rendered signature. A widening integer conversion uses `static_cast` when the operand is a proven scalar subpiece or an explicitly cast builtin integer expression. [Composition](src/materialization_service.cppm), [signature recovery](src/function_signature_recovery.cppm), [header rendering](src/text_builder.cppm), and [expression rewrites](src/source_text_rewriter.cppm).
+
 Function prototypes that return a pointer to a GZF function type use that type's generated alias. This keeps the callback return type readable and avoids nesting its pointer declarator inside an implicit `__thiscall` method declarator.
 
 The same bounded closure maps native qualified type namespaces to their collision-resolved emitted C++ namespaces and rewrites unqualified C-style enum constants to the matching scoped `enum class` member when the value name is unambiguous. Duplicate names across multiple scoped enums remain unchanged instead of being rebound to an arbitrary enum.

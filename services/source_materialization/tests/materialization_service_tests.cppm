@@ -1764,6 +1764,46 @@ TEST(SourceMaterializationService, PreservesComposedFunctionNamespaceSpelling) {
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
 }
 
+TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFunctions) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto reset = make_function();
+    reset.key.entity = core::EntityId{"function.reset"};
+    reset.key.entry.offset = 0x2000U;
+    reset.name = "reset";
+    reset.namespace_name = "engine";
+    input.functions.front().namespace_name = "engine";
+    input.functions.push_back(reset);
+    input.file.members.push_back({core::GeneratedSourceEntityKind::function, "function.reset",
+                                  core::GeneratedSourceEntityRole::definition});
+    input.decompilations.clear();
+    input.include_paired_header = false;
+    constexpr std::string_view storage{"inline ::std::uintptr_t DAT_401000{};"};
+    const auto compose = [&](std::string id, std::string name) {
+        core::SourceMaterializationFunctionSourceRequest request;
+        request.source = "void " + name + "() { DAT_401000 = 0; }\n";
+        request.function_name = name;
+        request.function_namespace = "engine";
+        request.implicit_global_integer_names = {"DAT_401000"};
+        const auto result = renderer.compose_function_source(std::move(request));
+        EXPECT_TRUE(result);
+        return core::SourceMaterializationFunctionArtifact{std::move(id), result ? result->source : std::string{}};
+    };
+    input.function_artifacts = {compose("function.main", "update"), compose("function.reset", "reset")};
+    const auto output = renderer.materialize(input, {});
+    ASSERT_TRUE(output);
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& content = output->files.front().content;
+    const auto declaration = content.find(storage);
+    const auto name_space = content.find("namespace engine {");
+    ASSERT_NE(declaration, std::string::npos) << content;
+    ASSERT_NE(name_space, std::string::npos) << content;
+    EXPECT_LT(declaration, name_space);
+    EXPECT_EQ(declaration, content.rfind(storage)) << content;
+    EXPECT_NE(content.find("\nvoid update()"), std::string::npos) << content;
+    EXPECT_NE(content.find("\nvoid reset()"), std::string::npos) << content;
+}
+
 TEST(SourceMaterializationService, StripsArchivedNamespaceWithoutAddingProjectCollisionSuffix) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);

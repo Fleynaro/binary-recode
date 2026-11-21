@@ -84,6 +84,55 @@ TEST(RuntimeRpcSourceCallResolution, ExtractsOnlyExactExternalCallTargets) {
                                           {core::AddressSpaceId{"ghidra-external"}, 0x5000000000000043ULL}}));
 }
 namespace {
+TEST(RuntimeRpcSourceGlobals, FollowsHighSymbolIdentityFromRegistersToRam) {
+    core::DecompilationVarnodeProvenance global;
+    global.space = "ram";
+    global.offset = 0x401000;
+    global.high_variable_name = "counter";
+    global.stable_symbol_identity = "mapped-ram-counter";
+    auto copy = global;
+    copy.space = "register";
+    copy.offset = 0;
+    auto local = copy;
+    local.stable_symbol_identity = "local-counter";
+    const std::array values{global, copy, local};
+    const source::function_artifact_builder_detail::GlobalVarnodeOrigins origins{values};
+    EXPECT_EQ(origins.ram_origin(copy), &values.front());
+    EXPECT_EQ(origins.ram_origin(local), nullptr);
+
+    auto conflicting_global = global;
+    conflicting_global.offset += 8;
+    const std::array conflicting_values{global, conflicting_global, copy};
+    const source::function_artifact_builder_detail::GlobalVarnodeOrigins conflicting_origins{conflicting_values};
+    EXPECT_EQ(conflicting_origins.ram_origin(copy), nullptr);
+}
+
+TEST(RuntimeRpcSourceCallResolution, FindsMigratedPointerCellsOnlyFromIndirectCallReads) {
+    const core::Address callsite{core::AddressSpaceId{"ram"}, 0x401000};
+    const core::Address direct_callsite{callsite.space, 0x401010};
+    const core::Address slot{callsite.space, 0x402000};
+    core::Reference read;
+    read.source = callsite;
+    read.target = slot;
+    read.kind = core::ReferenceKind::read;
+    auto legacy_read = read;
+    legacy_read.kind = core::ReferenceKind::data;
+    legacy_read.access = core::ReferenceAccess::read;
+    auto direct_read = read;
+    direct_read.source = direct_callsite;
+    direct_read.target = core::Address{slot.space, slot.offset + 8};
+    auto write = read;
+    write.target = core::Address{slot.space, slot.offset + 16};
+    write.kind = core::ReferenceKind::write;
+    auto other_space = read;
+    other_space.target = core::Address{core::AddressSpaceId{"ghidra-key"}, slot.offset};
+    core::ReferencePage page;
+    page.references = {read, legacy_read, direct_read, write, other_space};
+    const std::array pages{page};
+    EXPECT_EQ(recode::runtime::rpc::service::detail::indirect_call_pointer_cells(pages, {callsite}),
+              (std::vector<core::Address>{slot}));
+}
+
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
 /// The generic source-file list protects ordinary onboarding from test headers and function members.
 TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFixtureTypesOrFunctions) {

@@ -2354,6 +2354,59 @@ TEST(DecompilerLowPcode, EmitsTypedNullForFixedPrototypeCallInCppMode) {
         << run->result.c_source;
 }
 
+TEST(DecompilerLowPcode, RecoversTypedCallResultForwardedByGuardedReturn) {
+    constexpr std::uint64_t entry = 0x4180;
+    constexpr std::uint64_t callee_entry = 0x4190;
+    constexpr std::uint64_t failure_entry = 0x41a0;
+    const auto run = [&](bool cpp_mode, bool guard_checks_result) {
+        AdvancedLowPcodeProgram program{entry};
+        const Storage result{"registers", 0, 8};
+        const auto condition = advanced_unique(0xd8, 1);
+        const auto unrelated_input = advanced_reg(0x10, 8);
+        program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                         {Storage{"program", callee_entry, 8U}}));
+        program.add(low_pcode::INT_EQUAL(condition, guard_checks_result ? result : unrelated_input,
+                                         advanced_const(0, 8)));
+        program.cbranch("failure", condition);
+        program.add(low_pcode::RETURN(advanced_const(0, 8)));
+        program.label("failure");
+        program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                         {Storage{"program", failure_entry, 8U}}));
+        program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+        const auto root = make_prototype("generic_lowpcode_cc", "undefined8", std::nullopt,
+            guard_checks_result ? std::vector<PrototypeParameterDescription>{}
+                                : advanced_parameters({{"flag", "uint64_t", 0x10, 8}}));
+        const auto callee = make_prototype("generic_lowpcode_cc", "uint8_t *", result, {});
+        auto failure = make_prototype("generic_lowpcode_cc", "void", std::nullopt, {});
+        failure.no_return = true;
+        SymbolDescription callee_symbol;
+        callee_symbol.address = callee_entry;
+        callee_symbol.identity = callee_entry;
+        callee_symbol.kind = SymbolKind::function;
+        callee_symbol.name = "get_buffer";
+        auto failure_symbol = callee_symbol;
+        failure_symbol.address = failure_entry;
+        failure_symbol.identity = failure_entry;
+        failure_symbol.name = "fail";
+        auto providers = make_metadata({callee_symbol, failure_symbol}, advanced_common_types(),
+                                       {{entry, root}, {callee_entry, callee}, {failure_entry, failure}}, {});
+        providers.analysis_options.cpp_features_enabled = cpp_mode;
+        return run_advanced_low_pcode(entry, std::move(program), "checked_buffer", std::move(providers));
+    };
+    const auto cpp = run(true, true);
+    ASSERT_TRUE(cpp.has_value());
+    EXPECT_TRUE(cpp->result.c_source.contains("return ")) << cpp->result.c_source;
+    EXPECT_FALSE(cpp->result.c_source.contains("return;")) << cpp->result.c_source;
+    ASSERT_TRUE(cpp->result.recovered_prototype.return_storage);
+    EXPECT_EQ(cpp->result.recovered_prototype.return_storage->offset, 0U);
+
+    for (const auto& unchanged : {run(false, true), run(true, false)}) {
+        ASSERT_TRUE(unchanged.has_value());
+        EXPECT_TRUE(unchanged->result.c_source.contains("return;")) << unchanged->result.c_source;
+    }
+}
+
 TEST(DecompilerLowPcode, LowersSquareRootOpcodeToQualifiedHelperOnlyInCppMode) {
     for (const bool cpp : {false, true}) {
         constexpr std::uint64_t entry = 0x4160;

@@ -4820,6 +4820,20 @@ private:
     }
 };
 
+/// Converts a verified migrated IAT symbol's opaque key to the external function index address.
+[[nodiscard]] std::optional<core::Address> migrated_import_prototype_entry(const core::Symbol* symbol) {
+    constexpr std::string_view prefix{"ghidra-key:0x"};
+    if (symbol == nullptr || symbol->kind != core::SymbolKind::external ||
+        symbol->source != core::SymbolSource::import || !symbol->external_identity.starts_with(prefix))
+        return std::nullopt;
+    const auto digits = std::string_view{symbol->external_identity}.substr(prefix.size());
+    std::uint64_t offset{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+    if (error != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    return core::Address{core::AddressSpaceId{"ghidra-external"}, offset};
+}
+
 /// Exposes projected function signatures as address-keyed native prototypes.
 class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
 public:
@@ -4887,6 +4901,8 @@ public:
         }
 
         std::vector<core::Address> entries;
+        std::vector<core::Address> imported_entries;
+        std::map<std::uint64_t, core::Address> native_slot_entries;
         entries.reserve(addresses.size());
         for (const std::uint64_t address : addresses) {
             if ((root_.key.entry.space == address_space_ && root_.key.entry.offset == address) ||
@@ -4894,6 +4910,14 @@ public:
                  forwarded_root_signature_->key.entry.offset == address) ||
                 (imported_tail_calls_ && imported_tail_calls_->target_at(address)))
                 continue;
+            const auto* import = imported_tail_calls_ ? imported_tail_calls_->prototype_symbol_at(address) : nullptr;
+            const auto imported_entry = migrated_import_prototype_entry(import);
+            if (imported_entry) {
+                native_slot_entries.try_emplace(address, *imported_entry);
+                if (std::ranges::find(imported_entries, *imported_entry) == imported_entries.end())
+                    imported_entries.push_back(*imported_entry);
+                continue;
+            }
             const core::Address entry{address_space_, address};
             if (std::ranges::find(entries, entry) == entries.end())
                 entries.push_back(entry);
@@ -4911,6 +4935,17 @@ public:
                 return;
             }
             metadata = std::move(*loaded_metadata);
+        }
+        // Indexed prototype lookup requires one address space per call. Keep native entries and migrated
+        // external keys in separate batches, with at most 64 distinct bodies and imports in total.
+        std::vector<core::contracts::FunctionPrototypeMetadata> projected_imports;
+        if (!imported_entries.empty()) {
+            if (auto loaded_imports = query_->function_prototypes_at(imported_entries)) {
+                projected_imports = std::move(*loaded_imports);
+            } else {
+                span.attribute("recode.decompiler.prototype.prefetch.projected_import_lookup_error_code",
+                               static_cast<std::int64_t>(loaded_imports.error().code));
+            }
         }
 
         // A projected one-instruction thunk often has an old empty `void(void)` snapshot even though its direct
@@ -4977,6 +5012,9 @@ public:
         for (const auto& function : metadata)
             if (function.signature)
                 collect_signature_types(*function.signature);
+        for (const auto& function : projected_imports)
+            if (function.external && function.signature)
+                collect_signature_types(*function.signature);
         for (const auto& [unused, function] : forwarded_thunk_prototypes) {
             static_cast<void>(unused);
             if (function.signature)
@@ -5012,6 +5050,19 @@ public:
             loaded.emplace(entry.offset, std::nullopt);
         for (const auto& function : metadata)
             loaded.insert_or_assign(function.entry.offset, function);
+        std::size_t projected_import_count{};
+        for (const auto& [slot, entry] : native_slot_entries) {
+            const auto function = std::ranges::find(projected_imports, entry,
+                                                    &core::contracts::FunctionPrototypeMetadata::entry);
+            if (function != projected_imports.end() && function->external && function->signature) {
+                loaded.insert_or_assign(slot, *function);
+                ++projected_import_count;
+            } else {
+                loaded.emplace(slot, std::nullopt);
+            }
+        }
+        span.attribute("recode.decompiler.prototype.prefetch.projected_import_count",
+                       static_cast<std::int64_t>(projected_import_count));
         {
             const std::scoped_lock lock{prototype_metadata_batch_mutex_};
             prototype_metadata_batch_cache_ = std::move(loaded);
@@ -5021,7 +5072,7 @@ public:
                        static_cast<std::int64_t>(thunk_targets.size()));
         span.attribute("recode.decompiler.prototype.prefetch.returned_count",
                        static_cast<std::int64_t>(metadata.size()));
-        span.result(entries.empty() ? "root_and_import_targets_only" : "loaded_batch");
+        span.result(entries.empty() && imported_entries.empty() ? "root_and_import_targets_only" : "loaded_batch");
     }
 
     /// Returns the current projected signature for a function entry or a verified imported tail-call target.
@@ -5035,6 +5086,10 @@ public:
             forwarded_root_signature_->key.entry.offset == address;
         const bool is_imported_tail_target = imported_tail_calls_ && imported_tail_calls_->target_at(address);
         const bool is_non_returning_import = imported_tail_calls_ && imported_tail_calls_->is_non_returning_import(address);
+        const core::Symbol* imported_symbol = imported_tail_calls_
+                                                   ? imported_tail_calls_->prototype_symbol_at(address)
+                                                   : nullptr;
+        const auto imported_entry = migrated_import_prototype_entry(imported_symbol);
         if (is_root && forwarded_imported_tail_prototype_) {
             record_prototype_query(address, *forwarded_imported_tail_prototype_);
             return *forwarded_imported_tail_prototype_;
@@ -5071,7 +5126,9 @@ public:
                     snapshot.signature_state = core::FactState::present;
                 found = std::move(snapshot);
             } else if (!cache_hit) {
-                found = query_->function_at(core::Address{address_space_, address});
+                found = query_->function_at(imported_entry.value_or(core::Address{address_space_, address}));
+                if (imported_entry && found && (!found->external || found->key.entry != *imported_entry))
+                    found.reset();
             }
         }
         if (is_root && forwarded_root_signature_)
@@ -5125,9 +5182,6 @@ public:
             guard_dispatch_fixup_enabled_ &&
             ((found && is_guard_dispatch_function_name(found->name, found->namespace_name)) ||
              (imported_tail_calls_ && imported_tail_calls_->is_guard_dispatch_target(address)));
-        const core::Symbol* imported_symbol = imported_tail_calls_
-                                                   ? imported_tail_calls_->prototype_symbol_at(address)
-                                                   : nullptr;
         const std::string_view target_name = found ? std::string_view{found->name}
                                                    : imported_symbol ? std::string_view{imported_symbol->name}
                                                                      : std::string_view{};
@@ -5139,8 +5193,10 @@ public:
                                       ? imported_windows_api_prototype(imported_symbol->name,
                                                                        imported_symbol->namespace_name)
                                       : std::nullopt;
-        if (imported_api && imported_api_signature_overrides_tail_wrapper(
-                                is_imported_tail_target, found ? found->signature : std::nullopt)) {
+        if (imported_api && (imported_api_signature_overrides_tail_wrapper(
+                                is_imported_tail_target, found ? found->signature : std::nullopt) ||
+                            (imported_entry && found && found->external && found->signature &&
+                             is_provisional_empty_signature(*found->signature)))) {
             // A one-instruction import thunk may carry only the previous generated empty/default signature. The
             // exact imported API ABI is stronger evidence for this target and lets native input inference recover
             // the forwarded wrapper parameter. Explicit user/PDB and non-empty wrapper signatures remain intact.
@@ -5270,9 +5326,12 @@ public:
         const bool has_recovered_fixed_callee_inputs = has_callee_artifact_signature &&
                                                         !signature.parameters.empty() &&
                                                         !generated_signature_has_unclassified_parameters;
+        const bool projected_import_abi = imported_entry && found->external && found->key.entry == *imported_entry;
         result.infer_inputs = imported_empty_prototype || generated_signature_has_unclassified_parameters ||
                               (non_authoritative_unknown_abi && !imported_thunk_has_fixed_parameters &&
                                !has_recovered_fixed_callee_inputs);
+        if (projected_import_abi)
+            result.infer_inputs = false;
         if ((is_root && forwarded_root_signature_) || is_forwarded_direct_tail_target) {
             // A direct entry JMP must preserve the exact forwarded target ABI on both sides of the tail transfer.
             // Unlocking either prototype lets native recovery erase the call operands when the wrapper's bounded

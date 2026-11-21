@@ -5256,6 +5256,7 @@ TEST(DecompilerServicePrototypeProvider, SelectsImportedApiSymbolForExactTailAnd
     import.name = "RtlUnwindEx";
     import.kind = core::SymbolKind::external;
     import.source = core::SymbolSource::import;
+    import.external_identity = "ghidra-key:0x500000000000003a";
     const ImportedTailCallTarget edge{0x140004120U, import, false};
 
     const std::array tail_targets{edge};
@@ -5263,6 +5264,13 @@ TEST(DecompilerServicePrototypeProvider, SelectsImportedApiSymbolForExactTailAnd
         iat_slot, code_space, tail_targets, std::span<const ImportedTailCallTarget>{},
         std::span<const ImportedTailCallTarget>{});
     ASSERT_NE(tail_import, nullptr);
+    EXPECT_EQ(migrated_import_prototype_entry(tail_import),
+              (core::Address{core::AddressSpaceId{"ghidra-external"}, 0x500000000000003aULL}));
+    auto malformed = import;
+    malformed.external_identity += "tail";
+    EXPECT_FALSE(migrated_import_prototype_entry(&malformed));
+    malformed.external_identity = "ghidra-key:0x";
+    EXPECT_FALSE(migrated_import_prototype_entry(&malformed));
     ASSERT_TRUE(imported_windows_api_prototype(tail_import->name));
     EXPECT_EQ(imported_windows_api_prototype(tail_import->name)->parameters.size(), 6U);
 
@@ -5284,6 +5292,7 @@ TEST(DecompilerServicePrototypeProvider, SelectsImportedApiSymbolForExactTailAnd
               nullptr);
     auto non_import_edge = edge;
     non_import_edge.imported_symbol.source = core::SymbolSource::analysis;
+    EXPECT_FALSE(migrated_import_prototype_entry(&non_import_edge.imported_symbol));
     const std::array non_import_targets{non_import_edge};
     EXPECT_EQ(imported_symbol_for_prototype(
                   iat_slot, code_space, non_import_targets, std::span<const ImportedTailCallTarget>{},

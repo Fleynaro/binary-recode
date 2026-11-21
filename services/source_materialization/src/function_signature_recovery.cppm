@@ -112,6 +112,8 @@ public:
                 return std::nullopt;
             if (const auto builtin = TypeRendering::builtin_type_identity_from_source(normalized))
                 return builtin;
+            if (normalized == "type.pdb.primitive.void_pointer")
+                return core::DataTypeId{normalized};
             if (auto resolved = resolve_project_spelling(normalized))
                 return resolved;
             if (const auto canonical = TypeRendering::canonical_type_identity_from_source(
@@ -225,14 +227,32 @@ private:
             const auto value = static_cast<unsigned char>(character);
             return std::isalnum(value) || character == '_';
         };
-        for (auto offset = source.find(function_name); offset != std::string_view::npos;
-             offset = source.find(function_name, offset + 1U)) {
+        // The project identity uses uppercase hexadecimal while the native printer can use lowercase digits.
+        // Fold only synthesized address labels. User and imported C++ identifiers remain case-sensitive.
+        constexpr std::string_view address_prefix{"FUN_"};
+        const bool address_label = function_name.starts_with(address_prefix) &&
+            function_name.size() > address_prefix.size() && function_name.size() <= address_prefix.size() + 16U &&
+            std::ranges::all_of(function_name.substr(address_prefix.size()), [](unsigned char digit) {
+                return std::isxdigit(digit) != 0;
+            });
+        const auto search_token = address_label ? address_prefix : function_name;
+        for (auto offset = source.find(search_token); offset != std::string_view::npos;
+             offset = source.find(search_token, offset + 1U)) {
+            if (function_name.size() > source.size() - offset)
+                continue;
             const auto end = offset + function_name.size();
             if (offset > 0U && is_identifier_character(function_name.front()) &&
                 is_identifier_character(source[offset - 1U]))
                 continue;
             if (end < source.size() && is_identifier_character(function_name.back()) &&
                 is_identifier_character(source[end]))
+                continue;
+            if (address_label && !std::ranges::equal(source.substr(offset + address_prefix.size(),
+                                                                   function_name.size() - address_prefix.size()),
+                                                     function_name.substr(address_prefix.size()),
+                                                     [](unsigned char left, unsigned char right) {
+                                                         return std::tolower(left) == std::tolower(right);
+                                                     }))
                 continue;
             const auto after_name = source.find_first_not_of(" \t\r\n", end);
             if (after_name == std::string_view::npos || source[after_name] != '(')

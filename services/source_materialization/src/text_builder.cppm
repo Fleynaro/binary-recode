@@ -106,6 +106,21 @@ public:
         return index_cyclic_type_dependencies(files, types, paths_by_id);
     }
 
+    /// Follows the same imported aliases that inline callback declarations expand in their source spelling.
+    template <typename FindType>
+    [[nodiscard]] static std::string_view callback_signature_dependency(std::string_view id,
+                                                                         const FindType& find_type) {
+        const auto original_id = id;
+        for (std::size_t depth{}; depth < 32U; ++depth) {
+            const auto* type = find_type(id);
+            if (type == nullptr || type->kind != core::DataTypeKind::typedef_type || type->element_type.empty() ||
+                !type->source_archive || *type->source_archive != "ghidra.gzf")
+                return id;
+            id = type->element_type;
+        }
+        return original_id;
+    }
+
     /// Reuses the path index already prepared by a shared-header rendering pass.
     /// @param files Generic physical file records for generated project headers.
     /// @param types The selected type closure represented by those bindings.
@@ -132,6 +147,10 @@ public:
         types_by_id.reserve(types.size());
         for (const auto& type : types)
             types_by_id.try_emplace(type.id, std::addressof(type));
+        const auto find_type = [&types_by_id](std::string_view id) -> const core::DataTypeDescriptor* {
+            const auto type = types_by_id.find(std::string{id});
+            return type != types_by_id.end() ? type->second : nullptr;
+        };
 
         const auto function_prototype_type = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
             std::unordered_set<std::string> visited;
@@ -231,15 +250,17 @@ public:
                     // dependencies instead of adding an include edge to the shared alias header; this both keeps
                     // the prototype beside its vtable and prevents inherited-vtable include cycles.
                     if (prototype->function_signature) {
-                        add_dependency(prototype->function_signature->return_type, true, false);
+                        add_dependency(callback_signature_dependency(prototype->function_signature->return_type,
+                                                                     find_type), true, false);
                         for (const auto& parameter : prototype->function_signature->parameters)
-                            add_dependency(parameter.type_id, true, false);
+                            add_dependency(callback_signature_dependency(parameter.type_id, find_type), true, false);
                     }
                 }
                 if (type.function_signature) {
-                    add_dependency(type.function_signature->return_type, true, false);
+                    add_dependency(callback_signature_dependency(type.function_signature->return_type, find_type),
+                                   true, false);
                     for (const auto& parameter : type.function_signature->parameters)
-                        add_dependency(parameter.type_id, true, false);
+                        add_dependency(callback_signature_dependency(parameter.type_id, find_type), true, false);
                 }
             }
         }
@@ -397,21 +418,7 @@ public:
                    owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
         };
         const auto resolve_imported_signature_typedef = [&](std::string_view id) {
-            std::set<std::string> visited;
-            auto resolved = std::string{id};
-            while (visited.emplace(resolved).second) {
-                const auto* type = context.find_type(resolved);
-                if (!type || type->kind != core::DataTypeKind::typedef_type || type->element_type.empty())
-                    break;
-                // Imported signature aliases can be absent from a bounded per-file dependency closure even while
-                // their source spelling survives in the native signature. Use their canonical target in this
-                // function-pointer declaration so an omitted or unavailable typedef header cannot leave a name
-                // unresolved. User-authored typedefs keep their declared names.
-                if (!type->source_archive || *type->source_archive != "ghidra.gzf")
-                    break;
-                resolved = type->element_type;
-            }
-            return resolved;
+            return callback_signature_dependency(id, context.find_type);
         };
         /// Returns the named function signature behind pointer and typedef wrappers.
         const auto function_prototype_type = [&](std::string_view type_id)
@@ -501,9 +508,9 @@ public:
             // to break a cycle, the owning declaration is rendered inline, so collect the nested signature's
             // dependencies here as well. Otherwise names used only by that callback signature are undeclared.
             if (type->function_signature) {
-                add_dependency(type->function_signature->return_type, true);
+                add_dependency(resolve_imported_signature_typedef(type->function_signature->return_type), true);
                 for (const auto& parameter : type->function_signature->parameters)
-                    add_dependency(parameter.type_id, true);
+                    add_dependency(resolve_imported_signature_typedef(parameter.type_id), true);
             }
             dependencies.insert(type->id);
             const bool aggregate = type->kind == core::DataTypeKind::structure ||
@@ -537,15 +544,15 @@ public:
                     continue;
                 }
                 if (prototype->function_signature) {
-                    add_dependency(prototype->function_signature->return_type, true);
+                    add_dependency(resolve_imported_signature_typedef(prototype->function_signature->return_type), true);
                     for (const auto& parameter : prototype->function_signature->parameters)
-                        add_dependency(parameter.type_id, true);
+                        add_dependency(resolve_imported_signature_typedef(parameter.type_id), true);
                 }
             }
             if (type.function_signature) {
-                add_dependency(type.function_signature->return_type, true);
+                add_dependency(resolve_imported_signature_typedef(type.function_signature->return_type), true);
                 for (const auto& parameter : type.function_signature->parameters)
-                    add_dependency(parameter.type_id, true);
+                    add_dependency(resolve_imported_signature_typedef(parameter.type_id), true);
             }
         }
 

@@ -2884,8 +2884,8 @@ TEST(SourceMaterializationTypeRendering, ExpandsFunctionAliasAcrossOmittedTypeHe
     };
     const auto dependency_plan =
         source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, types);
-    ASSERT_TRUE(dependency_plan.omitted_dependencies.contains("types/aliases.h"));
-    EXPECT_TRUE(dependency_plan.omitted_dependencies.at("types/aliases.h").contains("types/callbacks.h"));
+    // Callback declarations expand the imported CallbackContext alias, so its header is not a dependency.
+    EXPECT_TRUE(dependency_plan.omitted_dependencies.empty());
 
     const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
         const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
@@ -2894,7 +2894,7 @@ TEST(SourceMaterializationTypeRendering, ExpandsFunctionAliasAcrossOmittedTypeHe
     const source::GeneratedSourceTextContext context{
         .generated_source_files = bindings,
         .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
-        .omitted_header_dependencies = dependency_plan.omitted_dependencies,
+        .omitted_header_dependencies = {{"types/aliases.h", {"types/callbacks.h"}}},
         .find_type = resolve,
         .source_type_spelling =
             [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
@@ -2914,7 +2914,7 @@ TEST(SourceMaterializationTypeRendering, ExpandsFunctionAliasAcrossOmittedTypeHe
     EXPECT_NE(aliases_header.find("using EngineCallback = int4 (__cdecl *)(int4 context);"),
               std::string::npos)
         << aliases_header;
-    EXPECT_NE(callbacks_header.find("#include \"types/aliases.h\""), std::string::npos) << callbacks_header;
+    EXPECT_EQ(callbacks_header.find("#include \"types/aliases.h\""), std::string::npos) << callbacks_header;
 }
 
 /// Verifies namespaced globals, punctuation-heavy identifiers, incomplete arrays, and function pointers stay valid.

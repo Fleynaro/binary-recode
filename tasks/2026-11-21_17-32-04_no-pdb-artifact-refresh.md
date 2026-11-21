@@ -7,9 +7,9 @@ Launch the `dev:extension:test_analyzers_integration_no_pdb` profile, refresh al
 ## Execution Timeline
 
 - 2026-11-21 17:32 UTC: Confirmed the previous artifact compile recorded 417 MSVC diagnostics and that recent source changes are present in the worktree. Checked disk availability before launching the profile; approximately 40.7 GiB was free.
-- 2026-11-21 17:32–17:34 UTC (about 128 seconds): Ran `pnpm run dev:extension:test_analyzers_integration_no_pdb` from `C:\RE\re-vscode`. The frontend/backend build succeeded and reused the saved no-PDB project without migration.
+- 2026-11-21 17:32-17:34 UTC (about 128 seconds): Ran `pnpm run dev:extension:test_analyzers_integration_no_pdb` from `C:\RE\re-vscode`. The frontend/backend build succeeded and reused the saved no-PDB project without migration.
 - 2026-11-21 17:34 UTC: The first RPC discovery result belonged to another live worktree. Verified the profile-owned process and selected its exact instance; `project/status` confirmed `C:\RE\projects\test_analyzers_integration_no_pdb` and its persisted binary.
-- 2026-11-21 17:34–17:35 UTC: RPC accepted all 343 internal functions for forced native decompilation. The newest individual function-task run queried after admission had completed successfully. Eight bounded source-file pages accepted all 717 registered artifacts. The queue reached zero pending, running, retry-wait, and failed work.
+- 2026-11-21 17:34-17:35 UTC: RPC accepted all 343 internal functions for forced native decompilation. The newest individual function-task run queried after admission had completed successfully. Eight bounded source-file pages accepted all 717 registered artifacts. The queue reached zero pending, running, retry-wait, and failed work.
 - 2026-11-21 17:35 UTC: Ran the full materialized-artifact build. It selected all 717 `.cpp`/`.h` files and failed with 328 MSVC diagnostics across 120 function translation units and one additional type header.
 - 2026-11-21 17:39 UTC: Replaced the stale 417-diagnostic inventory with the refreshed 328-error report and recorded the comparison.
 
@@ -23,12 +23,12 @@ The profile launch and source refresh succeeded. The full artifact build still r
 
 ## Validation
 
-- `pnpm run dev:extension:test_analyzers_integration_no_pdb` — passed; frontend/backend build and ready-profile launch succeeded, reusing the persisted project.
+- `pnpm run dev:extension:test_analyzers_integration_no_pdb` - passed; frontend/backend build and ready-profile launch succeeded, reusing the persisted project.
 - `runtime/rpc/rpc-agent.bat discover` initially exposed another worktree's live instance. The exact profile-owned instance was then selected and verified with `project/status` and `taskQueue/status`; no writes were sent to the other project.
-- `taskQueue/enqueueFunctions` with `forceNativeDecompilation=true` — accepted 343/343 internal function identities, 0 unknown and 0 external. `taskQueue/runs` confirmed the newest forced function run was completed.
-- `taskQueue/enqueueSourceFilePage` — eight bounded pages accepted 717 artifacts. Final queue status: 0 pending, 0 running, 0 retry-wait, and 0 failed.
-- `cmd.exe /d /c build_materialized_sources.bat` from the persisted project's `recode/build` — failed with exit code 1 after 9.7 seconds; mode `all`, 717 artifacts selected, 328 error diagnostics across 120 function translation units plus one type header.
-- `git diff --check` and a review of the refreshed inventory are recorded after report generation. No backend test suite was requested or run.
+- `taskQueue/enqueueFunctions` with `forceNativeDecompilation=true` - accepted 343/343 internal function identities, 0 unknown and 0 external. `taskQueue/runs` confirmed the newest forced function run was completed.
+- `taskQueue/enqueueSourceFilePage` - eight bounded pages accepted 717 artifacts. Final queue status: 0 pending, 0 running, 0 retry-wait, and 0 failed.
+- `cmd.exe /d /c build_materialized_sources.bat` from the persisted project `recode/build` - failed with exit code 1 after 9.7 seconds; mode `all`, 717 artifacts selected, 328 error diagnostics across 120 function translation units plus one type header.
+- `git diff --check` passed for the task working-tree edits. `git diff --cached --check` reported a pre-existing trailing blank line at EOF in staged `tasks/2026-11-21_17-14-33_ghidra_analyzers_integration_no_pdb.md`; that unrelated report was left untouched. No backend test suite was requested or run.
 
 ## Performance and Process Reflection
 

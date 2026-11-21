@@ -336,6 +336,34 @@ namespace rpc = recode::runtime::rpc;
 
 namespace function_artifact_builder_detail {
 
+/// Relates register copies of a HighSymbol to the exact RAM storage carried by its own provenance.
+/// An identity tied to conflicting RAM addresses has no usable canonical address.
+class GlobalVarnodeOrigins final {
+public:
+    explicit GlobalVarnodeOrigins(std::span<const core::DecompilationVarnodeProvenance> varnodes) {
+        for (const auto& value : varnodes) {
+            if (value.space != "ram" || value.stable_symbol_identity.empty() || value.high_variable_name.empty())
+                continue;
+            const auto [entry, inserted] = origins_.try_emplace(value.stable_symbol_identity, &value);
+            if (!inserted && entry->second != nullptr &&
+                (entry->second->offset != value.offset || entry->second->high_variable_name != value.high_variable_name))
+                entry->second = nullptr;
+        }
+    }
+
+    [[nodiscard]] const core::DecompilationVarnodeProvenance* ram_origin(
+        const core::DecompilationVarnodeProvenance& value) const {
+        const auto found = origins_.find(value.stable_symbol_identity);
+        if (found == origins_.end() || found->second == nullptr ||
+            found->second->high_variable_name != value.high_variable_name)
+            return nullptr;
+        return found->second;
+    }
+
+private:
+    std::unordered_map<std::string_view, const core::DecompilationVarnodeProvenance*> origins_;
+};
+
 struct NamespaceWrapperLine final {
     std::string name;
     std::size_t content_start{};
@@ -1355,6 +1383,7 @@ public:
         std::set<std::string, std::less<>> non_global_native_names;
         std::map<std::string, std::uint64_t, std::less<>> unmodeled_global_addresses_by_name;
         std::set<std::string, std::less<>> ambiguous_unmodeled_global_names;
+        const function_artifact_builder_detail::GlobalVarnodeOrigins global_origins{result->varnode_provenance};
         const auto is_native_address_label = [](std::string_view name) {
             constexpr std::string_view data_prefix{"DAT_"};
             constexpr std::string_view pointer_prefix{"PTR_DAT_"};
@@ -1475,7 +1504,7 @@ public:
         // this function's global varnodes as well, so those references still acquire their namespace and header.
         for (const auto& varnode : result->varnode_provenance) {
             if (global_address_space_for_varnode(varnode).empty()) {
-                if (!varnode.high_variable_name.empty())
+                if (!varnode.high_variable_name.empty() && !global_origins.ram_origin(varnode))
                     non_global_native_names.emplace(varnode.high_variable_name);
                 continue;
             }
@@ -1542,6 +1571,9 @@ public:
             const auto* varnode = find_markup_varnode(*node.varnode_ref);
             if (varnode == nullptr || varnode->high_variable_name.empty())
                 continue;
+            if (const auto* origin = global_origins.ram_origin(*varnode);
+                origin != nullptr && global_address_space_for_varnode(*varnode).empty())
+                varnode = origin;
             if (const auto qualified_name = resolve_global_varnode(*varnode, true))
                 global_names_by_markup.insert_or_assign(node.id, *qualified_name);
         }

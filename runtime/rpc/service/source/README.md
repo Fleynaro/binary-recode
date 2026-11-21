@@ -4,6 +4,8 @@ This package contains runtime-owned generated-source orchestration and RPC
 adapters. Pure identifier, type, declaration, include-planning, and typed
 source-range algorithms live in
 [services/source_materialization](../../../../services/source_materialization/README.md).
+
+The artifact builder associates register copies with their global RAM origin through the native HighSymbol identity. Its per-function index holds one entry per named RAM identity and rejects conflicting origins. Source call resolution can also follow one typed read from a decoded indirect call to its pointer cell. Both that cell and the native call-target address are resolved through bounded indexed reference pages. The final external function lookup uses the migrated external key. [Artifact builder](function_artifact_builder.cppm) and [call resolution](../../backend_source_rpc_project_catalog.cppm).
 The `BackendService` composition root constructs one `ISourceMaterializationService`
 implementation and injects the contract into `BackendSourceRpcService` and
 source-map adaptation. Runtime source RPC modules do not import or instantiate

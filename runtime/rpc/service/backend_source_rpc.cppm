@@ -41,6 +41,10 @@ namespace detail {
 [[nodiscard]] std::vector<core::Address>
 external_call_targets_from_callsite_pages(std::span<const core::ReferencePage> pages,
                                           bool include_migrated_import_links = false);
+/// Returns exact memory cells read by known indirect call instructions.
+[[nodiscard]] std::vector<core::Address>
+indirect_call_pointer_cells(std::span<const core::ReferencePage> pages,
+                            const std::set<core::Address>& indirect_callsites);
 } // namespace detail
 
 namespace api = recode::runtime::api;

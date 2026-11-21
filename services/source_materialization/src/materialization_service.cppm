@@ -2755,14 +2755,36 @@ private:
                 includes.emplace(directive);
             }
         };
-        const auto remove_source_includes = [](std::string_view source) {
+        std::set<std::string> implicit_global_declarations;
+        const auto remove_source_preamble = [&](std::string_view source) {
             std::string body;
             std::istringstream lines{std::string{source}};
             std::string line;
+            bool in_preamble = true;
             while (std::getline(lines, line)) {
                 const auto first = line.find_first_not_of(" \t");
                 if (first != std::string::npos && std::string_view{line}.substr(first).starts_with("#include"))
                     continue;
+                if (in_preamble && !line.empty()) {
+                    // The artifact composer emits address-backed implicit storage before its namespace and body.
+                    // Keep it at file scope when multiple prepared functions are collected in one physical file.
+                    constexpr std::string_view prefix{"inline ::std::uintptr_t "};
+                    constexpr std::string_view suffix{"{};"};
+                    const auto end = line.find_last_not_of(" \t\r");
+                    const auto declaration = end == std::string::npos ? std::string_view{}
+                                                                     : std::string_view{line}.substr(0U, end + 1U);
+                    if (declaration.starts_with(prefix) && declaration.ends_with(suffix)) {
+                        const auto name = declaration.substr(prefix.size(), declaration.size() - prefix.size() -
+                                                                         suffix.size());
+                        if (!name.empty() && TypeRendering::source_identifier(name) == name) {
+                            implicit_global_declarations.emplace(declaration);
+                            continue;
+                        }
+                    }
+                    if (first != std::string::npos && line[first] != '\r' &&
+                        !std::string_view{line}.substr(first).starts_with("//"))
+                        in_preamble = false;
+                }
                 body += line + "\n";
             }
             return body;
@@ -2947,7 +2969,7 @@ private:
             }
             definition = GeneratedSourceTextBuilder::rewrite_nested_parameter_member_paths_in_function(
                 definition, signature, render_context);
-            definition = remove_source_includes(definition);
+            definition = remove_source_preamble(definition);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             constexpr std::size_t maximum_definition_bytes = 72U * 1024U * 1024U;
             std::vector<std::string> enum_index_variables;
@@ -3348,7 +3370,7 @@ private:
                 definition, maximum_definition_bytes, [&](auto receiver, auto member_name, bool pointer) {
                     return resolve_member(receiver, member_name, pointer) != nullptr;
                 }));
-            static_cast<void>(SourceTextRewriter::rewrite_integral_casts_of_materialized_subpieces(
+            static_cast<void>(SourceTextRewriter::rewrite_invalid_integral_reinterpret_casts(
                 definition, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(
                 definition, erased_aggregate_members, maximum_definition_bytes));
@@ -3531,6 +3553,10 @@ private:
         for (const auto& include : includes)
             result.content += include + "\n";
         if (!includes.empty())
+            result.content.push_back('\n');
+        for (const auto& declaration : implicit_global_declarations)
+            result.content += declaration + "\n";
+        if (!implicit_global_declarations.empty())
             result.content.push_back('\n');
         std::vector<std::string> open_namespace_components;
         for (const auto& definition : definitions) {

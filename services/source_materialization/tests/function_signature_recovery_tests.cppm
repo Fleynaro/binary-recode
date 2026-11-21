@@ -51,6 +51,26 @@ TEST(FunctionSignatureRecovery, AcceptsBoundedNativePointerToArrayParameterSpell
     EXPECT_EQ(recovered->value().signature.parameters[0].type.value(), "int4(*)[8]");
 }
 
+TEST(FunctionSignatureRecovery, ResolvesNativeAddressLabelsIndependentOfHexCase) {
+    SourceMaterializationService service;
+    const auto recovered = service.recover_function_signature(
+        {.source = "// int8 FUN_14000ABC0(int8 wrong) { }\n"
+                   "int4 FUN_14000abc0(int8 value) { return 0; }",
+         .function_name = "FUN_14000ABC0"});
+    ASSERT_TRUE(recovered && *recovered);
+    EXPECT_EQ((*recovered)->signature.return_type.value(), "type.int4");
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 1U);
+    EXPECT_EQ((*recovered)->signature.parameters.front().name, "value");
+
+    for (const auto name : {"FUN_14000ABC1", "FUN_14000ABC", "Compute"}) {
+        const auto unmatched = service.recover_function_signature(
+            {.source = "int4 FUN_14000abc0(int8 value) { return 0; }\nint4 compute() { return 0; }",
+             .function_name = name});
+        ASSERT_TRUE(unmatched);
+        EXPECT_FALSE(*unmatched) << name;
+    }
+}
+
 TEST(FunctionSignatureRecovery, PreservesPointerToArrayReturnInsteadOfElementType) {
     SourceMaterializationService service;
     const auto recovered = service.recover_function_signature(
@@ -98,6 +118,17 @@ TEST(FunctionSignatureRecovery, KeepsEveryIndirectionOfKnownQualifiedTypes) {
         {.source = "void update(Missing** value) { }", .function_name = "update"});
     ASSERT_TRUE(unresolved);
     EXPECT_FALSE(*unresolved);
+}
+
+TEST(FunctionSignatureRecovery, ResolvesCompilerVoidPointerWithoutAProjectTypeRow) {
+    SourceMaterializationService service;
+    const auto recovered = service.recover_function_signature(
+        {.source = "type.pdb.primitive.void_pointer copy(type.pdb.primitive.void_pointer input) { return input; }",
+         .function_name = "copy"});
+    ASSERT_TRUE(recovered && *recovered);
+    EXPECT_EQ((*recovered)->signature.return_type.value(), "type.pdb.primitive.void_pointer");
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 1U);
+    EXPECT_EQ((*recovered)->signature.parameters.front().type.value(), "type.pdb.primitive.void_pointer");
 }
 
 TEST(FunctionSignatureRecovery, RequiresEveryParameterTypeToResolve) {

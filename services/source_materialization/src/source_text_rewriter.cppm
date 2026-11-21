@@ -2808,11 +2808,9 @@ public:
         return true;
     }
 
-    /// Uses a native scalar cast when an integral reinterpret_cast wraps a materialized subpiece proxy.
-    /// The proxy converts to the selected little-endian integer value; reinterpret_cast cannot invoke that
-    /// conversion operator. Restrict the rewrite to scalar-width proxies and known integer target spellings.
-    [[nodiscard]] static bool rewrite_integral_casts_of_materialized_subpieces(std::string& source,
-                                                                               std::size_t maximum_output_bytes) {
+    /// Uses a scalar cast where reinterpret_cast cannot convert a subpiece proxy or an explicit integer value.
+    [[nodiscard]] static bool rewrite_invalid_integral_reinterpret_casts(std::string& source,
+                                                                         std::size_t maximum_output_bytes) {
         if (source.size() > maximum_output_bytes)
             return false;
         constexpr std::string_view cast_prefix{"reinterpret_cast<"};
@@ -2835,6 +2833,36 @@ public:
         const auto skip_space = [&source](std::size_t& position) {
             while (position < source.size() && std::isspace(static_cast<unsigned char>(source[position])) != 0)
                 ++position;
+        };
+        const auto known_integer = [](std::string_view spelling) {
+            const auto first = spelling.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return false;
+            spelling = spelling.substr(first, spelling.find_last_not_of(" \t\r\n") - first + 1U);
+            if (spelling.starts_with("::"))
+                spelling.remove_prefix(2U);
+            const auto type = TypeRendering::builtin_type_identity_from_source(spelling);
+            return type && (type->value().starts_with("type.int") || type->value().starts_with("type.uint") ||
+                            type->value().starts_with("type.undefined"));
+        };
+        const auto is_cast_of_simple_integer_expression = [&](std::size_t start) {
+            if (start >= source.size() || source[start] != '(')
+                return false;
+            const auto type_begin = start + 1U;
+            const auto type_candidate = std::string_view{source}.substr(type_begin, 33U);
+            const auto type_length = type_candidate.find(')');
+            if (type_length == std::string_view::npos || !known_integer(type_candidate.substr(0U, type_length)))
+                return false;
+            auto operand = type_begin + type_length + 1U;
+            skip_space(operand);
+            if (operand == source.size() || (std::isalpha(static_cast<unsigned char>(source[operand])) == 0 &&
+                                             source[operand] != '_'))
+                return false;
+            while (operand < source.size() && (std::isalnum(static_cast<unsigned char>(source[operand])) != 0 ||
+                                                source[operand] == '_'))
+                ++operand;
+            skip_space(operand);
+            return operand < source.size() && source[operand] == ')';
         };
         const auto skip_quoted = [&source](std::size_t& position) {
             const auto quote = source[position++];
@@ -2863,7 +2891,9 @@ public:
                 skip_quoted(cursor);
                 continue;
             }
-            if (source.compare(cursor, cast_prefix.size(), cast_prefix) != 0) {
+            const auto follows_identifier = cursor != 0U &&
+                (std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) != 0 || source[cursor - 1U] == '_');
+            if (follows_identifier || source.compare(cursor, cast_prefix.size(), cast_prefix) != 0) {
                 ++cursor;
                 continue;
             }
@@ -2888,6 +2918,12 @@ public:
             }
             std::size_t proxy_start = expression_open + 1U;
             skip_space(proxy_start);
+            if (known_integer(target) && is_cast_of_simple_integer_expression(proxy_start)) {
+                // `(uint4)word` is already an integer. A widening reinterpret_cast of that expression is invalid.
+                edits.push_back(cast_start);
+                cursor = proxy_start;
+                continue;
+            }
             if (source.compare(proxy_start, proxy_prefix.size(), proxy_prefix) != 0) {
                 cursor = expression_open + 1U;
                 continue;
@@ -4626,7 +4662,8 @@ public:
                     return false;
                 std::string type{expression.substr(type_start, end - type_start)};
                 std::erase_if(type, [](unsigned char character) { return std::isspace(character) != 0; });
-                if (type != "void*" && type != "void_t*" && type != "::void_t*")
+                if (type != "void*" && type != "void_t*" && type != "::void_t*" &&
+                    type != "type.pdb.primitive.void_pointer")
                     return false;
                 auto operand = expression.substr(end + 1U);
                 const auto operand_first = operand.find_first_not_of(" \t\r\n");

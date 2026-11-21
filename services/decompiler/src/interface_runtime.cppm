@@ -3650,7 +3650,9 @@ public:
     } ///< Toggle whether casts should \b not be printed
     void setCppFeaturesEnabled(bool val) {
         option_cpp_features = val;
-    } ///< Toggle targeted C++-required pointer conversions
+    } ///< Toggle native adaptations for C++ output
+    /// Reports whether this printer enables native adaptations for C++ output.
+    bool hasCppFeaturesEnabled(void) const { return option_cpp_features; }
     void setCStyleComments(void) {
         setCommentDelimeter("/* ", " */", false);
     } ///< Set c-style "/* */" comment delimiters
