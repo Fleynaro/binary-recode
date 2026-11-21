@@ -50,6 +50,8 @@ struct RuntimePatchSourceReference final {
     std::uint64_t target_address{};
     /// Exact function-pointer type rendered from the mapped target's prototype, when this is a function.
     std::string function_pointer_type;
+    /// The mapped global is an array whose address must be adapted to the decompiler's pointer lvalue type.
+    bool global_is_array{};
 };
 
 /// Supplies backend-derived source identity and ABI metadata for one generated function.
@@ -551,12 +553,51 @@ private:
             std::string target_identifier;
             std::string function_pointer_type;
         };
-        using AliasKey = std::tuple<RuntimePatchReferenceKind, std::string, std::uint64_t>;
+        using AliasKey = std::tuple<RuntimePatchReferenceKind, std::string, std::uint64_t, bool>;
         std::map<AliasKey, Alias> aliases;
         std::vector<TextEdit> edits;
         std::set<std::string, std::less<>> generated_identifiers;
         std::map<std::pair<std::size_t, std::size_t>, AliasKey> mapped_ranges;
         const auto transformed_source_offset = std::string_view{"// ReCode runtime patch transformation\n#include <recode/patch.hpp>\n"}.size();
+        const auto is_discarded_call_statement = [&](std::size_t first, std::size_t last) {
+            auto expression_begin = first;
+            while (expression_begin >= definition->open_brace + 3U &&
+                   tokens[expression_begin - 1U].text == "::" &&
+                   tokens[expression_begin - 2U].kind == TokenKind::identifier)
+                expression_begin -= 2U;
+            if (expression_begin == 0U)
+                return false;
+            const auto& preceding = tokens[expression_begin - 1U].text;
+            if (preceding != ";" && preceding != "{" && preceding != "}")
+                return false;
+            auto open = last + 1U;
+            if (open >= definition->close_brace || tokens[open].text != "(")
+                return false;
+            std::size_t depth{};
+            for (auto cursor = open; cursor < definition->close_brace; ++cursor) {
+                if (tokens[cursor].text == "(")
+                    ++depth;
+                else if (tokens[cursor].text == ")") {
+                    if (depth == 0U)
+                        return false;
+                    --depth;
+                    if (depth == 0U)
+                        return cursor + 1U < definition->close_brace && tokens[cursor + 1U].text == ";";
+                }
+            }
+            return false;
+        };
+        const auto void_return_pointer_type = [](std::string_view function_pointer_type) {
+            for (const auto convention : {std::string_view{"(__cdecl *)"}, std::string_view{"(__stdcall *)"},
+                                          std::string_view{"(__fastcall *)"},
+                                          std::string_view{"(__thiscall *)"},
+                                          std::string_view{"(__vectorcall *)"}, std::string_view{"(*)"}}) {
+                if (const auto declarator = function_pointer_type.find(convention);
+                    declarator != std::string_view::npos)
+                    return std::string{"void "} + std::string{function_pointer_type.substr(declarator)};
+            }
+            return std::string{};
+        };
         for (const auto& reference : function.source_references) {
             if (reference.source_length == 0U || reference.source_offset > function.canonical_source.size() ||
                 reference.source_length > function.canonical_source.size() - reference.source_offset ||
@@ -567,13 +608,6 @@ private:
                 throw RpcError{-32001, "A mapped runtime-patch target is below the preferred image base."};
             const auto start = transformed_source_offset + reference.source_offset;
             const auto end = start + reference.source_length;
-            const auto key = AliasKey{reference.kind, reference.entity_id,
-                                      reference.target_address - function.preferred_image_base};
-            if (const auto existing_range = mapped_ranges.find({start, end}); existing_range != mapped_ranges.end()) {
-                if (existing_range->second != key)
-                    throw RpcError{-32001, "Overlapping source-map identities claim one runtime-patch reference."};
-                continue;
-            }
             const auto first_token = std::ranges::find_if(tokens, [&](const auto& token) {
                 return token.start == start;
             });
@@ -594,6 +628,15 @@ private:
             const auto last_token_index = static_cast<std::size_t>(last_token - tokens.begin());
             if (token_index <= definition->open_brace || last_token_index >= definition->close_brace)
                 throw RpcError{-32001, "A mapped runtime-patch reference is outside the selected function body."};
+            const auto discarded_call = reference.kind == RuntimePatchReferenceKind::function &&
+                                        is_discarded_call_statement(token_index, last_token_index);
+            const auto key = AliasKey{reference.kind, reference.entity_id,
+                                      reference.target_address - function.preferred_image_base, discarded_call};
+            if (const auto existing_range = mapped_ranges.find({start, end}); existing_range != mapped_ranges.end()) {
+                if (existing_range->second != key)
+                    throw RpcError{-32001, "Overlapping source-map identities claim one runtime-patch reference."};
+                continue;
+            }
 
             auto alias = aliases.find(key);
             if (alias == aliases.end()) {
@@ -610,14 +653,49 @@ private:
                      ++suffix)
                     identifier = base + "_" + std::to_string(suffix);
                 generated_identifiers.emplace(identifier);
+                auto function_pointer_type = reference.function_pointer_type;
+                if (discarded_call && !function_pointer_type.empty()) {
+                    if (auto void_pointer_type = void_return_pointer_type(function_pointer_type);
+                        !void_pointer_type.empty())
+                        function_pointer_type = std::move(void_pointer_type);
+                }
                 alias = aliases.emplace(key, Alias{reference.kind, reference.expression,
                                                    reference.target_address - function.preferred_image_base,
                                                    std::move(identifier), symbol_identifier,
-                                                   reference.function_pointer_type})
+                                                   std::move(function_pointer_type)})
                             .first;
             }
             mapped_ranges.emplace(std::pair{start, end}, key);
-            edits.push_back(TextEdit{start, end, alias->second.identifier});
+            auto replacement = alias->second.identifier;
+            if (reference.kind == RuntimePatchReferenceKind::global) {
+                replacement += ".get()";
+                if (reference.global_is_array) {
+                    std::optional<std::size_t> assignment_index;
+                    for (auto index = token_index; index > definition->open_brace; --index) {
+                        const auto& previous = tokens[index - 1U];
+                        if (previous.text == "=") {
+                            assignment_index = index - 1U;
+                            break;
+                        }
+                        if (previous.text == ";" || previous.text == "{" || previous.text == "}")
+                            break;
+                    }
+                    if (assignment_index && *assignment_index > definition->open_brace + 1U) {
+                        auto lhs_begin = *assignment_index;
+                        while (lhs_begin > definition->open_brace + 1U && tokens[lhs_begin - 1U].text != ";" &&
+                               tokens[lhs_begin - 1U].text != "{" && tokens[lhs_begin - 1U].text != "}")
+                            --lhs_begin;
+                        if (lhs_begin < *assignment_index) {
+                            const auto lhs_start = tokens[lhs_begin].start;
+                            const auto lhs_end = tokens[*assignment_index - 1U].end;
+                            const auto lhs = std::string_view{source}.substr(lhs_start, lhs_end - lhs_start);
+                            replacement = "reinterpret_cast<std::remove_reference_t<decltype((" +
+                                          std::string{lhs} + "))>>(" + replacement + ")";
+                        }
+                    }
+                }
+            }
+            edits.push_back(TextEdit{start, end, std::move(replacement)});
         }
         for (std::size_t index = definition->name_index; index > 0U; --index) {
             const auto& token = tokens[index - 1U];

@@ -612,30 +612,66 @@ snapshot_kernel_api_import_call_targets(const pe::LoadedPeImage* image, std::uin
 /// Resolves an analyzed image-relative entry against the module's actual TTD load base.
 /// @param session Open replay session whose module list describes the trace's current process address space.
 /// @param module_name Stable executable module basename stored with the analyzed function.
+/// @param source_module_name Original input-image basename retained for migrated projects.
 /// @param relative_entry PE image-relative entry from project analysis.
 /// @return Runtime instruction address used for trace breakpoints and invocation discovery.
 /// @errors Returns provider errors, resource_mismatch when the image is absent, or invalid_argument for an out-of-image
 /// entry or address overflow.
 [[nodiscard]] core::Result<core::Address>
+resolve_snapshot_runtime_entry(std::span<const core::debugger::Module> modules, std::string_view module_name,
+                               std::string_view source_module_name, std::uint64_t relative_entry);
+
+[[nodiscard]] core::Result<core::Address>
 resolve_snapshot_runtime_entry(core::contracts::IBaseDebugSession& session, std::string_view module_name,
-                               std::uint64_t relative_entry) {
+                               std::string_view source_module_name, std::uint64_t relative_entry) {
     const auto modules = session.modules();
     if (!modules)
         return std::unexpected(modules.error());
-    const auto normalize = [](std::string value) {
-        value = std::filesystem::path{std::move(value)}.filename().string();
-        std::ranges::transform(value, value.begin(), [](unsigned char character) {
+    return resolve_snapshot_runtime_entry(std::span<const core::debugger::Module>{*modules}, module_name,
+                                          source_module_name, relative_entry);
+}
+
+/// Resolves an image-relative function entry against a caller-supplied trace module inventory.
+/// This overload keeps migration-alias matching independently testable without constructing a debugger provider.
+/// @param modules Modules active at the TTD cursor.
+/// @param module_name Stable primary executable basename from the analyzed function identity.
+/// @param source_module_name Original source executable basename retained for migrated projects.
+/// @param relative_entry PE image-relative function entry.
+/// @return The rebased runtime address or a bounded identity/range diagnostic.
+[[nodiscard]] core::Result<core::Address>
+resolve_snapshot_runtime_entry(std::span<const core::debugger::Module> modules, std::string_view module_name,
+                               std::string_view source_module_name, std::uint64_t relative_entry) {
+    const auto normalize = [](std::string_view value) {
+        std::string name{value};
+        std::ranges::replace(name, '\\', '/');
+        const auto separator = name.find_last_of('/');
+        if (separator != std::string::npos)
+            name.erase(0U, separator + 1U);
+        std::ranges::transform(name, name.begin(), [](unsigned char character) {
             return static_cast<char>(std::tolower(character));
         });
-        return value;
+        return name;
     };
-    const auto normalized_name = normalize(std::string{module_name});
-    const auto module = std::ranges::find_if(*modules, [&](const auto& candidate) {
-        return normalize(candidate.name) == normalized_name;
-    });
-    if (module == modules->end())
+    const auto find_unique = [&](std::string_view name) -> const core::debugger::Module* {
+        if (name.empty())
+            return nullptr;
+        const auto normalized_name = normalize(name);
+        const core::debugger::Module* match{};
+        for (const auto& candidate : modules) {
+            if (normalize(candidate.name) != normalized_name && normalize(candidate.path) != normalized_name)
+                continue;
+            if (match != nullptr)
+                return nullptr;
+            match = std::addressof(candidate);
+        }
+        return match;
+    };
+    const auto* module = find_unique(module_name);
+    if (module == nullptr)
+        module = find_unique(source_module_name);
+    if (module == nullptr)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                 "The selected executable module is not loaded in the TTD trace."));
+                                                 "The selected executable module is not uniquely loaded in the TTD trace."));
     if (relative_entry >= module->size ||
         relative_entry > std::numeric_limits<std::uint64_t>::max() - module->base.offset)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,

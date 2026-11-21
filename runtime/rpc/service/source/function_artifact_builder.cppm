@@ -1624,6 +1624,14 @@ public:
         const auto callees = context.called_functions(function);
         if (context.timings != nullptr)
             context.timings->called_functions_lookup_elapsed_us = elapsed_us(stage_started_at);
+        // Self-recursion is deliberately omitted from the persisted callee/dependency set to avoid a self-edge in
+        // source ownership and invalidation graphs. It still needs a source identity so Edit Source can route the
+        // recursive edge through the SDK reference just like every other call boundary.
+        auto source_call_targets = callees;
+        if (std::ranges::none_of(source_call_targets, [&](const auto& callee) {
+                return callee.key.entity == function.key.entity;
+            }))
+            source_call_targets.push_back(function);
         const auto function_include_resolution_started_at = Clock::now();
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
@@ -2107,11 +2115,11 @@ public:
                 auto effective_content = node.content;
                 const core::FunctionSnapshot* mapped_callee{};
                 if (node.element == "funcname") {
-                    const auto callee = std::ranges::find_if(callees, [&](const auto& candidate) {
+                    const auto callee = std::ranges::find_if(source_call_targets, [&](const auto& candidate) {
                         return context.materialization_service->function_name_matches(
                             node.content, candidate, context.function_source_name(candidate));
                     });
-                    if (callee != callees.end())
+                    if (callee != source_call_targets.end())
                         mapped_callee = std::addressof(*callee);
                 }
                 for (auto rename = function_variable_rename_range.first;
@@ -2239,11 +2247,11 @@ public:
             const auto range = node_ranges.find(node.id);
             if (range == node_ranges.end())
                 continue;
-            const auto callee = std::ranges::find_if(callees, [&](const auto& candidate) {
+            const auto callee = std::ranges::find_if(source_call_targets, [&](const auto& candidate) {
                 return context.materialization_service->function_name_matches(node.content, candidate,
                                                                               context.function_source_name(candidate));
             });
-            if (callee == callees.end())
+            if (callee == source_call_targets.end())
                 continue;
             const auto name = context.materialization_service->qualified_function_name(*callee);
             artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
@@ -2268,7 +2276,7 @@ public:
         };
         if (body_start != std::string::npos) {
             std::vector<core::SourceMaterializationFunctionSymbolCandidate> call_candidates;
-            for (const auto& callee : callees) {
+            for (const auto& callee : source_call_targets) {
                 const auto candidate_names = context.materialization_service->function_call_spellings(
                     callee, context.function_source_name(callee));
                 for (const auto& candidate_name : candidate_names) {
@@ -2666,14 +2674,33 @@ public:
             }
         }
 
+        // Native decompiler markup can omit a varnode reference for address-backed globals (notably PDB vftables).
+        // The artifact already resolved these globals from this function's bounded varnode provenance, so use their
+        // canonical identities and emitted qualified names to recover exact source ranges for navigation and patching.
+        for (const auto& global : artifact.globals) {
+            const auto source_namespace = context.source_namespace_name
+                                              ? context.source_namespace_name(global.namespace_name)
+                                              : global.namespace_name;
+            const auto emitted_name = context.materialization_service->source_global_qualified_name(
+                global.name, source_namespace, global.id);
+            if (emitted_name.empty())
+                continue;
+            local_symbol_candidates.push_back(core::SourceMaterializationFunctionSymbolCandidate{
+                .token = emitted_name,
+                .entity_id = global.id,
+                .entity_kind = core::SourceMaterializationEntityKind::global,
+                .name = global.name,
+            });
+        }
+
         auto mapped_local_symbols = context.materialization_service->map_function_symbols(
             core::SourceMaterializationFunctionSymbolMapRequest{
             .source = artifact.source,
             .function_name = effective_function_name,
             .candidates = local_symbol_candidates,
             .maximum_source_bytes = 64U * 1024U * 1024U,
-            .maximum_candidates = 16384U,
-            .maximum_candidate_bytes = 64U * 1024U,
+            .maximum_candidates = 32768U,
+            .maximum_candidate_bytes = 512U * 1024U,
             .maximum_output_entries = 250000U,
             .maximum_output_bytes = 16U * 1024U * 1024U,
         });
@@ -2682,7 +2709,9 @@ public:
         for (const auto& mapping : *mapped_local_symbols) {
             auto mapping_entry = object({
                 {"range", range_for(mapping.range.first, mapping.range.second)},
-                {"entityType", mapping.entity_kind == core::SourceMaterializationEntityKind::function_parameter
+                {"entityType", mapping.entity_kind == core::SourceMaterializationEntityKind::global
+                                   ? "global"
+                               : mapping.entity_kind == core::SourceMaterializationEntityKind::function_parameter
                                    ? "parameter"
                                    : "local"},
                 {"entityId", mapping.entity_id},

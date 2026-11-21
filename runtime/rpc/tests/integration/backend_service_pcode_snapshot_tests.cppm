@@ -9,10 +9,31 @@ export module recode.runtime.rpc.backend_service.pcode_snapshot_tests;
 
 import recode.runtime.rpc.backend_service.integration_tests;
 import recode.runtime.rpc.json;
+import recode.runtime.rpc.service.snapshot_targets;
+import recode.core.debugger;
+import recode.core.address;
+import recode.core.address_space;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+
+/// Confirms migrated staging names can resolve the unique original executable module retained by a TTD trace.
+TEST(SnapshotRuntimeEntryResolutionTest, AcceptsTheUniqueOriginalInputModuleNameForStagedBinary) {
+    const std::array modules{recode::core::debugger::Module{
+        .name = "test_analyzers_integration.exe",
+        .path = R"(C:\capture\test_analyzers_integration.exe)",
+        .base = recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0x7ff600000000ULL},
+        .size = 0x10000U,
+    }};
+
+    const auto entry = recode::runtime::rpc::service::snapshot_targets::resolve_snapshot_runtime_entry(
+        std::span<const recode::core::debugger::Module>{modules}, "migration-primary.exe",
+        "test_analyzers_integration.exe", 0x2200U);
+
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(*entry, (recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0x7ff600002200ULL}));
+}
 
 /// Captures a fixture-local copy of the checked-in analyzer trace so the production RPC accepts it as project-owned.
 /// @param project_root Temporary project root that owns the staged trace artifact.

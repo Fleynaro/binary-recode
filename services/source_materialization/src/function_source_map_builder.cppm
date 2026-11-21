@@ -1228,10 +1228,11 @@ public:
             if (candidate.token.empty() || candidate.entity_id.empty() ||
                 (candidate.entity_kind != core::SourceMaterializationEntityKind::local &&
                  candidate.entity_kind != core::SourceMaterializationEntityKind::function_parameter &&
-                 candidate.entity_kind != core::SourceMaterializationEntityKind::function))
+                 candidate.entity_kind != core::SourceMaterializationEntityKind::function &&
+                 candidate.entity_kind != core::SourceMaterializationEntityKind::global))
                 return std::unexpected(core::Error{
                     core::DiagnosticCode::invalid_argument,
-                    "Function symbol-map candidates require a local, parameter, or function identity and token",
+                    "Function symbol-map candidates require a local, parameter, function, or global identity and token",
                     {}});
             const auto remaining_candidate_bytes = request.maximum_candidate_bytes - candidate_bytes;
             if (candidate.token.size() > remaining_candidate_bytes ||

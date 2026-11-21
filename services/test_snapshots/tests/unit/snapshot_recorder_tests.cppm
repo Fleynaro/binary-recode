@@ -877,6 +877,24 @@ TEST(SnapshotRecorderValidation, RejectsPartialMemoryReads) {
     EXPECT_EQ(snapshot.error().code, core::DiagnosticCode::resource_unavailable);
 }
 
+/// Unknown address-or-bytes ABI values inside the image remain bytes because image membership does not prove code.
+TEST(SnapshotRecorderValidation, DoesNotNormalizeAddressOrBytesAsFunctionReference) {
+    auto test = snapshot_test_detail::make_case("add_i32");
+    auto& argument = test.request.schemas.front().bindings.front();
+    argument.type_id = "unknown-pointer";
+    argument.width = 8U;
+    argument.encoding = core::SnapshotCellEncoding::address_or_bytes;
+    const auto in_image_address = test.module_base + 0x1000U;
+    test.session->set_register("rcx", in_image_address);
+
+    SchemaFunctionSnapshotRecorder recorder;
+    const auto snapshot = recorder.record(*test.session, test.request);
+    ASSERT_TRUE(snapshot) << (snapshot ? "" : snapshot.error().message);
+    ASSERT_FALSE(snapshot->arguments.empty());
+    EXPECT_EQ(snapshot->arguments.front().value.kind, core::SchemaSnapshotValueKind::bytes);
+    EXPECT_EQ(snapshot->arguments.front().value.bytes.size(), 16U);
+}
+
 /// Verifies the public base debugger contract remains usable while snapshot capability stays optional.
 TEST(SnapshotRecorderValidation, ReportsUnsupportedWhenProviderHasNoSnapshotFacet) {
     auto test = snapshot_test_detail::make_case("add_i32");

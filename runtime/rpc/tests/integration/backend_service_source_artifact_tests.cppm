@@ -292,6 +292,84 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     EXPECT_EQ(copied_version, expected_version);
 }
 
+/// Verifies a recursive call is mapped to its own stable function identity and replaced by an SDK reference.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcRewritesRecursiveSelfCalls) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"recursive_score"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("recursive_score");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+
+    const auto edit = service().handle("runtimePatch/editFunction",
+                                       object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    std::ifstream editable_file{editable_path, std::ios::binary};
+    ASSERT_TRUE(editable_file) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_file},
+                                      std::istreambuf_iterator<char>{}};
+
+    EXPECT_NE(editable_source.find("function_reference<"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("recursive_score_reference("), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("recursive_score(param_1"), std::string::npos) << editable_source;
+}
+
+/// Verifies a namespaced constructor call is replaced as one token range and a markup-free PDB vftable is mapped by
+/// its resolved address-backed global identity before Edit Source emits Patch SDK references.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcRewritesConstructorAndVtableGlobal) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> pdb_targets{"engine::Ped::Ped", "engine::Entity::Entity"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("engine::Ped::Ped");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = wait_for_function_source_files(function_id);
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "implementation" &&
+               source_file_has_member(candidate, "function", function_id, "definition");
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end()) << source_tree.stringify();
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", source_file->at("relativePath").string()}}));
+    ASSERT_TRUE(std::ranges::any_of(source_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "function" &&
+               entry.at("name").string() == "engine::Entity::Entity";
+    })) << source_map.stringify();
+    ASSERT_TRUE(std::ranges::any_of(source_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "global" &&
+               entry.at("name").string() == "vftable";
+    })) << source_map.stringify();
+
+    const auto edit = service().handle("runtimePatch/editFunction",
+                                       object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    std::ifstream editable_file{editable_path, std::ios::binary};
+    ASSERT_TRUE(editable_file) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_file},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_source.find("engine_Entity_Entity_reference((engine::Entity_*)this_,param_1,param_2);"),
+              std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("function_reference<void (__thiscall *)"), std::string::npos)
+        << editable_source;
+    EXPECT_EQ(editable_source.find("engine_Entity_Entity_referenceEntity_reference"), std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("engine_Ped_vftable_reference = recode::patch::data_reference<"),
+              std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("engine_Ped_vftable_reference.get())"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("reinterpret_cast<std::remove_reference_t<decltype(("), std::string::npos)
+        << editable_source;
+    EXPECT_EQ(editable_source.find("#include \"globals/default.h\""), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find(" vftable[2];"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("extern ::PdbFunctionType_"), std::string::npos) << editable_source;
+    std::ifstream editable_header_file{std::filesystem::path{edit.at("headerPath").string()}, std::ios::binary};
+    ASSERT_TRUE(editable_header_file);
+    const std::string editable_header{std::istreambuf_iterator<char>{editable_header_file},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_header.find("namespace engine {"), std::string::npos) << editable_header;
+    EXPECT_NE(editable_header.find("namespace Ped {"), std::string::npos) << editable_header;
+}
+
 /// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
     const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";

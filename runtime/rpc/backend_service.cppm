@@ -988,6 +988,7 @@ private:
                 .facade = project_state_.facade,
                 .project_root = project_state_.descriptor.rootPath,
                 .binary_path = project_state_.descriptor.binaryPath,
+                .project_name = project_state_.descriptor.name,
                 .architecture = project_state_.descriptor.architecture,
                 .preferred_image_base = query_state_.preferred_image_base,
                 .functions = query_state_.functions,
@@ -1318,6 +1319,9 @@ private:
                     const auto trimmed = first == std::string::npos ? std::string_view{} :
                                                                       std::string_view{line}.substr(first);
                     constexpr std::string_view function_include_prefix{"#include \"functions/"};
+                    constexpr std::string_view globals_include_prefix{"#include \"globals/"};
+                    if (trimmed.starts_with(globals_include_prefix))
+                        continue;
                     if (trimmed.starts_with(function_include_prefix)) {
                         const auto path_start = function_include_prefix.size();
                         const auto path_end = trimmed.find('"', path_start);
@@ -1355,7 +1359,10 @@ private:
                 return filtered;
             };
             auto filtered_header_body = strip_header_member_includes(selected_header_body.body);
-            if (header_owner->value().group_by_namespace && !function_namespace.empty())
+            // Function headers may contain an unqualified member declaration even when the generated source
+            // definition is qualified (for example `Ped::Ped` in `engine::Ped`). An isolated header has no
+            // surrounding grouped-file namespace to provide that context, so restore it from the selected symbol.
+            if (!function_namespace.empty())
                 isolated_header += source::TypeRendering::open_source_namespace(function_namespace) +
                                   filtered_header_body +
                                   source::TypeRendering::close_source_namespace(function_namespace);
@@ -1512,14 +1519,54 @@ private:
                     throw RpcError{-32001, "A mapped function/global reference is not a C++ identifier expression."};
                 if (source.canonical_source.substr(*isolated_start, *isolated_end - *isolated_start) != expression)
                     throw RpcError{-32001, "The mapped reference does not match the isolated editable source."};
-                if (reference_kind == RuntimePatchReferenceKind::function) {
-                    if (unique_function_ids.emplace(entity_id->string()).second)
-                        mapped_function_ids.push_back(entity_id->string());
-                } else if (unique_global_ids.emplace(entity_id->string()).second) {
-                    mapped_global_ids.push_back(entity_id->string());
-                }
                 pending_references.push_back(PendingSourceReference{
                     reference_kind, entity_id->string(), expression, *isolated_start, *isolated_end - *isolated_start});
+            }
+            // A source-map fallback may report both a fully qualified token and a qualified suffix for the same
+            // call/global (for example `engine::Entity::Entity` and `Entity::Entity`). The longer mapping is the
+            // identity-bearing source range; applying both edits would splice the alias into its own suffix.
+            std::ranges::sort(pending_references, [](const auto& left, const auto& right) {
+                if (left.source_offset != right.source_offset)
+                    return left.source_offset < right.source_offset;
+                if (left.source_length != right.source_length)
+                    return left.source_length > right.source_length;
+                return std::tie(left.kind, left.entity_id) < std::tie(right.kind, right.entity_id);
+            });
+            std::vector<PendingSourceReference> non_overlapping_references;
+            non_overlapping_references.reserve(pending_references.size());
+            for (auto& candidate : pending_references) {
+                bool contained{};
+                if (!non_overlapping_references.empty()) {
+                    const auto& previous = non_overlapping_references.back();
+                    const auto previous_end = previous.source_offset + previous.source_length;
+                    const auto candidate_end = candidate.source_offset + candidate.source_length;
+                    if (candidate.source_offset < previous_end) {
+                        if (candidate.source_offset == previous.source_offset && candidate_end == previous_end) {
+                            if (candidate.kind == previous.kind && candidate.entity_id == previous.entity_id) {
+                                contained = true;
+                            } else {
+                                throw RpcError{-32001,
+                                               "Multiple source-map identities claim one runtime-patch reference."};
+                            }
+                        } else if (previous.source_offset <= candidate.source_offset && candidate_end <= previous_end) {
+                            contained = true;
+                        } else {
+                            throw RpcError{-32001,
+                                           "Overlapping source-map references do not identify nested source tokens."};
+                        }
+                    }
+                }
+                if (!contained)
+                    non_overlapping_references.push_back(std::move(candidate));
+            }
+            pending_references = std::move(non_overlapping_references);
+            for (const auto& reference : pending_references) {
+                auto& unique_ids = reference.kind == RuntimePatchReferenceKind::function ? unique_function_ids
+                                                                                          : unique_global_ids;
+                auto& mapped_ids = reference.kind == RuntimePatchReferenceKind::function ? mapped_function_ids
+                                                                                           : mapped_global_ids;
+                if (unique_ids.emplace(reference.entity_id).second)
+                    mapped_ids.push_back(reference.entity_id);
             }
             std::map<std::string, core::contracts::FunctionIdentityMetadata, std::less<>> mapped_functions;
             constexpr std::size_t function_identity_batch_size =
@@ -1574,6 +1621,66 @@ private:
                                               resolved.error().message};
                 for (const auto& target : *resolved)
                     mapped_globals.emplace(target.id.value(), target);
+            }
+            std::map<std::string, std::string, std::less<>> mapped_global_header_paths;
+            std::vector<core::GeneratedSourceFileMember> mapped_global_members;
+            mapped_global_members.reserve(mapped_global_ids.size());
+            for (const auto& global_id : mapped_global_ids)
+                mapped_global_members.push_back({core::GeneratedSourceEntityKind::global, global_id,
+                                                 core::GeneratedSourceEntityRole::declaration});
+            constexpr std::size_t global_owner_batch_size =
+                core::contracts::maximum_generated_source_member_owner_batch_size;
+            for (std::size_t offset{}; offset < mapped_global_members.size(); offset += global_owner_batch_size) {
+                const auto count = std::min(global_owner_batch_size, mapped_global_members.size() - offset);
+                const auto owners = project_query->generated_source_member_owners(
+                    std::span<const core::GeneratedSourceFileMember>{mapped_global_members}.subspan(offset, count));
+                if (!owners)
+                    throw RpcError{-32001, "Unable to resolve mapped global source headers: " + owners.error().message};
+                for (const auto& owner : *owners)
+                    if (!owner.relative_path.empty())
+                        mapped_global_header_paths.insert_or_assign(owner.member.entity_id, owner.relative_path);
+            }
+            // Keep the editable translation unit independent of the monolithic generated globals header. Include
+            // only type headers needed by mapped globals; their patch references resolve the global accesses.
+            std::set<std::string, std::less<>> global_type_includes;
+            std::map<std::string, bool, std::less<>> mapped_global_is_array;
+            for (const auto& global_id : mapped_global_ids) {
+                const auto target = mapped_globals.find(global_id);
+                if (target == mapped_globals.end() || !target->second.data_type)
+                    throw RpcError{-32001, "Mapped global has no materialized data type: " + global_id};
+                auto global_relative_path = mapped_global_header_paths.contains(global_id)
+                                                ? mapped_global_header_paths.at(global_id)
+                                                : std::string{};
+                if (global_relative_path.empty())
+                    global_relative_path = "globals/default.h";
+                const auto global_header_path =
+                    std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / global_relative_path;
+                std::ifstream global_header{global_header_path, std::ios::binary};
+                if (!global_header)
+                    throw RpcError{-32001, "Unable to read the generated global header for " + global_id};
+                std::string line;
+                while (std::getline(global_header, line)) {
+                    const auto first = line.find_first_not_of(" \t");
+                    if (first == std::string::npos)
+                        continue;
+                    const auto trimmed = std::string_view{line}.substr(first);
+                    if (trimmed.starts_with("#include \"types/") || trimmed.starts_with("#include <"))
+                        global_type_includes.emplace(trimmed);
+                }
+                const auto qualified_name = target->second.namespace_name.empty()
+                                                ? target->second.name
+                                                : target->second.namespace_name + "::" + target->second.name;
+                const auto declaration = source_rpc_.source_type_declaration_for_id(
+                    target->second.data_type->value(), core::source_symbol_identifier(qualified_name), project_query);
+                mapped_global_is_array.emplace(global_id, declaration.find('[') != std::string::npos);
+            }
+            std::string global_dependency_prefix;
+            for (const auto& include : global_type_includes)
+                global_dependency_prefix += include + "\n";
+            if (!global_dependency_prefix.empty()) {
+                source.canonical_source.insert(source_prefix.size(), global_dependency_prefix);
+                for (auto& reference : pending_references)
+                    reference.source_offset += global_dependency_prefix.size();
             }
             const auto synthetic_global_address = [](std::string_view identity) -> std::optional<std::uint64_t> {
                 constexpr std::string_view prefix{"global.ram.0x"};
@@ -1638,7 +1745,10 @@ private:
                     source.source_references.push_back(RuntimePatchSourceReference{
                         pending.kind, pending.entity_id, pending.expression, pending.source_offset,
                         pending.source_length, std::move(target_identifier), *target_address,
-                        std::move(function_pointer_type)});
+                        std::move(function_pointer_type),
+                        pending.kind == RuntimePatchReferenceKind::global &&
+                            mapped_global_is_array.contains(pending.entity_id) &&
+                            mapped_global_is_array.at(pending.entity_id)});
             }
             failure_stage = "function_parameter_metadata";
             source.parameter_names.reserve(metadata.at("parameters").array().size());
@@ -3679,9 +3789,13 @@ private:
                 throw RpcError{-32602, "projectName must be a nonempty string when provided"};
             project_name = requested_name->string();
         }
+        const auto primary_binary_name = std::filesystem::path{source_program_name}.filename();
+        if (primary_file_bytes_record_count != 0U &&
+            (primary_binary_name.empty() || primary_binary_name == "." || primary_binary_name == ".."))
+            throw RpcError{-32001, "The migration source did not provide a valid primary executable name."};
         const auto primary_binary_path = primary_file_bytes_record_count == 0U
                                              ? std::filesystem::path{}
-                                             : recode_directory / "runtime" / "migration-primary.exe";
+                                             : recode_directory / "runtime" / primary_binary_name;
         auto descriptor = object({{"id", project_id},
                                   {"name", project_name},
                                   {"rootPath", destination_path.generic_string()},
