@@ -6069,10 +6069,54 @@ public:
                 const auto character = source[cursor];
                 if (character == ')' && parentheses == 0U && brackets == 0U && braces == 0U)
                     return std::pair{cursor, count + static_cast<std::size_t>(has_argument)};
-                // With raw source alone, a top-level '<' may begin a template argument list. Do not guess
-                // whether commas inside that expression are call arguments.
-                if (character == '<' && parentheses == 0U && brackets == 0U && braces == 0U)
-                    return std::nullopt;
+                if (character == '<' && parentheses == 0U && brackets == 0U && braces == 0U) {
+                    // A named C++ cast unambiguously opens a type-id. Do not count commas in that type as
+                    // call arguments; for other '<' tokens the text cannot distinguish templates from comparisons.
+                    const auto prefix_end = source.find_last_not_of(" \t\r\n", cursor - 1U);
+                    auto prefix_start = prefix_end + 1U;
+                    while (prefix_start > opening_parenthesis + 1U) {
+                        const auto token = static_cast<unsigned char>(source[prefix_start - 1U]);
+                        if (std::isalnum(token) == 0 && token != '_')
+                            break;
+                        --prefix_start;
+                    }
+                    const auto prefix = std::string_view{source}.substr(prefix_start, prefix_end + 1U - prefix_start);
+                    if (prefix != "static_cast" && prefix != "reinterpret_cast" && prefix != "const_cast" &&
+                        prefix != "dynamic_cast")
+                        return std::nullopt;
+                    std::size_t angle_depth{1U};
+                    std::size_t type_parentheses{};
+                    while (++cursor < source.size()) {
+                        const auto after_non_code = skip_non_code(cursor);
+                        if (after_non_code != cursor) {
+                            cursor = after_non_code - 1U;
+                            continue;
+                        }
+                        const auto type_token = source[cursor];
+                        if (type_token == '(')
+                            ++type_parentheses;
+                        else if (type_token == ')') {
+                            if (type_parentheses == 0U)
+                                return std::nullopt;
+                            --type_parentheses;
+                        } else if (type_token == ';') {
+                            return std::nullopt;
+                        } else if (type_parentheses == 0U) {
+                            if (type_token == '<')
+                                ++angle_depth;
+                            else if (type_token == '>' && --angle_depth == 0U)
+                                break;
+                        }
+                    }
+                    if (cursor == source.size())
+                        return std::nullopt;
+                    const auto operand_start = source.find_first_not_of(" \t\r\n", cursor + 1U);
+                    if (operand_start == std::string::npos || source[operand_start] != '(')
+                        return std::nullopt;
+                    has_argument = true;
+                    ++cursor;
+                    continue;
+                }
                 if (character == ',' && parentheses == 0U && brackets == 0U && braces == 0U) {
                     ++count;
                     has_argument = false;

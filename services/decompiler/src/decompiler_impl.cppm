@@ -4790,6 +4790,7 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
     prototype_span.attribute("recode.function.name", function_name.substr(0, 256));
     prototype_span.attribute("recode.function.address_hex", detail::hex_offset(data->getAddress().getOffset()));
     prototype_span.attribute("recode.decompiler.prototype.source", "provider_metadata");
+    prototype_span.attribute("recode.decompiler.prototype.is_root", infer_missing_root_return_storage);
     prototype_span.attribute("recode.decompiler.prototype.parameter_count",
                              static_cast<std::int64_t>(prototype.parameters.size()));
     prototype_span.attribute("recode.decompiler.prototype.this_pointer_count",
@@ -4992,8 +4993,6 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
                                  !output_address.isInvalid());
         prototype_span.attribute("recode.decompiler.prototype.output_type_metatype",
                                  static_cast<std::int64_t>(output->getType()->getMetatype()));
-        prototype_span.attribute("recode.decompiler.prototype.output_type_locked", output->isTypeLocked());
-        prototype_span.attribute("recode.decompiler.prototype.output_size_locked", output->isSizeTypeLocked());
     }
     const bool has_explicit_return_storage =
         prototype.return_storage.has_value() || !prototype.return_storage_pieces.empty();
@@ -5007,6 +5006,11 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
         // provider's type as a hint while allowing the native output-prototype action to select the register proven
         // by the function's RETURN data-flow (for example XMM0 for an undefined8 value returned as packed floats).
         function_prototype.setOutputLock(false);
+    }
+    // Report the actual installed lock instead of the temporary lock assigned while constructing parameter pieces.
+    if (const auto* output = function_prototype.getOutput(); output != nullptr) {
+        prototype_span.attribute("recode.decompiler.prototype.output_type_locked", output->isTypeLocked());
+        prototype_span.attribute("recode.decompiler.prototype.output_size_locked", output->isSizeTypeLocked());
     }
     prototype_span.attribute("recode.decompiler.prototype.root_return_storage_inference_enabled",
                              infer_root_return_storage);

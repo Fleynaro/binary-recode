@@ -251,16 +251,18 @@ public:
                     // the prototype beside its vtable and prevents inherited-vtable include cycles.
                     if (prototype->function_signature) {
                         add_dependency(callback_signature_dependency(prototype->function_signature->return_type,
-                                                                     find_type), true, false);
+                                                                     find_type), false, false);
                         for (const auto& parameter : prototype->function_signature->parameters)
-                            add_dependency(callback_signature_dependency(parameter.type_id, find_type), true, false);
+                            add_dependency(callback_signature_dependency(parameter.type_id, find_type), false, false);
                     }
                 }
                 if (type.function_signature) {
+                    // Declaring a function type does not instantiate its return or parameter objects. Even
+                    // by-value aggregate types only need a tag here, unlike a field embedded in an object.
                     add_dependency(callback_signature_dependency(type.function_signature->return_type, find_type),
-                                   true, false);
+                                   false, false);
                     for (const auto& parameter : type.function_signature->parameters)
-                        add_dependency(callback_signature_dependency(parameter.type_id, find_type), true, false);
+                        add_dependency(callback_signature_dependency(parameter.type_id, find_type), false, false);
                 }
             }
         }
@@ -508,9 +510,9 @@ public:
             // to break a cycle, the owning declaration is rendered inline, so collect the nested signature's
             // dependencies here as well. Otherwise names used only by that callback signature are undeclared.
             if (type->function_signature) {
-                add_dependency(resolve_imported_signature_typedef(type->function_signature->return_type), true);
+                add_dependency(resolve_imported_signature_typedef(type->function_signature->return_type), false);
                 for (const auto& parameter : type->function_signature->parameters)
-                    add_dependency(resolve_imported_signature_typedef(parameter.type_id), true);
+                    add_dependency(resolve_imported_signature_typedef(parameter.type_id), false);
             }
             dependencies.insert(type->id);
             const bool aggregate = type->kind == core::DataTypeKind::structure ||
@@ -544,15 +546,15 @@ public:
                     continue;
                 }
                 if (prototype->function_signature) {
-                    add_dependency(resolve_imported_signature_typedef(prototype->function_signature->return_type), true);
+                    add_dependency(resolve_imported_signature_typedef(prototype->function_signature->return_type), false);
                     for (const auto& parameter : prototype->function_signature->parameters)
-                        add_dependency(resolve_imported_signature_typedef(parameter.type_id), true);
+                        add_dependency(resolve_imported_signature_typedef(parameter.type_id), false);
                 }
             }
             if (type.function_signature) {
-                add_dependency(resolve_imported_signature_typedef(type.function_signature->return_type), true);
+                add_dependency(resolve_imported_signature_typedef(type.function_signature->return_type), false);
                 for (const auto& parameter : type.function_signature->parameters)
-                    add_dependency(resolve_imported_signature_typedef(parameter.type_id), true);
+                    add_dependency(resolve_imported_signature_typedef(parameter.type_id), false);
             }
         }
 
@@ -1596,15 +1598,12 @@ public:
                     // canonical declaration for this typedef, but spell a simple imported alias through its target so
                     // the owning header does not depend on a later include to define that name (for example,
                     // HLOCAL = HANDLE = void_t*).
-                    // Keep a true typedef as a name-to-name relationship. Function definitions are emitted as named
-                    // callable prototype types, so aliases to them should reference that type instead of repeating
-                    // its function-pointer declarator.
+                    // Keep a true typedef as a name-to-name relationship unless its defining header is unavailable.
+                    // A GZF function definition is a function type; only a pointer descriptor adds indirection.
                     const auto aliased_type =
                         omitted_typedef_dependency ? context.source_type_declaration(target->element_type, {})
-                        : omitted_gzf_function_dependency
-                            ? context.source_type_declaration(
-                                  type.element_type, target->kind == core::DataTypeKind::function_definition ? "*" : "")
-                            : context.source_type_spelling(type.element_type);
+                        : omitted_gzf_function_dependency ? context.source_type_declaration(type.element_type, {})
+                                                          : context.source_type_spelling(type.element_type);
                     result += "using " + type_name + " = " + aliased_type + ";\n";
                     break;
                 }

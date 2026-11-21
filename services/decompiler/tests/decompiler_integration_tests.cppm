@@ -2354,6 +2354,7 @@ TEST(DecompilerLowPcode, EmitsTypedNullForFixedPrototypeCallInCppMode) {
         << run->result.c_source;
 }
 
+/// Distinguishes a proven guarded return from an incidental call-register value by leaving the root type unlocked.
 TEST(DecompilerLowPcode, RecoversTypedCallResultForwardedByGuardedReturn) {
     constexpr std::uint64_t entry = 0x4180;
     constexpr std::uint64_t callee_entry = 0x4190;
@@ -2389,7 +2390,10 @@ TEST(DecompilerLowPcode, RecoversTypedCallResultForwardedByGuardedReturn) {
         failure_symbol.address = failure_entry;
         failure_symbol.identity = failure_entry;
         failure_symbol.name = "fail";
-        auto providers = make_metadata({callee_symbol, failure_symbol}, advanced_common_types(),
+        auto types = advanced_common_types();
+        types.push_back(legacy_type("undefined8", 8, TypeKind::unknown));
+        types.push_back(pointer_type("uint8_t *", "uint8_t"));
+        auto providers = make_metadata({callee_symbol, failure_symbol}, std::move(types),
                                        {{entry, root}, {callee_entry, callee}, {failure_entry, failure}}, {});
         providers.analysis_options.cpp_features_enabled = cpp_mode;
         return run_advanced_low_pcode(entry, std::move(program), "checked_buffer", std::move(providers));

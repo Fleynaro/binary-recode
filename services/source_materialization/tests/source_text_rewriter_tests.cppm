@@ -1750,6 +1750,23 @@ TEST(SourceMaterializationTextRewrite, DoesNotGuessArityOfTemplateArgumentsOrMat
     EXPECT_EQ(text, original);
 }
 
+/// Ensures a named cast is one call argument even when its type contains commas and nested angle brackets.
+TEST(SourceMaterializationTextRewrite, CountsNamedCastsWithoutChangingArgumentExpressions) {
+    core::FunctionSnapshot callee;
+    callee.name = "consume";
+    callee.signature.emplace();
+    callee.signature->parameters.push_back(core::FunctionParameter{.name = "value", .type = core::DataTypeId{"type.int4"}});
+    std::string text =
+        "void caller() { consume(reinterpret_cast<Wrapper<Pair<int4, int8>>*>(data), next(1, 2)); "
+        "consume(static_cast<int4>(value)); consume(make<Pair<int4, int8>>(), next(1, 2)); }";
+    EXPECT_TRUE(SourceTextRewriter::rewrite_mismatched_direct_call_arities(
+        text, text.find('{') + 1U, callee, "consume", false, "void", "__cdecl"));
+    EXPECT_NE(text.find("unverified_call_target(&consume)))(reinterpret_cast<Wrapper<Pair<int4, int8>>*>(data), next(1, 2));"),
+              std::string::npos) << text;
+    EXPECT_NE(text.find("consume(static_cast<int4>(value));"), std::string::npos) << text;
+    EXPECT_NE(text.find("consume(make<Pair<int4, int8>>(), next(1, 2));"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, KeepsFullReturnTemplateAndFindsExactDeclarator) {
     std::string text = "inline std::pair<int, int> api::build(int build_count)";
     ASSERT_TRUE(SourceTextRewriter::add_hidden_return_pointer_parameter(text, "build", true));

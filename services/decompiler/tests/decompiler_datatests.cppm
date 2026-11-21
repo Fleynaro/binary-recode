@@ -2444,6 +2444,42 @@ TEST(DecompilerDatatests, WindowsSecurityCookieFixupPreservesPriorReturnValue) {
     expect_contains(result.c_source, "return 0");
 }
 
+/// Exercises real x64 TEST p-code before simplification. Only the entire guarded call result, not an unrelated
+/// register, truncated value, or result incidental to an authoritative void function, can become the return value.
+TEST(DecompilerDatatests, RecoversGuardedReturnThroughX64Test) {
+    constexpr std::uint64_t entry = 0x453000U;
+    constexpr std::uint64_t lookup = entry + 0x20U;
+    constexpr std::uint64_t fail = entry + 0x30U;
+    for (const auto& [test_instruction, explicit_void] :
+         {std::pair{std::string_view{"4885c0"}, false}, {"4885c9", false}, {"9085c0", false}, {"4885c0", true}}) {
+        // Call lookup, test RAX, RCX, or EAX (with a NOP to preserve the offsets), then fail on zero.
+        const auto bytes = bytes_from_hex("4883ec28e817000000" + std::string{test_instruction} +
+                                          "74054883c428c3e818000000");
+        auto root = make_prototype("default", explicit_void ? "void" : "undefined8", std::nullopt, {});
+        root.infer_inputs = true;
+        const auto callee = make_prototype("default", "byte *", std::nullopt, {});
+        auto failure = make_prototype("default", "void", std::nullopt, {});
+        failure.no_return = true;
+        TypeDescription unknown_return;
+        unknown_return.name = "undefined8";
+        unknown_return.size = 8U;
+        unknown_return.kind = TypeKind::unknown;
+        auto metadata = make_metadata({{entry, "checked_lookup", ""}, {lookup, "lookup", ""}, {fail, "fail", ""}},
+                                      {unknown_return, integer_type("byte", 1, false), pointer_type("byte *", "byte")},
+                                      {{entry, root}, {lookup, callee}, {fail, failure}});
+        metadata.analysis_options.cpp_features_enabled = true;
+        const auto result = decompile_embedded(entry, bytes, bytes.size(), "checked_lookup", std::move(metadata));
+        expect_complete_analysis(result);
+        if (test_instruction == "4885c0" && !explicit_void) {
+            EXPECT_TRUE(result.recovered_prototype.return_storage.has_value()) << result.c_source;
+            EXPECT_EQ(result.recovered_prototype.return_type, "byte *") << result.c_source;
+            EXPECT_FALSE(result.c_source.contains("return;")) << result.c_source;
+        } else {
+            EXPECT_NE(result.c_source.find("return;"), std::string::npos) << result.c_source;
+        }
+    }
+}
+
 /// Replaces a direct call to the Windows CFG dispatcher with an indirect call through RAX.
 /// Original fixup: `Ghidra/Processors/x86/data/languages/x86-64-win.cspec`, `guard_dispatch_icall`.
 TEST(DecompilerDatatests, WindowsGuardDispatchFixupEmitsIndirectCall) {

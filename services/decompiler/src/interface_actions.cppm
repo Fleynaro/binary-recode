@@ -29170,6 +29170,11 @@ void ActionReturnRecovery::buildReturnOutput(ParamActive* active, PcodeOp* retop
 
 /// Recognizes a typed call result that is tested before the only normal return, with an explicit nonreturning
 /// alternative. A bare call followed by RET can leave an incidental value in the ABI result register.
+/// @param data Native function containing the call specs and the SSA graph.
+/// @param ret Sole reachable normal return in the current graph.
+/// @param value Exact SSA value linked to the native return operand.
+/// @param trial ABI return storage evaluated by prototype recovery.
+/// @return Whether the checked value reaches the normal exit unchanged in the required storage.
 static bool forwardsGuardedCallResult(Funcdata& data, const PcodeOp* ret, const Varnode* value,
                                      const ParamTrial& trial) {
     if (!value->isWritten() || value->getAddr() != trial.getAddress() || value->getSize() != trial.getSize())
@@ -29200,9 +29205,25 @@ static bool forwardsGuardedCallResult(Funcdata& data, const PcodeOp* ret, const 
     if ((comparison->code() != CPUI_INT_EQUAL && comparison->code() != CPUI_INT_NOTEQUAL) ||
         comparison->numInput() != 2)
         return false;
-    const auto* other = comparison->getIn(0) == value ? comparison->getIn(1)
-                      : comparison->getIn(1) == value ? comparison->getIn(0) : nullptr;
-    return other != nullptr && other->isConstant() && other->getOffset() == 0;
+    const auto* zero = comparison->getIn(1);
+    const auto* checked = comparison->getIn(0);
+    if (!zero->isConstant())
+        std::swap(zero, checked);
+    if (!zero->isConstant() || zero->getOffset() != 0 || checked->getSize() != value->getSize())
+        return false;
+    // Recovery runs before the algebraic action pool. In particular, x86 TEST r,r still expresses its
+    // zero flag as (r & r) == 0 here. Follow only bounded, width-preserving identity operations, never a
+    // truncation, general mask, or arbitrary expression that may test less than the original call result.
+    for (int4 step = 0; step < 4 && checked != value && checked->isWritten(); ++step) {
+        const auto* definition = checked->getDef();
+        if (definition->code() != CPUI_COPY &&
+            (definition->code() != CPUI_INT_AND || definition->getIn(0) != definition->getIn(1)))
+            break;
+        if (definition->getIn(0)->getSize() != value->getSize())
+            break;
+        checked = definition->getIn(0);
+    }
+    return checked == value;
 }
 
 int4 ActionReturnRecovery::apply(Funcdata& data) {
@@ -29242,10 +29263,15 @@ int4 ActionReturnRecovery::apply(Funcdata& data) {
                     continue; // Already checked
                 int4 slot = trial.getSlot();
                 vn = op->getIn(slot);
-                if (op == only_normal_return && forwardsGuardedCallResult(data, op, vn, trial))
+                if (op == only_normal_return && forwardsGuardedCallResult(data, op, vn, trial)) {
                     trial.markActive();
-                else if (ancestorReal.execute(op, slot, &trial, false) &&
-                         data.ancestorOpUse(maxancestor, vn, op, trial, 0, 0))
+                    telemetry::log(telemetry::Severity::trace, "decompiler", "Recovered guarded call result at normal exit",
+                                   std::array{telemetry::Field{"recode.function.address",
+                                                               static_cast<std::int64_t>(data.getAddress().getOffset())},
+                                              telemetry::Field{"recode.decompiler.return.storage_size",
+                                                               static_cast<std::int64_t>(trial.getSize())}});
+                } else if (ancestorReal.execute(op, slot, &trial, false) &&
+                          data.ancestorOpUse(maxancestor, vn, op, trial, 0, 0))
                     trial.markActive(); // This varnode sees active use as a parameter
                 count += 1;
             }
