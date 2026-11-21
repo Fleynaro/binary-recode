@@ -292,6 +292,28 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     EXPECT_EQ(copied_version, expected_version);
 }
 
+/// Verifies a recursive call is mapped to its own stable function identity and replaced by an SDK reference.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcRewritesRecursiveSelfCalls) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"recursive_score"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("recursive_score");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+
+    const auto edit = service().handle("runtimePatch/editFunction",
+                                       object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    std::ifstream editable_file{editable_path, std::ios::binary};
+    ASSERT_TRUE(editable_file) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_file},
+                                      std::istreambuf_iterator<char>{}};
+
+    EXPECT_NE(editable_source.find("function_reference<"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("recursive_score_reference("), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("recursive_score(param_1"), std::string::npos) << editable_source;
+}
+
 /// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
     const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";
