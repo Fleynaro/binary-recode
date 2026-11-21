@@ -360,8 +360,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcRewritesConstructor
     EXPECT_NE(editable_source.find("reinterpret_cast<std::remove_reference_t<decltype(("), std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("#include \"globals/default.h\""), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find(" vftable[2];"), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("extern ::PdbFunctionType_"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find(" vftable[2];"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("extern ::PdbFunctionType_"), std::string::npos) << editable_source;
     std::ifstream editable_header_file{std::filesystem::path{edit.at("headerPath").string()}, std::ios::binary};
     ASSERT_TRUE(editable_header_file);
     const std::string editable_header{std::istreambuf_iterator<char>{editable_header_file},

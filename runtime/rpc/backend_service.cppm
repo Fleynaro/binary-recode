@@ -1640,11 +1640,9 @@ private:
                     if (!owner.relative_path.empty())
                         mapped_global_header_paths.insert_or_assign(owner.member.entity_id, owner.relative_path);
             }
-            // Keep the editable translation unit independent of the monolithic generated globals header. That
-            // header can contain unrelated declarations whose types are unavailable in this function's dependency
-            // closure. Include only type headers needed by mapped globals and declare those globals as extern.
+            // Keep the editable translation unit independent of the monolithic generated globals header. Include
+            // only type headers needed by mapped globals; their patch references resolve the global accesses.
             std::set<std::string, std::less<>> global_type_includes;
-            std::string isolated_global_declarations;
             std::map<std::string, bool, std::less<>> mapped_global_is_array;
             for (const auto& global_id : mapped_global_ids) {
                 const auto target = mapped_globals.find(global_id);
@@ -1675,25 +1673,10 @@ private:
                 const auto declaration = source_rpc_.source_type_declaration_for_id(
                     target->second.data_type->value(), core::source_symbol_identifier(qualified_name), project_query);
                 mapped_global_is_array.emplace(global_id, declaration.find('[') != std::string::npos);
-                const auto separator = qualified_name.rfind("::");
-                if (separator == std::string::npos) {
-                    isolated_global_declarations += "extern " + declaration + ";\n";
-                } else {
-                    const auto namespace_name = qualified_name.substr(0U, separator);
-                    const auto symbol_name = qualified_name.substr(separator + 2U);
-                    isolated_global_declarations += source::TypeRendering::open_source_namespace(namespace_name) +
-                                                    "extern " + source_rpc_.source_type_declaration_for_id(
-                                                                   target->second.data_type->value(), symbol_name,
-                                                                   project_query) +
-                                                    ";\n" +
-                                                    source::TypeRendering::close_source_namespace(namespace_name);
-                }
             }
             std::string global_dependency_prefix;
             for (const auto& include : global_type_includes)
                 global_dependency_prefix += include + "\n";
-            if (!global_dependency_prefix.empty() || !isolated_global_declarations.empty())
-                global_dependency_prefix += "\n" + isolated_global_declarations + "\n";
             if (!global_dependency_prefix.empty()) {
                 source.canonical_source.insert(source_prefix.size(), global_dependency_prefix);
                 for (auto& reference : pending_references)
