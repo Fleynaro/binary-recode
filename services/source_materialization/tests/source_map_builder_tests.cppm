@@ -2199,6 +2199,28 @@ TEST(SourceMaterializationSourceMap, MapsQualifiedFunctionCallsFromCodeButSkipsC
               "engine::tick");
 }
 
+TEST(SourceMaterializationSourceMap, MapsQualifiedGlobalsFromCodeToTheirAddressBackedIdentity) {
+    constexpr std::string_view text =
+        "void construct() { *(void**)this = engine::Ped::vftable; // engine::Ped::vftable\n"
+        "    const char* note = \"engine::Ped::vftable\"; }\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "engine::Ped::vftable",
+         .entity_id = "pdb-ped-vftable",
+         .entity_kind = core::SourceMaterializationEntityKind::global,
+         .name = "vftable"},
+    };
+
+    const auto mapped = source::FunctionSourceMapBuilder::map_function_symbols(
+        core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 1U);
+    EXPECT_EQ(mapped->front().entity_kind, core::SourceMaterializationEntityKind::global);
+    EXPECT_EQ(mapped->front().entity_id, "pdb-ped-vftable");
+    EXPECT_EQ(text.substr(mapped->front().range.first, mapped->front().range.second - mapped->front().range.first),
+              "engine::Ped::vftable");
+}
+
 TEST(SourceMaterializationSourceMap, MapsLocalDeclarationAndDeclaratorTypeTokensInsideTheService) {
     constexpr std::string_view text =
         "void update_state() {\n"

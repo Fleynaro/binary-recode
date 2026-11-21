@@ -496,8 +496,13 @@ normalize_schema_value(core::contracts::IBaseDebugSession& session, std::span<co
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
                                                      "Data pointer is outside every schema-declared object."));
     }
+    // Module membership alone does not make an address a code pointer. `address_or_bytes` is used when
+    // decompiler analysis cannot distinguish data pointers from integer-like addresses; preserve those bytes
+    // unless a schema explicitly declares the value as a code pointer.
+    if (address_or_bytes)
+        return core::SchemaSnapshotValue{.kind = core::SchemaSnapshotValueKind::bytes, .bytes = encode_hex(bytes)};
     const auto modules = session.modules();
-    if (!modules && !address_or_bytes)
+    if (!modules)
         return std::unexpected(modules.error());
     if (modules) {
         for (const auto& module : *modules) {
@@ -508,8 +513,6 @@ normalize_schema_value(core::contracts::IBaseDebugSession& session, std::span<co
                     .function = core::SnapshotAddressSelector{module.name, {}, address.offset - module.base.offset}};
         }
     }
-    if (address_or_bytes)
-        return core::SchemaSnapshotValue{.kind = core::SchemaSnapshotValueKind::bytes, .bytes = encode_hex(bytes)};
     return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
                                              "Code pointer is outside every loaded module."));
 }

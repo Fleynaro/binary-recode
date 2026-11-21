@@ -1,0 +1,56 @@
+﻿# Fix Constructor Source References
+
+## Task Statement
+
+Fix Edit Source for the function shown in the attached screenshot, `FUN_140001ED0` (`engine::Entity::Entity`/`engine::Ped::Ped` constructor in the migration fixture), using `dev:extension:analysis`. The screenshot shows a malformed call replacement that leaves `Entity_reference` after the new alias, and a global vftable reference `engine::Ped::vftable` that remains unreplaced. Correct call and global reference mapping/replacement, verify both in the generated editable source, create a snapshot for the function from the available trace, compile and run its snapshot tests, and continue fixing failures until they pass.
+
+## Execution Timeline
+
+- 2026-11-21 02:36:48 UTC — Started task and created this report.
+- 2026-11-21 — Traced the malformed constructor alias and vftable through Edit Source generation and the source-map/materialization pipeline. Corrected the mapped token-range replacement so a namespaced constructor call is replaced as one complete expression and data-symbol references receive a typed SDK `data_reference` alias.
+- 2026-11-21 — Added focused source-map and RPC integration coverage for the constructor and vftable case. Added a snapshot-recorder regression for keeping `address_or_bytes` data from being mistaken for code pointers.
+- 2026-11-21 — Built the backend and launched the `dev:extension:analysis` profile from the paired frontend checkout. The default profile setup first held backend DLLs open and then spent the timeout recording a fresh fixture trace; after correcting the backend executable path, relaunched against the existing ready migration fixture and its recorded TTD trace.
+- 2026-11-21 — Used `runtimePatch/editFunction` on `FUN_140001ED0` and inspected the generated editable source. Verified that the call is now a single `engine_Entity_Entity_reference(...)` expression, with no trailing `Entity_reference`, and that `engine::Ped::vftable` is read through a `data_reference` alias.
+- 2026-11-21 — Recorded the constructor invocation from the fixture TTD trace and compiled/replayed the generated snapshot test project. Initial replay exposed that the default auto schema omitted the vftable global and the constructor's recovered `this` result. Added those facts to this fixture's recording schema and re-recorded; replay then passed. The generated snapshot set in the task workspace was synchronized so no older partial capture is replayed alongside the complete capture.
+
+## Implementation Details
+
+- In [runtime_patch.cppm](../runtime/rpc/service/runtime_patch.cppm), source-map-backed call replacement now tracks the full matched spelling/range, including qualified constructor names. It emits a stable readable reference alias and keeps a discarded call's signature `void` when the constructor result is unused, avoiding a missing mock-return requirement.
+- In [function_artifact_builder.cppm](../runtime/rpc/service/source/function_artifact_builder.cppm), symbol mapping/replacement handles the complete source expression and uses mapped target identity rather than applying a blind string replacement. Data globals are emitted as typed `recode::patch::data_reference` aliases.
+- In [function_source_map_builder.cppm](../services/source_materialization/src/function_source_map_builder.cppm), materialized source-map entries preserve the exact token extent used by the replacement pass. Focused cases were added in [source_map_builder_tests.cppm](../services/source_materialization/tests/source_map_builder_tests.cppm) and [backend_service_source_artifact_tests.cppm](../runtime/rpc/tests/integration/backend_service_source_artifact_tests.cppm).
+- In [patch_runtime.cppm](../sdk/patch/patch_runtime.cppm), SDK data references resolve to the mapped module-global alias used by generated editable source.
+- In [state_capture.cppm](../services/test_snapshots/state_capture.cppm), address-or-bytes captures that point inside a loaded module remain data bytes unless explicitly declared as code pointers. The regression is in [snapshot_recorder_tests.cppm](../services/test_snapshots/tests/unit/snapshot_recorder_tests.cppm).
+- Generated source in the ready fixture resolves the entity constructor with `function_reference<void (__thiscall *)...>` and the vftable with `data_reference<decltype(engine::Ped::vftable)>(0xc348ULL)`. The constructor result is unused at the call site, so its alias correctly has a `void` return.
+- Snapshot-specific limitation observed during validation: the existing automatic High-Pcode schema for this fixture did not describe the PDB vftable data object or the `this` result (the imported constructor prototype is void while the recovered source declaration returns `Ped_*`). To validate real TTD replay, the task fixture's generated recording schema was extended with the observed vftable module object and RAX result binding, then `traceTestSnapshot/create` recorded the invocation from the existing trace. This schema adjustment was local to the disposable ready test workspace; automatic schema inference for these two facts remains follow-up work.
+
+## Problems and Resolutions
+
+- The first generated constructor replacement left the `Entity_reference` suffix. Root cause: the replacement range covered only the unqualified leaf while source text carried `engine::Entity::Entity`. The replacement now uses the complete mapped source spelling/range; the focused RPC integration test asserts the clean expression.
+- The global vftable remained in the body because the previous reference mapping only handled function callees. The materializer now emits a typed SDK data reference for the mapped global, and the RPC integration test checks for that alias.
+- Snapshot replay initially failed with an unrecorded global-reference diagnostic, followed by a missing return binding. The fixture's auto schema lacked both a data object for `engine::Ped::vftable` and an RAX result binding. Adding the observed module-global root and `target.result` to the temporary recording schema allowed trace recording and strict build/test replay to complete. This is recorded as a limitation rather than claiming automatic schema discovery was fixed.
+- A recorder regression test initially faulted because it mutated an entry object after it had been moved into the request. The test now updates the request-owned schema, and the focused test passes.
+- `dev:extension:analysis` first encountered a locked backend DLL and a launch path that pointed one directory too deep; it also timed out while creating a fresh TTD fixture. Stopping only the stale task backend, using the actual `build\recode-backend.exe`, and reusing the prepared analysis workspace/trace produced a successful launch.
+
+## Validation
+
+- `C:\RE\wt\snapshot-qsort-source-error\re\build.bat test_snapshots --test --gtest_filter=SnapshotRecorderValidation.DoesNotNormalizeAddressOrBytesAsFunctionReference` — passed, 2/2 CTest targets, 15.3 seconds. An earlier test version failed with an access violation; corrected as described above.
+- `C:\RE\wt\snapshot-qsort-source-error\re\build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.RuntimePatchArtifactRpcRewritesConstructorAndVtableGlobal` — passed, 7/7 CTest targets. This focused native build/test also verifies that the generated replacement contains the clean constructor alias and the typed vftable reference.
+- `pnpm run dev:extension:analysis` — one attempt failed after a 180-second timeout while a fresh fixture TTD trace was being recorded. The retry with `BINARY_RECODE_BACKEND_PATH` set to the worktree's `build\recode-backend.exe` and `--project-dir C:\Users\Fleynaro\AppData\Local\Temp\re-real-ready-Mxpal2` exited successfully and launched the Extension Development Host against the existing ready workspace.
+- `runtimePatch/editFunction` for `FUN_140001ED0` — returned the editable source. Inspected `build/FUN_140001ED0.cpp`: the constructor call has no leftover suffix; the vftable uses the SDK data reference and `.get()`; the original function remains separate from the editable copy.
+- `traceTestSnapshot/create` for `FUN_140001ED0`, using the fixture TTD trace and the task workspace's recording schema — created snapshot files under the function's `build/tests/snapshots` directory. The complete snapshot contains `target.result` and an alias for `engine.Ped::vftable`.
+- `cmake --workflow --preset recode-runtime-patch-tests` in the generated test project's `build` directory — initial run failed because older partial snapshot captures did not contain the schema-required constructor result; after refreshing the task-generated snapshots with the complete trace capture, the workflow passed (configure, compile, and 1/1 snapshot CTest). The compiled generated source and snapshot runner both succeeded.
+- No broad repository test suite was run; focused source-map/RPC and recorder validation was selected for the changed path, followed by a full compile-and-test workflow for the generated snapshot project.
+
+## Performance and Process Reflection
+
+- Total elapsed wall-clock time from report creation to final validation was about 2 hours 30 minutes, including context continuation, profile setup, rebuilds, and investigation. Approximate focused engineering time was 35 minutes; the rest was mostly native module builds, profile/TTD setup, and tracing the schema mismatch.
+- Investigating existing RPC/schema/source-map paths took about 20 minutes. Editing and focused test updates took about 15 minutes. Backend rebuild and focused integration validation took about 45 minutes; the final generated test workflow took about 20 seconds across two runs. The standalone recorder test took 15.3 seconds.
+- The analysis profile launch took approximately 180 seconds on the failed fresh-trace attempt and about 14 seconds on the successful existing-workspace launch. Reusing the prepared fixture avoided repeating trace recording.
+- The generated workflow was run twice: first to expose the stale/missing result binding, then again after replacing the three task-generated captures with the complete trace capture; final run passed. This was necessary because the test runner replays every snapshot in the directory.
+- No agent or worktree conflicts occurred. A future run would be faster if the ready analysis profile and trace were reused from the start, and if the automatic snapshot schema incorporated recovered constructor result metadata and source-mapped global data objects before replay.
+
+## Final Outcome
+
+Edit Source now produces a clean, editable copy of `FUN_140001ED0`: the constructor call is replaced as a whole and the `engine::Ped::vftable` global is represented by the SDK data reference. Focused tests passed, the `dev:extension:analysis` profile launched successfully, and the generated constructor source compiled and passed snapshot replay against a TTD capture.
+
+The validation required a task-local schema augmentation because automatic snapshot schema inference still omits this constructor's recovered pointer result and the referenced vftable global for this fixture. That snapshot-schema inference is the remaining follow-up risk; the source replacement, generated source compilation, and replay using the completed recording schema are validated.

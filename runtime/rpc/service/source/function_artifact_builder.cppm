@@ -2601,14 +2601,33 @@ public:
             }
         }
 
+        // Native decompiler markup can omit a varnode reference for address-backed globals (notably PDB vftables).
+        // The artifact already resolved these globals from this function's bounded varnode provenance, so use their
+        // canonical identities and emitted qualified names to recover exact source ranges for navigation and patching.
+        for (const auto& global : artifact.globals) {
+            const auto source_namespace = context.source_namespace_name
+                                              ? context.source_namespace_name(global.namespace_name)
+                                              : global.namespace_name;
+            const auto emitted_name = context.materialization_service->source_global_qualified_name(
+                global.name, source_namespace, global.id);
+            if (emitted_name.empty())
+                continue;
+            local_symbol_candidates.push_back(core::SourceMaterializationFunctionSymbolCandidate{
+                .token = emitted_name,
+                .entity_id = global.id,
+                .entity_kind = core::SourceMaterializationEntityKind::global,
+                .name = global.name,
+            });
+        }
+
         auto mapped_local_symbols = context.materialization_service->map_function_symbols(
             core::SourceMaterializationFunctionSymbolMapRequest{
             .source = artifact.source,
             .function_name = effective_function_name,
             .candidates = local_symbol_candidates,
             .maximum_source_bytes = 64U * 1024U * 1024U,
-            .maximum_candidates = 16384U,
-            .maximum_candidate_bytes = 64U * 1024U,
+            .maximum_candidates = 32768U,
+            .maximum_candidate_bytes = 512U * 1024U,
             .maximum_output_entries = 250000U,
             .maximum_output_bytes = 16U * 1024U * 1024U,
         });
@@ -2617,7 +2636,9 @@ public:
         for (const auto& mapping : *mapped_local_symbols) {
             auto mapping_entry = object({
                 {"range", range_for(mapping.range.first, mapping.range.second)},
-                {"entityType", mapping.entity_kind == core::SourceMaterializationEntityKind::function_parameter
+                {"entityType", mapping.entity_kind == core::SourceMaterializationEntityKind::global
+                                   ? "global"
+                               : mapping.entity_kind == core::SourceMaterializationEntityKind::function_parameter
                                    ? "parameter"
                                    : "local"},
                 {"entityId", mapping.entity_id},

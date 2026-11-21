@@ -255,11 +255,12 @@ public:
     /// @return A copy of the target value before increment.
     /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
     /// @param unused Required postfix-operator discriminator with no runtime meaning.
-    DataType operator++(int unused)
-        requires std::is_copy_constructible_v<DataType>
+    template <class Value = DataType>
+    Value operator++(int unused)
+        requires (!std::is_array_v<Value> && std::is_copy_constructible_v<Value>)
     {
         static_cast<void>(unused);
-        DataType previous = get();
+        Value previous = get();
         ++get();
         return previous;
     }
@@ -276,11 +277,12 @@ public:
     /// @return A copy of the target value before decrement.
     /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
     /// @param unused Required postfix-operator discriminator with no runtime meaning.
-    DataType operator--(int unused)
-        requires std::is_copy_constructible_v<DataType>
+    template <class Value = DataType>
+    Value operator--(int unused)
+        requires (!std::is_array_v<Value> && std::is_copy_constructible_v<Value>)
     {
         static_cast<void>(unused);
-        DataType previous = get();
+        Value previous = get();
         --get();
         return previous;
     }
