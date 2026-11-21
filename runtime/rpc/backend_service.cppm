@@ -988,6 +988,7 @@ private:
                 .facade = project_state_.facade,
                 .project_root = project_state_.descriptor.rootPath,
                 .binary_path = project_state_.descriptor.binaryPath,
+                .project_name = project_state_.descriptor.name,
                 .architecture = project_state_.descriptor.architecture,
                 .preferred_image_base = query_state_.preferred_image_base,
                 .functions = query_state_.functions,

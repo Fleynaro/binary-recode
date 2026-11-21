@@ -45,6 +45,8 @@ struct TraceTestSnapshotRpcContext final {
     const std::string& project_root;
     /// Active binary path used to read PE metadata and recover function ABI candidates.
     const std::string& binary_path;
+    /// Original source executable basename kept as the project name for migrated primary-input staging.
+    const std::string& project_name;
     /// Active processor architecture used to choose supported snapshot calling conventions.
     const std::string& architecture;
     /// Preferred image base associated with the borrowed canonical query indexes.
@@ -85,6 +87,31 @@ public:
     }
 
 private:
+    /// Rebinds selectors for the analyzed primary image to the exact image basename loaded by the TTD trace.
+    /// Migration stages the primary PE under `migration-primary.exe`, while its trace retains the imported source
+    /// basename. Other module-qualified imports remain untouched.
+    static void bind_snapshot_module_alias(core::SnapshotRecordingRequest& request,
+                                          std::string_view analyzed_module,
+                                          std::string_view trace_module) {
+        const auto bind = [&](core::SnapshotAddressSelector& selector) {
+            if (selector.module == analyzed_module)
+                selector.module = trace_module;
+        };
+        bind(request.target);
+        for (auto& site : request.call_sites) {
+            bind(site.instruction);
+            bind(site.continuation);
+        }
+        for (auto& site : request.return_sites)
+            bind(site);
+        for (auto& callee : request.callees)
+            bind(callee.identity);
+        for (auto& schema : request.schemas)
+            for (auto& object : schema.objects)
+                if (object.base.root.module == analyzed_module)
+                    object.base.root.module = trace_module;
+    }
+
     /// Converts a required JSON string member to the snapshot service's stable invalid-parameter diagnostic.
     /// @param value JSON object from which the required string field is read.
     /// @param key Required non-empty string member name.
@@ -1872,11 +1899,25 @@ private:
                     // Resolve the selected analyzed function's RVA through the provider because trace-time module
                     // bases can differ from the preferred addresses stored in the project model.
                     const auto runtime_entry = resolve_snapshot_runtime_entry(
-                        *replay_session, target->identity.module, target->identity.relative_entry);
+                        *replay_session, target->identity.module, context_.project_name,
+                        target->identity.relative_entry);
                     if (!runtime_entry) {
                         append_error(runtime_entry.error());
                         status = "failed";
                     } else {
+                        // The TTD image can retain its source basename while migration stages the same PE as
+                        // migration-primary.exe. Bind every same-image selector to the module proven to own this
+                        // resolved runtime entry before the recorder binds schema roots.
+                        const auto loaded_modules = replay_session->modules();
+                        if (loaded_modules) {
+                            const auto trace_module = std::ranges::find_if(*loaded_modules, [&](const auto& module) {
+                                return module.base.space == runtime_entry->space &&
+                                       runtime_entry->offset >= module.base.offset &&
+                                       runtime_entry->offset - module.base.offset < module.size;
+                            });
+                            if (trace_module != loaded_modules->end())
+                                bind_snapshot_module_alias(*prepared, target->identity.module, trace_module->name);
+                        }
                         const auto& entry = *runtime_entry;
                         for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
                             const auto current_ip = replay_session->instruction_pointer();
