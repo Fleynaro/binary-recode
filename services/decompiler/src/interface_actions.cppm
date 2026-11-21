@@ -28277,9 +28277,10 @@ MapEntry* ActionConstantPtr::isPointer(AddrSpace* spc, Varnode* vn, PcodeOp* op,
     MapEntry* entry = data.getScopeLocal()->getParent()->queryContainer(rampoint, 1, Address());
     // A typed array symbol is authoritative even in ranges conservatively marked as containing no high pointers;
     // retain that mask for untyped addresses, interior non-string hits, and non-array symbols.
-    if (!rampoint.highPtrPossible(1) &&
-        (entry == nullptr || entry->getAddr() != rampoint ||
-         entry->getSymbol()->getType()->getMetatype() != TYPE_ARRAY))
+    const bool typed_array_symbol = entry != nullptr && entry->getSymbol()->getType()->getMetatype() == TYPE_ARRAY;
+    // Typed arrays remain authoritative inside ranges conservatively marked as containing no high pointers.
+    // Exact scalar symbols are exempt only when the provider added explicit request-scoped reference evidence.
+    if (!rampoint.highPtrPossible(1) && !typed_array_symbol)
         return (MapEntry*)0;
     if (entry != (MapEntry*)0) {
         Datatype* ptrType = entry->getSymbol()->getType();

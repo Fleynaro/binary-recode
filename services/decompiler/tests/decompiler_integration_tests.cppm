@@ -549,6 +549,36 @@ TEST(DecompilerLowPcode, EmitsNativeCastsOnlyForRequiredConversionsInCppMode) {
         << cpp_output->result.c_source;
 }
 
+/// Resolves an address constant to a named data symbol even when the function only returns the pointer value.
+TEST(DecompilerLowPcode, NamesDataSymbolUsedOnlyAsAddressConstant) {
+    constexpr std::uint64_t entry = 0x40a2;
+    constexpr std::uint64_t vtable_address = 0x2200;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(advanced_reg(0, 8), advanced_const(vtable_address, 8)));
+    program.add(low_pcode::RETURN(advanced_const(0, 8)));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    SymbolDescription vtable;
+    vtable.address = vtable_address;
+    vtable.name = "__7Ped_engine_6B";
+    vtable.kind = SymbolKind::data;
+    vtable.size = 8;
+    vtable.type_name = "void *";
+    vtable.identity = vtable_address;
+    vtable.referenced_data_target = true;
+    auto providers = advanced_metadata(entry, "void *", Storage{"registers", 0, 8}, {}, std::move(types), {},
+                                       {std::move(vtable)});
+    providers.analysis_options.cpp_features_enabled = true;
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "return_named_vtable_address",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("__7Ped_engine_6B"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("0x2200"), std::string::npos) << run->result.c_source;
+}
+
 /// Uses literal syntax for immutable GZF `TerminatedCString` symbols omitted from materialized global headers.
 TEST(DecompilerLowPcode, EmitsReadOnlyUntypedCStringSymbolsAsLiterals) {
     constexpr std::uint64_t entry = 0x40b0;

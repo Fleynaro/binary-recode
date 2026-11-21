@@ -186,6 +186,8 @@ struct SymbolDescription {
     std::uint64_t alias_identity = 0;
     /// Marks a global data object whose imported Ghidra interpretation is a string.
     bool string_data = false;
+    /// Marks an exact data symbol explicitly referenced by the current function's analyzed instruction body.
+    bool referenced_data_target = false;
 };
 
 /// Describes an inclusive P-code access or an address constant that may lead to a global access.
