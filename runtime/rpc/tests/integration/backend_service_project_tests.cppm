@@ -658,8 +658,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
         "project/create", object({{"project", object({{"id", project.at("id")},
                                                       {"name", project.at("name")},
                                                       {"rootPath", project.at("rootPath")},
-                                                      {"binaryPath", (project_root / ".recode" / "runtime" /
-                                                                       "migration-primary.exe").string()},
+                                                      {"binaryPath", project.at("binaryPath").string()},
                                                       {"architecture", project.at("architecture")},
                                                       {"compiler", project.at("compiler")},
                                                       {"analysisComplete", true},
@@ -965,6 +964,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
     }();
     ASSERT_EQ(imported.at("project").at("name").string(), "GZF migration integration");
+    const auto migrated_binary_path = std::filesystem::path{imported.at("project").at("binaryPath").string()};
+    ASSERT_EQ(migrated_binary_path.filename().string(), imported.at("manifest").at("sourceName").string());
     ASSERT_FALSE(initial_progress.empty());
     // Only the terminal notification may mark the whole operation complete; extraction is followed by projection.
     for (std::size_t index{}; index + 1U < initial_progress.size(); ++index)

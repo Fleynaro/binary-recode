@@ -3680,9 +3680,13 @@ private:
                 throw RpcError{-32602, "projectName must be a nonempty string when provided"};
             project_name = requested_name->string();
         }
+        const auto primary_binary_name = std::filesystem::path{source_program_name}.filename();
+        if (primary_file_bytes_record_count != 0U &&
+            (primary_binary_name.empty() || primary_binary_name == "." || primary_binary_name == ".."))
+            throw RpcError{-32001, "The migration source did not provide a valid primary executable name."};
         const auto primary_binary_path = primary_file_bytes_record_count == 0U
                                              ? std::filesystem::path{}
-                                             : recode_directory / "runtime" / "migration-primary.exe";
+                                             : recode_directory / "runtime" / primary_binary_name;
         auto descriptor = object({{"id", project_id},
                                   {"name", project_name},
                                   {"rootPath", destination_path.generic_string()},

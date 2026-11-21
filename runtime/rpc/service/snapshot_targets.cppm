@@ -612,8 +612,7 @@ snapshot_kernel_api_import_call_targets(const pe::LoadedPeImage* image, std::uin
 /// Resolves an analyzed image-relative entry against the module's actual TTD load base.
 /// @param session Open replay session whose module list describes the trace's current process address space.
 /// @param module_name Stable executable module basename stored with the analyzed function.
-/// @param source_module_name Original input-image basename retained as the project name when a migration staging path
-/// renames the copied primary executable.
+/// @param source_module_name Original input-image basename retained for migrated projects.
 /// @param relative_entry PE image-relative entry from project analysis.
 /// @return Runtime instruction address used for trace breakpoints and invocation discovery.
 /// @errors Returns provider errors, resource_mismatch when the image is absent, or invalid_argument for an out-of-image

@@ -88,8 +88,8 @@ public:
 
 private:
     /// Rebinds selectors for the analyzed primary image to the exact image basename loaded by the TTD trace.
-    /// Migration stages the primary PE under `migration-primary.exe`, while its trace retains the imported source
-    /// basename. Other module-qualified imports remain untouched.
+    /// Migration stages the primary PE under its imported source basename, matching the module identity in its trace.
+    /// Other module-qualified imports remain untouched.
     static void bind_snapshot_module_alias(core::SnapshotRecordingRequest& request,
                                           std::string_view analyzed_module,
                                           std::string_view trace_module) {
