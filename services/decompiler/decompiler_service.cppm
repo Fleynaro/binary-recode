@@ -210,6 +210,102 @@ struct ReadonlyStackInitializerScanStatistics final {
     return normalized;
 }
 
+/// Summarizes direct immutable memory operands consumed by floating-point p-code operations.
+struct ReadonlyFloatOperandScanStatistics final {
+    /// Floating-point p-code operations inspected.
+    std::size_t floating_operation_count{};
+    /// RAM operands considered as possible immutable floating constants.
+    std::size_t memory_operand_count{};
+    /// Operands fully covered by a mapped readonly range.
+    std::size_t immutable_operand_count{};
+};
+
+/// Selects exact immutable RAM operands used directly by floating-point p-code operations.
+/// This lets the native constant propagator fold constants such as PE .rdata floats while keeping
+/// unrelated immutable dispatch tables and pointer cells outside the propagation set.
+/// @param instructions Address-ordered p-code snapshots belonging to one function body.
+/// @param readonly_ranges Immutable mapped ranges with dynamic pointer cells already excluded.
+/// @param data_space The RAM address-space name used by the architecture.
+/// @param statistics Optional counters for bounded request telemetry and focused tests.
+/// @return Deduplicated exact operand ranges proven immutable by the mapped memory provider.
+[[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_float_operand_ranges(
+    std::span<const recode::core::Instruction> instructions,
+    std::span<const recode::decompiler::MemoryRangeDescription> readonly_ranges, std::string_view data_space,
+    ReadonlyFloatOperandScanStatistics* statistics = nullptr) {
+    if (statistics != nullptr)
+        *statistics = {};
+    if (instructions.empty() || readonly_ranges.empty() || data_space.empty())
+        return {};
+
+    const auto is_floating_operation = [](recode::core::PcodeOpcode opcode) {
+        using recode::core::PcodeOpcode;
+        switch (opcode) {
+        case PcodeOpcode::float_equal:
+        case PcodeOpcode::float_not_equal:
+        case PcodeOpcode::float_less:
+        case PcodeOpcode::float_less_equal:
+        case PcodeOpcode::float_nan:
+        case PcodeOpcode::float_add:
+        case PcodeOpcode::float_div:
+        case PcodeOpcode::float_mult:
+        case PcodeOpcode::float_sub:
+        case PcodeOpcode::float_neg:
+        case PcodeOpcode::float_abs:
+        case PcodeOpcode::float_sqrt:
+        case PcodeOpcode::float_int_to_float:
+        case PcodeOpcode::float_float_to_float:
+        case PcodeOpcode::float_trunc:
+        case PcodeOpcode::float_ceil:
+        case PcodeOpcode::float_floor:
+        case PcodeOpcode::float_round:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const auto immutable_read = [&](const recode::core::StorageLocation& input)
+        -> std::optional<recode::decompiler::MemoryRangeDescription> {
+        if (input.space.name() != data_space || input.size == 0U ||
+            input.offset > std::numeric_limits<std::uint64_t>::max() - input.size)
+            return std::nullopt;
+        const recode::decompiler::MemoryRangeDescription read{std::string{data_space}, input.offset, input.size};
+        const auto covered = std::ranges::find_if(readonly_ranges, [&](const auto& range) {
+            return range.space == read.space && range.size != 0U &&
+                   range.first <= std::numeric_limits<std::uint64_t>::max() - range.size &&
+                   read.first >= range.first && read.first + read.size <= range.first + range.size;
+        });
+        return covered == readonly_ranges.end() ? std::nullopt
+                                                 : std::optional<recode::decompiler::MemoryRangeDescription>{read};
+    };
+
+    std::vector<recode::decompiler::MemoryRangeDescription> selected;
+    for (const auto& instruction : instructions) {
+        for (const auto& operation : instruction.pcode.operations) {
+            if (!is_floating_operation(operation.opcode))
+                continue;
+            if (statistics != nullptr)
+                ++statistics->floating_operation_count;
+            for (const auto& input : operation.inputs) {
+                if (input.space.name() == data_space && statistics != nullptr)
+                    ++statistics->memory_operand_count;
+                if (const auto read = immutable_read(input)) {
+                    selected.push_back(*read);
+                    if (statistics != nullptr)
+                        ++statistics->immutable_operand_count;
+                }
+            }
+        }
+    }
+    std::ranges::sort(selected, [](const auto& left, const auto& right) {
+        return std::tie(left.space, left.first, left.size) < std::tie(right.space, right.first, right.size);
+    });
+    selected.erase(std::unique(selected.begin(), selected.end(), [](const auto& left, const auto& right) {
+                       return left.space == right.space && left.first == right.first && left.size == right.size;
+                   }),
+                   selected.end());
+    return selected;
+}
+
 /// Recognizes missing-halt and out-of-bounds markers emitted for truncated short functions.
 /// @param source Native generated source to inspect.
 /// @return Marker classification used by the bounded short-fallthrough recovery path.
@@ -8091,14 +8187,32 @@ public:
             detail::ReadonlyStackInitializerScanStatistics readonly_initializer_scan_statistics;
             const auto stack_initializer_ranges = detail::readonly_stack_initializer_ranges(
                 scoped_instructions, initializer_scan_ranges, architecture, &readonly_initializer_scan_statistics);
+            detail::ReadonlyFloatOperandScanStatistics readonly_float_operand_scan_statistics;
+            const auto float_operand_ranges = detail::readonly_float_operand_ranges(
+                scoped_instructions, initializer_scan_ranges, architecture.data_space,
+                &readonly_float_operand_scan_statistics);
             // Broad readonly propagation creates false writes for immutable dispatch tables. Fold only constants
-            // whose p-code dataflow proves that they initialize a stack-relative destination.
-            const bool readonly_propagate = !stack_initializer_ranges.empty();
+            // that either initialize stack-relative storage or feed a floating-point operation directly.
+            auto readonly_propagation_ranges = stack_initializer_ranges;
+            readonly_propagation_ranges.insert(readonly_propagation_ranges.end(), float_operand_ranges.begin(),
+                                               float_operand_ranges.end());
+            std::ranges::sort(readonly_propagation_ranges, [](const auto& left, const auto& right) {
+                return std::tie(left.space, left.first, left.size) < std::tie(right.space, right.first, right.size);
+            });
+            readonly_propagation_ranges.erase(std::unique(readonly_propagation_ranges.begin(),
+                                                          readonly_propagation_ranges.end(), [](const auto& left,
+                                                                                                const auto& right) {
+                                                              return left.space == right.space &&
+                                                                     left.first == right.first &&
+                                                                     left.size == right.size;
+                                                          }),
+                                              readonly_propagation_ranges.end());
+            const bool readonly_propagate = !readonly_propagation_ranges.empty();
             const std::size_t readonly_range_count = readonly_ranges.size();
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
                 exception_stage, instruction_snapshot_cache, project_types, readonly_ranges);
-            legacy_memory->set_readonly_propagation_ranges_override(stack_initializer_ranges);
+            legacy_memory->set_readonly_propagation_ranges_override(std::move(readonly_propagation_ranges));
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
@@ -8165,6 +8279,14 @@ public:
                            static_cast<std::int64_t>(readonly_initializer_scan_statistics.stack_store_count));
             span.attribute("recode.decompiler.readonly_initializer_stack_store_hit_count",
                            static_cast<std::int64_t>(readonly_initializer_scan_statistics.initialized_stack_store_count));
+            span.attribute("recode.decompiler.readonly_float_operation_count",
+                           static_cast<std::int64_t>(readonly_float_operand_scan_statistics.floating_operation_count));
+            span.attribute("recode.decompiler.readonly_float_memory_operand_count",
+                           static_cast<std::int64_t>(readonly_float_operand_scan_statistics.memory_operand_count));
+            span.attribute("recode.decompiler.readonly_float_immutable_operand_count",
+                           static_cast<std::int64_t>(readonly_float_operand_scan_statistics.immutable_operand_count));
+            span.attribute("recode.decompiler.readonly_float_operand_range_count",
+                           static_cast<std::int64_t>(float_operand_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", readonly_propagate);
             native_context.symbols = imported_tail_calls;
                 native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project,

@@ -1386,6 +1386,36 @@ TEST(DecompilerServiceMemoryProvider, SelectsReadonlyVectorCopiedIntoStackStorag
     EXPECT_EQ(statistics.initialized_stack_store_count, 1U);
 }
 
+/// Selects only immutable RAM operands that feed floating-point operations for numeric constant propagation.
+TEST(DecompilerServiceMemoryProvider, SelectsReadonlyFloatOperandsWithoutEnablingBroadPropagation) {
+    std::vector<core::Instruction> instructions(2U);
+    instructions[0].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::float_mult, core::StorageLocation{"unique", 0x10U, 4U},
+        {core::StorageLocation{"register", 0x1200U, 4U}, core::StorageLocation{"ram", 0x4000U, 4U}}});
+    instructions[1].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::float_add, core::StorageLocation{"unique", 0x20U, 4U},
+        {core::StorageLocation{"ram", 0x4004U, 4U}, core::StorageLocation{"register", 0x1240U, 4U}}});
+    instructions[1].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_mult, core::StorageLocation{"unique", 0x30U, 4U},
+        {core::StorageLocation{"ram", 0x4008U, 4U}, core::StorageLocation{"register", 0x08U, 4U}}});
+    const std::array readonly_ranges{recode::decompiler::MemoryRangeDescription{"ram", 0x4000U, 12U}};
+    recode::services::decompiler::detail::ReadonlyFloatOperandScanStatistics statistics;
+
+    const auto selected = recode::services::decompiler::detail::readonly_float_operand_ranges(
+        instructions, readonly_ranges, "ram", &statistics);
+
+    ASSERT_EQ(selected.size(), 2U);
+    EXPECT_EQ(selected[0].space, "ram");
+    EXPECT_EQ(selected[0].first, 0x4000U);
+    EXPECT_EQ(selected[0].size, 4U);
+    EXPECT_EQ(selected[1].space, "ram");
+    EXPECT_EQ(selected[1].first, 0x4004U);
+    EXPECT_EQ(selected[1].size, 4U);
+    EXPECT_EQ(statistics.floating_operation_count, 2U);
+    EXPECT_EQ(statistics.memory_operand_count, 2U);
+    EXPECT_EQ(statistics.immutable_operand_count, 2U);
+}
+
 /// Detects either native warning form when a small body may have truncated sequential flow.
 TEST(DecompilerServiceProvider, ShortFallthroughRecoveryRecognizesOutOfBoundsWithoutHalt) {
     for (const auto source : {std::string_view{"/* WARNING: Function flows out of bounds */"},
