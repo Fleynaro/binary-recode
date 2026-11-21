@@ -1142,8 +1142,7 @@ public:
             if (global_definition_map.size() > input.maximum_map_entries)
                 return invalid("Generated global-definition source map exceeds its configured entry budget");
             core::SourceMaterializedFile definition_file;
-            definition_file.source_identity =
-                core::generated_global_definition_source_identity(input.file.id);
+            definition_file.source_identity = core::generated_source_file_identity(definition_path.generic_string());
             definition_file.file_id = definition_file.source_identity.id;
             definition_file.relative_path = definition_path.generic_string();
             definition_file.file_kind = core::GeneratedSourceFileKind::implementation;
@@ -2209,8 +2208,8 @@ private:
                 if (!result.global_definition_content.empty() &&
                     !core::generated_global_definition_relative_path(input.file.relative_path).empty()) {
                     auto definition_map_context = map_context(input, context.source_namespace_name);
-                    definition_map_context.file_id =
-                        core::generated_global_definition_source_identity(input.file.id).id;
+                    definition_map_context.file_id = core::generated_source_file_identity(
+                        core::generated_global_definition_relative_path(input.file.relative_path).generic_string()).id;
                     definition_map_context.relative_path =
                         core::generated_global_definition_relative_path(input.file.relative_path).generic_string();
                     definition_map_context.maximum_entries = static_cast<std::size_t>(input.maximum_map_entries);

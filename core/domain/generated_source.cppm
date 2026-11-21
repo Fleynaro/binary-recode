@@ -52,17 +52,16 @@ struct GeneratedSourceFile final {
     std::uint64_t revision{};
 };
 
-/// Creates the stable dependency-index identity for one global-definition companion to a declaration header.
-/// @param declaration_file_id Stable identity of the generated header that owns the globals.
-/// @return Identity namespaced so it cannot collide with a project-owned generated layout ID.
-[[nodiscard]] inline SourceFileIdentity generated_global_definition_source_identity(
-    std::string_view declaration_file_id) {
-    return {"global-definition:" + std::string{declaration_file_id}};
+/// Creates the stable identity used by every entity sharing one generated physical source file.
+/// @param relative_path Normalized project-relative `.h` or `.cpp` path.
+/// @return The generic path-based identity used by generated-source layouts.
+[[nodiscard]] inline SourceFileIdentity generated_source_file_identity(std::string_view relative_path) {
+    return {"generated-source:" + std::string{relative_path}};
 }
 
 /// Maps one global declaration header to its default implementation path.
 /// @param declaration_relative_path Project-relative generated `.h` path with normalized components.
-/// @return Global headers use `globals/definitions/`; other headers pair with an adjacent `.cpp` file.
+/// @return The `.cpp` path beside the declaration header.
 [[nodiscard]] inline std::filesystem::path generated_global_definition_relative_path(
     std::string_view declaration_relative_path) {
     auto declaration_path = std::filesystem::path{declaration_relative_path};
@@ -90,16 +89,7 @@ struct GeneratedSourceFile final {
         return {};
     if (normalized.empty() || normalized.is_absolute() || normalized.has_root_name())
         return {};
-    if (!normalized_text.starts_with("globals/")) {
-        auto result = normalized;
-        result.replace_extension(".cpp");
-        return result;
-    }
-    auto relative_parent = normalized.parent_path().lexically_relative("globals");
-    if (relative_parent.generic_string() == ".")
-        relative_parent.clear();
-    auto result = std::filesystem::path{"globals"} / "definitions" / relative_parent /
-                  normalized.filename();
+    auto result = normalized;
     result.replace_extension(".cpp");
     return result.lexically_normal();
 }

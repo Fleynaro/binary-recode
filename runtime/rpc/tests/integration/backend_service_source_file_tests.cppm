@@ -112,11 +112,31 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
     const auto global_detail = service().handle("global/get", object({{"globalId", global_id}}));
     const auto definition_path = global_detail.at("definitionPath").string();
     ASSERT_FALSE(definition_path.empty()) << global_detail.stringify();
+    EXPECT_EQ(definition_path, "classes/RpcShared/RpcShared.cpp");
     const auto default_definition = service().handle(
         "source/file/get", object({{"relativePath", definition_path}}));
+    EXPECT_EQ(default_definition.at("fileId").string(), "generated-source:" + definition_path);
     EXPECT_EQ(default_definition.at("kind").string(), "implementation");
     EXPECT_TRUE(source_file_has_member(default_definition, "global", global_id, "definition"))
         << default_definition.stringify();
+    const auto default_definition_map = service().handle(
+        "source/map", object({{"documentPath", (project_root_ / "recode" / definition_path).string()},
+                               {"generatedFileRelativePath", definition_path}}));
+    const auto& definition_entries = default_definition_map.at("entries").array();
+    const auto global_name_entry = std::ranges::find_if(definition_entries, [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "name";
+    });
+    ASSERT_NE(global_name_entry, definition_entries.end()) << default_definition_map.stringify();
+    const auto& global_name_range = global_name_entry->at("range");
+    const auto resolved_definition_symbol = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", (project_root_ / "recode" / definition_path).string()},
+                {"line", global_name_range.at("startLine").integer()},
+                {"character", global_name_range.at("startCharacter").integer()}}));
+    ASSERT_TRUE(resolved_definition_symbol.is_object()) << resolved_definition_symbol.stringify();
+    EXPECT_EQ(resolved_definition_symbol.at("entityType").string(), "global");
+    EXPECT_EQ(resolved_definition_symbol.at("entityId").string(), global_id);
 
     // A global implementation joins an ordinary function .cpp through the same physical-file membership model.
     // This catches regressions where global definitions are published as synthetic globals-only companions.

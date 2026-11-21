@@ -2070,7 +2070,7 @@ TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionComp
     EXPECT_EQ(declaration->content.find("inline float sum_coefficient"), std::string::npos)
         << declaration->content;
 
-    const auto definition = std::ranges::find(result->files, "globals/definitions/default.cpp",
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
                                                &core::SourceMaterializedFile::relative_path);
     ASSERT_NE(definition, result->files.end());
     EXPECT_NE(definition->content.find("#include \"globals/default.h\""), std::string::npos)
@@ -2079,7 +2079,7 @@ TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionComp
         << definition->content;
     EXPECT_EQ(definition->file_kind, core::GeneratedSourceFileKind::implementation);
     EXPECT_EQ(definition->source_identity,
-              core::generated_global_definition_source_identity("globals.default"));
+              core::generated_source_file_identity("globals/default.cpp"));
 }
 
 TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunctionBodyDependencies) {

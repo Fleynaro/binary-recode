@@ -495,7 +495,8 @@ public:
                 });
                 const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
                 if (!definition_path.empty() && !definition_members.empty()) {
-                    const auto definition_identity = core::generated_global_definition_source_identity(record.id);
+                    const auto definition_identity =
+                        core::generated_source_file_identity(definition_path.generic_string());
                     const auto absolute_definition_path = root / definition_path;
                     append_file(object({{"relativePath", definition_path.generic_string()},
                                         {"absolutePath", absolute_definition_path.generic_string()},

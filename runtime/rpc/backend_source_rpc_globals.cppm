@@ -2457,7 +2457,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
         if (!unowned.empty()) {
             auto default_path = core::generated_global_definition_relative_path(file.relative_path).generic_string();
             if (default_path.empty())
-                default_path = "globals/definitions/default.cpp";
+                default_path = "globals/default.cpp";
             const auto existing = current_query->generated_source_file_by_path(default_path);
             if (!existing)
                 throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
@@ -2466,7 +2466,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
             if (existing->has_value()) {
                 layout = existing->value();
             } else {
-                layout.id = core::generated_global_definition_source_identity(file.id).id;
+                layout.id = core::generated_source_file_identity(default_path).id;
                 layout.relative_path = default_path;
                 layout.kind = core::GeneratedSourceFileKind::implementation;
             }
@@ -2576,9 +2576,11 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
         std::vector<core::SourceMaterializedFile> companions;
         static_cast<void>(materialize_generated_source_header_file(
             declaration, std::nullopt, {}, false, nullptr, true, nullptr, nullptr, std::addressof(companions)));
-        const auto companion = std::ranges::find(
-            companions, core::generated_global_definition_source_identity(declaration.id).id,
-            &core::SourceMaterializedFile::file_id);
+        const auto definition_path = core::generated_global_definition_relative_path(declaration.relative_path);
+        const auto companion = std::ranges::find(companions,
+                                                  core::generated_source_file_identity(
+                                                      definition_path.generic_string()).id,
+                                                  &core::SourceMaterializedFile::file_id);
         if (companion == companions.end())
             throw RpcError{-32001, "Unable to materialize definitions for global declaration file " +
                                        declaration.relative_path};
@@ -2767,34 +2769,6 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin project metadata for the generated source file."};
-
-    constexpr std::string_view global_definition_prefix{"global-definition:"};
-    if (std::string_view{file_id}.starts_with(global_definition_prefix)) {
-        const auto declaration_file_id = std::string_view{file_id}.substr(global_definition_prefix.size());
-        const auto declaration = query->generated_source_file(declaration_file_id);
-        if (!declaration)
-            throw RpcError{-32001, "Unable to resolve the declaration header for the global definition: " +
-                                       declaration.error().message};
-        if (!declaration->has_value() || declaration->value().kind != core::GeneratedSourceFileKind::header)
-            throw RpcError{-32001, "The global definition no longer has a generated declaration header."};
-        std::vector<core::SourceMaterializedFile> companions;
-        static_cast<void>(materialize_generated_source_header_file(declaration->value(), std::nullopt, {}, false,
-                                                                   nullptr, true, nullptr, nullptr,
-                                                                   std::addressof(companions)));
-        const auto definition = std::ranges::find(companions, file_id,
-                                                   &core::SourceMaterializedFile::file_id);
-        if (definition == companions.end())
-            throw RpcError{-32001, "The generated global definition is no longer present in its declaration shard."};
-        publish_materialized_source_file(*definition);
-        ArtifactChangeSet changes;
-        changes.changed_files.push_back(definition->relative_path);
-        changes.invalidated_files.push_back(definition->relative_path);
-        changes.source_version = source_version();
-        changes.revision = changes.source_version;
-        span.attribute("recode.source.file.relative_path", definition->relative_path);
-        span.result("global_definition_published");
-        return changes;
-    }
 
     const auto selected = query->generated_source_file(file_id);
     if (!selected)

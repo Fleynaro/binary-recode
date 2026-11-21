@@ -259,16 +259,13 @@ struct GeneratedSourceMemberMove final {
         candidate.kind = core::GeneratedSourceFileKind::implementation;
         auto declaration_path = std::filesystem::path{requested_path};
         const auto normalized = declaration_path.lexically_normal().generic_string();
-        constexpr std::string_view global_definition_root{"globals/definitions/"};
-        if (normalized.starts_with(global_definition_root)) {
-            declaration_path = std::filesystem::path{"globals"} /
-                               std::filesystem::path{normalized}.lexically_relative(global_definition_root);
-            declaration_path.replace_extension(".h");
+        declaration_path.replace_extension(".h");
+        if (core::generated_global_definition_relative_path(declaration_path.generic_string()).generic_string() == normalized) {
             const auto declaration = query->generated_source_file_by_path(declaration_path.generic_string());
             if (!declaration)
                 throw RpcError{-32001, "Unable to read the global declaration layout: " + declaration.error().message};
             if (declaration->has_value() && declaration->value().kind == core::GeneratedSourceFileKind::header) {
-                candidate.id = core::generated_global_definition_source_identity(declaration->value().id).id;
+                candidate.id = core::generated_source_file_identity(normalized).id;
                 for (const auto& member : declaration->value().members)
                     if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
                         member.role == core::GeneratedSourceEntityRole::declaration)
@@ -480,7 +477,7 @@ struct GeneratedSourceMemberMove final {
     else if (!relative_path.empty()) {
         definition_path = core::generated_global_definition_relative_path(relative_path).generic_string();
         if (definition_path.empty())
-            definition_path = "globals/definitions/default.cpp";
+            definition_path = "globals/default.cpp";
     }
     return object({{"id", declaration_id},
                    {"name", std::move(name)},
@@ -1385,7 +1382,7 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
             auto default_path = core::generated_global_definition_relative_path(
                                    declaration_owner->relative_path).generic_string();
             if (default_path.empty())
-                default_path = "globals/definitions/default.cpp";
+                default_path = "globals/default.cpp";
             const auto existing_default = snapshot->generated_source_file_by_path(default_path);
             if (!existing_default)
                 throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
@@ -1394,7 +1391,7 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
             if (existing_default->has_value()) {
                 default_layout = existing_default->value();
             } else {
-                default_layout.id = core::generated_global_definition_source_identity(declaration_owner->id).id;
+                default_layout.id = core::generated_source_file_identity(default_path).id;
                 default_layout.relative_path = default_path;
                 default_layout.kind = core::GeneratedSourceFileKind::implementation;
             }

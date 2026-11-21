@@ -1048,7 +1048,7 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 return generated_source_header_content(relative_path, query, generic_layout);
             },
         .global_entries =
-            [this, query, include_global_entries,
+            [this, query, include_global_entries, selected_generated_file_path,
              selected_layout = selected_generated_layout ? std::addressof(*selected_generated_layout) : nullptr](
                 std::string_view path) {
                 if (!include_global_entries)
@@ -1057,15 +1057,12 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 const core::GeneratedSourceFile* layout_pointer = selected_layout;
                 auto normalized_path = std::string{path};
                 std::ranges::replace(normalized_path, '\\', '/');
-                if (layout_pointer == nullptr && query != nullptr) {
-                    constexpr std::string_view definition_root{"globals/definitions/"};
-                    const auto definition_position = normalized_path.rfind(definition_root);
-                    if (definition_position != std::string::npos) {
-                        auto definition_relative = normalized_path.substr(definition_position);
-                        auto declaration_relative = std::string{"globals/"} +
-                            std::filesystem::path{definition_relative}.lexically_relative(definition_root).generic_string();
-                        std::filesystem::path declaration_path{declaration_relative};
-                        declaration_path.replace_extension(".h");
+                if (layout_pointer == nullptr && query != nullptr && selected_generated_file_path &&
+                    std::filesystem::path{*selected_generated_file_path}.extension() == ".cpp") {
+                    auto declaration_path = std::filesystem::path{*selected_generated_file_path};
+                    declaration_path.replace_extension(".h");
+                    if (core::generated_global_definition_relative_path(declaration_path.generic_string()).generic_string() ==
+                        *selected_generated_file_path) {
                         const auto declaration = query->generated_source_file_by_path(declaration_path.generic_string());
                         if (!declaration)
                             throw RpcError{-32001, "Unable to resolve a global definition's declaration layout: " +
@@ -1073,9 +1070,9 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                         if (declaration->has_value() &&
                             declaration->value().kind == core::GeneratedSourceFileKind::header) {
                             synthetic_definition_layout.emplace();
-                            synthetic_definition_layout->id = core::generated_global_definition_source_identity(
-                                declaration->value().id).id;
-                            synthetic_definition_layout->relative_path = std::move(definition_relative);
+                            synthetic_definition_layout->id = core::generated_source_file_identity(
+                                *selected_generated_file_path).id;
+                            synthetic_definition_layout->relative_path = *selected_generated_file_path;
                             synthetic_definition_layout->kind = core::GeneratedSourceFileKind::implementation;
                             for (const auto& member : declaration->value().members)
                                 if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
