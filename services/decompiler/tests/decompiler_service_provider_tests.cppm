@@ -5245,6 +5245,18 @@ TEST(DecompilerServicePrototypeProvider, ResolvesDirectTailThunkPrototypeFromExa
     wrapper.signature->parameters.clear();
     wrapper.thunk_target->entry.space = core::AddressSpaceId{"other"};
     EXPECT_FALSE(direct_tail_target_prototype(wrapper, candidates, ram));
+
+    // Matching opaque offsets do not by themselves prove a migrated function identity.
+    const core::AddressSpaceId external{"ghidra-external"};
+    target.entry.space = external;
+    wrapper.thunk_target->entry = target.entry;
+    EXPECT_FALSE(direct_tail_target_prototype(wrapper, std::array{target}, external));
+    target.external = true;
+    EXPECT_TRUE(direct_tail_target_prototype(wrapper, std::array{target}, external));
+    const auto expected_import = target;
+    target.identity = core::EntityId{"other-import"};
+    EXPECT_FALSE(direct_tail_target_prototype(wrapper, std::array{target}, external));
+    EXPECT_TRUE(direct_tail_target_prototype(wrapper, std::array{target, expected_import}, external));
 }
 
 /// Supplies a known API ABI for an exact import slot reached through each supported indirect-transfer category.
@@ -5355,6 +5367,65 @@ TEST(DecompilerServicePrototypeProvider, IdentifiesOnlyExactImportedIndirectTail
     auto other_space_jump = jump;
     other_space_jump.pcode.front().inputs.front().space = core::AddressSpaceId{"other"};
     EXPECT_TRUE(identify_imported_tail_calls(std::array{other_space_jump}, imports, code_space).empty());
+}
+
+/// Exercises a migrated unconditional IAT jump where the import is not itself addressable in native RAM.
+/// The slot's external reference is required and a second, conflicting target cannot select an arbitrary API.
+TEST(DecompilerServicePrototypeProvider, ResolvesMigratedIndirectTailByExactSlotReference) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address slot{ram, 0x8000U};
+    const core::Address external{core::AddressSpaceId{"ghidra-external"}, 0x5000000000000017ULL};
+    core::Symbol imported;
+    imported.name = "ImportedFunction";
+    imported.namespace_name = "SYSTEM_DLL";
+    imported.source = core::SymbolSource::import;
+    imported.kind = core::SymbolKind::external;
+    imported.external_identity = "ghidra-key:0x5000000000000017";
+    const std::array imports{imported};
+    core::Reference edge;
+    edge.source = slot;
+    // The importer preserves the exact opaque offset in a distinct reference space.
+    edge.target = core::Address{core::AddressSpaceId{"ghidra-key"}, external.offset};
+    edge.external = true;
+    core::DecodedInstruction jump;
+    jump.address = 0x1000U;
+    jump.mnemonic = "JMP qword ptr [0x8000]";
+    jump.flow.kind = core::FlowKind::indirect_branch;
+    jump.pcode.push_back(core::PcodeOp{core::PcodeOpcode::branch_ind, std::nullopt,
+                                       {core::StorageLocation{ram, slot.offset, 8U}}});
+
+    const std::array references{edge};
+    const auto resolve = [&](const core::Address& requested) {
+        return migrated_import_symbol_at_slot(requested, references, imports);
+    };
+    ASSERT_FALSE(imported.address.has_value());
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{jump}, imports, ram).empty());
+    const auto targets = identify_imported_tail_calls(std::array{jump}, imports, ram, nullptr, resolve);
+    ASSERT_EQ(targets.size(), 1U);
+    EXPECT_EQ(targets.front().imported_symbol.address, slot);
+    EXPECT_EQ(targets.front().imported_symbol.external_identity, imported.external_identity);
+    EXPECT_EQ(migrated_import_prototype_entry(&targets.front().imported_symbol), external);
+
+    EXPECT_FALSE(migrated_import_symbol_at_slot(core::Address{ram, slot.offset + 8U}, references, imports));
+    auto native_edge = edge;
+    native_edge.target->space = ram;
+    EXPECT_FALSE(migrated_import_symbol_at_slot(slot, std::array{native_edge}, imports));
+    auto conflicting = edge;
+    conflicting.target->offset += 1U;
+    EXPECT_FALSE(migrated_import_symbol_at_slot(slot, std::array{edge, conflicting}, imports));
+    const core::StorageLocation temporary{core::AddressSpaceId{"unique"}, 0x100U, 8U};
+    jump.pcode.front().inputs.front() = temporary;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{jump}, imports, ram, nullptr, resolve).empty());
+    jump.pcode.insert(jump.pcode.begin(), core::PcodeOp{core::PcodeOpcode::copy, temporary,
+                                                      {core::StorageLocation{ram, slot.offset, 8U}}});
+    EXPECT_EQ(identify_imported_tail_calls(std::array{jump}, imports, ram, nullptr, resolve).size(), 1U);
+    jump.pcode.insert(jump.pcode.begin() + 1, core::PcodeOp{core::PcodeOpcode::copy, temporary,
+                                                         {core::StorageLocation{"register", 0U, 8U}}});
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{jump}, imports, ram, nullptr, resolve).empty());
+    jump.pcode[1].output->offset += 4U;
+    jump.pcode[1].output->size = 4U;
+    jump.pcode[1].inputs.front().size = 4U;
+    EXPECT_TRUE(identify_imported_tail_calls(std::array{jump}, imports, ram, nullptr, resolve).empty());
 }
 
 /// Identifies imported BRANCHIND calls inside larger functions without borrowing their enclosing function signature.

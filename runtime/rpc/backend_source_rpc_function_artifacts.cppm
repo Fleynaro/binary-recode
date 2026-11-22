@@ -994,6 +994,27 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         .data_objects = std::span<const core::DataObject>{*selected_data_objects},
         .symbols = std::span<const core::Symbol>{function_global_symbols},
         .find_data_type = find_function_type,
+        .expression_type_ids_by_spelling = [query](std::string_view text) {
+            // Batch exact qualified names through the projection; declarations may retain native type spellings
+            // instead of stable IDs. Keep this optional evidence bounded and local to the function's build.
+            const auto spellings = source::GeneratedSourceTextBuilder::qualified_source_identifiers(text, 128U);
+            std::vector<core::contracts::ProjectModelDataTypeNameOwnerCandidate> candidates;
+            candidates.reserve(spellings.size());
+            for (const auto& spelling : spellings) {
+                const auto separator = spelling.rfind("::");
+                if (separator != std::string::npos)
+                    candidates.push_back({spelling.substr(separator + 2U), spelling.substr(0U, separator)});
+            }
+            std::map<std::string, std::string, std::less<>> ids;
+            if (!candidates.empty()) {
+                const auto owners = query->data_type_name_owners_checked(candidates);
+                if (owners) {
+                    for (const auto& owner : *owners)
+                        ids.try_emplace(owner.namespace_name + "::" + owner.name, owner.type_id);
+                }
+            }
+            return ids;
+        },
         .find_typed_global_symbol = [find_function_type, &function_global_symbols, &symbols_by_address,
                                      &data_objects_by_reference_address, &selected_data_objects](
                                         std::string_view space, std::uint64_t offset) -> const core::Symbol* {

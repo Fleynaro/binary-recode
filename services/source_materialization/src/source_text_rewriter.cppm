@@ -4656,12 +4656,16 @@ public:
     /// @param bindings Bounded, address-verified imported function names and C++ signatures.
     /// @param resolve_integral_expression Optional type evidence for operands not described by simple declarations.
     /// @param resolve_pointer_target Optional type evidence for store targets declared with pointer aliases.
+    /// @param address_storage Sorted names backed by emitted pointer-width integer storage outside the function.
+    /// @param resolve_pointer_type Optional proof that an exact type spelling denotes a pointer alias.
     /// @return True when a call expression or a pointer assignment was rewritten.
     [[nodiscard]] static bool rewrite_imported_function_calls(
         std::string& source,
         std::span<const core::SourceMaterializationImportedFunctionCall> bindings = {},
         const std::function<bool(std::string_view)>& resolve_integral_expression = {},
-        const std::function<bool(std::string_view)>& resolve_pointer_target = {}) {
+        const std::function<bool(std::string_view)>& resolve_pointer_target = {},
+        std::span<const std::string> address_storage = {},
+        const std::function<bool(std::string_view)>& resolve_pointer_type = {}) {
         constexpr std::string_view import_prefix{"__imp_"};
         auto local_variables = collect_simple_declared_variables(source, 16U * 1024U * 1024U);
         // The same argument-type evidence is needed for formal parameters and function locals. Recover the
@@ -4761,9 +4765,9 @@ public:
                     !std::ranges::all_of(expression, [&](char value) { return is_identifier(value); }))
                     return false;
                 const auto found = std::ranges::find(local_variables, expression, &DeclaredVariable::name);
-                if (found == local_variables.end() || found->is_array)
-                    return false;
-                return is_integral_type(found->type_spelling);
+                // Prefer in-scope declarations: a parameter or local can hide the generated file-scope cell.
+                return found == local_variables.end() ? std::ranges::binary_search(address_storage, expression)
+                                                      : !found->is_array && is_integral_type(found->type_spelling);
             }
             const auto array_name = expression.substr(0U, first_bracket);
             if (array_name.empty() ||
@@ -4801,7 +4805,9 @@ public:
         };
         const auto is_pointer_width_integer_local = [&](std::string_view name) {
             const auto variable = std::ranges::find(local_variables, name, &DeclaredVariable::name);
-            if (variable == local_variables.end() || variable->is_array)
+            if (variable == local_variables.end())
+                return std::ranges::binary_search(address_storage, name);
+            if (variable->is_array)
                 return false;
             auto type = std::string_view{variable->type_spelling};
             if (type.find_first_of("*&[]") != std::string_view::npos)
@@ -5758,13 +5764,19 @@ public:
                 target_prefix.remove_prefix(prefix_first);
                 bool has_type_identifier{};
                 bool is_declaration_prefix = true;
-                for (const auto character : target_prefix) {
+                for (std::size_t index{}; index < target_prefix.size(); ++index) {
+                    const auto character = target_prefix[index];
                     if (is_identifier(character)) {
                         has_type_identifier = true;
                         continue;
                     }
-                    if (character == ':' || character == '*' ||
-                        std::isspace(static_cast<unsigned char>(character)) != 0)
+                    // A single colon belongs to a label (including case/default), not a declaration. Do not
+                    // misread `case 1: *ptr = value` as an initializer of `ptr` itself.
+                    if (target_prefix.substr(index).starts_with("::")) {
+                        ++index;
+                        continue;
+                    }
+                    if (character == '*' || std::isspace(static_cast<unsigned char>(character)) != 0)
                         continue;
                     is_declaration_prefix = false;
                     break;
@@ -5841,6 +5853,147 @@ public:
         for (const auto& edit : assignment_edits) {
             source.replace(edit.start, edit.end - edit.start, edit.replacement);
             changed = true;
+        }
+        if (!address_storage.empty()) {
+            const auto type_is_pointer = [&](std::string_view spelling) {
+                const auto first = spelling.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos)
+                    return false;
+                const auto type = spelling.substr(first, spelling.find_last_not_of(" \t\r\n") - first + 1U);
+                if (type.find_first_of("()[]&") != std::string::npos)
+                    return false;
+                if (type.ends_with('*') || (resolve_pointer_type && resolve_pointer_type(type)))
+                    return true;
+                // The exact rendered import parameter also proves a pointer alias in this translation unit.
+                const auto bare = [](std::string_view name) { return name.starts_with("::") ? name.substr(2U) : name; };
+                return std::ranges::any_of(bindings, [&](const auto& binding) {
+                    const auto count = std::min(binding.parameter_type_spellings.size(), binding.pointer_parameters.size());
+                    for (std::size_t i{}; i < count; ++i)
+                        if (binding.pointer_parameters[i] && bare(binding.parameter_type_spellings[i]) == bare(type))
+                            return true;
+                    return false;
+                });
+            };
+            const auto pointer_operand = [&](std::string_view operand) {
+                if (operand.empty())
+                    return false;
+                if (const auto local = std::ranges::find(local_variables, operand, &DeclaredVariable::name);
+                    local != local_variables.end())
+                    return !local->is_array && (type_is_pointer(local->type_spelling) ||
+                                                (resolve_pointer_target && resolve_pointer_target(operand)));
+                const bool dereference = operand.starts_with('*');
+                if (dereference)
+                    operand.remove_prefix(1U);
+                if (!operand.starts_with('('))
+                    return false;
+                const auto closing = operand.find(')');
+                if (closing == std::string_view::npos)
+                    return false;
+                auto type = operand.substr(1U, closing - 1U);
+                if (dereference) {
+                    const auto end = type.find_last_not_of(" \t\r\n");
+                    if (end == std::string_view::npos || type[end] != '*')
+                        return false;
+                    type = type.substr(0U, end);
+                }
+                return type_is_pointer(type) &&
+                       is_integral_expression(is_integral_expression, operand.substr(closing + 1U));
+            };
+            const auto comparison_size = [](std::string_view spelling) -> std::size_t {
+                if (spelling.starts_with("==") || spelling.starts_with("!=") || spelling.starts_with("<=") ||
+                    spelling.starts_with(">="))
+                    return 2U;
+                if ((spelling.starts_with('<') && !spelling.starts_with("<<")) ||
+                    (spelling.starts_with('>') && !spelling.starts_with(">>")))
+                    return 1U;
+                return 0U;
+            };
+            assignment_edits.clear();
+            static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+                const auto code = std::string_view{source};
+                const auto name = code.substr(start, end - start);
+                if (!std::ranges::binary_search(address_storage, name) ||
+                    std::ranges::find(local_variables, name, &DeclaredVariable::name) != local_variables.end())
+                    return true;
+                const auto before = code.substr(0U, start).find_last_not_of(" \t\r\n");
+                const auto after = code.find_first_not_of(" \t\r\n", end);
+                if ((before != std::string_view::npos && (code[before] == '.' || code[before] == ':')) ||
+                    (after != std::string_view::npos && (code[after] == '.' || code[after] == ':' || code[after] == '[')))
+                    return true;
+                // Scan only the local expression around the confirmed address cell. Stop at its logical or
+                // statement boundary, keeping arithmetic and subscripts inside parentheses or brackets intact.
+                const auto extent = [&](std::size_t position, bool backwards) {
+                    std::size_t parentheses{}, brackets{};
+                    for (std::size_t walked{}; walked < 512U && (backwards ? position != 0U : position < code.size());
+                         ++walked) {
+                        const auto cursor = backwards ? position - 1U : position;
+                        const char character = code[cursor];
+                        if (character == (backwards ? ')' : '(')) ++parentheses;
+                        else if (character == (backwards ? ']' : '[')) ++brackets;
+                        else if (character == (backwards ? '(' : ')')) { if (parentheses == 0U) break; --parentheses; }
+                        else if (character == (backwards ? '[' : ']')) { if (brackets == 0U) break; --brackets; }
+                        else if (parentheses == 0U && brackets == 0U &&
+                                 (character == ';' || character == '{' || character == '}' || character == ',' ||
+                                  character == '\n' || character == '|' || character == '&'))
+                            break;
+                        position = backwards ? cursor : cursor + 1U;
+                    }
+                    return position;
+                };
+                const auto add_operand_edit = [&](std::size_t left, std::size_t right) {
+                    if (right <= left)
+                        return;
+                    const auto fragment = code.substr(left, right - left);
+                    auto first = fragment.find_first_not_of(" \t\r\n");
+                    if (first == std::string_view::npos)
+                        return;
+                    if (fragment.substr(first).starts_with("return "))
+                        first = fragment.find_first_not_of(" \t\r\n", first + 7U);
+                    if (first == std::string_view::npos)
+                        return;
+                    const auto last = fragment.find_last_not_of(" \t\r\n");
+                    const auto operand = fragment.substr(first, last - first + 1U);
+                    if (pointer_operand(operand))
+                        assignment_edits.push_back({left + first, left + last + 1U,
+                            "reinterpret_cast<::std::uintptr_t>(" + std::string{operand} + ")"});
+                };
+                if (after != std::string_view::npos) {
+                    if (const auto width = comparison_size(code.substr(after)); width != 0U &&
+                        (before == std::string_view::npos || code[before] == '(' || code[before] == ';' ||
+                         code[before] == '{' || code[before] == '|' || code[before] == '&' ||
+                         code.substr(0U, before + 1U).ends_with("return")))
+                        add_operand_edit(after + width, extent(after + width, false));
+                }
+                if (before != std::string_view::npos) {
+                    auto op = before;
+                    if (op != 0U && code[op] == '=' && (code[op - 1U] == '=' || code[op - 1U] == '!' ||
+                                                        code[op - 1U] == '<' || code[op - 1U] == '>'))
+                        --op;
+                    if (comparison_size(code.substr(op, before + 1U - op)) != 0U &&
+                        (op == 0U || (code[op - 1U] != '<' && code[op - 1U] != '>' && code[op - 1U] != '-')) &&
+                        (after == std::string_view::npos || code[after] == ')' || code[after] == ';' ||
+                         code[after] == ',' || code[after] == '|' || code[after] == '&'))
+                        add_operand_edit(extent(op, true), op);
+                }
+                return true;
+            }));
+            // Edits are discovered at the address operand, not necessarily at the operand being cast.
+            if (!assignment_edits.empty()) {
+                std::ranges::sort(assignment_edits, {}, &AssignmentEdit::start);
+                std::string rewritten;
+                rewritten.reserve(source.size());
+                std::size_t copied{};
+                for (const auto& edit : assignment_edits) {
+                    if (edit.start < copied)
+                        continue;
+                    rewritten.append(source, copied, edit.start - copied);
+                    rewritten += edit.replacement;
+                    copied = edit.end;
+                }
+                rewritten.append(source, copied, std::string::npos);
+                source = std::move(rewritten);
+                changed = true;
+            }
         }
         return changed;
     }

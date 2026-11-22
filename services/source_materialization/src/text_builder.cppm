@@ -2349,8 +2349,10 @@ public:
     /// Collects qualified identifiers from C++ tokens so local types emitted only in the function body can pull in
     /// their owning generated headers. The indexed type-name callback filters ordinary qualified calls and members.
     /// @param source Decompiled function source.
+    /// @param limit Maximum number of distinct spellings to retain, when the caller only needs optional evidence.
     /// @return Unique globally-qualified or namespace-qualified identifier spellings, without a leading `::`.
-    [[nodiscard]] static std::set<std::string> qualified_source_identifiers(std::string_view source) {
+    [[nodiscard]] static std::set<std::string> qualified_source_identifiers(
+        std::string_view source, std::size_t limit = std::numeric_limits<std::size_t>::max()) {
         const auto is_identifier_start = [](char value) {
             const auto character = static_cast<unsigned char>(value);
             return std::isalpha(character) != 0 || value == '_';
@@ -2361,7 +2363,7 @@ public:
         };
         std::set<std::string> result;
         std::size_t cursor{};
-        while (cursor < source.size()) {
+        while (cursor < source.size() && result.size() < limit) {
             if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
                 cursor = source.find('\n', cursor + 2U);
                 if (cursor == std::string_view::npos)
@@ -3192,7 +3194,7 @@ public:
 
     /// Finds the beginning of the decompiler-owned function body within the generated namespace wrapper.
     /// @param source Complete materialized function text, optionally wrapped in project namespaces.
-    /// @return Byte offset after the function marker or leading generated namespace wrappers; unwrapped inputs start at zero.
+    /// @return Byte offset after the function marker and any generated preamble; unwrapped inputs start at zero.
     [[nodiscard]] static std::size_t function_body_start(std::string_view source) noexcept {
         constexpr std::string_view marker_prefix{"// <recode-function id=\""};
         const auto marker = source.rfind(marker_prefix);
@@ -3223,6 +3225,14 @@ public:
             // Their brace initializer is not the function body and must not truncate its prototype.
             constexpr std::string_view storage_prefix{"inline ::std::uintptr_t "};
             const auto storage_line = trimmed.substr(0U, trimmed.find_last_not_of(" \t\r") + 1U);
+            if ((storage_line.starts_with("inline ") &&
+                 storage_line.ends_with("{}; // ReCode verified native pointer fallback")) ||
+                (storage_line.starts_with("inline constexpr unsigned char ") &&
+                 storage_line.ends_with("}; // ReCode verified native byte storage"))) {
+                skipped_preamble = true;
+                line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                continue;
+            }
             if (storage_line.starts_with(storage_prefix) && storage_line.ends_with("{};")) {
                 const auto name = storage_line.substr(storage_prefix.size(),
                                                       storage_line.size() - storage_prefix.size() - 3U);

@@ -557,6 +557,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::span<const core::Symbol> symbols;
     /// Optional indexed lookup into the same pinned type snapshot; empty callers fall back to the borrowed type span.
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_data_type;
+    /// Resolves bounded, qualified native type spellings to stable IDs for expression evidence only.
+    std::function<std::map<std::string, std::string, std::less<>>(std::string_view)> expression_type_ids_by_spelling;
     /// Optional interval lookup for typed global references; empty callers scan the borrowed symbol span.
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol;
     /// Optional function-scoped lookup for a typed-data object beginning at an exact address.
@@ -1060,6 +1062,7 @@ public:
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
         std::unordered_set<std::string> source_local_type_ids;
+        std::vector<core::SourceMaterializationExpressionRoot> source_local_expression_roots;
         for (const auto& variable : result->recovered_variables) {
             if (variable.name.empty() || variable.id.value().empty())
                 continue;
@@ -1108,6 +1111,8 @@ public:
             else if (const auto direct_type_override = context.local_type_overrides.find(symbol_id);
                      direct_type_override != context.local_type_overrides.end())
                 type_id = direct_type_override->second;
+            if (!symbol_name.empty() && !type_id.empty() && source_local_expression_roots.size() < 8192U)
+                source_local_expression_roots.push_back({symbol_name, type_id});
             if (!type_id.empty() && source_local_type_ids.emplace(type_id).second) {
                 if (artifact.source_local_types.size() >= 8192U)
                     throw std::runtime_error("Function source local types exceed the 8,192-type artifact budget");
@@ -1846,8 +1851,24 @@ public:
                 source_request.expression_roots.push_back({name, global.type_id});
             }
         }
-        if (!source_request.expression_roots.empty())
-            source_request.find_expression_type = [&context](auto id) { return type_descriptor(context, id); };
+        // Parameters and globals win for identities supplied by durable declarations. Recovered locals provide
+        // evidence for otherwise untyped receivers and for typedef names appearing in explicit native casts.
+        source_request.expression_roots.append_range(std::move(source_local_expression_roots));
+        std::map<std::string, std::string, std::less<>> expression_type_spellings;
+        const auto& expression_source = source_request.source;
+        if (context.expression_type_ids_by_spelling && expression_source.contains("::") &&
+            ((!source_request.implicit_global_integer_names.empty() &&
+              expression_source.find_first_of("=!<>") != std::string::npos) ||
+             expression_source.contains("subpiece<")))
+            expression_type_spellings = context.expression_type_ids_by_spelling(expression_source);
+        if (!source_request.expression_roots.empty() || !expression_type_spellings.empty()) {
+            source_request.find_expression_type = [&context, &expression_type_spellings](std::string_view id) {
+                if (const auto* type = type_descriptor(context, id))
+                    return type;
+                const auto found = expression_type_spellings.find(id);
+                return found == expression_type_spellings.end() ? nullptr : type_descriptor(context, found->second);
+            };
+        }
         for (const auto& binding : imported_function_calls)
             source_request.imported_library_header_paths.push_back(binding.library_header_path);
         std::ranges::sort(source_request.imported_library_header_paths);

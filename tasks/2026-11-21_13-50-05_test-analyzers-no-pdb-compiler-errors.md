@@ -2,11 +2,238 @@
 
 ## Scope and Result
 
-The latest exact no-PDB profile run selected **717 artifacts**, and the manifest build emitted **130 errors across 66 function translation units**, zero header errors, and **177 warnings**. The build did not succeed. The preceding **132 errors / 67 units / 177 warnings** run remains intact below as prior evidence; this round reduces it by 2 errors and 1 affected unit with no warning-count change. Earlier 144/70, 187/89, 243/103, 260/110, and 328/120 inventories remain historical evidence, with 260/110 still labeled as the rejected IAT experiment.
+The latest exact no-PDB round-three run selected **717 artifacts**, and the manifest build emitted **82 errors across 49 function translation units**, zero header errors, and **180 warnings**. The build did not succeed. The preceding round-two **115 errors / 56 units / 180 warnings** baseline remains intact below; round three removes 33 error instances and 7 affected units, with no new error identities and no warning-count change. Earlier 120/60/180, 131/67/177, 130/66, 132/67, 144/70, 187/89, 243/103, 260/110, and 328/120 inventories remain historical evidence, with 260/110 still labeled as the rejected IAT experiment.
 
 The project has no PDB. The no-PDB Ghidra reports at [`tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb) are comparison evidence, not a requirement that oracle output itself compile. Error groups are compiler symptoms, not asserted root causes.
 
-## Latest Verification: 2026-11-22 01:38 UTC (Third Exact No-PDB Verification)
+## Latest Verification: 2026-11-22 17:57 UTC (Round-Three Exact No-PDB Verification)
+
+### Fresh Profile And Regeneration
+
+The exact frontend command `pnpm run dev:extension:test_analyzers_integration_no_pdb` was invoked twice from `C:\RE\re-vscode`. Attempt one exited 1 because round-two PID 37696 held `C:\RE\re\build\recode-backend.exe` and `abseil_dll.dll`. After confirming PID 37696 still owned that exact path and served the round-two RPC instance, only that authorized process was stopped. The retry shell returned `Unknown: ChildProcess.kill`; independent verification confirmed new executable `C:\RE\re\build\recode-backend.exe` (19,541,504 bytes, 2026-11-22 17:42:53 UTC), PID 25416, and live RPC instance `op_bea92325cc80278bcdf6f6e980d49f01` on `C:\RE\re`. The separate materialized-global-init-plan worktree process was not changed. `project/status` reported the intended existing project open and analysis-ready, ID `migration-project-664758088251100`; recursive search found zero `.pdb` files.
+
+The fresh executable is newer than the frozen round-three inputs: `materialization_service.cppm` and the two RPC artifact builder sources were timestamped 17:37:07 UTC, and `decompiler_service.cppm` was timestamped 17:32:03 UTC. The executable timestamp is 17:42:53 UTC. The executable confirmation was posted on the board.
+
+Four bounded `workspace/load` pages returned 395 catalog functions. Force-native decompilation accepted **343/343** unique internal functions, skipped zero external functions, and returned zero unknown IDs; the task list verified all 343 completed after the executable timestamp. Eight bounded `taskQueue/enqueueSourceFilePage(limit=100)` requests admitted all **717** materialized source/header paths at revision 4649. All eight coordinators completed, with seven pages at 100/100 and the last at 17/17; the queue was idle with no pending, running, retry, or failed work.
+
+The existing project manifest [`materialized_sources.json`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/materialized_sources.json>) remained `mode: all`, `includeAllHeaders: true`, and without path rules. C: had **11,161,542,656 bytes free** immediately before compilation, matching the user's approximately 10.5 GiB estimate. `cmd.exe /d /c recode\build\build_materialized_sources.bat` ran once from `C:\RE\projects\test_analyzers_integration_no_pdb`, selected all 717 files, exited **1** in **11.661 seconds**, and wrote the full round-three transcript to `C:\RE\projects\test_analyzers_integration_no_pdb\recode\build\no-pdb-round3-2026-11-22.log` (77,700 bytes, 17:57:02 UTC). Round-one, round-two, and earlier logs remain separate and unchanged.
+
+### Compiler Delta From Round Two
+
+Round three reports **82 errors in 49 function `.cpp` translation units**, zero header errors, and **180 warnings**. Exact `(code,file,message)` groups fell from 79 to 66: **zero added** and **13 removed** identities, accounting for 33 fewer error instances. By code:
+
+| Compiler code | Round three | Round-two baseline | Delta |
+| --- | ---: | ---: | ---: |
+| C2065 | 3 | 3 | 0 |
+| C2440 | 43 | 49 | -6 |
+| C2446 | 0 | 19 | -19 |
+| C2660 | 29 | 37 | -8 |
+| C2664 | 7 | 7 | 0 |
+| **Total errors** | **82** | **115** | **-33** |
+| Warnings | 180 | 180 | 0 |
+| Affected function `.cpp` units | 49 | 56 | -7 |
+| Header errors | 0 | 0 | 0 |
+
+All **19** round-two `C2446` pointer/integer comparisons are absent from round three: 1 in `FUN_140002DA0.cpp`, 13 in `FUN_1400049F0.cpp`, and 5 in `FUN_140004AFC.cpp`. The remaining `C2440` at `FUN_140006690.cpp:39:51` is unchanged: `re::subpiece::Result` cannot initialize `excpt_h::EXCEPTION::RECORD *` at `wStack_b8.ExceptionRecord`.
+
+The 13 removed `(code,file,message)` identities represent these compiler-error instance counts:
+
+| Count | Round-two diagnostic no longer emitted |
+| ---: | --- |
+| 1 | `C2440` void to `WinDef_h::DWORD` at `FUN_140001C30.cpp:93:36`. |
+| 2 | `C2440` void to `WinDef_h::BOOL` at `FUN_140002CE8.cpp:28:24`, `32:28`. |
+| 1 | `C2440` void to `winnt_h::PVOID` at `FUN_140002E24.cpp:24:27`. |
+| 1 | `C2440` `static_cast` from void to `Demangler::acrt::ptd *` at `FUN_140002E68.cpp:33:16`. |
+| 1 | `C2440` `static_cast` from void to `Demangler::acrt::ptd *` at `FUN_140002EF8.cpp:23:14`. |
+| 19 | The three `C2446` groups in `FUN_140002DA0.cpp`, `FUN_1400049F0.cpp`, and `FUN_140004AFC.cpp`. |
+| 4 | `C2660` `FUN_140003ca0` does not take 2 arguments; four calls in `FUN_140002CE8.cpp`. |
+| 1 | `C2660` `FUN_140003c8c` does not take 1 argument in `FUN_140002E24.cpp`. |
+| 1 | `C2660` `FUN_140003c8c` does not take 1 argument in `FUN_140002E68.cpp`. |
+| 1 | `C2660` `FUN_140003c8c` does not take 1 argument in `FUN_140002EF8.cpp`. |
+| 1 | `C2660` `FUN_140003ca8` does not take 3 arguments at `FUN_140009708.cpp:47:5`. |
+
+### Migrated Wrappers And Consumers
+
+| Wrapper/consumer | Fresh materialized output and compiler evidence |
+| --- | --- |
+| `FUN_140003C8C` / `FlsGetValue` | Declaration and definition now use `PVOID __stdcall FUN_140003c8c(DWORD)` and call `KERNEL32_DLL::FlsGetValue(dwFlsIndex)`. Consumers `FUN_140002E24`, `FUN_140002E68`, and `FUN_140002EF8` call it with the TLS index; the prior three `C2660` arity errors and associated `C2440` conversion errors are gone. |
+| `FUN_140003CA0` / `FlsSetValue` | Declaration and definition now use `BOOL __stdcall FUN_140003ca0(DWORD, PVOID)` and call `KERNEL32_DLL::FlsSetValue(dwFlsIndex, lpFlsData)`. All four two-argument calls in `FUN_140002CE8` compile; its prior four `C2660` and two void-to-BOOL `C2440`s are gone. |
+| `snapshot::kernel_api_tail` | `FUN_1400015C0` now declares/defines `DWORD __stdcall kernel_api_tail(void)` and calls `KERNEL32_DLL::GetCurrentProcessId()`. `FUN_140001C30` consumes the returned DWORD; the previous void-to-DWORD `C2440` is gone. |
+| `FUN_140003CA8` / `InitializeCriticalSectionEx` | The generated wrapper now takes `LPCRITICAL_SECTION, DWORD, DWORD` and returns `BOOL`; `FUN_140009708` calls it with the critical-section address, spin count 4000, and flags 0. Its prior `C2660` is gone. |
+| `FUN_140006690` | The `ExceptionRecord` `C2440` remains as described above; round-three does not claim this field boundary is fixed. |
+
+Concise counters: **343/343** internal functions decompiled; **717/717** paths refreshed and selected; **33** error instances removed; **19/19** `C2446`s removed; **14** migrated-wrapper/consumer errors removed (six `C2440`, eight `C2660`); **0** new error identities; **1** `FUN_140006690` pointer-field `C2440` remains. The generated no-PDB project still does not compile. No application source or manifest was modified by this verification.
+
+## Prior Verification: 2026-11-22 17:31 UTC (Round-Two Independent Verification)
+
+### Fresh Profile And Source Snapshot
+
+The exact frontend command `pnpm run dev:extension:test_analyzers_integration_no_pdb` was invoked twice from `C:\RE\re-vscode`. The first attempt exited 1 because prior round-one PID 52004 held `C:\RE\re\build\recode-backend.exe` and `abseil_dll.dll`; after rechecking that exact executable path and live RPC instance, only the explicitly authorized previous-profile PID was stopped. The retry's shell returned `Unknown: ChildProcess.kill`, so the wrapper result was treated as ambiguous. Independent checks confirmed the rebuilt 19,534,848-byte executable at `C:\RE\re\build\recode-backend.exe`, timestamped **2026-11-22 17:15:34 UTC**, new PID 37696, and live RPC instance `op_a3f42e407d00ea43772e46cd67eb356a` on `C:\RE\re`. The intended project was open/ready as `migration-project-664758088251100` at `C:\RE\projects\test_analyzers_integration_no_pdb`; a recursive project search found zero `.pdb` files.
+
+At profile invocation, the latest frozen round-two source timestamp was approximately 17:03 UTC (`materialization_service.cppm` was 17:03:23 UTC); the executable is later. A post-launch inspection found `services/decompiler/decompiler_service.cppm` with a 17:20:43 UTC timestamp, later than the executable. That file change occurred after the round-two binary was produced and is outside the verified binary snapshot; the run proceeded on the built round-two executable without another relink. The executable confirmation was posted on the shared board immediately.
+
+### Fresh Regeneration And Compile
+
+Four bounded `workspace/load` pages returned **395** catalog functions. Forced native decompilation admitted **343/343** unique internal functions (zero external skipped, zero unknown IDs); latest task records verified all 343 completed after the executable timestamp. Eight bounded `taskQueue/enqueueSourceFilePage(limit=100)` requests admitted all **717** generated source/header paths at project revision 4649 (seven pages of 100 and one of 17). All eight coordinators completed and the queue was idle with zero pending/running/retry/failed tasks.
+
+The preserved project manifest [`materialized_sources.json`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/materialized_sources.json>) remained `mode: all`, `includeAllHeaders: true`, and without path rules. From `C:\RE\projects\test_analyzers_integration_no_pdb`, `cmd.exe /d /c recode\build\build_materialized_sources.bat` exited **1** in **13.441 seconds**; CMake selected all **717** read-only source/header files. Full round-two MSVC output is retained at `C:\RE\projects\test_analyzers_integration_no_pdb\recode\build\no-pdb-round2-2026-11-22.log` (87,581 bytes, 17:31:47 UTC). Round-one `no-pdb-round1-2026-11-22.log` and earlier baseline logs remain separate and unchanged.
+
+Round two reports **115 errors in 56 function `.cpp` translation units**, zero header errors, and **180 warnings**. Exact `(code,file,message)` groups fell from 84 to 79; five exact identities from round one are absent and no new identities were introduced. Counts by compiler code:
+
+| Compiler code | Round two | Round-one baseline | Delta |
+| --- | ---: | ---: | ---: |
+| C2065 | 3 | 3 | 0 |
+| C2440 | 49 | 50 | -1 |
+| C2446 | 19 | 23 | -4 |
+| C2660 | 37 | 37 | 0 |
+| C2664 | 7 | 7 | 0 |
+| **Total errors** | **115** | **120** | **-5** |
+| Warnings | 180 | 180 | 0 |
+| Affected function `.cpp` units | 56 | 60 | -4 |
+| Header errors | 0 | 0 | 0 |
+
+Exact round-one identities absent from the round-two compiler log:
+
+| Count | Prior diagnostic no longer emitted |
+| ---: | --- |
+| 1 | `C2440` `'=': cannot convert from 'undefined8 *' to 'undefined8'` in `FUN_140006A70.cpp` (the same translation unit now compiles without a diagnostic). |
+| 1 | `C2446` `'!='`: `winnt_h::HANDLE` to `uintptr_t` in `FUN_14000B21C.cpp`. |
+| 1 | `C2446` `'=='`: `winnt_h::HANDLE` to `uintptr_t` in `FUN_14000B21C.cpp`. |
+| 1 | `C2446` `'<'`: `winnt_h::HANDLE` to `uintptr_t` in `FUN_14000B270.cpp`. |
+| 1 | `C2446` `'<'`: `winnt_h::HANDLE` to `uintptr_t` in `FUN_14000B28C.cpp`. |
+
+The **19 remaining `C2446` errors** are pointer/integer comparison mismatches: 1 in `FUN_140002DA0.cpp`, 13 in `FUN_1400049F0.cpp`, and 5 in `FUN_140004AFC.cpp`, all comparing `uintptr_t` with `WinDef_h::LPVOID`. The requested `FUN_140006690.cpp:39:51` `C2440` also remains: `re::subpiece::Result` cannot initialize `excpt_h::EXCEPTION::RECORD *` at `wStack_b8.ExceptionRecord`.
+
+### Switch-Case Stores And Counters
+
+Fresh `FUN_140006A70.cpp` contains two switch statements with **25 case labels**: the first has 16 labels and **32 memory stores**, and the second has 9 labels and **9 memory stores**, for **41 switch-case stores** total. The previous `C2440` in this function is absent from the round-two transcript; the current generated translation unit is error-free. The materializer regression fixture [`DoesNotTreatDereferencedPointerStoresAsPointerAssignments`](../services/source_materialization/tests/source_text_rewriter_tests.cppm) separately encodes and asserts preservation of **two** dereferenced stores under `case 0` and `default`; this task did not rerun that unit test, while the user reports the focused E2E passed. The relevant rewrite guard treats a single colon as a label, not a qualified C++ type separator (`source_text_rewriter.cppm` around lines 5754-5775).
+
+Concise round-two counters: **343/343** internal functions completed; **717/717** indexed source paths refreshed; **717** paths selected by the manifest compile; **5** errors removed; **4** `C2446` comparisons removed; **0** new exact diagnostics; **1** requested `FUN_140006690` field error remains; **41** case stores in the refreshed switch-heavy function. One optional Tempo search using the task operation ID returned no traces, so no runtime stack-store telemetry values are asserted here; compiler/task/source counters above are directly verified.
+
+The generated no-PDB project still does not compile. No application code or manifest was changed by this verification.
+
+## Prior Verification: 2026-11-22 17:04 UTC (Round-One Independent Verification)
+
+### Fresh Profile And Source Generation
+
+The exact frontend command `pnpm run dev:extension:test_analyzers_integration_no_pdb` was invoked twice from `C:\RE\re-vscode`. The first attempt exited 1 because PID 35620 locked `C:\RE\re\build\recode-backend.exe` and `abseil_dll.dll`; after rechecking its exact process image and live project RPC identity, only that explicitly authorized previous-profile PID was stopped. The retry's shell returned `Unknown: ChildProcess.kill`, so its exit status was not treated as authoritative. Independent checks established the rebuilt executable at `C:\RE\re\build\recode-backend.exe` (19,515,904 bytes; 2026-11-22 16:48:04 UTC), new PID 52004, live RPC instance `op_4db7f5843525a8fdb12617bda83430b0`, and the intended project open and analysis-ready at `C:\RE\projects\test_analyzers_integration_no_pdb`, ID `migration-project-664758088251100`. A recursive project search found zero `.pdb` files.
+
+The executable timestamp was compared with source timestamps captured before the profile build: `services/decompiler/decompiler_service.cppm` was 16:37:47 UTC; the materialization sources [`materialization_service.cppm`](../services/source_materialization/src/materialization_service.cppm), [`source_text_rewriter.cppm`](../services/source_materialization/src/source_text_rewriter.cppm), and [`text_builder.cppm`](../services/source_materialization/src/text_builder.cppm) were 16:30 UTC. The executable is newer than all of those round-one source inputs. Subsequent 16:56/16:59 materializer edits were round-two work and occurred after this executable was produced; they are not part of this frozen round-one binary.
+
+Four bounded `workspace/load` pages returned all **395** catalog functions. Forced native decompilation admitted **343/343** unique internal functions, skipped zero external functions, and reported zero unknown IDs. Task records verified all 343 latest runs completed after the new executable timestamp. `project/status` remained ready and the task queue was idle with zero pending/running/retry/failed work.
+
+Eight bounded `taskQueue/enqueueSourceFilePage(limit=100)` requests admitted and refreshed all **717** generated source/header paths at project revision 4649 (seven pages of 100 and one of 17). All eight fresh coordinators completed, with 717/717 aggregate progress and no remaining queue work. The preserved project manifest [`materialized_sources.json`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/materialized_sources.json>) was `mode: all`, `includeAllHeaders: true`, and had no path rules; CMake confirmed **717 read-only source/header files** selected.
+
+### Round-One Compile
+
+From `C:\RE\projects\test_analyzers_integration_no_pdb`, `cmd.exe /d /c recode\build\build_materialized_sources.bat` ran once, exited **1** in **10.430 seconds**, and selected all 717 manifest paths. The full MSVC output is retained at `C:\RE\projects\test_analyzers_integration_no_pdb\recode\build\no-pdb-round1-2026-11-22.log` (89,078 bytes). The prior 131-error transcript `no-pdb-baseline-2026-11-22.log` (92,280 bytes, 16:37:56 UTC) remains separate and unchanged. Both logs and the build tree are on C:.
+
+The fresh build has **120 errors in 60 function `.cpp` translation units**, zero header errors, and **180 warnings**. These are compiler-error counts, not unique message-group counts. The exact `(code,message)` group count is 49, versus 52 previously; exact `(code,file,message)` groups are 84, versus 92. Counts by code:
+
+| Compiler code | Round one | 131-error baseline | Delta |
+| --- | ---: | ---: | ---: |
+| C2065 | 3 | 3 | 0 |
+| C2440 | 50 | 55 | -5 |
+| C2446 | 23 | 23 | 0 |
+| C2660 | 37 | 35 | +2 |
+| C2664 | 7 | 15 | -8 |
+| **Total errors** | **120** | **131** | **-11** |
+| Warnings | 180 | 177 | +3 |
+| Affected function `.cpp` units | 60 | 67 | -7 |
+| Header errors | 0 | 0 | 0 |
+
+The exact diagnostic identity comparison uses `(compiler code, source file, full compiler message)` and ignores source line shifts. **111 error instances** retain their prior identity; **9** are new or reworded identities and **20** previously emitted identities are absent. This accounts for the 120-versus-131 total without treating every changed conversion target as a fixed error. The full current locations remain available in the round-one transcript; the 131-error grouped location inventory remains in the prior-verification section below.
+
+New or reworded exact diagnostics:
+
+| Count | Round-one diagnostic and location |
+| ---: | --- |
+| 1 | `C2440` void to `WinDef_h::DWORD`; `FUN_140001C30.cpp:93:36` (prior message at the same site said `undefined8`). |
+| 2 | `C2440` void to `WinDef_h::BOOL`; `FUN_140002CE8.cpp:28:24`, `32:28` (prior messages at the corresponding sites said `undefined8`). |
+| 1 | `C2440` void to `winnt_h::PVOID`; `FUN_140002E24.cpp:24:27` (prior message at this site said `int8`). |
+| 1 | `C2440` `static_cast` from void to `Demangler::acrt::ptd *`; `FUN_140002E68.cpp:33:16` (reworded from `type cast`). |
+| 1 | `C2440` `static_cast` from void to `Demangler::acrt::ptd *`; `FUN_140002EF8.cpp:23:14` (reworded from `type cast`). |
+| 1 | `C2660` `FUN_140003c8c` does not take 1 argument; `FUN_140002E24.cpp:24:14`. |
+| 1 | `C2660` `FUN_140003c8c` does not take 1 argument; `FUN_140002E68.cpp:33:51`. |
+| 1 | `C2660` `FUN_140003c8c` does not take 1 argument; `FUN_140002EF8.cpp:23:49`. |
+
+Prior exact diagnostics no longer present:
+
+| Count | Baseline diagnostic/location absent from round one |
+| ---: | --- |
+| 1 | `C2440` void to `undefined8`; `FUN_140001C30.cpp:93:36` (same site now targets `DWORD`). |
+| 2 | `C2440` void to `undefined8`; `FUN_140002CE8.cpp:27:24`, `31:28` (same assignments now target `BOOL`). |
+| 1 | `C2440` void to `int8`; `FUN_140002E24.cpp:23:26` (same result path now targets `PVOID`). |
+| 1 | `C2440` `type cast` from void to `Demangler::acrt::ptd *`; `FUN_140002E68.cpp:33:16` (now rendered as `static_cast`). |
+| 1 | `C2440` `type cast` from void to `Demangler::acrt::ptd *`; `FUN_140002EF8.cpp:23:14` (now rendered as `static_cast`). |
+| 1 | `C2660` `FUN_140006690` does not take 11 arguments; `FUN_140007618.cpp:33:3` (its current 11-argument caller now matches the declaration). |
+| 1 | `C2440` HANDLE to `uintptr_t`; `FUN_140005400.cpp:17:47`. |
+| 1 | `C2440` HANDLE to `uintptr_t`; `FUN_14000B21C.cpp:21:35`. |
+| 1 | `C2440` HANDLE to `uintptr_t`; `FUN_14000B28C.cpp:29:35`. |
+| 2 | `C2440` `uintptr_t` to `int8 *`; `FUN_140009A08.cpp:32:26`, `33:17`. |
+| 1 | `C2664` `HeapAlloc` argument 1 `uintptr_t` to `HANDLE`; `FUN_140003560.cpp:36:30`. |
+| 1 | `C2664` `HeapFree` argument 1 `uintptr_t` to `HANDLE`; `FUN_1400035E0.cpp:26:48`. |
+| 1 | `C2664` `HeapAlloc` argument 1 `uintptr_t` to `HANDLE`; `FUN_140004CB0.cpp:34:30`. |
+| 1 | `C2664` `HeapReAlloc` argument 1 `uintptr_t` to `HANDLE`; `FUN_140005BD0.cpp:41:34`. |
+| 1 | `C2664` `CloseHandle` argument 1 `uintptr_t` to `HANDLE`; `FUN_14000B270.cpp:18:19`. |
+| 1 | `C2664` `CloseHandle` argument 1 `uintptr_t` to `HANDLE`; `FUN_14000B28C.cpp:26:21`. |
+| 2 | `C2664` `WriteConsoleW` argument 1 `uintptr_t` to `HANDLE`; `FUN_14000B28C.cpp:22:25`, `31:27`. |
+
+These are exact-message deltas; several are same-site type/message replacements, not equivalent to a source path becoming error-free. All diagnostics not listed in either delta table match the prior log's compiler code, file, and full message, though source line positions can move.
+
+### Requested Output Comparisons
+
+| Target | Round-one output and compile evidence |
+| --- | --- |
+| `FUN_140006690` | Its header and definition now agree on the 11-parameter declaration. The previous `FUN_140007618` 11-argument `C2660` is gone. `FUN_1400076EC.cpp:217` still calls it with only four arguments (`C2660`); the [oracle report](../tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb/FUN_1400076EC.md) shows the 11-argument call. The independent `C2440` at `FUN_140006690.cpp:39:51` remains: `re::subpiece::Result` is assigned to `excpt_h::EXCEPTION::RECORD *`. |
+| `FUN_140003C8C` and consumers | The generated wrapper still declares/defines `void_t FUN_140003c8c(void)` and calls `unverified_call_target` through zero-initialized `DAT_14000c0d8`. The [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb/FUN_140003C8C.md) identifies a thunk `PVOID __stdcall FlsGetValue(DWORD)` at IAT slot `0x14000c0d8`. Consumers `FUN_140002E24`, `FUN_140002E68`, and `FUN_140002EF8` now pass the TLS index but the wrapper remains no-argument/void, producing the three new `C2660`s plus their pointer/result `C2440`s. |
+| `FUN_140003CA0` and `FUN_140002CE8` | The generated wrapper still declares/defines `void_t FUN_140003ca0(void)` with an unverified call through zero-initialized `DAT_14000c0e0`; the [oracle](../tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb/FUN_140003CA0.md) identifies `BOOL __stdcall FlsSetValue(DWORD, PVOID)` at that IAT slot. `FUN_140002CE8` still makes four two-argument wrapper calls (`C2660`) and has two void-to-BOOL result diagnostics (`C2440`). The latter messages changed target spelling from `undefined8` to `BOOL`, not the runtime wrapper ABI. |
+| `FUN_1400015C0` | The snapshot helper remains `void_t kernel_api_tail(void)` and an unverified no-argument call through zero-initialized `DAT_14000c010`; no compiler diagnostic is associated with this stub. |
+| `DAT_` fallback boundaries | `FUN_140006690.cpp` preserves verified 16-byte byte arrays for `DAT_140010dc0` through `DAT_140010e40`; `DAT_140010e50` and stack-cookie `DAT_1400177e0` remain zero-initialized `uintptr_t` placeholders. Imported slots `DAT_14000c0d8/e0` likewise remain scalar zero-initialized `uintptr_t` values cast to `void (*)(void)`, rather than pointer-typed IAT declarations. The `DAT_140010dc0` `subpiece<8,8>` assigned to the `ExceptionRecord` pointer boundary is still not C++-type compatible. |
+
+The full current log, retained prior log, materialized project, and all 717 generated paths are under `C:\RE\projects\test_analyzers_integration_no_pdb\recode`; no application source or project manifest was modified by this verification. The backend startup log was not inspected because the optional check did not affect the requested compiler baseline.
+
+## Prior Verification: 2026-11-22 16:37 UTC (Fresh Exact No-PDB Verification)
+
+The exact frontend command `pnpm run dev:extension:test_analyzers_integration_no_pdb` was invoked once from `C:\RE\re-vscode`. The command wrapper returned `Unknown: ChildProcess.kill`, not a reliable exit status. Independent verification established that the newly rebuilt `C:\RE\re\build\recode-backend.exe` was 19,509,248 bytes with timestamp 2026-11-22 16:24:19 UTC, process PID 35620, and live RPC instance `op_9d56a390760aead4c4a5552ef6ab07e2` for worktree `C:\RE\re`. `project/status` reported the intended project open and ready at `C:\RE\projects\test_analyzers_integration_no_pdb`, project ID `migration-project-664758088251100`; a recursive project search found zero `.pdb` files. The fresh run used the current checkout, not a cached compiler baseline.
+
+Four bounded `workspace/load` pages returned all **395** catalog functions. One `taskQueue/enqueueFunctions` request with `forceNativeDecompilation=true` accepted all **343** unique internal `FUN_140...` functions, skipped 0 external functions, and reported 0 unknown IDs. The indexed decompile task page verified all 343 latest runs completed after the fresh backend timestamp; `taskQueue/status` reported 343 eligible functions, zero pending functions, and ready backfill at revision 4649.
+
+Eight bounded `taskQueue/enqueueSourceFilePage(limit=100)` requests refreshed all **717** indexed generated paths at revision 4649 (100 files in each of seven pages and 17 in the last). All eight fresh `source_refresh` coordinators completed, including 100/100 progress for seven pages and 17/17 for the last. The final queue had zero pending, running, retry-wait, or failed work. The project manifest [`materialized_sources.json`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/materialized_sources.json>) selected `mode: all`, `includeAllHeaders: true`, and no path rules; the template is [`materialized_sources.json.in`](../sdk/patch/materialized_sources.json.in). CMake confirmed **717 read-only source/header files** selected.
+
+From `C:\RE\projects\test_analyzers_integration_no_pdb`, `cmd.exe /d /c recode\build\build_materialized_sources.bat` exited **1** after **10.441 seconds**. The complete MSVC output is retained at `C:\RE\projects\test_analyzers_integration_no_pdb\recode\build\no-pdb-baseline-2026-11-22.log` (92,280 bytes); all generated artifacts and the build tree are under the project `recode/` directory on C:. There were **131 errors across 67 function translation units**, zero header errors, and **177 warnings**. Warnings are reported separately and are not counted as errors.
+
+| Compiler code | Current errors | Prior 130/66 run | Change |
+| --- | ---: | ---: | ---: |
+| C2065 | 3 | 3 | 0 |
+| C2440 | 55 | 54 | +1 |
+| C2446 | 23 | 23 | 0 |
+| C2660 | 35 | 35 | 0 |
+| C2664 | 15 | 15 | 0 |
+| **Total errors** | **131** | **130** | **+1** |
+
+The current output has **52 exact `(code, message)` groups**. The retained prior 130-error table below contains the other groups and locations; compared with it, the fresh log adds one group and has the following location/message changes:
+
+| Fresh compiler diagnostic | Count | Current location | Difference from prior inventory |
+| --- | ---: | --- | --- |
+| `C2440`: `'=': cannot convert from 'undefined8 *' to 'undefined8'` | 1 | `functions/FUN_140006A70/FUN_140006A70.cpp:126:54` | New diagnostic group; this function translation unit raises the affected-unit total from 66 to 67. |
+| `C2664`: `_updatetlocinfoEx_nolock` cannot convert argument 2 from `uintptr_t` to `uint8_t **` | 1 | `functions/FUN_14000396C/FUN_14000396C.cpp:27:15` | Same location and code as the prior run; the rendered parameter spelling is now `uint8_t **` instead of `undefined1 **`. |
+| `C2664`: `FUN_140003e08` cannot convert argument 2 from `undefined4 [2]` to `int4 *` | 1 | `functions/FUN_140004384/FUN_140004384.cpp:192:11` | Prior location was line 194, column 11. |
+| `C2440`: `Demangler::__crt_multibyte_data *` to `uintptr_t` | 1 | `functions/FUN_140004384/FUN_140004384.cpp:194:29` | Prior location was line 196, column 29. |
+| `C2440`: `void_t` to `undefined8` | 1 | `functions/FUN_14000A1BC/FUN_14000A1BC.cpp:222:26` | Prior location was line 223, column 26. |
+| `C2440`: `void_t` to `undefined8` | 1 | `functions/FUN_14000A874/FUN_14000A874.cpp:65:26` | Prior location was line 66, column 26. |
+
+All other error groups and locations in the retained **130/66** table below match the fresh compiler transcript. The prior run's log and full table are not replaced; the fresh log above is the authoritative current diagnostic record.
+
+| Run | Errors | Function units | Warnings | Change from current run |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh exact run (2026-11-22 16:37 UTC) | 131 | 67 | 177 | — |
+| Prior exact run (2026-11-22 01:38 UTC) | 130 | 66 | 177 | -1 error, -1 unit |
+| Prior mapped-byte run | 132 | 67 | 177 | +1 error, 0 units |
+
+The generated no-PDB project still does not compile. The task is diagnostic/report maintenance only; no code fixes were made.
+
+## Prior Verification: 2026-11-22 01:38 UTC (Third Exact No-PDB Verification)
 
 The exact profile command `pnpm run dev:extension:test_analyzers_integration_no_pdb` was invoked twice from `C:\RE\re-vscode`. The first attempt reached the backend build but could not overwrite `C:\RE\re\build\recode-backend.exe` and `abseil_dll.dll` because the prior profile backend held them open. Rechecked PID 17256's process record and confirmed its sole image was exactly `C:\RE\re\build\recode-backend.exe`; stopped only that PID. The retry returned `Unknown: ChildProcess.kill`, so its shell result was not treated as a successful exit status. Independent discovery confirmed the live current-tree instance `op_3325f950c3f3630bee0a875cb0a817bc`, PID 73512, using `C:\RE\re\build\recode-backend.exe` (19,442,688 bytes; filesystem timestamp 2026-11-22 01:31:21 UTC). `project/status` and bounded `workspace/load` pages confirmed the open/ready no-PDB project `C:\RE\projects\test_analyzers_integration_no_pdb`, project ID `migration-project-664758088251100`, and 395 catalog functions. The project tree contains no `.pdb` files. The backend startup log reported both global logging-level and component-override sources as `dotenv`; startup also restored revision 4649 from the verified SQLite checkpoint without replaying the event history.
 

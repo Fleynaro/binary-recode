@@ -2106,6 +2106,31 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
         << materialized_header;
 }
 
+/// Checks that an unmarked standalone translation unit can regenerate its exact native prototype. Storage
+/// initializers precede the definition, so mistaking either initializer for the body produces a false void stub.
+TEST(SourceMaterializationTypeRendering, RecoversPrototypeAfterGeneratedStorageInitializers) {
+    const core::FunctionSnapshot function{.name = "decode_bytes", .namespace_name = "sample"};
+    const source::GeneratedSourceTextContext context{};
+    const std::string definition{
+        "#include \"types/builtins.h\"\n"
+        "inline ::std::uintptr_t DAT_401000{};\n"
+        "inline unsigned char* DAT_401008{}; // ReCode verified native pointer fallback\n"
+        "inline constexpr unsigned char DAT_401010[]{0x12, 0xef}; // ReCode verified native byte storage\n"
+        "\nnamespace sample {\n"
+        "/* WARNING: native type inference was partial */\n"
+        "uint4 __fastcall decode_bytes(uint4 index,\n"
+        "                             uint4 limit)\n"
+        "{ return index < limit ? DAT_401010[index] : 0; }\n"
+        "} // namespace sample\n"};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, definition, std::nullopt, context);
+    EXPECT_NE(header.find("uint4 __fastcall decode_bytes(uint4 index,"), std::string::npos) << header;
+    EXPECT_NE(header.find("uint4 limit);"), std::string::npos) << header;
+    EXPECT_EQ(header.find("void decode_bytes();"), std::string::npos) << header;
+    EXPECT_EQ(header.find("DAT_401010"), std::string::npos) << header;
+}
+
 TEST(SourceMaterializationTypeRendering, KeepsHiddenReturnPrototypeConsistentWithGeneratedBodyName) {
     core::FunctionSnapshot function;
     function.name = "build_result";

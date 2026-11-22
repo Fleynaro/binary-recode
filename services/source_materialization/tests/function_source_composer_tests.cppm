@@ -125,12 +125,13 @@ TEST(SourceMaterializationFunctionSource, RewritesVerifiedImportsAtTheTranslatio
 }
 
 /// Ordinary function publication must use canonical parameter and global types before writing a standalone file.
-/// The scenario covers a pointer alias parameter, a native stable-ID local, and an already-compatible field.
+/// The scenario covers a pointer alias parameter, a native stable-ID local, and both matching and partial-width
+/// byte stores to an aliased pointer field.
 TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversions) {
     const service::SourceMaterializationService renderer;
     const std::array types{
         core::DataTypeDescriptor{.id = "address", .name = "uint8", .kind = core::DataTypeKind::unsigned_integer},
-        core::DataTypeDescriptor{.id = "ptr", .name = "address_ptr", .kind = core::DataTypeKind::pointer,
+        core::DataTypeDescriptor{.id = "ptr", .name = "address_ptr", .kind = core::DataTypeKind::pointer, .size = 8,
                                  .element_type = "address"},
         core::DataTypeDescriptor{.id = "alias", .name = "Handle", .kind = core::DataTypeKind::typedef_type,
                                  .element_type = "ptr"},
@@ -149,6 +150,9 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
                      "  local = ::data::entries[(int8)index[0] >> 2][2].value;\n"
                      "  platform::Use(reinterpret_cast<Handle>(123U), entry->value);\n"
                      "  platform::Use(out, entry->pointer);\n"
+                     "  entry->pointer = re::subpiece<0U, 8U>(data);\n"
+                     "  entry->pointer = re::subpiece<0U, 4U>(data);\n"
+                     "  entry->value = re::subpiece<0U, 8U>(data);\n"
                      "}";
     request.function_name = "f";
     request.expression_roots = {{"out", "alias"}, {"entry", "row"}, {"data::entries", "table"}};
@@ -170,6 +174,77 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
     EXPECT_TRUE(result->source.contains(
         "platform::Use(reinterpret_cast<Handle>(123U), reinterpret_cast<Handle>(entry->value));")) << result->source;
     EXPECT_TRUE(result->source.contains("platform::Use(out, entry->pointer);")) << result->source;
+    EXPECT_TRUE(result->source.contains(
+        "entry->pointer = reinterpret_cast<decltype(entry->pointer)>(static_cast<uint8>(re::subpiece<0U, 8U>(data)));"))
+        << result->source;
+    EXPECT_TRUE(result->source.contains("entry->pointer = re::subpiece<0U, 4U>(data);")) << result->source;
+    EXPECT_TRUE(result->source.contains("entry->value = re::subpiece<0U, 8U>(data);")) << result->source;
+}
+
+/// Checks both directions at the boundary between native address bits and a verified pointer ABI. The composer
+/// must use its own preamble declaration as evidence without changing a compatible pointer or integer use.
+TEST(SourceMaterializationFunctionSource, UsesFallbackAddressStorageAtVerifiedPointerBoundaries) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void update(void* live) {\n"
+                     "  void* cached;\n"
+                     "  address_cell = platform::Acquire();\n"
+                     "  cached = address_cell;\n"
+                     "  platform::Consume(address_cell);\n"
+                     "  platform::Consume(live);\n"
+                     "  address_cell = address_cell + 1;\n"
+                     "  unrelated = platform::Acquire();\n"
+                     "}";
+    request.function_name = "update";
+    request.implicit_global_integer_names = {"address_cell"};
+    request.imported_function_calls = {
+        {"Acquire", "platform::Acquire", "platform", "types/libs/platform.h"},
+        {"Consume", "platform::Consume", "platform", "types/libs/platform.h",
+         {"void*"}, {false}, {true}}};
+    request.imported_function_calls.front().pointer_return = true;
+    request.imported_function_calls.back().void_pointer_parameters = {true};
+
+    const auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(result.has_value());
+    const auto& text = result->source;
+    EXPECT_TRUE(text.contains("address_cell = reinterpret_cast<decltype(address_cell)>(platform::Acquire());")) << text;
+    EXPECT_TRUE(text.contains("cached = reinterpret_cast<decltype(cached)>(address_cell);")) << text;
+    EXPECT_TRUE(text.contains("platform::Consume(reinterpret_cast<void*>(address_cell));")) << text;
+    EXPECT_TRUE(text.contains("platform::Consume(live);")) << text;
+    EXPECT_TRUE(text.contains("address_cell = address_cell + 1;")) << text;
+    EXPECT_TRUE(text.contains("unrelated = platform::Acquire();")) << text;
+}
+
+/// Mixed native address comparisons need an explicit pointer-to-bits conversion, not pointer ordering or a
+/// guessed reinterpretation of numeric-only operands. Both operand orders and switch-label separation matter.
+TEST(SourceMaterializationFunctionSource, ComparesVerifiedPointerOperandsAsAddressBits) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "bool test(void* ptr, uint8 index, uint8 unverified) {\n"
+                     "  if (ptr != address_cell) return false;\n"
+                     "  if (*(void**)(index + 8) == address_cell) return false;\n"
+                     "  if (address_cell < (abi::Handle)0xffffffffffffffff) return false;\n"
+                     "  if (unverified != ptr) return false;\n"
+                     "  if (address_cell + 1 < index) return false;\n"
+                     "  return address_cell != index;\n"
+                     "}";
+    request.function_name = "test";
+    request.implicit_global_integer_names = {"address_cell"};
+    request.imported_function_calls = {{"Consume", "abi::Consume", "abi", "types/libs/abi.h",
+                                        {"::abi::Handle"}, {false}, {true}}};
+
+    const auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(result->source.contains("reinterpret_cast<::std::uintptr_t>(ptr) != address_cell")) << result->source;
+    EXPECT_TRUE(result->source.contains("reinterpret_cast<::std::uintptr_t>(*(void**)(index + 8)) == address_cell"))
+        << result->source;
+    EXPECT_TRUE(result->source.contains("address_cell < reinterpret_cast<::std::uintptr_t>((abi::Handle)0xffffffffffffffff)"))
+        << result->source;
+    EXPECT_TRUE(result->source.contains("unverified != ptr")) << result->source;
+    EXPECT_TRUE(result->source.contains("address_cell + 1 < index")) << result->source;
+    EXPECT_TRUE(result->source.contains("address_cell != index")) << result->source;
 }
 
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {

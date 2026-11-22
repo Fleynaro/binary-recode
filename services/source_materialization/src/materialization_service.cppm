@@ -181,6 +181,31 @@ public:
                                        (type.descriptor && type.descriptor->kind == core::DataTypeKind::pointer));
     }
 
+    /// @param spelling Exact emitted typedef name, not a guessed type inferred from an identifier's prefix.
+    /// @return True if the bounded context resolves the spelling to a pointer type.
+    [[nodiscard]] bool is_pointer_alias(std::string_view spelling) const {
+        const auto* type = resolve_alias(normalize_name(spelling));
+        return type && type->kind == core::DataTypeKind::pointer;
+    }
+
+    /// Resolves a complete native byte slice assigned to a pointer field, never to an integral field or bitfield.
+    /// @param receiver Root identifier for the selected field.
+    /// @param member Emitted member name used after `.` or `->`.
+    /// @param through_pointer Whether member access dereferences the root.
+    /// @param width Native byte width of the slice; it must equal the verified pointer width.
+    /// @return A cast type naming the actual field type, or empty when the layout cannot prove the match.
+    [[nodiscard]] std::string pointer_field_cast(std::string_view receiver, std::string_view member,
+                                                bool through_pointer, std::size_t width) const {
+        const auto* field = member_of(receiver, member, through_pointer);
+        if (field == nullptr || field->bit_size != 0U)
+            return {};
+        const auto* type = resolve_alias(field->type_id);
+        if (!type || type->kind != core::DataTypeKind::pointer ||
+            (type->size != 0U ? type->size : field->length) != width)
+            return {};
+        return "decltype(" + std::string{receiver} + (through_pointer ? "->" : ".") + std::string{member} + ")";
+    }
+
 private:
     /// Stores one known declaration's type without querying or owning the descriptor graph.
     struct Root final {
@@ -769,9 +794,23 @@ public:
         if (request.expression_roots.size() > maximum_expression_roots)
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function expression type roots exceed the 32768-entry limit", {}});
+        // Use exactly the validated address cells that will be declared in the preamble as expression evidence.
+        std::ranges::sort(request.implicit_global_integer_names);
+        request.implicit_global_integer_names.erase(
+            std::unique(request.implicit_global_integer_names.begin(), request.implicit_global_integer_names.end()),
+            request.implicit_global_integer_names.end());
+        std::size_t implicit_global_name_bytes{};
+        for (const auto& name : request.implicit_global_integer_names) {
+            if (name.empty() || name.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes ||
+                TypeRendering::source_identifier(name) != name)
+                return std::unexpected(core::Error{
+                    core::DiagnosticCode::invalid_argument,
+                    "Function-source implicit-global declaration has an unsafe name or exceeds its text budget", {}});
+            implicit_global_name_bytes += name.size();
+        }
         // Match grouped composition: declaration-based repair must see C++ type tokens, not a native provider ID.
         static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(request.source));
-        if (!request.expression_roots.empty() && request.find_expression_type) {
+        if (request.find_expression_type) {
             FunctionExpressionTypes types{request.find_expression_type};
             std::size_t remaining_expression_root_bytes = maximum_expression_root_bytes;
             for (const auto& root : request.expression_roots) {
@@ -782,13 +821,19 @@ public:
                 remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
                 types.add(root.name, root.type_id);
             }
+            static_cast<void>(SourceTextRewriter::rewrite_typed_member_assignments(
+                request.source, request.maximum_output_bytes, {},
+                [&types](auto receiver, auto member, bool through_pointer, auto width) {
+                    return types.pointer_field_cast(receiver, member, through_pointer, width);
+                }));
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls,
                 [&types](auto expression) { return types.is_integral_member(expression); },
-                [&types](auto target) { return types.is_pointer(target); }));
-        } else if (!request.imported_function_calls.empty()) {
+                [&types](auto target) { return types.is_pointer(target); }, request.implicit_global_integer_names,
+                [&types](auto name) { return types.is_pointer_alias(name); }));
+        } else if (!request.imported_function_calls.empty() || !request.implicit_global_integer_names.empty()) {
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
-                request.source, request.imported_function_calls));
+                request.source, request.imported_function_calls, {}, {}, request.implicit_global_integer_names));
         }
         static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
             request.source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
@@ -830,21 +875,8 @@ public:
         if (!request.own_header_path.empty() && !add_single_include(request.own_header_path))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source own header exceeds its include budget", {}});
-        std::ranges::sort(request.implicit_global_integer_names);
-        request.implicit_global_integer_names.erase(
-            std::unique(request.implicit_global_integer_names.begin(), request.implicit_global_integer_names.end()),
-            request.implicit_global_integer_names.end());
         std::ranges::sort(request.verified_global_pointer_fallbacks, {},
                           &core::SourceMaterializationFunctionPointerFallback::name);
-        std::size_t implicit_global_name_bytes{};
-        for (const auto& name : request.implicit_global_integer_names) {
-            if (name.empty() || name.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes ||
-                TypeRendering::source_identifier(name) != name)
-                return std::unexpected(core::Error{
-                    core::DiagnosticCode::invalid_argument,
-                    "Function-source implicit-global declaration has an unsafe name or exceeds its text budget", {}});
-            implicit_global_name_bytes += name.size();
-        }
         // Only this explicitly verified set can become pointer declarations; unknown types remain integer-backed.
         for (std::size_t index{}; index < request.verified_global_pointer_fallbacks.size(); ++index) {
             const auto& fallback = request.verified_global_pointer_fallbacks[index];

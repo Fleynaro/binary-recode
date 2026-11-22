@@ -503,17 +503,25 @@ TEST(SourceMaterializationTextRewrite, UsesResolvedIntegralMemberTypesForPointer
     EXPECT_NE(text.find("handle = 0;"), std::string::npos) << text;
 }
 
+/// A store to a pointer variable requires a cast, but a scalar store through it must keep its original type,
+/// including after switch or jump labels whose colons are not part of a qualified C++ type name.
 TEST(SourceMaterializationTextRewrite, DoesNotTreatDereferencedPointerStoresAsPointerAssignments) {
     std::string text = "void f(int4* output, void_t* this_) {\n"
                        "  void_t* relocated;\n"
                        "  relocated = 0x1400;\n"
                        "  *output = 0x16;\n"
                        "  *(undefined8*)this_ = 0x14000c378;\n"
+                       "  switch (int4{0}) {\n"
+                       "    case 0: *output = 0x17; break;\n"
+                       "    default: *output = 0x18;\n"
+                       "  }\n"
                        "}\n";
     EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, {}));
     EXPECT_NE(text.find("relocated = reinterpret_cast<decltype(relocated)>(0x1400);"), std::string::npos) << text;
     EXPECT_NE(text.find("*output = 0x16;"), std::string::npos) << text;
     EXPECT_NE(text.find("*(undefined8*)this_ = 0x14000c378;"), std::string::npos) << text;
+    EXPECT_NE(text.find("case 0: *output = 0x17;"), std::string::npos) << text;
+    EXPECT_NE(text.find("default: *output = 0x18;"), std::string::npos) << text;
     EXPECT_EQ(text.find("reinterpret_cast<decltype(output)>(0x16)"), std::string::npos) << text;
     EXPECT_EQ(text.find("reinterpret_cast<decltype(this_)>(0x14000c378)"), std::string::npos) << text;
 }

@@ -2371,17 +2371,57 @@ identify_indirect_branch_storage_slots(std::span<const core::Instruction> instru
     return result;
 }
 
+/// Resolves a migrated IAT cell whose native address and opaque external symbol are stored separately.
+/// @param slot Exact RAM cell proven by the decoded indirect jump, not a guessed code address.
+/// @param references Complete bounded outgoing reference page for that cell.
+/// @param symbols Pinned project symbols, including imports whose addresses are not in native RAM.
+/// @return The imported symbol rebound to the cell, or no match for missing or conflicting identities.
+[[nodiscard]] std::optional<core::Symbol> migrated_import_symbol_at_slot(
+    const core::Address& slot, std::span<const core::Reference> references, std::span<const core::Symbol> symbols) {
+    std::optional<core::Address> external_entry;
+    for (const auto& reference : references) {
+        // GZF stores opaque reference endpoints in ghidra-key, not the ghidra-external prototype index.
+        if (reference.source != slot || !reference.external || !reference.target ||
+            reference.target->space.name() != "ghidra-key")
+            continue;
+        // A cell with competing external identities does not prove one import, even if one name is known.
+        if (external_entry && *external_entry != *reference.target)
+            return std::nullopt;
+        external_entry = reference.target;
+    }
+    if (!external_entry)
+        return std::nullopt;
+    const auto identity = "ghidra-key:" + hex_offset(external_entry->offset);
+    const core::Symbol* match{};
+    for (const auto& symbol : symbols) {
+        if (symbol.kind != core::SymbolKind::external || symbol.source != core::SymbolSource::import ||
+            symbol.name.empty() || symbol.external_identity != identity)
+            continue;
+        if (match != nullptr && (match->name != symbol.name || match->namespace_name != symbol.namespace_name))
+            return std::nullopt;
+        match = std::addressof(symbol);
+    }
+    if (match == nullptr)
+        return std::nullopt;
+    auto result = *match;
+    result.address = slot;
+    return result;
+}
+
 /// Finds indirect unconditional jumps whose p-code names an exact imported IAT cell.
 /// @param instructions Decoded instructions in the root function body.
 /// @param symbols Project symbols available in the same pinned query revision.
 /// @param code_space Address space containing the root and import-slot offsets.
 /// @param evidence Optional aggregate sink that records why a candidate did or did not match an import.
+/// @param resolve_migrated_slot Optional bounded lookup for imports lacking a native-addressed symbol.
 /// @return One target record per distinct call-site/IAT-slot pair, in instruction order.
 [[nodiscard]] std::vector<ImportedTailCallTarget>
 identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructions,
                              std::span<const core::Symbol> symbols,
                              const core::AddressSpaceId& code_space,
-                             ImportedTailCallEvidence* evidence = nullptr) {
+                             ImportedTailCallEvidence* evidence = nullptr,
+                             const std::function<std::optional<core::Symbol>(const core::Address&)>&
+                                 resolve_migrated_slot = {}) {
     std::map<std::uint64_t, core::Symbol> imported_symbols_by_slot;
     for (const auto& symbol : symbols) {
         if (evidence != nullptr) {
@@ -2401,7 +2441,7 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
             ++evidence->same_space_import_count;
         imported_symbols_by_slot.try_emplace(symbol.address->offset, symbol);
     }
-    if (imported_symbols_by_slot.empty())
+    if (imported_symbols_by_slot.empty() && !resolve_migrated_slot)
         return {};
 
     std::vector<ImportedTailCallTarget> result;
@@ -2420,22 +2460,49 @@ identify_imported_tail_calls(std::span<const core::DecodedInstruction> instructi
             instruction.flow.kind == core::FlowKind::indirect_call || instruction.flow.kind == core::FlowKind::return_op ||
             has_conditional_branch || has_indirect_call || !is_unconditional_jump_mnemonic(instruction.mnemonic))
             continue;
+        std::vector<std::pair<core::StorageLocation, core::StorageLocation>> copied_from_ram;
         for (const auto& operation : instruction.pcode) {
+            if (operation.output) {
+                // SLEIGH can copy the fixed RAM slot into a temporary before BRANCHIND consumes it. Never
+                // follow computed values or a stale COPY overwritten by another operation in this instruction.
+                std::erase_if(copied_from_ram, [&](const auto& copy) {
+                    const auto& previous = copy.first;
+                    const auto& write = *operation.output;
+                    if (previous.space != write.space || write.size == 0U)
+                        return false;
+                    return previous.offset <= write.offset ? write.offset - previous.offset < previous.size
+                                                           : previous.offset - write.offset < write.size;
+                });
+                if (operation.opcode == core::PcodeOpcode::copy && operation.inputs.size() == 1U &&
+                    operation.inputs.front().space == code_space && operation.inputs.front().size != 0U &&
+                    operation.inputs.front().size == operation.output->size)
+                    copied_from_ram.emplace_back(*operation.output, operation.inputs.front());
+            }
             if (operation.opcode != core::PcodeOpcode::branch_ind || operation.inputs.empty())
                 continue;
             if (evidence != nullptr)
                 ++evidence->branch_indirect_count;
-            const auto& branch_target = operation.inputs.front();
+            const auto& operand = operation.inputs.front();
+            const auto copied = std::ranges::find(copied_from_ram, operand,
+                                                   &decltype(copied_from_ram)::value_type::first);
+            const auto& branch_target = copied == copied_from_ram.end() ? operand : copied->second;
             if (branch_target.space.name() != code_space.name())
                 continue;
-            const auto imported_symbol = imported_symbols_by_slot.find(branch_target.offset);
-            if (imported_symbol == imported_symbols_by_slot.end())
-                continue;
-            if (evidence != nullptr)
-                ++evidence->matching_import_slot_count;
             if (!observed_call_sites.emplace(instruction.address, branch_target.offset).second)
                 continue;
-            result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second, false});
+            const auto imported_symbol = imported_symbols_by_slot.find(branch_target.offset);
+            if (imported_symbol != imported_symbols_by_slot.end()) {
+                result.push_back(ImportedTailCallTarget{instruction.address, imported_symbol->second, false});
+            } else if (resolve_migrated_slot) {
+                auto migrated_symbol = resolve_migrated_slot(core::Address{code_space, branch_target.offset});
+                if (!migrated_symbol)
+                    continue;
+                result.push_back(ImportedTailCallTarget{instruction.address, std::move(*migrated_symbol), false});
+            } else {
+                continue;
+            }
+            if (evidence != nullptr)
+                ++evidence->matching_import_slot_count;
         }
     }
     return result;
@@ -3424,7 +3491,18 @@ public:
                     indirect_jumps.push_back(*decoded);
                 }
             }
-            targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_);
+            const auto resolve_migrated_slot = [&](const core::Address& slot) -> std::optional<core::Symbol> {
+                // One decoded transfer supplies the exact source key. A truncated page cannot rule out ambiguity.
+                constexpr std::size_t reference_limit{16U};
+                const std::array slots{slot};
+                const auto pages = query->references_from_pages(slots, 0U, reference_limit);
+                if (!pages || pages->size() != 1U || !pages->front().total_count_is_exact ||
+                    pages->front().total_count != pages->front().references.size())
+                    return std::nullopt;
+                return migrated_import_symbol_at_slot(slot, pages->front().references, project_symbols);
+            };
+            targets_ = identify_imported_tail_calls(indirect_jumps, project_symbols, address_space_, &evidence_,
+                                                   resolve_migrated_slot);
         }
 
         // Multi-instruction CRT wrappers can end one control-flow arm in a BRANCHIND to a Windows API import.
@@ -4724,19 +4802,21 @@ imported_windows_api_prototype(std::string_view imported_name, std::string_view 
 /// Resolves the exact ABI owner of a direct tail thunk from one bounded prototype page.
 /// @param wrapper Prototype facts for the function whose JMP forwards its call ABI.
 /// @param candidates Bounded prototype page containing possible direct targets.
-/// @param address_space Code address space used by this decompilation request.
+/// @param address_space Lookup space of this prototype page, either native code or migrated external entries.
 /// @return The exact target prototype only when its ABI can replace the wrapper's weak signature.
 [[nodiscard]] std::optional<core::contracts::FunctionPrototypeMetadata> direct_tail_target_prototype(
     const core::contracts::FunctionPrototypeMetadata& wrapper,
     std::span<const core::contracts::FunctionPrototypeMetadata> candidates,
     const core::AddressSpaceId& address_space) {
     if (!wrapper.thunk_target || wrapper.thunk_target->entry.space != address_space ||
-        wrapper.thunk_target->entry.offset == wrapper.entry.offset)
+        wrapper.thunk_target->entry == wrapper.entry)
         return std::nullopt;
-    const auto target = std::ranges::find(candidates, wrapper.thunk_target->entry,
-                                          &core::contracts::FunctionPrototypeMetadata::entry);
-    if (target == candidates.end() ||
-        !direct_tail_target_signature_overrides_wrapper(wrapper.signature, target->signature))
+    const bool is_external = address_space.name() == "ghidra-external";
+    const auto target = std::ranges::find_if(candidates, [&](const auto& candidate) {
+        return candidate.entry == wrapper.thunk_target->entry &&
+               (!is_external || (candidate.external && candidate.identity == wrapper.thunk_target->entity));
+    });
+    if (target == candidates.end() || !direct_tail_target_signature_overrides_wrapper(wrapper.signature, target->signature))
         return std::nullopt;
     return *target;
 }
@@ -4874,9 +4954,20 @@ public:
           instruction_cache_(instruction_cache ? std::move(instruction_cache)
                                                : std::make_shared<QueryInstructionSnapshotCache>(query_)) {
         forwarded_root_signature_ = single_direct_tail_target_signature();
-        if (imported_tail_calls_)
-            forwarded_imported_tail_prototype_ =
-                imported_tail_wrapper_prototype(root_, imported_tail_calls_->targets());
+        if (imported_tail_calls_) {
+            const auto& imported_targets = imported_tail_calls_->targets();
+            // Prefer the archived ABI over generic builtins, but never replace an authoritative wrapper signature.
+            if (query_ && imported_targets.size() == 1U && is_provisional_tail_wrapper_signature(root_.signature)) {
+                if (const auto entry = migrated_import_prototype_entry(&imported_targets.front().imported_symbol)) {
+                    auto target = query_->function_at(*entry);
+                    if (target && target->external && target->key.entry == *entry &&
+                        direct_tail_target_signature_overrides_wrapper(root_.signature, target->signature))
+                        forwarded_imported_tail_signature_ = std::move(target);
+                }
+            }
+            if (!forwarded_imported_tail_signature_)
+                forwarded_imported_tail_prototype_ = imported_tail_wrapper_prototype(root_, imported_targets);
+        }
     }
 
     /// Hydrates only the next bounded call-target page and retains compact ABI facts for prototype installation.
@@ -4948,35 +5039,39 @@ public:
             }
         }
 
-        // A projected one-instruction thunk often has an old empty `void(void)` snapshot even though its direct
-        // target already has a usable ABI. Resolve only exact recorded thunk edges in one bounded second batch; this
-        // keeps call-site prototype lookup set-oriented and avoids per-call SQLite reads.
+        // A projected thunk can have only `void(void)` while its recorded target has a usable ABI. Keep the
+        // native and migrated external address spaces in separate indexed batches so callers inherit that ABI too.
         std::map<std::uint64_t, core::contracts::FunctionPrototypeMetadata> forwarded_thunk_prototypes;
         std::map<std::uint64_t, core::Address> target_by_wrapper;
         std::vector<core::Address> thunk_targets;
+        std::vector<core::Address> external_thunk_targets;
         thunk_targets.reserve(metadata.size());
         for (const auto& function : metadata) {
             if (!is_provisional_tail_wrapper_signature(function.signature) ||
-                !function.thunk_target || function.thunk_target->entry.space != address_space_ ||
-                function.thunk_target->entry.offset == function.entry.offset)
+                !function.thunk_target || function.thunk_target->entry == function.entry)
                 continue;
             const core::Address target = function.thunk_target->entry;
+            const bool external = target.space.name() == "ghidra-external";
+            if (!external && target.space != address_space_)
+                continue;
             target_by_wrapper.insert_or_assign(function.entry.offset, target);
-            if (std::ranges::find(thunk_targets, target) == thunk_targets.end())
-                thunk_targets.push_back(target);
+            auto& entries_for_space = external ? external_thunk_targets : thunk_targets;
+            if (std::ranges::find(entries_for_space, target) == entries_for_space.end())
+                entries_for_space.push_back(target);
         }
-        if (!thunk_targets.empty()) {
-            const auto targets = query_->function_prototypes_at(thunk_targets);
+        for (const auto* thunk_entries : {&thunk_targets, &external_thunk_targets}) {
+            if (thunk_entries->empty())
+                continue;
+            const auto& target_space = thunk_entries->front().space;
+            const auto targets = query_->function_prototypes_at(*thunk_entries);
             if (targets) {
                 for (const auto& function : metadata) {
                     const auto target_address = target_by_wrapper.find(function.entry.offset);
-                    if (target_address == target_by_wrapper.end())
+                    if (target_address == target_by_wrapper.end() || target_address->second.space != target_space)
                         continue;
-                    if (auto target = direct_tail_target_prototype(function, *targets, address_space_))
+                    if (auto target = direct_tail_target_prototype(function, *targets, target_space))
                         forwarded_thunk_prototypes.emplace(function.entry.offset, std::move(*target));
                 }
-                span.attribute("recode.decompiler.prototype.prefetch.forwarded_thunk_signature_count",
-                               static_cast<std::int64_t>(forwarded_thunk_prototypes.size()));
             } else {
                 // Forwarding is optional metadata enrichment; a failed second batch must not fail a valid decompile.
                 span.attribute("recode.decompiler.prototype.prefetch.forwarded_thunk_lookup_error_code",
@@ -4984,6 +5079,9 @@ public:
                 span.attribute("recode.decompiler.prototype.prefetch.forwarded_thunk_lookup_failed", true);
             }
         }
+        if (!target_by_wrapper.empty())
+            span.attribute("recode.decompiler.prototype.prefetch.forwarded_thunk_signature_count",
+                           static_cast<std::int64_t>(forwarded_thunk_prototypes.size()));
 
         std::vector<std::string> signature_type_ids;
         const auto collect_signature_types = [&](const core::FunctionSignature& signature) {
@@ -5027,6 +5125,8 @@ public:
                 if (!parameter.type_name.empty())
                     signature_type_ids.push_back(parameter.type_name);
         }
+        if (forwarded_imported_tail_signature_)
+            collect_signature_types(*forwarded_imported_tail_signature_->signature);
         if (types_) {
             const auto type_prefetch = types_->prefetch_type_dependencies(signature_type_ids, query_.get());
             span.attribute("recode.decompiler.prototype.prefetch.type_dependency_root_count",
@@ -5085,6 +5185,8 @@ public:
             forwarded_root_signature_ && forwarded_root_signature_->key.entry.space == address_space_ &&
             forwarded_root_signature_->key.entry.offset == address;
         const bool is_imported_tail_target = imported_tail_calls_ && imported_tail_calls_->target_at(address);
+        const bool has_forwarded_import = (is_root || is_imported_tail_target) &&
+                                          forwarded_imported_tail_signature_.has_value();
         const bool is_non_returning_import = imported_tail_calls_ && imported_tail_calls_->is_non_returning_import(address);
         const core::Symbol* imported_symbol = imported_tail_calls_
                                                    ? imported_tail_calls_->prototype_symbol_at(address)
@@ -5098,7 +5200,9 @@ public:
         // without a project-wide query service. An import reached only by this root's unconditional tail jump has
         // the wrapper's declared ABI, so reusing that exact signature preserves arguments and return behavior.
         std::optional<core::FunctionSnapshot> found;
-        if (is_root || is_imported_tail_target) {
+        if (has_forwarded_import) {
+            found = forwarded_imported_tail_signature_;
+        } else if (is_root || is_imported_tail_target) {
             found = root_;
         } else if (is_forwarded_direct_tail_target) {
             found = forwarded_root_signature_;
@@ -5133,6 +5237,7 @@ public:
         }
         if (is_root && forwarded_root_signature_)
             found = forwarded_root_signature_;
+        bool has_forwarded_external_callee{};
         if (found && !is_root && !is_imported_tail_target && query_ &&
             is_provisional_tail_wrapper_signature(found->signature)) {
             std::optional<core::contracts::FunctionPrototypeMetadata> forwarded;
@@ -5142,21 +5247,26 @@ public:
                 if (cached != forwarded_thunk_prototype_batch_cache_.end())
                     forwarded = cached->second;
             }
-            if (!forwarded && found->thunk_target && found->thunk_target->entry.space == address_space_) {
+            if (!forwarded && found->thunk_target &&
+                (found->thunk_target->entry.space == address_space_ ||
+                 found->thunk_target->entry.space.name() == "ghidra-external")) {
                 // Compatibility path for direct provider callers that did not invoke prefetch(). Normal native
                 // decompilation resolves all known thunk edges in the bounded batch above.
                 if (const auto target = query_->function_at(found->thunk_target->entry); target &&
                     target->key == *found->thunk_target && target->signature &&
+                    (target->key.entry.space == address_space_ || target->external) &&
                     direct_tail_target_signature_overrides_wrapper(found->signature, target->signature)) {
                     found->signature = target->signature;
                     found->signature_state = core::FactState::present;
                     found->no_return = found->no_return || target->no_return;
+                    has_forwarded_external_callee = target->external;
                 }
             } else if (forwarded && found->thunk_target && forwarded->entry == found->thunk_target->entry &&
                        direct_tail_target_signature_overrides_wrapper(found->signature, forwarded->signature)) {
                 found->signature = forwarded->signature;
                 found->signature_state = core::FactState::present;
                 found->no_return = found->no_return || forwarded->no_return;
+                has_forwarded_external_callee = forwarded->external;
             }
         }
         // A missing projected signature can still exist in this function's already-published source artifact.
@@ -5229,7 +5339,7 @@ public:
             }
         }
         recode::decompiler::PrototypeDescription result;
-        result.direct_tail_thunk = is_root && forwarded_root_signature_.has_value();
+        result.direct_tail_thunk = is_root && (forwarded_root_signature_.has_value() || has_forwarded_import);
         result.no_return = is_non_returning_import || (found && found->no_return);
         // The snapshot name may be a default label; the exact function symbol preserves the compiler-spec identity.
         if (is_guard_dispatch_target)
@@ -5330,7 +5440,7 @@ public:
         result.infer_inputs = imported_empty_prototype || generated_signature_has_unclassified_parameters ||
                               (non_authoritative_unknown_abi && !imported_thunk_has_fixed_parameters &&
                                !has_recovered_fixed_callee_inputs);
-        if (projected_import_abi)
+        if (projected_import_abi || has_forwarded_import || has_forwarded_external_callee)
             result.infer_inputs = false;
         if ((is_root && forwarded_root_signature_) || is_forwarded_direct_tail_target) {
             // A direct entry JMP must preserve the exact forwarded target ABI on both sides of the tail transfer.
@@ -5432,7 +5542,7 @@ public:
 
     /// Reports whether this exact single-instruction IAT thunk inherited a verified imported API prototype.
     [[nodiscard]] bool forwarded_imported_tail_prototype() const noexcept {
-        return forwarded_imported_tail_prototype_.has_value();
+        return forwarded_imported_tail_prototype_.has_value() || forwarded_imported_tail_signature_.has_value();
     }
 
     /// Identifies the bounded reason a direct-tail target signature was or was not inherited.
@@ -5839,6 +5949,8 @@ private:
     std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls_;
     /// Verified API ABI inherited by an exact imported tail thunk with only provisional root signature facts.
     std::optional<recode::decompiler::PrototypeDescription> forwarded_imported_tail_prototype_;
+    /// Exact archived import ABI retained only for a single-instruction thunk without an authoritative signature.
+    std::optional<core::FunctionSnapshot> forwarded_imported_tail_signature_;
     /// Register map used only when a Windows PDB prototype omits scalar float argument locations.
     recode::decompiler::ArchitectureDescription architecture_;
     /// Revision-bound type facts used to classify and size floating parameters.
