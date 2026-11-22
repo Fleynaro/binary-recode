@@ -36,7 +36,7 @@ namespace recode::runtime::rpc::service {
 }
 
 [[nodiscard]] std::optional<core::FunctionSignature>
-BackendSourceRpcService::function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source, std::shared_ptr<const core::contracts::IProjectQuery> project_query, const SourceProjectMetadata* metadata, bool prefer_source_signature) const {
+BackendSourceRpcService::function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source, std::shared_ptr<const core::contracts::IProjectQuery> project_query, const SourceProjectMetadata* metadata, bool prefer_source_signature, bool has_hidden_return_parameter) const {
     const auto signature_has_weak_origin = [](const core::FunctionSignature& signature) {
         // Persisted source priority treats only user and imported/PDB signatures as authoritative. Any other
         // origin, including archive snapshots, can be a stale or partial prototype and may be repaired from the
@@ -108,6 +108,24 @@ BackendSourceRpcService::function_signature_for_source(const core::FunctionSnaps
         const auto* query = type_query();
         return query != nullptr && query->data_type(identity).has_value();
     };
+    const auto has_usable_archived_source_type = [metadata, &type_query](const core::DataTypeId& identity) {
+        if (!identity)
+            return false;
+        if (metadata != nullptr) {
+            const auto found = metadata->type_indices.find(identity.value());
+            if (found != metadata->type_indices.end()) {
+                const auto& descriptor = metadata->data_types[found->second];
+                return descriptor.kind != core::DataTypeKind::unknown ||
+                       TypeRendering::has_intrinsic_source_spelling(descriptor);
+            }
+        }
+        const auto* query = type_query();
+        if (query == nullptr)
+            return false;
+        const auto type = query->data_type(identity.value());
+        return type && (type->kind != core::DataTypeKind::unknown ||
+                        TypeRendering::has_intrinsic_source_spelling(*type));
+    };
     const auto recovered = context_.materialization_service->recover_function_signature(
         core::SourceMaterializationFunctionSignatureRecoveryRequest{
             .source = source,
@@ -133,13 +151,48 @@ BackendSourceRpcService::function_signature_for_source(const core::FunctionSnaps
         if (recovered_signature.calling_convention.name.empty())
             recovered_signature.calling_convention = previous.calling_convention;
         recovered_signature.source = previous.source;
-        for (std::size_t index{}; index < recovered_signature.parameters.size() &&
-                                  index < previous.parameters.size();
-             ++index) {
-            recovered_signature.parameters[index].id = previous.parameters[index].id;
-            recovered_signature.parameters[index].comment = previous.parameters[index].comment;
-            recovered_signature.parameters[index].storage = previous.parameters[index].storage;
+        std::size_t source_parameter_offset = has_hidden_return_parameter ? 1U : 0U;
+        if (!has_hidden_return_parameter && !recovered_signature.parameters.empty() &&
+            (recovered_signature.parameters.front().name == "__return_storage_ptr__" ||
+             recovered_signature.parameters.front().name == "rethidden"))
+            source_parameter_offset = 1U;
+        auto calling_convention = previous.calling_convention.name;
+        std::ranges::transform(calling_convention, calling_convention.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        const bool has_this_calling_convention =
+            previous.this_call || calling_convention == "__thiscall" || calling_convention == "thiscall";
+        if (has_this_calling_convention && source_parameter_offset < recovered_signature.parameters.size() &&
+            recovered_signature.parameters.size() - source_parameter_offset > previous.parameters.size())
+            ++source_parameter_offset;
+
+        std::size_t previous_parameter_index{};
+        for (std::size_t source_parameter_index = source_parameter_offset;
+             source_parameter_index < recovered_signature.parameters.size() &&
+             previous_parameter_index < previous.parameters.size();
+             ++source_parameter_index, ++previous_parameter_index) {
+            auto& recovered_parameter = recovered_signature.parameters[source_parameter_index];
+            const auto& previous_parameter = previous.parameters[previous_parameter_index];
+            recovered_parameter.id = previous_parameter.id;
+            recovered_parameter.comment = previous_parameter.comment;
+            recovered_parameter.storage = previous_parameter.storage;
+            // Native C declarations can erase an aggregate pointer's precise receiver type to a base pointer.
+            // Preserve an archived parameter type when it has a usable source spelling. Some ABI intrinsics
+            // (for example wchar_t) are stored as unknown GZF descriptors, yet carry a more precise C++ type
+            // than the width-only integer emitted by the native decompiler.
+            if (has_usable_archived_source_type(previous_parameter.type))
+                recovered_parameter.type = previous_parameter.type;
         }
+        // Native C output can omit trailing ABI parameters that the body never reads. Keep those parameters from the
+        // persisted weak signature instead of silently publishing a shorter C++ prototype; callers still pass them,
+        // and Ghidra's function signature remains the best available evidence for their type and ABI slot.
+        const auto recovered_explicit_parameter_count = recovered_signature.parameters.size() -
+            std::min(source_parameter_offset, recovered_signature.parameters.size());
+        if (recovered_explicit_parameter_count < previous.parameters.size())
+            recovered_signature.parameters.insert(recovered_signature.parameters.end(),
+                                                  previous.parameters.begin() + static_cast<std::ptrdiff_t>(
+                                                      recovered_explicit_parameter_count),
+                                                  previous.parameters.end());
     }
     return recovered_signature;
 }

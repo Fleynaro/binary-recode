@@ -2106,6 +2106,32 @@ TEST(SourceMaterializationTypeRendering, PreservesNativeQualifiedPrototypeWithou
         << materialized_header;
 }
 
+TEST(SourceMaterializationTypeRendering, KeepsHiddenReturnPrototypeConsistentWithGeneratedBodyName) {
+    core::FunctionSnapshot function;
+    function.name = "build_result";
+    const source::GeneratedSourceTextContext context{};
+    const std::string source_text{
+        "result_type* __cdecl build_result(result_type* rethidden, input_type* param_1)\n"
+        "{\n"
+        "  __return_storage_ptr__->value = param_1->value;\n"
+        "  return __return_storage_ptr__;\n"
+        "}\n"};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, source_text, std::nullopt, context, true);
+    const auto definition = source::GeneratedSourceTextBuilder::render_function_definition(
+        function, source_text, std::nullopt, context, true);
+
+    EXPECT_NE(header.find("build_result(result_type* __return_storage_ptr__, input_type* param_1);"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(definition.find("build_result(result_type* __return_storage_ptr__, input_type* param_1)"),
+              std::string::npos)
+        << definition;
+    EXPECT_NE(definition.find("__return_storage_ptr__->value"), std::string::npos) << definition;
+    EXPECT_NE(definition.find("return __return_storage_ptr__;"), std::string::npos) << definition;
+}
+
 /// Verifies member-like recovered functions are declared inside their collision-free emitted namespace.
 TEST(SourceMaterializationTypeRendering, DeclaresMemberLikeFunctionsInsideTheirEmittedNamespace) {
     core::DataTypeDescriptor integer;

@@ -791,7 +791,7 @@
             "typeId": "undefined8",
             "value": {
               "kind": "bytes",
-              "hex": "f001000000000000"
+              "hex": "0000000000000000"
             }
           }
         ],
@@ -1033,7 +1033,7 @@
             "typeId": "undefined8",
             "value": {
               "kind": "bytes",
-              "hex": "f001000000000000"
+              "hex": "0000000000000000"
             }
           }
         ],

@@ -35,7 +35,6 @@ struct _EXCEPTION_REGISTRATION_RECORD;
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.6786a9868d8d2f764a8dfeccd82fbe86b3837af7cab37ae336b96e9934d3796b">
 #ifndef RECODE_TYPE_DECL_793efc47e5983534

@@ -41,7 +41,6 @@ struct _EXCEPTION_RECORD;
 
 
 #include "types/builtins.h"
-#include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.node.4459">
 // Parameter param_1: No comment

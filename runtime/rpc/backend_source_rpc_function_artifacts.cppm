@@ -1102,8 +1102,10 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         .parameter_symbol_names = generated_parameter_symbol_names,
         .local_symbol_names = generated_local_symbol_names,
         .signature_for_source =
-            [this, query, metadata](const auto& target, std::string_view source_text) {
-                return function_signature_for_source(target, source_text, query, metadata.get());
+            [this, query, metadata](const auto& target, std::string_view source_text,
+                                    bool has_hidden_return_parameter) {
+                return function_signature_for_source(target, source_text, query, metadata.get(), false,
+                                                     has_hidden_return_parameter);
             },
         .imported_function_calls = [&function_source_text_context, &find_function_type](
                                        const core::FunctionSnapshot&, std::string_view source_text,
@@ -1149,6 +1151,11 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 const auto library_name = match->namespace_name.substr(0U, library_end);
                 std::vector<std::string> parameter_type_spellings;
                 std::vector<bool> typed_object_pointer_parameters;
+                std::vector<bool> pointer_parameters;
+                std::vector<std::string> pointer_pointee_type_spellings;
+                std::vector<bool> void_pointer_parameters;
+                std::vector<std::string> integral_union_member_names;
+                bool pointer_return{};
                 if (match->signature) {
                     const auto resolve_aliases = [&](std::string_view id) -> const core::DataTypeDescriptor* {
                         for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
@@ -1159,8 +1166,15 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                         }
                         return nullptr;
                     };
+                    const auto* resolved_return_type = resolve_aliases(match->signature->return_type.value());
+                    pointer_return = resolved_return_type != nullptr &&
+                                     resolved_return_type->kind == core::DataTypeKind::pointer;
                     parameter_type_spellings.reserve(match->signature->parameters.size());
                     typed_object_pointer_parameters.reserve(match->signature->parameters.size());
+                    pointer_parameters.reserve(match->signature->parameters.size());
+                    pointer_pointee_type_spellings.reserve(match->signature->parameters.size());
+                    void_pointer_parameters.reserve(match->signature->parameters.size());
+                    integral_union_member_names.reserve(match->signature->parameters.size());
                     for (const auto& parameter : match->signature->parameters) {
                         parameter_type_spellings.push_back(
                             source::GeneratedSourceTextBuilder::render_signature_type_declaration(
@@ -1172,11 +1186,48 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                         typed_object_pointer_parameters.push_back(
                             pointee != nullptr && pointee->kind != core::DataTypeKind::void_type &&
                             pointee->kind != core::DataTypeKind::function_definition);
+                        const bool is_pointer = type != nullptr && type->kind == core::DataTypeKind::pointer;
+                        pointer_parameters.push_back(is_pointer);
+                        pointer_pointee_type_spellings.push_back(
+                            is_pointer && !type->element_type.empty()
+                                ? source::GeneratedSourceTextBuilder::render_signature_type_declaration(
+                                      type->element_type, {}, function_source_text_context)
+                                : std::string{});
+                        void_pointer_parameters.push_back(
+                            pointee != nullptr && pointee->kind == core::DataTypeKind::void_type);
+                        std::string integral_union_member;
+                        bool ambiguous_integral_member{};
+                        if (type != nullptr && type->kind == core::DataTypeKind::union_type && type->size != 0U) {
+                            for (const auto& field : type->fields) {
+                                if (field.offset != 0U)
+                                    continue;
+                                const auto* field_type = resolve_aliases(field.type_id);
+                                if (field_type == nullptr || field_type->size != type->size ||
+                                    (field_type->kind != core::DataTypeKind::boolean &&
+                                     field_type->kind != core::DataTypeKind::signed_integer &&
+                                     field_type->kind != core::DataTypeKind::unsigned_integer &&
+                                     field_type->kind != core::DataTypeKind::enumeration))
+                                    continue;
+                                const auto member = TypeRendering::source_identifier(field.name);
+                                if (member.empty())
+                                    continue;
+                                if (integral_union_member.empty())
+                                    integral_union_member = member;
+                                else if (integral_union_member != member) {
+                                    ambiguous_integral_member = true;
+                                    break;
+                                }
+                            }
+                        }
+                        integral_union_member_names.push_back(
+                            ambiguous_integral_member ? std::string{} : std::move(integral_union_member));
                     }
                 }
                 bindings.push_back({name, function_namespace + "::" + function_name, library_name,
                                     header.generic_string(), std::move(parameter_type_spellings),
-                                    std::move(typed_object_pointer_parameters)});
+                                    std::move(typed_object_pointer_parameters), std::move(pointer_parameters),
+                                    std::move(pointer_pointee_type_spellings), std::move(void_pointer_parameters),
+                                    pointer_return, std::move(integral_union_member_names)});
             }
             if (!bindings.empty() || !imported_names.empty()) {
                 telemetry::log(
@@ -1861,6 +1912,44 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                            "source"};
     function_artifact_span.attribute("recode.source.function.artifact_build_mode", "source_text");
     std::size_t function_artifact_source_bytes{};
+    std::map<std::string, core::GeneratedGlobalSymbol, std::less<>> implementation_globals_by_id;
+    const auto collect_implementation_globals = [&](const source::GeneratedFunctionArtifact& artifact) {
+        for (const auto& global : artifact.globals) {
+            if (global.id.empty())
+                continue;
+            const auto [existing, inserted] = implementation_globals_by_id.emplace(global.id, global);
+            if (implementation_globals_by_id.size() > maximum_implementation_type_roots)
+                throw RpcError{-32001, "Implementation global roots exceed the 8,192-global source budget."};
+            if (!inserted && (existing->second.name != global.name || existing->second.type_id != global.type_id ||
+                              existing->second.space != global.space || existing->second.address != global.address ||
+                              existing->second.size != global.size ||
+                              existing->second.namespace_name != global.namespace_name))
+                throw RpcError{-32001, "Generated function artifacts disagree about a referenced global symbol."};
+        }
+    };
+    const auto append_function_artifact = [&](std::string_view function_id,
+                                              const source::GeneratedFunctionArtifact& artifact,
+                                              std::string source_text,
+                                              const core::FunctionSnapshot& function) {
+        core::SourceMaterializationFunctionArtifact selected;
+        selected.function_id = function_id;
+        selected.source = std::move(source_text);
+        selected.signature = artifact.signature;
+        selected.imported_function_calls = artifact.imported_function_calls;
+        for (const auto& binding : selected.imported_function_calls)
+            if (!binding.library_header_path.empty())
+                selected.imported_library_header_paths.push_back(binding.library_header_path);
+        std::ranges::sort(selected.imported_library_header_paths);
+        selected.imported_library_header_paths.erase(
+            std::unique(selected.imported_library_header_paths.begin(),
+                        selected.imported_library_header_paths.end()),
+            selected.imported_library_header_paths.end());
+        selected.resolved_namespace = resolved_function_namespace(function);
+        selected.has_hidden_return_parameter = artifact.has_hidden_return_parameter;
+        function_artifact_source_bytes += artifact.source.size();
+        collect_implementation_globals(artifact);
+        input.function_artifacts.push_back(std::move(selected));
+    };
     for (const auto& member : file.members) {
         const auto function = functions_by_id.find(member.entity_id);
         if (function == functions_by_id.end())
@@ -1874,15 +1963,11 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                 const auto& artifact = *prepared->second;
                 collect_native_local_types(artifact);
                 collect_native_callee_functions(artifact.callee_dependencies);
-                input.function_artifacts.push_back(
-                    {member.entity_id,
-                     omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies,
-                                                     *function->second),
-                     artifact.signature,
-                     {},
-                     {},
-                     resolved_function_namespace(*function->second),
-                     artifact.has_hidden_return_parameter});
+                append_function_artifact(
+                    member.entity_id, artifact,
+                    omit_intra_file_callee_includes(artifact.source, artifact.callee_dependencies,
+                                                    *function->second),
+                    *function->second);
                 continue;
             }
         }
@@ -1900,14 +1985,10 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
             throw MissingGeneratedFunctionArtifact{member.entity_id, "implementation"};
         collect_native_local_types(*artifact);
         collect_native_callee_functions(artifact->callee_dependencies);
-        input.function_artifacts.push_back(
-            {member.entity_id,
-             omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies, *function->second),
-             artifact->signature,
-             {}, {},
-             resolved_function_namespace(*function->second),
-             artifact->has_hidden_return_parameter});
-        function_artifact_source_bytes += artifact->source.size();
+        append_function_artifact(
+            member.entity_id, *artifact,
+            omit_intra_file_callee_includes(artifact->source, artifact->callee_dependencies, *function->second),
+            *function->second);
         for (const auto& callee : artifact->callee_dependencies) {
             if (functions_by_id.contains(callee.function_id) || callee.header_path.empty())
                 continue;
@@ -1956,6 +2037,12 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         }
         for (const auto& variable : function.variables)
             enqueue_type(variable.type.value());
+    }
+    input.globals.reserve(implementation_globals_by_id.size());
+    for (const auto& [global_id, global] : implementation_globals_by_id) {
+        static_cast<void>(global_id);
+        input.globals.push_back(global);
+        enqueue_type(global.type_id);
     }
     {
         std::shared_lock local_type_lock{context_.source_state.symbol_names_mutex};

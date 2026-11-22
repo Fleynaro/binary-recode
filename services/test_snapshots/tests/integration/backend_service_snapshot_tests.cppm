@@ -120,7 +120,8 @@ native_report_trace_targets(const std::filesystem::path& report_directory, std::
     return contents;
 }
 
-/// Compares a persisted snapshot and its linked recording schema as complete UTF-8 documents.
+/// Compares a persisted snapshot and its linked recording schema as complete UTF-8 documents, normalizing raw values
+/// for schema bindings explicitly declared as address_or_bytes because those may contain ASLR-dependent addresses.
 /// @param snapshot_path File emitted by the production snapshot RPC.
 /// @param golden_name Stable stem shared by the reviewed snapshot and schema baselines.
 /// @return No value; GoogleTest records path, parse, linkage, and complete-text failures.
@@ -144,11 +145,64 @@ void compare_snapshot_artifacts(const std::filesystem::path& snapshot_path, std:
     ASSERT_NO_THROW(schema = JsonValue::parse(schema_text)) << schema_path.string();
     ASSERT_EQ(schema.at("format").string(), "recode.snapshot_recording_schema") << schema_text;
 
+    auto comparable_snapshot_text = snapshot_text;
+    std::vector<std::string> address_or_bytes_ids;
+    for (const auto& schema_entry : schema.at("schemas").array()) {
+        for (const auto section : {std::string_view{"bindings"}, std::string_view{"cells"}}) {
+            const auto* records = schema_entry.find(section);
+            if (records == nullptr || !records->is_array())
+                continue;
+            for (const auto& record : records->array()) {
+                const auto* encoding = record.find("encoding");
+                const auto* id = record.find("id");
+                if (encoding != nullptr && encoding->is_string() && encoding->string() == "address_or_bytes" &&
+                    id != nullptr && id->is_string())
+                    address_or_bytes_ids.push_back(id->string());
+            }
+        }
+    }
+    std::ranges::sort(address_or_bytes_ids);
+    address_or_bytes_ids.erase(std::unique(address_or_bytes_ids.begin(), address_or_bytes_ids.end()),
+                               address_or_bytes_ids.end());
+    for (const auto& id : address_or_bytes_ids) {
+        const auto marker = "\"id\": \"" + id + "\"";
+        std::size_t search_from{};
+        while ((search_from = comparable_snapshot_text.find(marker, search_from)) != std::string::npos) {
+            const auto next_record = comparable_snapshot_text.find("\"id\": \"", search_from + marker.size());
+            const auto record_end = next_record == std::string::npos ? comparable_snapshot_text.size() : next_record;
+            const auto value_start = comparable_snapshot_text.find("\"value\": {", search_from + marker.size());
+            if (value_start == std::string::npos || value_start >= record_end) {
+                search_from = record_end;
+                continue;
+            }
+            const auto bytes_kind = comparable_snapshot_text.find("\"kind\": \"bytes\"", value_start);
+            if (bytes_kind == std::string::npos || bytes_kind >= record_end) {
+                search_from = record_end;
+                continue;
+            }
+            const auto hex_marker = comparable_snapshot_text.find("\"hex\": \"", bytes_kind);
+            if (hex_marker == std::string::npos || hex_marker >= record_end) {
+                search_from = record_end;
+                continue;
+            }
+            const auto hex_start = hex_marker + std::string_view{"\"hex\": \""}.size();
+            const auto hex_end = comparable_snapshot_text.find('"', hex_start);
+            if (hex_end == std::string::npos || hex_end > record_end) {
+                search_from = record_end;
+                continue;
+            }
+            // Keep pointer width and byte-value shape while avoiding test dependence on a process image base.
+            const auto byte_count = hex_end - hex_start;
+            comparable_snapshot_text.replace(hex_start, byte_count, std::string(byte_count, '0'));
+            search_from = hex_start + byte_count;
+        }
+    }
+
     const auto generated_root = std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_TEST_OUTPUT_DIR};
     const auto golden_root = std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_GOLDEN_DIR};
     const auto snapshot_comparison = recode::tests::report_snapshots::verify_or_rewrite(
         generated_root / (std::string{golden_name} + ".json"),
-        golden_root / (std::string{golden_name} + ".json"), snapshot_text);
+        golden_root / (std::string{golden_name} + ".json"), comparable_snapshot_text);
     EXPECT_TRUE(snapshot_comparison.success) << snapshot_comparison.message;
     if (snapshot_comparison.snapshot_written)
         std::cout << snapshot_comparison.message << '\n';

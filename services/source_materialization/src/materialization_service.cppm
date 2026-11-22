@@ -54,13 +54,251 @@ constexpr std::string_view verified_byte_storage_comment{" // ReCode verified na
 
 } // namespace
 
-export namespace recode::services::source_materialization {
+namespace recode::services::source_materialization {
 
 namespace core = recode::core;
 
+namespace {
+
+/// Resolves narrow member-access expressions against the types already selected for one function.
+/// Both ordinary and grouped source composition use it; unresolved expressions never imply an integer or pointer.
+class FunctionExpressionTypes final {
+public:
+    /// @param find_type Borrowed, bounded descriptor lookup, valid for this composition only.
+    explicit FunctionExpressionTypes(
+        const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type) : find_type_{find_type} {}
+
+    /// Records one visible source root without doing lookups for unused names.
+    /// @param name Exact emitted identifier, including its namespace for qualified globals.
+    /// @param type Stable identity or, for grouped native locals only, an unambiguous source type spelling.
+    /// @param array_rank Declarator array rank when the source parser reported it separately from the element type.
+    void add(std::string_view name, std::string_view type, std::size_t array_rank = 0U) {
+        if (!name.empty() && !type.empty())
+            roots_.try_emplace(std::string{normalize_name(name)}, Root{std::string{type}, array_rank});
+    }
+
+    /// Looks up a field only along a chain of named members and indexed array/pointer expressions.
+    /// @param operand Receiver expression, without the final member operator.
+    /// @param member Exact source spelling of the final field.
+    /// @param pointer True when the final access uses `->` rather than `.`.
+    /// @return Borrowed field descriptor, or null when the owner or access form cannot be proved.
+    [[nodiscard]] const core::DataTypeField* member_of(std::string_view operand, std::string_view member,
+                                                       bool pointer) const {
+        operand = trim(operand);
+        const auto path_separator = operand.find_first_of(".[-");
+        auto type = root_type(operand.substr(0U, path_separator));
+        operand = path_separator == std::string_view::npos ? std::string_view{} : operand.substr(path_separator);
+        for (std::size_t depth{}; type.descriptor && !operand.empty() && depth < 32U; ++depth) {
+            if (operand.starts_with('[')) {
+                std::size_t nesting{1U};
+                std::size_t cursor{1U};
+                for (; cursor < operand.size(); ++cursor) {
+                    if (operand[cursor] == '[')
+                        ++nesting;
+                    else if (operand[cursor] == ']' && --nesting == 0U)
+                        break;
+                    else if (operand[cursor] == '\'' || operand[cursor] == '"')
+                        return nullptr;
+                }
+                if (cursor == operand.size())
+                    return nullptr;
+                operand = trim(operand.substr(cursor + 1U));
+                type = indirect(type, true);
+                continue;
+            }
+            if (operand.starts_with("->")) {
+                type = indirect(type, false);
+                operand = trim(operand.substr(2U));
+            } else if (operand.starts_with('.')) {
+                operand = trim(operand.substr(1U));
+            } else {
+                return nullptr;
+            }
+            const auto separator = operand.find_first_of(".[-");
+            const auto* selected = field(type, operand.substr(0U, separator));
+            if (selected == nullptr)
+                return nullptr;
+            type = {resolve_alias(selected->type_id)};
+            operand = separator == std::string_view::npos ? std::string_view{} : operand.substr(separator);
+        }
+        return operand.empty() ? field(pointer ? indirect(type, false) : type, member) : nullptr;
+    }
+
+    /// @param expression Complete candidate operand at a conversion site.
+    /// @return True only for a proven integral or enumeration field; arithmetic is handled by the caller.
+    [[nodiscard]] bool is_integral_member(std::string_view expression) const {
+        expression = trim(expression);
+        // Only balanced outer grouping is peeled; an interior cast or arithmetic expression is not a typed path.
+        while (expression.size() >= 2U && expression.front() == '(' && expression.back() == ')') {
+            std::size_t depth{1U};
+            std::size_t cursor{1U};
+            for (; cursor < expression.size(); ++cursor) {
+                if (expression[cursor] == '(')
+                    ++depth;
+                else if (expression[cursor] == ')' && --depth == 0U)
+                    break;
+            }
+            if (cursor + 1U != expression.size())
+                break;
+            expression = trim(expression.substr(1U, expression.size() - 2U));
+        }
+        std::size_t parentheses{};
+        std::size_t brackets{};
+        std::size_t separator = std::string_view::npos;
+        bool pointer{};
+        for (std::size_t cursor{}; cursor < expression.size(); ++cursor) {
+            if (expression[cursor] == '(') ++parentheses;
+            else if (expression[cursor] == ')' && parentheses != 0U) --parentheses;
+            else if (expression[cursor] == '[') ++brackets;
+            else if (expression[cursor] == ']' && brackets != 0U) --brackets;
+            else if (parentheses == 0U && brackets == 0U && expression[cursor] == '.') {
+                separator = cursor;
+                pointer = false;
+            } else if (parentheses == 0U && brackets == 0U && expression.substr(cursor).starts_with("->")) {
+                separator = cursor++;
+                pointer = true;
+            }
+        }
+        if (separator == std::string_view::npos)
+            return false;
+        const auto name = trim(expression.substr(separator + (pointer ? 2U : 1U)));
+        if (name.empty() || !std::ranges::all_of(name, [](unsigned char character) {
+                return std::isalnum(character) != 0 || character == '_';
+            }))
+            return false;
+        const auto* selected = member_of(expression.substr(0U, separator), name, pointer);
+        const auto* type = selected ? resolve_alias(selected->type_id) : nullptr;
+        return type && (type->kind == core::DataTypeKind::boolean || type->kind == core::DataTypeKind::signed_integer ||
+                        type->kind == core::DataTypeKind::unsigned_integer ||
+                        type->kind == core::DataTypeKind::enumeration);
+    }
+
+    /// @param name Exact candidate store target, already verified to be a simple declared variable.
+    /// @return True for a non-array pointer type, including a pointer alias.
+    [[nodiscard]] bool is_pointer(std::string_view name) const {
+        const auto type = root_type(name);
+        return type.array_rank == 0U && (type.pointer_depth != 0U ||
+                                       (type.descriptor && type.descriptor->kind == core::DataTypeKind::pointer));
+    }
+
+private:
+    /// Stores one known declaration's type without querying or owning the descriptor graph.
+    struct Root final {
+        /// Stable ID or complete source spelling for resolving the declared type.
+        std::string type;
+        /// Array suffixes supplied separately by simple local declaration recovery.
+        std::size_t array_rank{};
+    };
+
+    /// Tracks remaining indirection while walking a named expression path.
+    struct ExpressionType final {
+        /// Canonical base or wrapper type supplied by the owning type graph.
+        const core::DataTypeDescriptor* descriptor{};
+        /// Pointer levels parsed from source that are not already represented by the descriptor.
+        std::size_t pointer_depth{};
+        /// Array levels parsed from source that are not already represented by the descriptor.
+        std::size_t array_rank{};
+    };
+
+    /// @param spelling Text from an emitted expression or declarator.
+    /// @return The same text without surrounding whitespace.
+    [[nodiscard]] static std::string_view trim(std::string_view spelling) {
+        const auto first = spelling.find_first_not_of(" \t\r\n");
+        return first == std::string_view::npos ? std::string_view{}
+            : spelling.substr(first, spelling.find_last_not_of(" \t\r\n") - first + 1U);
+    }
+
+    /// @param name Emitted identifier or qualified path, possibly rooted with `::`.
+    /// @return A key that keeps the namespace path and ignores the optional leading global qualifier.
+    [[nodiscard]] static std::string_view normalize_name(std::string_view name) {
+        name = trim(name);
+        return name.starts_with("::") ? name.substr(2U) : name;
+    }
+
+    /// @param id Identity or uniquely resolvable spelling from the bounded function context.
+    /// @return Final descriptor after expanding aliases; missing and cyclic paths produce no evidence.
+    [[nodiscard]] const core::DataTypeDescriptor* resolve_alias(std::string_view id) const {
+        if (!find_type_)
+            return nullptr;
+        for (std::size_t depth{}; !id.empty() && depth < 32U; ++depth) {
+            const auto* type = find_type_(id);
+            if (!type || type->kind != core::DataTypeKind::typedef_type)
+                return type;
+            id = type->element_type;
+        }
+        return nullptr;
+    }
+
+    /// @param name Exact source root, extracted before any member or subscript.
+    /// @return Proven type with separate source-level wrappers when the spelling is structural.
+    [[nodiscard]] ExpressionType root_type(std::string_view name) const {
+        const auto root = roots_.find(normalize_name(name));
+        if (root == roots_.end())
+            return {};
+        auto spelling = std::string_view{root->second.type};
+        std::size_t pointer_depth{};
+        auto array_rank = root->second.array_rank;
+        while (!(spelling = trim(spelling)).empty()) {
+            if (spelling.ends_with(']')) {
+                const auto opening = spelling.rfind('[');
+                if (opening == std::string_view::npos ||
+                    !std::ranges::all_of(spelling.substr(opening + 1U, spelling.size() - opening - 2U),
+                                         [](unsigned char character) { return std::isdigit(character) != 0; }))
+                    return {};
+                spelling = spelling.substr(0U, opening);
+                ++array_rank;
+            } else if (spelling.ends_with('*')) {
+                spelling.remove_suffix(1U);
+                ++pointer_depth;
+            } else {
+                break;
+            }
+        }
+        return {resolve_alias(spelling), pointer_depth, array_rank};
+    }
+
+    /// @param type Type of the receiver before one subscript or dereference.
+    /// @param array_allowed True for a subscript; `->` cannot consume an array dimension in this narrow parser.
+    /// @return Type of the selected element, or an unknown type for an invalid traversal.
+    [[nodiscard]] ExpressionType indirect(ExpressionType type, bool array_allowed) const {
+        if (type.array_rank != 0U) {
+            if (!array_allowed)
+                return {};
+            --type.array_rank;
+            return type;
+        }
+        if (type.pointer_depth != 0U) {
+            --type.pointer_depth;
+            return type;
+        }
+        if (type.descriptor && (type.descriptor->kind == core::DataTypeKind::pointer ||
+                                (array_allowed && type.descriptor->kind == core::DataTypeKind::array)))
+            return {resolve_alias(type.descriptor->element_type)};
+        return {};
+    }
+
+    /// @param owner Type remaining after all required dereferences and subscripts.
+    /// @param member Exact emitted member name, without punctuation.
+    /// @return Borrowed field descriptor, or null if the receiver is not an aggregate with this field.
+    [[nodiscard]] static const core::DataTypeField* field(ExpressionType owner, std::string_view member) {
+        if (owner.pointer_depth != 0U || owner.array_rank != 0U || !owner.descriptor)
+            return nullptr;
+        const auto& fields = owner.descriptor->fields;
+        const auto found = std::ranges::find(fields, trim(member), &core::DataTypeField::name);
+        return found == fields.end() ? nullptr : &*found;
+    }
+
+    /// Borrowed identity lookup; no ownership of the project's descriptor cache.
+    const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type_;
+    /// Only names from selected parameters, locals, and resolved globals; released after this function.
+    std::map<std::string, Root, std::less<>> roots_;
+};
+
+} // namespace
+
 /// Materializes one bounded generated C++ file from a caller-captured domain snapshot.
 /// The implementation owns no project, SQLite, task queue, RPC, or filesystem lifetime.
-class SourceMaterializationService final : public core::contracts::ISourceMaterializationService {
+export class SourceMaterializationService final : public core::contracts::ISourceMaterializationService {
 public:
     /// Applies the pointer-to-structure method-selection rule to one bounded candidate snapshot.
     [[nodiscard]] core::Result<std::vector<std::size_t>>
@@ -500,6 +738,8 @@ public:
         constexpr std::size_t maximum_implicit_global_name_bytes = 8U * mib;
         constexpr std::size_t maximum_name_bytes = 1024U * 1024U;
         constexpr std::size_t maximum_signature_parameters = 32768U;
+        constexpr std::size_t maximum_expression_roots = 32768U;
+        constexpr std::size_t maximum_expression_root_bytes = 8U * mib;
         if (request.maximum_source_bytes == 0U || request.maximum_source_bytes > maximum_source_bytes ||
             request.maximum_output_bytes == 0U || request.maximum_output_bytes > maximum_output_bytes ||
             request.maximum_include_count == 0U || request.maximum_include_count > maximum_include_count ||
@@ -526,9 +766,30 @@ public:
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function-source verified pointer fallbacks exceed their combined entry limit",
                                                {}});
-        if (!request.imported_function_calls.empty())
+        if (request.expression_roots.size() > maximum_expression_roots)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function expression type roots exceed the 32768-entry limit", {}});
+        // Match grouped composition: declaration-based repair must see C++ type tokens, not a native provider ID.
+        static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(request.source));
+        if (!request.expression_roots.empty() && request.find_expression_type) {
+            FunctionExpressionTypes types{request.find_expression_type};
+            std::size_t remaining_expression_root_bytes = maximum_expression_root_bytes;
+            for (const auto& root : request.expression_roots) {
+                if (root.name.size() > remaining_expression_root_bytes ||
+                    root.type_id.size() > remaining_expression_root_bytes - root.name.size())
+                    return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                       "Function expression roots exceed their text budget", {}});
+                remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
+                types.add(root.name, root.type_id);
+            }
+            static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
+                request.source, request.imported_function_calls,
+                [&types](auto expression) { return types.is_integral_member(expression); },
+                [&types](auto target) { return types.is_pointer(target); }));
+        } else if (!request.imported_function_calls.empty()) {
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls));
+        }
         static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
             request.source, request.maximum_output_bytes, request.typed_function_pointer_parameters));
         if (request.signature != nullptr && request.signature->parameters.size() > maximum_signature_parameters)
@@ -2144,6 +2405,31 @@ private:
             selected_global_by_id.emplace(id, std::addressof(global));
 
         FunctionRenderResult result;
+        std::optional<std::string> preferred_function_namespace;
+        bool has_function_namespace{};
+        bool mixed_function_namespaces{};
+        for (const auto& member : input.file.members) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::function)
+                continue;
+            const auto function = functions_by_id.find(member.entity_id);
+            if (function == functions_by_id.end())
+                continue;
+            if (!has_function_namespace) {
+                preferred_function_namespace = function->second->namespace_name;
+                has_function_namespace = true;
+            } else if (preferred_function_namespace != function->second->namespace_name) {
+                mixed_function_namespaces = true;
+                break;
+            }
+        }
+        if (mixed_function_namespaces)
+            preferred_function_namespace.reset();
+        const auto preferred_namespace = preferred_function_namespace
+                                             ? std::optional<std::string_view>{*preferred_function_namespace}
+                                             : std::nullopt;
+        const auto native_spellings = native_type_spellings(input.types, context, preferred_namespace);
+        if (native_spellings.truncated)
+            result.diagnostics.push_back("Native C type spelling adaptation reached the 8,192-name per-file budget");
         std::vector<RenderedMember> rendered_members;
         rendered_members.reserve(input.file.members.size());
         for (std::size_t ordinal{}; ordinal < input.file.members.size(); ++ordinal) {
@@ -2204,6 +2490,30 @@ private:
                 } else {
                     result.native_refresh_entities.push_back(member.entity_id);
                     continue;
+                }
+                constexpr std::size_t maximum_function_header_bytes = 1024U * 1024U;
+                if (header.size() > maximum_function_header_bytes) {
+                    result.diagnostics.push_back("Native type adaptation skipped an oversized function declaration for " +
+                                                 member.entity_id);
+                } else {
+                    if (!native_spellings.namespace_paths.current_by_original.empty()) {
+                        const auto render_source_namespace = [&](std::string_view name_space) {
+                            return context.source_namespace_name
+                                       ? context.source_namespace_name(name_space)
+                                       : TypeRendering::source_namespace_name(name_space);
+                        };
+                        auto rewritten = SourceTextRewriter::rewrite_namespace_qualified_names_bounded(
+                            header, native_spellings.namespace_paths, render_source_namespace,
+                            maximum_function_header_bytes);
+                        if (rewritten)
+                            header = std::move(*rewritten);
+                        else
+                            result.diagnostics.push_back(
+                                "Native type namespace adaptation exceeded the 1 MiB function-header budget for " +
+                                member.entity_id);
+                    }
+                    static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
+                        header, native_spellings.values, maximum_function_header_bytes));
                 }
                 collect_includes(header, extra_includes);
                 std::string body;
@@ -3112,6 +3422,9 @@ private:
                     if (const auto* found = render_context.find_type(type_name))
                         return found;
 
+                while (type_name.starts_with("::"))
+                    type_name.remove_prefix(2U);
+
                 // Some recovered temporary locals retain only the rendered type spelling, while parameters and
                 // committed locals carry the stable descriptor ID. Resolve that exact qualified name inside this
                 // file's already bounded type closure; do not scan the project catalog or guess an unqualified name.
@@ -3170,97 +3483,25 @@ private:
                 }
                 return false;
             };
-            struct ExpressionType {
-                const core::DataTypeDescriptor* descriptor{};
-                std::size_t pointer_depth{};
-            };
-            const auto resolve_alias = [&find_type_by_identity_or_source_name](const core::DataTypeDescriptor* type) {
-                for (std::size_t depth{}; type && type->kind == core::DataTypeKind::typedef_type && depth < 32U;
-                     ++depth)
-                    type = find_type_by_identity_or_source_name(type->element_type);
-                return type;
-            };
-            std::map<std::string, ExpressionType, std::less<>> expression_roots;
-            const auto add_root = [&](std::string_view name, std::string_view spelling) {
-                std::size_t pointer_depth{};
-                while (!spelling.empty()) {
-                    if (spelling.ends_with('*')) {
-                        spelling.remove_suffix(1U);
-                        ++pointer_depth;
-                    } else if (std::isspace(static_cast<unsigned char>(spelling.back())) != 0) {
-                        spelling.remove_suffix(1U);
-                    } else {
-                        break;
-                    }
-                }
-                if (const auto* type = resolve_alias(find_type_by_identity_or_source_name(spelling)))
-                    expression_roots.try_emplace(TypeRendering::source_identifier(name),
-                                                 ExpressionType{type, pointer_depth});
-            };
+            const std::function<const core::DataTypeDescriptor*(std::string_view)> find_expression_type =
+                find_type_by_identity_or_source_name;
+            FunctionExpressionTypes expression_types{find_expression_type};
             for (const auto& variable : mapped_function.variables)
-                add_root(variable.name, variable.type.value());
+                expression_types.add(TypeRendering::source_identifier(variable.name), variable.type.value());
             if (signature)
                 for (const auto& parameter : signature->parameters)
-                    add_root(parameter.name, parameter.type.value());
+                    expression_types.add(TypeRendering::source_identifier(parameter.name), parameter.type.value());
             if (const auto receiver = GeneratedSourceTextBuilder::native_thiscall_receiver_pointee_name(definition))
-                add_root("this_", *receiver + "*");
+                expression_types.add("this_", *receiver + "*");
             const auto native_locals = SourceTextRewriter::collect_simple_declared_variables(
                 definition, maximum_definition_bytes);
             for (const auto& local : native_locals)
-                add_root(local.name, local.type_spelling);
-            const auto indirect = [&](ExpressionType type, bool array_allowed) -> ExpressionType {
-                if (type.pointer_depth != 0U) {
-                    --type.pointer_depth;
-                    return type;
-                }
-                if (type.descriptor && (type.descriptor->kind == core::DataTypeKind::pointer ||
-                    (array_allowed && type.descriptor->kind == core::DataTypeKind::array)))
-                    return {resolve_alias(find_type_by_identity_or_source_name(type.descriptor->element_type)), 0U};
-                return {};
-            };
-            const auto field = [](ExpressionType owner, std::string_view member) -> const core::DataTypeField* {
-                if (owner.pointer_depth != 0U || !owner.descriptor)
-                    return nullptr;
-                const auto& fields = owner.descriptor->fields;
-                const auto found = std::ranges::find(fields, member, &core::DataTypeField::name);
-                return found == fields.end() ? nullptr : &*found;
-            };
-            const auto resolve_member = [&](std::string_view operand, std::string_view member, bool pointer)
-                -> const core::DataTypeField* {
-                const auto path_separator = operand.find_first_of(".[-");
-                const auto root = expression_roots.find(operand.substr(0U, path_separator));
-                if (root == expression_roots.end())
-                    return nullptr;
-                auto type = root->second;
-                if (path_separator != std::string_view::npos)
-                    operand.remove_prefix(path_separator);
-                else
-                    operand = {};
-                for (std::size_t depth{}; !operand.empty() && depth < 32U; ++depth) {
-                    if (operand.starts_with('[')) {
-                        const auto close = operand.find(']');
-                        if (close == std::string_view::npos)
-                            return nullptr;
-                        operand.remove_prefix(close + 1U);
-                        type = indirect(type, true);
-                        continue;
-                    }
-                    if (operand.starts_with("->")) {
-                        type = indirect(type, false);
-                        operand.remove_prefix(2U);
-                    } else if (operand.starts_with('.')) {
-                        operand.remove_prefix(1U);
-                    } else {
-                        return nullptr;
-                    }
-                    const auto separator = operand.find_first_of(".[-");
-                    const auto* selected = field(type, operand.substr(0U, separator));
-                    if (selected == nullptr)
-                        return nullptr;
-                    type = {resolve_alias(find_type_by_identity_or_source_name(selected->type_id)), 0U};
-                    operand = separator == std::string_view::npos ? std::string_view{} : operand.substr(separator);
-                }
-                return operand.empty() ? field(pointer ? indirect(type, false) : type, member) : nullptr;
+                expression_types.add(local.name, local.type_spelling, local.array_rank);
+            for (const auto& global : input.globals)
+                expression_types.add(TypeRendering::source_global_qualified_name(
+                    global.name, global.namespace_name, global.id, render_context.source_namespace_name), global.type_id);
+            const auto resolve_member = [&expression_types](auto receiver, auto member, bool pointer) {
+                return expression_types.member_of(receiver, member, pointer);
             };
             const auto omitted_aggregate_member_accesses = [&render_context, &find_type_by_identity_or_source_name](
                                                                 std::string_view root_name,
@@ -3544,7 +3785,9 @@ private:
                 definition, artifact != artifacts_by_id.end()
                                 ? std::span<const core::SourceMaterializationImportedFunctionCall>{
                                       artifact->second->imported_function_calls}
-                                : std::span<const core::SourceMaterializationImportedFunctionCall>{}));
+                                : std::span<const core::SourceMaterializationImportedFunctionCall>{},
+                 [&expression_types](auto expression) { return expression_types.is_integral_member(expression); },
+                 [&expression_types](auto name) { return expression_types.is_pointer(name); }));
             const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
             static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
                 definition, maximum_definition_bytes, typed_parameters));
@@ -3607,10 +3850,15 @@ private:
                         if (declaration_start == std::string_view::npos)
                             return false;
                         const auto emitted = declaration_prefix.substr(declaration_start);
-                        return emitted.starts_with(type) &&
-                               (emitted.size() == type.size() ||
-                                !std::isalnum(static_cast<unsigned char>(emitted[type.size()])) &&
-                                    emitted[type.size()] != '_');
+                        if (!emitted.starts_with(type))
+                            return false;
+                        if (emitted.size() == type.size())
+                            return true;
+                        const auto type_end = static_cast<unsigned char>(type.back());
+                        if (type_end == '*')
+                            return emitted[type.size()] != '*' && emitted[type.size()] != '&';
+                        return !std::isalnum(static_cast<unsigned char>(emitted[type.size()])) &&
+                               emitted[type.size()] != '_';
                     };
                     const auto fallback_pointer = has_emitted_return_type("int1*") ? std::string_view{"int1*"}
                                                   : has_emitted_return_type("int1 *") ? std::string_view{"int1 *"}

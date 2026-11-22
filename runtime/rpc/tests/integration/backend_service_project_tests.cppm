@@ -2289,7 +2289,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                          std::istreambuf_iterator<char>{}};
     EXPECT_NE(filter_header_text.find("#include \"types/ghidra/EXCEPTION/EXCEPTION.h\""), std::string::npos)
         << filter_header_text;
-    EXPECT_NE(filter_header_text.find("filt0(EXCEPTION::POINTERS_*"), std::string::npos) << filter_header_text;
+    EXPECT_NE(filter_header_text.find("filt0(EXCEPTION::POINTERS_ *"), std::string::npos) << filter_header_text;
 
     // This caller exercises direct imported calls whose decompiler spelling omits the DLL namespace. The generated
     // source must qualify them to the verified project-owned stubs while preserving their ordinary call syntax.
@@ -2550,6 +2550,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         {"DAT_14000c394", "floatbits_3f000000"},
         {"DAT_14000c398", "floatbits_3fc00000"},
     };
+    // The checked reports prepend file-scope literal-pool declarations to their C block, while `decompiler/get`
+    // returns the function body and its signature. Ignore only those generated global declarations when comparing
+    // the function text; their references inside the function remain part of the token comparison.
+    const auto strip_literal_pool_declarations = [](std::string_view source) {
+        std::string result;
+        result.reserve(source.size());
+        for (std::size_t cursor{}; cursor < source.size();) {
+            const auto line_end = source.find('\n', cursor);
+            const auto end = line_end == std::string_view::npos ? source.size() : line_end;
+            auto line = source.substr(cursor, end - cursor);
+            const auto first = line.find_first_not_of(" \t\r");
+            const auto trimmed = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+            const bool literal_pool_declaration = trimmed.starts_with("inline ::std::uintptr_t ") &&
+                                                  trimmed.ends_with("{};");
+            if (!literal_pool_declaration) {
+                result.append(line);
+                if (line_end != std::string_view::npos)
+                    result.push_back('\n');
+            }
+            cursor = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+        }
+        return result;
+    };
     // Compare lexer tokens rather than rendered bytes so the report's indentation, includes, and comments do
     // not hide real signature, expression, call-target, or control-flow differences.
     const auto canonical_source_tokens = [&migration_float_pool_aliases, &collision_type_bases](std::string_view text) {
@@ -2769,7 +2792,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto c_end = report_text.find("\n```", c_begin);
         ASSERT_NE(c_end, std::string::npos) << report_path.string();
         const auto expected_c = std::string_view{report_text}.substr(c_begin, c_end - c_begin);
-        std::string comparable_expected_c{expected_c};
+        std::string comparable_expected_c{strip_literal_pool_declarations(expected_c)};
 
         const auto function_id = find_migrated_function_at(expected_name, expected_address,
                                                            "migration-report-sample-search");
@@ -2850,7 +2873,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         if (emitted_name_position != std::string::npos)
             comparable_actual_signature.replace(emitted_name_position, emitted_function_name.size(),
                                                 expected_leaf_name);
-        auto comparable_actual_c = generated_c;
+        auto comparable_actual_c = strip_literal_pool_declarations(generated_c);
         if (!emitted_function_name.empty()) {
             std::size_t position{};
             while ((position = comparable_actual_c.find(emitted_function_name, position)) != std::string::npos) {
@@ -3013,7 +3036,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const std::string locale_update_header{std::istreambuf_iterator<char>{locale_update_header_file},
                                            std::istreambuf_iterator<char>{}};
     EXPECT_NE(locale_update_header.find(
-                  "::_LocaleUpdate__* __thiscall _LocaleUpdate(::_LocaleUpdate__* this_,"),
+                  "::_LocaleUpdate__ *__thiscall _LocaleUpdate(::_LocaleUpdate__ *this_,"),
               std::string::npos)
         << locale_update_header;
     EXPECT_EQ(locale_update_header.find("void_t* this_"), std::string::npos) << locale_update_header;

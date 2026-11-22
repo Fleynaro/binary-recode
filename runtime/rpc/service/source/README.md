@@ -6,6 +6,8 @@ source-range algorithms live in
 [services/source_materialization](../../../../services/source_materialization/README.md).
 
 The artifact builder associates register copies with their global RAM origin through the native HighSymbol identity. Its per-function index holds one entry per named RAM identity and rejects conflicting origins. Source call resolution can also follow one typed read from a decoded indirect call to its pointer cell. Both that cell and the native call-target address are resolved through bounded indexed reference pages. The final external function lookup uses the migrated external key. [Artifact builder](function_artifact_builder.cppm) and [call resolution](../../backend_source_rpc_project_catalog.cppm).
+
+Ordinary function artifacts pass effective parameter IDs and the exact emitted names and type IDs of resolved globals into [source composition](../../../../services/source_materialization/README.md). A named symbol's declared type remains valid at its exact address even when its archived extent is unknown; no interior address is inferred from that symbol alone. Its transfer is scoped to the function and uses the existing bounded descriptor cache; only a source path requiring proof traverses the type graph. This lets queued publication write the same type-verified pointer conversions as grouped publication without loading neighboring functions or changing the stored types. Stale generated text is regenerated from native builder inputs through the existing presentation-version check.
 The `BackendService` composition root constructs one `ISourceMaterializationService`
 implementation and injects the contract into `BackendSourceRpcService` and
 source-map adaptation. Runtime source RPC modules do not import or instantiate

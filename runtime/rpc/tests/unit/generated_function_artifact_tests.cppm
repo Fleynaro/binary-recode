@@ -174,6 +174,22 @@ TEST(RuntimeRpcRecoveredSignatureSource, RecoversParametersMissingFromWeakSignat
         EXPECT_EQ(signature->parameters.front().type, core::DataTypeId{"type.int4"}) << source;
     }
 
+    core::FunctionSignature archived_signature;
+    archived_signature.return_type = core::DataTypeId{"void_t"};
+    archived_signature.source = "ghidra.gzf";
+    archived_signature.parameters = {
+        {.name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U, .id = "archive.parameter.0"},
+        {.name = "param_2", .type = core::DataTypeId{"type.uint8"}, .ordinal = 1U, .id = "archive.parameter.1"},
+    };
+    function.signature = std::move(archived_signature);
+    const auto signature_withUnusedTrailingArgument =
+        source_rpc.function_signature_for_source(function, native_source, project.facade()->query());
+    ASSERT_TRUE(signature_withUnusedTrailingArgument);
+    ASSERT_EQ(signature_withUnusedTrailingArgument->parameters.size(), 2U);
+    EXPECT_EQ(signature_withUnusedTrailingArgument->parameters[1].name, "param_2");
+    EXPECT_EQ(signature_withUnusedTrailingArgument->parameters[1].type, core::DataTypeId{"type.uint8"});
+    EXPECT_EQ(signature_withUnusedTrailingArgument->parameters[1].id, "archive.parameter.1");
+
     core::FunctionSignature pdb_signature;
     pdb_signature.return_type = core::DataTypeId{"type.void"};
     pdb_signature.source = "pdb";
@@ -182,6 +198,189 @@ TEST(RuntimeRpcRecoveredSignatureSource, RecoversParametersMissingFromWeakSignat
         source_rpc.function_signature_for_source(function, native_source, project.facade()->query());
     ASSERT_TRUE(preserved_pdb_signature);
     EXPECT_TRUE(preserved_pdb_signature->parameters.empty());
+}
+
+/// Keeps a concrete archived receiver type when native C recovery has erased the derived receiver to its base.
+TEST(RuntimeRpcRecoveredSignatureSource, PreservesConcreteArchivedParameterTypesDuringRecovery) {
+    ScopedRpcProject project;
+    const auto add_type = [&](core::DataTypeDescriptor type) {
+        return project.facade()->upsert_data_type(std::move(type));
+    };
+    ASSERT_TRUE(add_type(core::DataTypeDescriptor{.id = "type.asset",
+                                                  .name = "Asset_",
+                                                  .namespace_name = "engine",
+                                                  .kind = core::DataTypeKind::structure,
+                                                  .size = 16U,
+                                                  .alignment = 8U}));
+    ASSERT_TRUE(add_type(core::DataTypeDescriptor{.id = "type.script_asset",
+                                                  .name = "ScriptAsset_",
+                                                  .namespace_name = "engine",
+                                                  .kind = core::DataTypeKind::structure,
+                                                  .size = 24U,
+                                                  .alignment = 8U}));
+    ASSERT_TRUE(add_type(core::DataTypeDescriptor{.id = "type.asset_ptr",
+                                                  .name = "Asset_*",
+                                                  .namespace_name = "engine",
+                                                  .kind = core::DataTypeKind::pointer,
+                                                  .size = 8U,
+                                                  .element_type = "type.asset"}));
+    ASSERT_TRUE(add_type(core::DataTypeDescriptor{.id = "type.script_asset_ptr",
+                                                  .name = "ScriptAsset_*",
+                                                  .namespace_name = "engine",
+                                                  .kind = core::DataTypeKind::pointer,
+                                                  .size = 8U,
+                                                  .element_type = "type.script_asset"}));
+
+    rpc_service::BackendProjectState project_state;
+    project_state.facade = project.facade();
+    rpc_service::BackendQueryState query_state;
+    rpc_service::BackendListingState listing_state;
+    rpc_service::BackendSourceState source_state;
+    std::jthread generation_worker;
+    std::shared_mutex state_mutex;
+    std::atomic_uint32_t queued_task_waiters{};
+    std::shared_mutex source_publication_mutex;
+    const auto materialization_service =
+        std::make_shared<const recode::services::source_materialization::SourceMaterializationService>();
+    rpc_service::BackendSourceRpcContext context{
+        .project_state = project_state,
+        .query_state = query_state,
+        .listing_state = listing_state,
+        .source_state = source_state,
+        .materialization_service = materialization_service,
+        .generation_worker = generation_worker,
+        .state_mutex = state_mutex,
+        .queued_task_waiters = queued_task_waiters,
+        .source_publication_mutex = source_publication_mutex,
+    };
+    rpc_service::BackendSourceRpcService source_rpc{std::move(context)};
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"script-asset-destructor"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140002030ULL}};
+    function.name = "_ScriptAsset";
+    function.namespace_name = "engine::ScriptAsset";
+    core::FunctionSignature archived_signature;
+    archived_signature.return_type = core::DataTypeId{"type.void"};
+    archived_signature.source = "ghidra.gzf";
+    archived_signature.this_call = true;
+    archived_signature.parameters = {
+        core::FunctionParameter{.name = "this", .type = core::DataTypeId{"type.script_asset_ptr"}, .ordinal = 0U},
+    };
+    function.signature = std::move(archived_signature);
+    constexpr std::string_view native_source{
+        "void_t __thiscall engine::ScriptAsset::_ScriptAsset(engine::Asset_* this_) { return; }"};
+
+    const auto recovered = source_rpc.function_signature_for_source(function, native_source, project.facade()->query());
+
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(recovered->parameters.size(), 1U);
+    EXPECT_EQ(recovered->parameters.front().type, core::DataTypeId{"type.script_asset_ptr"});
+
+    // GZF can carry a named intrinsic as `unknown` while still preserving its usable C++ source type.
+    // Native decompiler C may lower that ABI type to an equal-width integer, which must not erase the archive type.
+    ASSERT_TRUE(add_type(core::DataTypeDescriptor{.id = "ghidra.type.wchar",
+                                                  .name = "wchar_t_",
+                                                  .kind = core::DataTypeKind::unknown,
+                                                  .size = 2U,
+                                                  .source_archive = "ghidra.gzf"}));
+    function.name = "put_character";
+    core::FunctionSignature archived_character_signature;
+    archived_character_signature.return_type = core::DataTypeId{"type.uint2"};
+    archived_character_signature.source = "ghidra.gzf";
+    archived_character_signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"ghidra.type.wchar"}, .ordinal = 0U},
+    };
+    function.signature = std::move(archived_character_signature);
+    constexpr std::string_view lowered_native_source{
+        "uint2 __cdecl put_character(uint2 param_1) { return param_1; }"};
+
+    const auto recovered_character = source_rpc.function_signature_for_source(
+        function, lowered_native_source, project.facade()->query());
+
+    ASSERT_TRUE(recovered_character);
+    ASSERT_EQ(recovered_character->parameters.size(), 1U);
+    EXPECT_EQ(recovered_character->parameters.front().type, core::DataTypeId{"ghidra.type.wchar"});
+}
+
+/// Aligns native source parameters after ABI-only hidden-return and implicit receiver parameters.
+TEST(RuntimeRpcRecoveredSignatureSource, PreservesArchivedTypesAfterHiddenReturnAndThisParameters) {
+    ScopedRpcProject project;
+    const auto add_type = [&](std::string id, std::string name, core::DataTypeKind kind,
+                              std::string element_type = {}) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = kind == core::DataTypeKind::pointer ? 8U : 16U;
+        type.alignment = 8U;
+        type.element_type = std::move(element_type);
+        return project.facade()->upsert_data_type(std::move(type));
+    };
+    ASSERT_TRUE(add_type("type.result", "Result_", core::DataTypeKind::structure));
+    ASSERT_TRUE(add_type("type.result_ptr", "Result_*", core::DataTypeKind::pointer, "type.result"));
+    ASSERT_TRUE(add_type("type.owner", "Owner_", core::DataTypeKind::structure));
+    ASSERT_TRUE(add_type("type.owner_ptr", "Owner_*", core::DataTypeKind::pointer, "type.owner"));
+    ASSERT_TRUE(add_type("type.input", "Input_", core::DataTypeKind::structure));
+    ASSERT_TRUE(add_type("type.input_ptr", "Input_*", core::DataTypeKind::pointer, "type.input"));
+
+    rpc_service::BackendProjectState project_state;
+    project_state.facade = project.facade();
+    rpc_service::BackendQueryState query_state;
+    rpc_service::BackendListingState listing_state;
+    rpc_service::BackendSourceState source_state;
+    std::jthread generation_worker;
+    std::shared_mutex state_mutex;
+    std::atomic_uint32_t queued_task_waiters{};
+    std::shared_mutex source_publication_mutex;
+    const auto materialization_service =
+        std::make_shared<const recode::services::source_materialization::SourceMaterializationService>();
+    rpc_service::BackendSourceRpcContext context{
+        .project_state = project_state,
+        .query_state = query_state,
+        .listing_state = listing_state,
+        .source_state = source_state,
+        .materialization_service = materialization_service,
+        .generation_worker = generation_worker,
+        .state_mutex = state_mutex,
+        .queued_task_waiters = queued_task_waiters,
+        .source_publication_mutex = source_publication_mutex,
+    };
+    rpc_service::BackendSourceRpcService source_rpc{std::move(context)};
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function-hidden-this-return"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140001234ULL}};
+    function.name = "build";
+    function.namespace_name = "Owner";
+    core::FunctionSignature archived_signature;
+    archived_signature.return_type = core::DataTypeId{"type.result"};
+    archived_signature.source = "ghidra.gzf";
+    archived_signature.calling_convention.name = "__thiscall";
+    archived_signature.this_call = true;
+    archived_signature.parameters = {
+        core::FunctionParameter{.name = "param_1",
+                                .type = core::DataTypeId{"type.input_ptr"},
+                                .ordinal = 0U,
+                                .id = "archived.parameter.0"},
+    };
+    function.signature = std::move(archived_signature);
+    constexpr std::string_view native_source{
+        "Result_* __thiscall Owner::build(Result_* rethidden, Owner_* this_, Input_* param_1) "
+        "{ return rethidden; }"};
+
+    const auto recovered = source_rpc.function_signature_for_source(
+        function, native_source, project.facade()->query(), nullptr, false, true);
+
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(recovered->parameters.size(), 3U);
+    EXPECT_EQ(recovered->parameters[0].name, "rethidden");
+    EXPECT_EQ(recovered->parameters[0].type, core::DataTypeId{"Result_*"});
+    EXPECT_EQ(recovered->parameters[1].name, "this_");
+    EXPECT_EQ(recovered->parameters[1].type, core::DataTypeId{"Owner_*"});
+    EXPECT_EQ(recovered->parameters[2].name, "param_1");
+    EXPECT_EQ(recovered->parameters[2].type, core::DataTypeId{"type.input_ptr"});
+    EXPECT_EQ(recovered->parameters[2].id, "archived.parameter.0");
 }
 
 /// Recovers a class receiver when generated source omits its unique archive namespace, while rejecting ambiguity.
@@ -345,7 +544,7 @@ namespace {
         .local_symbol_names = local_symbol_names,
         // Preserve the canonical snapshot signature so both native and signature-backed paths use production logic.
         .signature_for_source = [&function](const core::FunctionSnapshot&,
-                                            std::string_view) { return function.signature; },
+                                            std::string_view, bool) { return function.signature; },
         // Route every artifact through the real declaration renderer under test.
         .render_function_declaration =
             [&text_context](const core::FunctionSnapshot& target, std::string_view generated_source,
@@ -1268,6 +1467,57 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, ResolvesInteriorGlobalReferenceToConta
     EXPECT_NE(artifact.source.find("function_pointers_2[3]"), std::string::npos) << artifact.source;
 }
 
+/// Ensures standalone artifacts retain canonical type evidence for an exact-address symbol with an unknown extent.
+/// The pointer store needs a conversion, but the use of the same field as an integer must remain unchanged.
+TEST(RuntimeRpcGeneratedFunctionArtifact, RepairsStandalonePointerStoresFromKnownGlobalFields) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001100U};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"global-member-pointer-store"}, core::Address{ram, 0x140001000U}};
+    function.name = "read_address";
+
+    const std::array types{
+        core::DataTypeDescriptor{.id = "type.address.integer", .name = "uint8", .kind = core::DataTypeKind::unsigned_integer,
+                                 .size = 8U},
+        core::DataTypeDescriptor{.id = "type.address.entry", .name = "address_entry", .kind = core::DataTypeKind::structure,
+                                 .size = 8U, .fields = {{.name = "value", .type_id = "type.address.integer"}}},
+        core::DataTypeDescriptor{.id = "type.address.table", .name = "address_table", .kind = core::DataTypeKind::array,
+                                 .element_type = "type.address.entry", .element_count = 2U},
+    };
+    core::Symbol global;
+    global.id = core::EntityId{"Symbols:410"};
+    global.kind = core::SymbolKind::data;
+    global.name = "entries";
+    global.namespace_name = "table_data";
+    global.address = core::Address{ram, global_address};
+    global.data_type = core::DataTypeId{"type.address.table"};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001000(void)\n{\n"
+                             "  type.pdb.primitive.void_pointer ptr;\n"
+                             "  uint8 count;\n"
+                             "  ptr = entries[1].value;\n"
+                             "  count = entries[1].value;\n"
+                             "}\n";
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 1U, .space = "ram", .offset = global_address, .size = 16U,
+        .high_variable_name = "entries"});
+    decompilation.markup_nodes.push_back(core::DecompilationMarkupNode{
+        .id = 1U, .element = "variable", .content = "entries", .selectable = true, .varnode_ref = 1U});
+
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, types, nullptr, {},
+        [&global](std::string_view space, std::uint64_t offset) -> const core::Symbol* {
+            return space == "ram" && offset == global_address ? std::addressof(global) : nullptr;
+        }, {}, {}, {}, source::GeneratedFunctionArtifactBuildMode::source_text);
+
+    ASSERT_EQ(artifact.globals.size(), 1U);
+    EXPECT_TRUE(artifact.source.contains("ptr = reinterpret_cast<decltype(ptr)>(table_data::entries[1].value);"))
+        << artifact.source;
+    EXPECT_TRUE(artifact.source.contains("count = table_data::entries[1].value;")) << artifact.source;
+}
+
 /// Ensures an unmarked address constant resolves through its project symbol to a namespace and header.
 TEST(RuntimeRpcGeneratedFunctionArtifact, QualifiesUnmarkedNamespacedConstantGlobalReferences) {
     const core::AddressSpaceId ram{"ram"};
@@ -1570,6 +1820,36 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     EXPECT_EQ(restored_local.live_ranges, local.live_ranges);
     EXPECT_EQ(restored_local.first_use_address, local.first_use_address);
     EXPECT_TRUE(restored_local.isolated);
+}
+
+/// Keeps verified import signatures in durable source artifacts for the later grouped-translation-unit pass.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripPreservesImportedFunctionCallBindings) {
+    source::GeneratedFunctionArtifact artifact;
+    artifact.source = "void write(void) { KERNEL32_DLL::WriteFile(handle, bytes, count, written, nullptr); }";
+    auto serialized = artifact.to_json();
+    serialized.object()["importedFunctionCalls"] = JsonValue::Array{
+        object({{"importedSymbolName", "WriteFile"},
+                {"callName", "KERNEL32_DLL::WriteFile"},
+                {"libraryName", "KERNEL32.DLL"},
+                {"libraryHeaderPath", "types/libs/kernel32.h"},
+                {"parameterTypeSpellings", JsonValue::Array{"WinDef_h::HANDLE", "WinDef_h::LPCVOID"}},
+                {"typedObjectPointerParameters", JsonValue::Array{false, true}},
+                {"pointerParameters", JsonValue::Array{true, true}},
+                {"pointerPointeeTypeSpellings", JsonValue::Array{"void_t", "void_t"}},
+                {"voidPointerParameters", JsonValue::Array{true, true}},
+                {"pointerReturn", false},
+                {"integralUnionMemberNames", JsonValue::Array{"", ""}}})};
+
+    const auto restored = source::GeneratedFunctionArtifact::from_json(serialized);
+    const auto round_trip = restored.to_json();
+    const auto* imported_calls = round_trip.find("importedFunctionCalls");
+
+    ASSERT_NE(imported_calls, nullptr) << round_trip.stringify();
+    ASSERT_TRUE(imported_calls->is_array());
+    ASSERT_EQ(imported_calls->array().size(), 1U);
+    EXPECT_EQ(imported_calls->array().front().at("callName").string(), "KERNEL32_DLL::WriteFile");
+    EXPECT_EQ(imported_calls->array().front().at("parameterTypeSpellings").array().size(), 2U);
+    EXPECT_TRUE(imported_calls->array().front().at("pointerParameters").array().front().boolean());
 }
 
 /// Ensures cached source from an older generation schema is never treated as current after source-rule changes.

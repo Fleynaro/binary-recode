@@ -33,6 +33,17 @@ struct SourceMaterializationImportedFunctionCall final {
     std::vector<std::string> parameter_type_spellings;
     /// Parameter slots whose resolved type is a non-void object pointer, including pointer typedefs.
     std::vector<bool> typed_object_pointer_parameters;
+    /// Parameter slots whose resolved type is a pointer, including void pointers and pointer typedefs.
+    std::vector<bool> pointer_parameters;
+    /// Resolved pointee spellings for pointer parameters, used to avoid casts when a local already has that type.
+    std::vector<std::string> pointer_pointee_type_spellings;
+    /// Parameter slots whose pointer target is void after resolving typedefs.
+    std::vector<bool> void_pointer_parameters;
+    /// Whether the verified imported return type is a pointer after resolving typedefs.
+    bool pointer_return{};
+    /// For a union-valued formal, the unique full-width integral member used when the native caller supplies an
+    /// integral value. Empty entries mean the formal does not have one unambiguous scalar representation.
+    std::vector<std::string> integral_union_member_names;
 };
 
 /// Carries one unresolved address label whose native HighVariable metatype proves it is a pointer value.
@@ -129,6 +140,14 @@ struct SourceMaterializationFunctionTextRewriteRequest final {
     std::size_t maximum_rewrite_work_bytes{512U * 1024U * 1024U};
 };
 
+/// Names one expression root whose canonical type can be recovered from the bounded project type closure.
+struct SourceMaterializationExpressionRoot final {
+    /// Exact source identifier at the start of a member or array expression.
+    std::string name;
+    /// Stable data-type identity for the identifier, including pointer or array wrappers.
+    std::string type_id;
+};
+
 /// Requests complete source composition for one already-rewritten function translation unit.
 /// Project queries and generated-path resolution happen in runtime; include ordering and C++ composition happen here.
 struct SourceMaterializationFunctionSourceRequest final {
@@ -148,6 +167,10 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::string own_header_path;
     /// Verified imported calls are rewritten again at the final translation-unit boundary.
     std::vector<SourceMaterializationImportedFunctionCall> imported_function_calls;
+    /// Typed roots used to recover integral member expressions for necessary C++ pointer conversions.
+    std::vector<SourceMaterializationExpressionRoot> expression_roots;
+    /// Bounded type lookup used with `expression_roots` during this synchronous composition request.
+    std::function<const DataTypeDescriptor*(std::string_view)> find_expression_type;
     /// Additional type headers needed by the function body, including local types not declared in its own header.
     std::vector<std::string> function_type_header_paths;
     /// Headers for direct call targets, already resolved to current generated-file paths.

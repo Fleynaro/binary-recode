@@ -315,6 +315,389 @@ TEST(SourceMaterializationTextRewrite, QualifiesVerifiedDirectImportedCallsWitho
     EXPECT_EQ(text.find("(WinDef_h::DWORD)("), std::string::npos) << text;
 }
 
+TEST(SourceMaterializationTextRewrite, ConvertsOnlyKnownScalarArgumentsForImportedPointerParameters) {
+    std::string text =
+        "void f() {\n"
+        "  int8 raw_handle;\n"
+        "  int4 byte_count;\n"
+        "  uint4 words[2];\n"
+        "  KERNEL32_DLL::WriteFile(raw_handle, byte_count, nullptr);\n"
+        "  KERNEL32_DLL::UseBuffer(words);\n"
+        "}";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"WriteFile", "KERNEL32_DLL::WriteFile", "KERNEL32_DLL", "types/libs/kernel32.h",
+         {"WinDef_h::HANDLE", "WinDef_h::DWORD", "void_t*"}, {}, {true, false, true}},
+        {"UseBuffer", "KERNEL32_DLL::UseBuffer", "KERNEL32_DLL", "types/libs/kernel32.h",
+         {"const uint4*"}, {true}, {true}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("WriteFile(reinterpret_cast<WinDef_h::HANDLE>(raw_handle), byte_count, nullptr)"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("UseBuffer(words)"), std::string::npos) << text;
+}
+
+/// Recognizes an explicitly cast scalar member operand when restoring an imported pointer parameter.
+TEST(SourceMaterializationTextRewrite, ConvertsIntegralCStyleCastsAtImportedPointerArguments) {
+    std::string text =
+        "void f(uint4 param_1) { KERNEL32_DLL::UseAddress((uint8)param_1); }";
+    core::SourceMaterializationImportedFunctionCall import{
+        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"winnt_h::PVOID"}, {false}, {true}};
+    import.pointer_pointee_type_spellings = {"void_t"};
+    import.void_pointer_parameters = {true};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<winnt_h::PVOID>((uint8)param_1))"), std::string::npos)
+        << text;
+}
+
+/// A previously adapted argument must not prevent repair of a different argument from the same verified import.
+/// Check named casts containing template commas, and ensure an ambiguous non-cast template is still left alone.
+TEST(SourceMaterializationTextRewrite, RepairsImportedArgumentsAlongsideExistingNamedCasts) {
+    std::string text = "void f(uint8 raw, uint8 address, void_t* buf) {\n"
+                       "  platform::Use(reinterpret_cast<void_t*>(raw), address);\n"
+                       "  platform::Use(address, static_cast<re::array<uint8, 2U>*>(buf));\n"
+                       "  platform::Use(address, make_buffer<uint8, 2U>());\n"
+                       "}";
+    const std::array imports{core::SourceMaterializationImportedFunctionCall{
+        "Use", "platform::Use", "platform", "types/libs/platform.h",
+        {"void_t*", "void_t*"}, {false, false}, {true, true}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_EQ(text, "void f(uint8 raw, uint8 address, void_t* buf) {\n"
+                    "  platform::Use(reinterpret_cast<void_t*>(raw), reinterpret_cast<void_t*>(address));\n"
+                    "  platform::Use(reinterpret_cast<void_t*>(address), static_cast<re::array<uint8, 2U>*>(buf));\n"
+                    "  platform::Use(address, make_buffer<uint8, 2U>());\n"
+                    "}");
+    EXPECT_FALSE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+}
+
+/// Dereferencing a pointer-to-pointer still yields a pointer. Only the genuinely integral operand needs a cast.
+TEST(SourceMaterializationTextRewrite, PreservesAlreadyCompatiblePointerDereference) {
+    std::string text = "void f(int8** pointers, int8* addresses) {\n"
+                       "  int8* result;\n"
+                       "  result = *pointers;\n"
+                       "  result = *addresses;\n"
+                       "}";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text));
+    EXPECT_EQ(text, "void f(int8** pointers, int8* addresses) {\n"
+                    "  int8* result;\n"
+                    "  result = *pointers;\n"
+                    "  result = reinterpret_cast<decltype(result)>(*addresses);\n"
+                    "}");
+}
+
+/// Uses explicit local pointer declarators when descriptor lookup cannot resolve the pointee spelling.
+TEST(SourceMaterializationTextRewrite, ConvertsTypedIntegralMemberStoresToPointerLocals) {
+    std::string text = "void f() {\n"
+                       "  void_t* handle;\n"
+                       "  int8 raw_handle;\n"
+                       "  handle = raw_handle;\n"
+                       "}";
+    const auto integral_member = [](std::string_view expression) { return expression == "raw_handle"; };
+    const auto pointer_target = [](std::string_view name) { return name == "handle"; };
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, {}, integral_member, pointer_target));
+    EXPECT_NE(text.find("handle = reinterpret_cast<decltype(handle)>(raw_handle);"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RestoresErasedPointerForAddressOfIndexedMember) {
+    std::string text =
+        "void f() { KERNEL32_DLL::DeleteCriticalSection((void_t*)&__piob[iVar2]->_lock); }";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"DeleteCriticalSection", "KERNEL32_DLL::DeleteCriticalSection", "KERNEL32.DLL",
+         "types/libs/kernel32.h", {"winbase_h::LPCRITICAL_SECTION"}, {true}, {true}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("DeleteCriticalSection(static_cast<winbase_h::LPCRITICAL_SECTION>("
+                        "(void_t*)&__piob[iVar2]->_lock))"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsNonNullIntegerLiteralsButPreservesNullPointerConstants) {
+    std::string text = "void f() { KERNEL32_DLL::UseAddress(0x1400ULL); "
+                       "KERNEL32_DLL::UseAddress(0); KERNEL32_DLL::UseAddress(0x0U); }";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h",
+         {"winnt_h::PRUNTIME_FUNCTION"}, {true}, {true}}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<winnt_h::PRUNTIME_FUNCTION>(0x1400ULL))"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("UseAddress(0)"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseAddress(0x0U)"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsIntegralPointerIndexAndArithmeticExpressionsAtImportedPointerCalls) {
+    std::string text = "void f() {\n"
+                       "  uint4* unwind_table;\n"
+                       "  uint4 index;\n"
+                       "  uint8 image_base;\n"
+                       "  KERNEL32_DLL::UseAddress(unwind_table[index * 4U + 4U] + image_base);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"winnt_h::PVOID"}, {false}, {true}};
+    import.pointer_pointee_type_spellings = {"void_t"};
+    import.void_pointer_parameters = {true};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<winnt_h::PVOID>(unwind_table[index * 4U + 4U] + image_base))"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsIntegralDereferenceButPreservesPointerArithmeticAndZero) {
+    std::string text = "void f() {\n"
+                       "  uint8* raw_address;\n"
+                       "  uint8* object_pointer;\n"
+                       "  uint8 offset;\n"
+                       "  KERNEL32_DLL::UseAddress(*raw_address);\n"
+                       "  KERNEL32_DLL::UseAddress(object_pointer + offset);\n"
+                       "  KERNEL32_DLL::UseAddress(0);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"winnt_h::PVOID"}, {false}, {true}};
+    import.pointer_pointee_type_spellings = {"void_t"};
+    import.void_pointer_parameters = {true};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<winnt_h::PVOID>(*raw_address))"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("UseAddress(object_pointer + offset)"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseAddress(0)"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, UsesResolvedIntegralMemberTypesForPointerCallsAndAssignments) {
+    std::string text = "void f() {\n"
+                       "  WinDef_h::HANDLE handle;\n"
+                       "  handle = __pioinfo[index][slot].osfhnd;\n"
+                       "  KERNEL32_DLL::UseHandle(__pioinfo[index][slot].osfhnd);\n"
+                       "  handle = already_typed_pointer;\n"
+                       "  handle = 0;\n"
+                       "}";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"UseHandle", "KERNEL32_DLL::UseHandle", "KERNEL32.DLL", "types/libs/kernel32.h",
+         {"WinDef_h::HANDLE"}, {false}, {true}}};
+    const auto integral_member = [](std::string_view expression) {
+        return expression == "__pioinfo[index][slot].osfhnd";
+    };
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, imports, integral_member, [](std::string_view target) { return target == "handle"; }));
+    EXPECT_NE(text.find("handle = reinterpret_cast<decltype(handle)>(__pioinfo[index][slot].osfhnd);"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("UseHandle(reinterpret_cast<WinDef_h::HANDLE>(__pioinfo[index][slot].osfhnd))"),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("handle = already_typed_pointer;"), std::string::npos) << text;
+    EXPECT_NE(text.find("handle = 0;"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, DoesNotTreatDereferencedPointerStoresAsPointerAssignments) {
+    std::string text = "void f(int4* output, void_t* this_) {\n"
+                       "  void_t* relocated;\n"
+                       "  relocated = 0x1400;\n"
+                       "  *output = 0x16;\n"
+                       "  *(undefined8*)this_ = 0x14000c378;\n"
+                       "}\n";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, {}));
+    EXPECT_NE(text.find("relocated = reinterpret_cast<decltype(relocated)>(0x1400);"), std::string::npos) << text;
+    EXPECT_NE(text.find("*output = 0x16;"), std::string::npos) << text;
+    EXPECT_NE(text.find("*(undefined8*)this_ = 0x14000c378;"), std::string::npos) << text;
+    EXPECT_EQ(text.find("reinterpret_cast<decltype(output)>(0x16)"), std::string::npos) << text;
+    EXPECT_EQ(text.find("reinterpret_cast<decltype(this_)>(0x14000c378)"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, InitializesAUnionFormalThroughItsVerifiedIntegralMember) {
+    std::string text = "void f(int8 distance) { Library::SetPosition(distance); Library::SetUnknown(distance); }";
+    std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"SetPosition", "Library::SetPosition", "LIBRARY.DLL", "types/libs/library.h",
+         {"::abi::LargeDistance"}, {false}, {false}},
+        {"SetUnknown", "Library::SetUnknown", "LIBRARY.DLL", "types/libs/library.h",
+         {"::abi::UnresolvedUnion"}, {false}, {false}}};
+    imports.front().integral_union_member_names = {"QuadPart"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("Library::SetPosition(::abi::LargeDistance{.QuadPart = distance})"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("Library::SetUnknown(distance)"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, RecognizesIntegerDereferencesThroughNativePointerCasts) {
+    std::string text = "void f(int8 base, int8 offset) { Library::UseAddress(*(int8 *)(base + offset)); }";
+    core::SourceMaterializationImportedFunctionCall import{
+        "UseAddress", "Library::UseAddress", "LIBRARY.DLL", "types/libs/library.h",
+        {"::abi::Address"}, {false}, {true}};
+    import.pointer_pointee_type_spellings = {"void_t"};
+    import.void_pointer_parameters = {true};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<::abi::Address>(*(int8 *)(base + offset)))"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsIntegralDereferencesAndIndexedArithmeticAtImportedCalls) {
+    std::string text = "void f(ulong64* param_1) {\n"
+                       "  ulong64* puVar11;\n"
+                       "  uint4 uVar3;\n"
+                       "  ulong64 uVar10;\n"
+                       "  Library::UseAddress(*param_1);\n"
+                       "  Library::UseAddress(puVar11[uVar3 * 4 + 4] + uVar10);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "UseAddress", "Library::UseAddress", "LIBRARY.DLL", "types/libs/library.h",
+        {"::abi::Address"}, {false}, {true}};
+    import.pointer_pointee_type_spellings = {"void_t"};
+    import.void_pointer_parameters = {true};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<::abi::Address>(*param_1))"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<::abi::Address>(puVar11[uVar3 * 4 + 4] + uVar10))"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsOnlyIncompatibleKnownPointerArguments) {
+    std::string text = "void f() {\n"
+                       "runtime_function* compatible;\n"
+                       "int8* different;\n"
+                       "int8 local;\n"
+                       "uint4 values[2];\n"
+                       "KERNEL32_DLL::UseAddress(&local);\n"
+                       "KERNEL32_DLL::UseAddress(different);\n"
+                       "KERNEL32_DLL::UseAddress(values);\n"
+                       "KERNEL32_DLL::UseAddress(compatible);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"runtime_function*"}, {true}, {true}};
+    import.pointer_pointee_type_spellings = {"runtime_function"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<runtime_function*>(&local))"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<runtime_function*>(different))"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseAddress(reinterpret_cast<runtime_function*>(values))"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseAddress(compatible)"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsTypedPointerArgumentFromSpacedArrayDeclaration) {
+    std::string text = "void f() {\n"
+                       "undefined4 old_protection [2];\n"
+                       "KERNEL32_DLL::VirtualProtect(page, size, protection, old_protection);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "VirtualProtect", "KERNEL32_DLL::VirtualProtect", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"void_t*", "size_t", "uint4", "WinDef_h::PDWORD"}, {false, false, false, true},
+        {true, false, false, true}};
+    import.pointer_pointee_type_spellings = {"void_t", "", "", "WinDef_h::DWORD"};
+    import.void_pointer_parameters = {true, false, false, false};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("VirtualProtect(page, size, protection, "
+                        "reinterpret_cast<WinDef_h::PDWORD>(old_protection))"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsTypedPointerArgumentFromSpacedPointerDeclaration) {
+    std::string text = "void f() {\n"
+                       "undefined4 *wide_text;\n"
+                       "KERNEL32_DLL::GetString(wide_text);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "GetString", "KERNEL32_DLL::GetString", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"winnt_h::LPCWSTR"}, {true}, {true}};
+    import.pointer_pointee_type_spellings = {"wchar_t"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("GetString(reinterpret_cast<winnt_h::LPCWSTR>(wide_text))"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsIntegralElementOfSingleDimensionArrayToImportedPointer) {
+    std::string text = "void f() {\n"
+                       "int8 module_handles [2];\n"
+                       "KERNEL32_DLL::GetProcAddress(module_handles[0], name);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "GetProcAddress", "KERNEL32_DLL::GetProcAddress", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"WinDef_h::HMODULE", "winnt_h::LPCSTR"}, {true, false}, {true, false}};
+    import.pointer_pointee_type_spellings = {"WinDef_h::HINSTANCE__", "char"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("GetProcAddress(reinterpret_cast<WinDef_h::HMODULE>(module_handles[0]), name)"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, CastsPointerReturningImportAssignedToPointerWidthInteger) {
+    std::string text = "void f() {\n"
+                       "  undefined8 raw_handle;\n"
+                       "  raw_handle = KERNEL32_DLL::GetHandle();\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall import{
+        "GetHandle", "KERNEL32_DLL::GetHandle", "KERNEL32.DLL", "types/libs/kernel32.h", {}, {}, {}};
+    import.pointer_return = true;
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("raw_handle = reinterpret_cast<decltype(raw_handle)>(KERNEL32_DLL::GetHandle())"),
+              std::string::npos)
+        << text;
+}
+
+TEST(SourceMaterializationTextRewrite, ConvertsTypedPointerParameterUsingItsDeclaredType) {
+    std::string text = "void f(undefined4* source_text) { KERNEL32_DLL::GetString(source_text); }";
+    core::SourceMaterializationImportedFunctionCall import{
+        "GetString", "KERNEL32_DLL::GetString", "KERNEL32.DLL", "types/libs/kernel32.h",
+        {"winnt_h::LPCWSTR"}, {true}, {true}};
+    import.pointer_pointee_type_spellings = {"wchar_t"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, std::span<const core::SourceMaterializationImportedFunctionCall>{&import, 1U}));
+    EXPECT_NE(text.find("GetString(reinterpret_cast<winnt_h::LPCWSTR>(source_text))"), std::string::npos) << text;
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsStandardObjectToVoidPointerConversionImplicit) {
+    std::string text = "void f() {\n"
+                       "int8* object_address;\n"
+                       "void_t* erased_address;\n"
+                       "KERNEL32_DLL::UseTyped(erased_address);\n"
+                       "KERNEL32_DLL::UseOpaque(object_address);\n"
+                       "KERNEL32_DLL::UseOpaque(erased_address);\n"
+                       "}";
+    std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"UseOpaque", "KERNEL32_DLL::UseOpaque", "KERNEL32.DLL", "types/libs/kernel32.h",
+         {"void_t*"}, {false}, {true}},
+        {"UseTyped", "KERNEL32_DLL::UseTyped", "KERNEL32.DLL", "types/libs/kernel32.h",
+         {"runtime_function*"}, {true}, {true}}};
+    imports[0].pointer_pointee_type_spellings = {"void_t"};
+    imports[0].void_pointer_parameters = {true};
+    imports[1].pointer_pointee_type_spellings = {"runtime_function"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(
+        text, imports));
+    EXPECT_NE(text.find("UseOpaque(object_address)"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseOpaque(erased_address)"), std::string::npos) << text;
+    EXPECT_NE(text.find("UseTyped(static_cast<runtime_function*>(erased_address))"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RestoresOnlyExplicitlyErasedPointersAtVerifiedImportCalls) {
     std::string text =
         "void f() { store((void_t *)&value, count, (void*)context); "
@@ -386,6 +769,16 @@ TEST(SourceMaterializationTextRewrite, KeepsAnAlreadyExplicitHiddenReturnParamet
     std::string declaration =
         "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)";
     EXPECT_FALSE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
+        declaration, "build_result", true));
+    EXPECT_EQ(declaration,
+              "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)");
+}
+
+TEST(SourceMaterializationTextRewrite, NormalizesLegacyHiddenReturnParameterName) {
+    std::string declaration =
+        "result_type* __cdecl build_result(result_type* rethidden, input_type* param_1)";
+
+    EXPECT_TRUE(source::SourceTextRewriter::add_hidden_return_pointer_parameter(
         declaration, "build_result", true));
     EXPECT_EQ(declaration,
               "result_type* __cdecl build_result(result_type* __return_storage_ptr__, input_type* param_1)");

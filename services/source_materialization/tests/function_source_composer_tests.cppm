@@ -124,6 +124,54 @@ TEST(SourceMaterializationFunctionSource, RewritesVerifiedImportsAtTheTranslatio
               std::string::npos);
 }
 
+/// Ordinary function publication must use canonical parameter and global types before writing a standalone file.
+/// The scenario covers a pointer alias parameter, a native stable-ID local, and an already-compatible field.
+TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversions) {
+    const service::SourceMaterializationService renderer;
+    const std::array types{
+        core::DataTypeDescriptor{.id = "address", .name = "uint8", .kind = core::DataTypeKind::unsigned_integer},
+        core::DataTypeDescriptor{.id = "ptr", .name = "address_ptr", .kind = core::DataTypeKind::pointer,
+                                 .element_type = "address"},
+        core::DataTypeDescriptor{.id = "alias", .name = "Handle", .kind = core::DataTypeKind::typedef_type,
+                                 .element_type = "ptr"},
+        core::DataTypeDescriptor{.id = "entry", .name = "Entry", .kind = core::DataTypeKind::structure,
+                                 .fields = {{.name = "value", .type_id = "address"},
+                                            {.name = "pointer", .type_id = "alias"}}},
+        core::DataTypeDescriptor{.id = "row", .name = "entry_ptr", .kind = core::DataTypeKind::pointer,
+                                 .element_type = "entry"},
+        core::DataTypeDescriptor{.id = "table", .name = "entries", .kind = core::DataTypeKind::array,
+                                 .element_type = "row"},
+    };
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void f(Handle out, Entry* entry) {\n"
+                     "  type.pdb.primitive.void_pointer local;\n"
+                     "  out = ::data::entries[index[0]][2].value;\n"
+                     "  local = ::data::entries[(int8)index[0] >> 2][2].value;\n"
+                     "  platform::Use(reinterpret_cast<Handle>(123U), entry->value);\n"
+                     "  platform::Use(out, entry->pointer);\n"
+                     "}";
+    request.function_name = "f";
+    request.expression_roots = {{"out", "alias"}, {"entry", "row"}, {"data::entries", "table"}};
+    request.find_expression_type = [&types](auto id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    request.imported_function_calls = {{"Use", "platform::Use", "platform", "types/libs/platform.h",
+                                        {"Handle", "Handle"}, {false, false}, {true, true}}};
+
+    const auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(result->source.contains("out = reinterpret_cast<decltype(out)>(::data::entries[index[0]][2].value);"))
+        << result->source;
+    EXPECT_TRUE(result->source.contains("void_t* local;")) << result->source;
+    EXPECT_TRUE(result->source.contains(
+        "local = reinterpret_cast<decltype(local)>(::data::entries[(int8)index[0] >> 2][2].value);")) << result->source;
+    EXPECT_TRUE(result->source.contains(
+        "platform::Use(reinterpret_cast<Handle>(123U), reinterpret_cast<Handle>(entry->value));")) << result->source;
+    EXPECT_TRUE(result->source.contains("platform::Use(out, entry->pointer);")) << result->source;
+}
+
 TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
     const service::SourceMaterializationService renderer;
     core::SourceMaterializationFunctionSourceRequest unsafe_path;

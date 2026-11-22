@@ -36,8 +36,8 @@
       "id": "target.arg.2",
       "typeId": "undefined8",
       "value": {
-        "kind": "function_reference",
-        "functionKey": "test_analyzers_integration.exe!0xc290"
+        "kind": "bytes",
+        "hex": "0000000000000000"
       }
     }
   ],

@@ -586,7 +586,7 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Stable symbol names assigned to function locals.
     std::map<std::string, std::string>& local_symbol_names;
     /// Callback that resolves the signature used to render a function declaration.
-    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
+    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view, bool)>
         signature_for_source;
     /// Resolves bounded imported calls in one source buffer to exact external functions and library headers.
     std::function<std::vector<core::SourceMaterializationImportedFunctionCall>(
@@ -702,7 +702,8 @@ public:
             initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
                                             result->hidden_return_parameter_name,
                                             "__return_storage_ptr__", {}});
-        artifact.signature = context.signature_for_source(function, result->c_source);
+        artifact.signature = context.signature_for_source(function, result->c_source,
+                                                           result->has_hidden_return_parameter);
         if (include_high_pcode_graph)
             artifact.high_pcode = result->high_pcode;
         // Re-key overrides from current native symbols so a size-changed HighSymbol cannot leave both its old and new
@@ -1475,12 +1476,15 @@ public:
             const auto qualified_name = context.materialization_service->source_global_qualified_name(
                 name, source_namespace, id);
             std::string type_id;
-            // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
+            // Use the named symbol's canonical type on an exact address match even if its imported extent is
+            // unknown. A zero-sized wrapper cannot prove containment, but still describes its own declaration.
             const auto* data_object = data_object_for(context, global_space, varnode.offset);
-            if (data_object != nullptr)
+            if (data_object != nullptr && data_object->type)
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
+            else if (named_global_symbol != nullptr && named_global_symbol->data_type)
+                type_id = named_global_symbol->data_type->value();
             if (const auto* override = global_type_override_for(context, id, global_space, global_offset))
                 type_id = *override;
             const auto* declared_type = type_descriptor(context, type_id);
@@ -1755,6 +1759,9 @@ public:
                     imported_function_calls.push_back(std::move(binding));
             }
         }
+        // Grouped translation units are rebuilt later from this durable artifact. Retain the exact verified import
+        // prototypes now so that later C++ argument adaptation does not depend on process-local build context.
+        artifact.imported_function_calls = imported_function_calls;
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
         source_request.implicit_global_integer_names = std::move(implicit_global_integer_names);
@@ -1822,6 +1829,25 @@ public:
         source_request.signature = artifact.signature ? std::addressof(*artifact.signature) : nullptr;
         source_request.typed_function_pointer_parameters = typed_function_pointer_parameters;
         source_request.imported_function_calls = imported_function_calls;
+        // Queued one-function publication writes this composed artifact directly, without the grouped renderer.
+        // Carry only address-resolved globals and effective parameter IDs into synchronous C++ type repair.
+        if (artifact.signature) {
+            for (const auto& parameter : artifact.signature->parameters)
+                if (!parameter.name.empty() && parameter.type)
+                    source_request.expression_roots.push_back({parameter.name, parameter.type.value()});
+        }
+        for (const auto& global : artifact.globals) {
+            if (!global.type_id.empty()) {
+                const auto source_namespace = context.source_namespace_name
+                                                  ? context.source_namespace_name(global.namespace_name)
+                                                  : global.namespace_name;
+                const auto name = context.materialization_service->source_global_qualified_name(
+                    global.name, source_namespace, global.id);
+                source_request.expression_roots.push_back({name, global.type_id});
+            }
+        }
+        if (!source_request.expression_roots.empty())
+            source_request.find_expression_type = [&context](auto id) { return type_descriptor(context, id); };
         for (const auto& binding : imported_function_calls)
             source_request.imported_library_header_paths.push_back(binding.library_header_path);
         std::ranges::sort(source_request.imported_library_header_paths);

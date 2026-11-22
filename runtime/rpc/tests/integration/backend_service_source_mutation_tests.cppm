@@ -723,7 +723,7 @@ TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirst
         .global_symbol_names = global_symbol_names,
         .parameter_symbol_names = parameter_symbol_names,
         .local_symbol_names = local_symbol_names,
-        .signature_for_source = [](const auto&, std::string_view) -> std::optional<core::FunctionSignature> {
+        .signature_for_source = [](const auto&, std::string_view, bool) -> std::optional<core::FunctionSignature> {
             return std::nullopt;
         },
         .render_function_declaration = {},

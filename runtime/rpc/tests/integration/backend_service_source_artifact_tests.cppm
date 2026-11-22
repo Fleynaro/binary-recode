@@ -215,7 +215,7 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
     // The source map resolves the exported semantic global to its address, and the editable copy routes both uses
     // through one typed SDK reference alias.
-    EXPECT_NE(editable_source.find("engine_state_reference = engine_state_reference ^ (int4)*pcVar2;"),
+    EXPECT_NE(editable_source.find("engine_state_reference.get() = engine_state_reference.get() ^ (int4)*pcVar2;"),
               std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("recode_global_reference_0"), std::string::npos) << editable_source;

@@ -900,12 +900,14 @@ public:
     /// @param project_query Optional caller query reused while resolving type names.
     /// @param metadata Optional revision snapshot containing the precomputed source-spelling index.
     /// @param prefer_source_signature Resolve the emitted declarator even when analyzer metadata has a signature.
+    /// @param has_hidden_return_parameter Whether native ABI analysis found a compiler-managed return-storage input.
     /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
     [[nodiscard]] std::optional<core::FunctionSignature>
     function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source,
                                   std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
                                   const SourceProjectMetadata* metadata = nullptr,
-                                  bool prefer_source_signature = false) const;
+                                  bool prefer_source_signature = false,
+                                  bool has_hidden_return_parameter = false) const;
     /// Selects source persisted in a native artifact or its newer generated presentation for bounded ABI recovery.
     /// @param envelope Parsed durable function artifact.
     /// @return Generated source retained by the envelope, preferring the RPC presentation when available.

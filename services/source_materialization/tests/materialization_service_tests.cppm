@@ -413,6 +413,85 @@ TEST(SourceMaterializationService, FunctionHeaderResolvesNativePointerTypeAndDem
     EXPECT_EQ(header.find("namespace __FrameHandler3"), std::string::npos) << header;
 }
 
+TEST(SourceMaterializationService, FunctionHeaderUsesMaterializedNamespacesForNativeDeclarations) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    auto& function = input.functions.front();
+    function.name = "GetRangeOfTrysToCheck";
+    function.namespace_name = "__FrameHandler3";
+    function.namespace_id = core::NamespaceId{"namespace.frame-handler"};
+    const std::string source =
+        "std::Pair *__cdecl GetRangeOfTrysToCheck(__FrameHandler3::TryBlockMap_* param_1) { return nullptr; }\n";
+    input.decompilations.front().c_source = source;
+    input.function_artifacts.front().source = source;
+
+    core::DataTypeDescriptor pair;
+    pair.id = "type.std.pair";
+    pair.name = "Pair";
+    pair.namespace_name = "std";
+    pair.kind = core::DataTypeKind::structure;
+    pair.size = 8U;
+    pair.alignment = 8U;
+    core::DataTypeDescriptor try_block_map;
+    try_block_map.id = "type.frame-handler.try-block-map";
+    try_block_map.name = "TryBlockMap_";
+    try_block_map.namespace_name = "__FrameHandler3";
+    try_block_map.kind = core::DataTypeKind::structure;
+    try_block_map.size = 8U;
+    try_block_map.alignment = 8U;
+    input.types = {pair, try_block_map};
+    const std::array pair_ids{pair.id};
+    const std::array try_block_map_ids{try_block_map.id};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.std.pair", "types/ghidra/std/std.h", pair_ids),
+        type_source_file("types.frame-handler", "types/ghidra/__FrameHandler3/__FrameHandler3.h",
+                         try_block_map_ids),
+    };
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("std_::Pair"), std::string::npos) << header;
+    EXPECT_NE(header.find("FrameHandler3_ns::TryBlockMap_"), std::string::npos) << header;
+    EXPECT_EQ(header.find("std::Pair"), std::string::npos) << header;
+    EXPECT_EQ(header.find("__FrameHandler3::TryBlockMap_"), std::string::npos) << header;
+}
+
+TEST(SourceMaterializationService, FunctionHeaderUsesCollisionResolvedNativeTypeNames) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    auto& function = input.functions.front();
+    function.name = "refresh_locale";
+    const std::string source = "_LocaleUpdate_ *refresh_locale(_LocaleUpdate_ *param_1) { return param_1; }\n";
+    input.decompilations.front().c_source = source;
+    input.function_artifacts.front().source = source;
+
+    core::DataTypeDescriptor locale_update;
+    locale_update.id = "ghidra.type.locale-update";
+    locale_update.name = "_LocaleUpdate_";
+    locale_update.kind = core::DataTypeKind::structure;
+    locale_update.size = 32U;
+    locale_update.alignment = 8U;
+    locale_update.source_archive = "ghidra.gzf";
+    input.types = {locale_update};
+    const std::array locale_update_ids{locale_update.id};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.locale-update", "types/ghidra/_global/part_001.h", locale_update_ids),
+    };
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("::_LocaleUpdate__ *"), std::string::npos) << header;
+    EXPECT_EQ(header.find("::_LocaleUpdate_*"), std::string::npos) << header;
+}
+
 /// Resolves an unqualified global pointer type to its complete declaration when GZF repeats forward-only descriptors.
 TEST(SourceMaterializationService, FunctionHeaderUsesCompleteGlobalTypeForAmbiguousImportedPointerSpelling) {
     const service::SourceMaterializationService renderer;
@@ -1175,6 +1254,153 @@ TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSa
     EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
 }
 
+/// Resolves indexed members of global arrays so integral OS-handle storage is adapted only at pointer uses.
+TEST(SourceMaterializationService, ResolvesIntegralMembersThroughGlobalArrayPointerElements) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+
+    core::DataTypeDescriptor handle_storage{
+        .id = "type.lowio_handle_data",
+        .name = "lowio_handle_data",
+        .namespace_name = "crt",
+        .kind = core::DataTypeKind::structure,
+        .size = 48U,
+        .alignment = 8U,
+        .fields = {core::DataTypeField{.id = "field.lowio.osfhnd",
+                                       .name = "osfhnd",
+                                       .type_id = "type.int8",
+                                       .offset = 40U,
+                                       .length = 8U}}};
+    core::DataTypeDescriptor handle_pointer{
+        .id = "type.lowio_handle_data.pointer",
+        .name = "lowio_handle_data_pointer",
+        .kind = core::DataTypeKind::pointer,
+        .size = 8U,
+        .element_type = handle_storage.id};
+    core::DataTypeDescriptor handle_pointer_table{
+        .id = "type.lowio_handle_data.pointer_table",
+        .name = "lowio_handle_data_pointer_table",
+        .kind = core::DataTypeKind::array,
+        .size = 1024U,
+        .alignment = 8U,
+        .element_type = handle_pointer.id,
+        .element_count = 128U};
+    core::DataTypeDescriptor int8_type{
+        .id = "type.int8",
+        .name = "int8",
+        .kind = core::DataTypeKind::signed_integer,
+        .size = 8U,
+        .alignment = 8U};
+    input.types = {handle_storage, handle_pointer, handle_pointer_table, int8_type};
+    const std::array lowio_type_ids{handle_storage.id, handle_pointer.id, handle_pointer_table.id, int8_type.id};
+    input.generated_source_files = {
+        type_source_file("types.lowio", "types/crt/lowio_handle_data.h", lowio_type_ids)};
+    input.globals = {core::GeneratedGlobalSymbol{.id = "global.__pioinfo",
+                                                 .name = "__pioinfo",
+                                                 .type_id = handle_pointer_table.id,
+                                                 .space = "ram",
+                                                 .address = 0x140010000U,
+                                                 .size = handle_pointer_table.size}};
+    core::SourceMaterializationImportedFunctionCall use_handle{
+        "UseHandle", "KERNEL32_DLL::UseHandle", "KERNEL32.DLL", "types/libs/kernel32.h"};
+    use_handle.parameter_type_spellings = {"winnt_h::HANDLE"};
+    use_handle.pointer_parameters = {true};
+    use_handle.typed_object_pointer_parameters = {false};
+    use_handle.pointer_pointee_type_spellings = {"void_t"};
+    use_handle.void_pointer_parameters = {true};
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        .function_id = input.functions.front().key.entity.value(),
+        .source = "void __cdecl update(void) {\n"
+                  "  void_t* hFile;\n"
+                  "  hFile = __pioinfo[(int8)param_1 >> 6][param_1 & 0x3fU].osfhnd;\n"
+                  "  KERNEL32_DLL::UseHandle(__pioinfo[iVar7][param_1 & 0x3fU].osfhnd);\n"
+                  "  return;\n"
+                  "}",
+        .imported_function_calls = {std::move(use_handle)}}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& source = output->files.front().content;
+    EXPECT_NE(source.find(
+                  "hFile = reinterpret_cast<decltype(hFile)>(__pioinfo[(int8)param_1 >> 6][param_1 & 0x3fU].osfhnd);"),
+              std::string::npos)
+        << source;
+    EXPECT_NE(source.find(
+                  "UseHandle(reinterpret_cast<winnt_h::HANDLE>(__pioinfo[iVar7][param_1 & 0x3fU].osfhnd))"),
+              std::string::npos)
+        << source;
+}
+
+/// Resolves integral members through pointer-member syntax even when a sibling import argument is already adapted.
+TEST(SourceMaterializationService, ResolvesIntegralMembersThroughPointerMemberAccess) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+
+    core::DataTypeDescriptor integer{
+        .id = "type.control_pc",
+        .name = "uint8",
+        .kind = core::DataTypeKind::unsigned_integer,
+        .size = 8U,
+        .alignment = 8U};
+    core::DataTypeDescriptor context{
+        .id = "type.dispatcher_context",
+        .name = "_x_DISPATCHER_CONTEXT",
+        .kind = core::DataTypeKind::structure,
+        .size = 144U,
+        .alignment = 8U,
+        .fields = {core::DataTypeField{.id = "field.dispatcher_context.control_pc",
+                                       .name = "ControlPc",
+                                       .type_id = integer.id,
+                                       .offset = 0U,
+                                       .length = 8U}}};
+    core::DataTypeDescriptor context_pointer{
+        .id = "type.dispatcher_context.pointer",
+        .name = "_x_DISPATCHER_CONTEXT_pointer",
+        .kind = core::DataTypeKind::pointer,
+        .size = 8U,
+        .element_type = context.id};
+    core::DataTypeDescriptor void_type{
+        .id = "type.void",
+        .name = "void_t",
+        .kind = core::DataTypeKind::void_type};
+    input.types = {integer, context, context_pointer, void_type};
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    signature.parameters = {core::FunctionParameter{.name = "param_10",
+                                                     .type = core::DataTypeId{context_pointer.id},
+                                                     .ordinal = 0U}};
+    input.functions.front().signature = signature;
+
+    core::SourceMaterializationImportedFunctionCall use_address{
+        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h"};
+    use_address.parameter_type_spellings = {"winnt_h::PVOID", "winnt_h::PVOID"};
+    use_address.pointer_parameters = {true, true};
+    use_address.typed_object_pointer_parameters = {false, false};
+    use_address.pointer_pointee_type_spellings = {"void_t", "void_t"};
+    use_address.void_pointer_parameters = {true, true};
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        .function_id = input.functions.front().key.entity.value(),
+        .source = "void __cdecl update(_x_DISPATCHER_CONTEXT* param_10) {\n"
+                   "  KERNEL32_DLL::UseAddress(reinterpret_cast<winnt_h::PVOID>(0x1234U), param_10->ControlPc);\n"
+                  "  return;\n"
+                  "}",
+        .signature = signature,
+        .imported_function_calls = {std::move(use_address)}}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "UseAddress(reinterpret_cast<winnt_h::PVOID>(0x1234U), "
+                  "reinterpret_cast<winnt_h::PVOID>(param_10->ControlPc))"),
+              std::string::npos)
+        << output->files.front().content;
+}
+
 TEST(SourceMaterializationService, FunctionDeclarationFollowsItsMarkerWithoutLeadingBlankLines) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
@@ -1532,6 +1758,40 @@ TEST(SourceMaterializationService, AdaptsCStringReturnsWhenGzfArtifactOmitsItsRe
                   "return reinterpret_cast<int1*>(const_cast<char*>(\"Ped\"));"),
               std::string::npos)
         << output->files.front().content;
+}
+
+TEST(SourceMaterializationService, AdaptsCStringReturnsWhenPointerAndCallingConventionAreAdjacent) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.functions.front().signature.reset();
+    input.function_artifacts = {
+        {"function.main", "int1 *__thiscall engine::Entity::kind(engine::Entity_ *this_)\n"
+                           "{\n    return \"Entity\";\n}\n", std::nullopt},
+    };
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value()) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_NE(output->files.front().content.find(
+                  "return reinterpret_cast<int1 *>(const_cast<char*>(\"Entity\"));"),
+              std::string::npos)
+        << output->files.front().content;
+
+    input.function_artifacts.front().source =
+        "int1 **__thiscall engine::Entity::kind(engine::Entity_ *this_)\n"
+        "{\n    return \"Entity\";\n}\n";
+    const auto pointer_to_pointer_output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(pointer_to_pointer_output.has_value()) << pointer_to_pointer_output.error().message;
+    ASSERT_EQ(pointer_to_pointer_output->files.size(), 1U);
+    EXPECT_NE(pointer_to_pointer_output->files.front().content.find("return \"Entity\";"), std::string::npos)
+        << pointer_to_pointer_output->files.front().content;
+    EXPECT_EQ(pointer_to_pointer_output->files.front().content.find("const_cast<char*>(\"Entity\")"),
+              std::string::npos)
+        << pointer_to_pointer_output->files.front().content;
 }
 
 TEST(SourceMaterializationService, PreservesNativeImplicitReceiverTypeInMaterializedPrototype) {

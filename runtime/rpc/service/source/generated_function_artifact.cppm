@@ -139,6 +139,82 @@ namespace rpc = recode::runtime::rpc;
     return variable;
 }
 
+/// Converts verified imported-call ABI facts into the durable source-artifact representation.
+[[nodiscard]] rpc::JsonValue imported_call_json(const core::SourceMaterializationImportedFunctionCall& call) {
+    const auto string_array = [](const std::vector<std::string>& values) {
+        rpc::JsonValue::Array result;
+        result.reserve(values.size());
+        for (const auto& value : values)
+            result.emplace_back(value);
+        return result;
+    };
+    const auto boolean_array = [](const std::vector<bool>& values) {
+        rpc::JsonValue::Array result;
+        result.reserve(values.size());
+        for (const auto value : values)
+            result.emplace_back(value);
+        return result;
+    };
+    return rpc::JsonValue::Object{
+        {"importedSymbolName", call.imported_symbol_name}, {"callName", call.call_name},
+        {"libraryName", call.library_name}, {"libraryHeaderPath", call.library_header_path},
+        {"parameterTypeSpellings", string_array(call.parameter_type_spellings)},
+        {"typedObjectPointerParameters", boolean_array(call.typed_object_pointer_parameters)},
+        {"pointerParameters", boolean_array(call.pointer_parameters)},
+        {"pointerPointeeTypeSpellings", string_array(call.pointer_pointee_type_spellings)},
+        {"voidPointerParameters", boolean_array(call.void_pointer_parameters)},
+        {"pointerReturn", call.pointer_return},
+        {"integralUnionMemberNames", string_array(call.integral_union_member_names)}};
+}
+
+/// Restores one verified imported-call binding after validating its bounded ABI metadata arrays.
+[[nodiscard]] core::SourceMaterializationImportedFunctionCall parse_imported_call(const rpc::JsonValue& value) {
+    if (!value.is_object())
+        throw std::runtime_error("Generated artifact imported-function binding must be an object");
+    const auto parse_strings = [](const rpc::JsonValue& item, std::string_view label) {
+        if (!item.is_array())
+            throw std::runtime_error("Generated artifact " + std::string(label) + " must be an array");
+        std::vector<std::string> result;
+        result.reserve(item.array().size());
+        for (const auto& value : item.array()) {
+            if (!value.is_string())
+                throw std::runtime_error("Generated artifact " + std::string(label) + " entries must be strings");
+            result.push_back(value.string());
+        }
+        return result;
+    };
+    const auto parse_booleans = [](const rpc::JsonValue& item, std::string_view label) {
+        if (!item.is_array())
+            throw std::runtime_error("Generated artifact " + std::string(label) + " must be an array");
+        std::vector<bool> result;
+        result.reserve(item.array().size());
+        for (const auto& value : item.array()) {
+            if (!value.is_boolean())
+                throw std::runtime_error("Generated artifact " + std::string(label) + " entries must be booleans");
+            result.push_back(value.boolean());
+        }
+        return result;
+    };
+    const auto* pointer_return = value.find("pointerReturn");
+    if (pointer_return == nullptr || !pointer_return->is_boolean())
+        throw std::runtime_error("Generated artifact imported-function pointer return must be a boolean");
+    return core::SourceMaterializationImportedFunctionCall{
+        .imported_symbol_name = value.at("importedSymbolName").string(),
+        .call_name = value.at("callName").string(),
+        .library_name = value.at("libraryName").string(),
+        .library_header_path = value.at("libraryHeaderPath").string(),
+        .parameter_type_spellings = parse_strings(value.at("parameterTypeSpellings"), "parameter type spellings"),
+        .typed_object_pointer_parameters =
+            parse_booleans(value.at("typedObjectPointerParameters"), "typed object-pointer parameters"),
+        .pointer_parameters = parse_booleans(value.at("pointerParameters"), "pointer parameters"),
+        .pointer_pointee_type_spellings =
+            parse_strings(value.at("pointerPointeeTypeSpellings"), "pointer pointee type spellings"),
+        .void_pointer_parameters = parse_booleans(value.at("voidPointerParameters"), "void-pointer parameters"),
+        .pointer_return = pointer_return->boolean(),
+        .integral_union_member_names =
+            parse_strings(value.at("integralUnionMemberNames"), "integral union member names")};
+}
+
 } // namespace generated_function_artifact_detail
 
 export namespace recode::runtime::rpc::service::source {
@@ -176,8 +252,10 @@ struct GeneratedFunctionArtifact final {
     // version 22 persists structured hidden-return ABI metadata for declaration and header regeneration;
     // version 23 rebuilds import bindings and implicit global declarations from native address provenance;
     // version 24 counts arity through named C++ casts in call arguments;
-    // version 25 preserves the initialized bytes of whole unmodeled read-only mappings used through slices.
-    static constexpr std::int64_t presentation_schema_version{25};
+    // version 25 preserves initialized bytes for unmodeled read-only mappings; version 26 retains import-call ABI
+    // bindings required when grouped implementations are rebuilt from durable function artifacts.
+    // Version 27 rebuilds ordinary source composed before typed member-to-pointer repair.
+    static constexpr std::int64_t presentation_schema_version{27};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.
@@ -223,6 +301,8 @@ struct GeneratedFunctionArtifact final {
     std::vector<GeneratedGlobalSymbol> globals;
     /// Direct callee identity, spelling, namespace, and header-path inputs used to build this presentation.
     std::vector<GeneratedFunctionCalleeDependency> callee_dependencies;
+    /// Verified import signatures used to preserve C++ argument conversions in later grouped-file publication.
+    std::vector<recode::core::SourceMaterializationImportedFunctionCall> imported_function_calls;
     /// The entries associated with this generated function artifact.
     JsonValue::Array entries;
     /// The instruction mappings associated with this generated function artifact.
@@ -247,6 +327,11 @@ struct GeneratedFunctionArtifact final {
                 {"functionId", callee.function_id}, {"name", callee.name},
                 {"namespaceName", callee.namespace_name}, {"sourceName", callee.source_name},
                 {"headerPath", callee.header_path}});
+        JsonValue::Array serialized_imported_function_calls;
+        serialized_imported_function_calls.reserve(imported_function_calls.size());
+        for (const auto& call : imported_function_calls)
+            serialized_imported_function_calls.emplace_back(
+                generated_function_artifact_detail::imported_call_json(call));
         JsonValue::Object serialized_locals;
         for (const auto& [identity, variable] : local_symbol_bindings)
             serialized_locals.emplace(identity, generated_function_artifact_detail::variable_json(variable));
@@ -260,7 +345,8 @@ struct GeneratedFunctionArtifact final {
             {"highPcodeInstructions", high_pcode_instructions}, {"highControlFlowBlocks", high_control_flow_blocks},
             {"highControlFlowEdges", high_control_flow_edges}, {"highPcodeSourceNodes", high_pcode_source_nodes},
             {"globals", std::move(serialized_globals)},
-            {"calleeDependencies", std::move(serialized_callee_dependencies)}, {"entries", entries},
+            {"calleeDependencies", std::move(serialized_callee_dependencies)},
+            {"importedFunctionCalls", std::move(serialized_imported_function_calls)}, {"entries", entries},
             {"instructionMappings", instruction_mappings}, {"instructionCoverageMappings", instruction_coverage_mappings}};
     }
 
@@ -330,6 +416,14 @@ struct GeneratedFunctionArtifact final {
                                                         dependency.at("sourceName").string(),
                                                         dependency.at("headerPath").string()});
             }
+        }
+        if (const auto* imported_calls = value.find("importedFunctionCalls"); imported_calls != nullptr) {
+            if (!imported_calls->is_array())
+                throw std::runtime_error("Generated artifact imported-function bindings must be an array");
+            artifact.imported_function_calls.reserve(imported_calls->array().size());
+            for (const auto& imported_call : imported_calls->array())
+                artifact.imported_function_calls.push_back(
+                    generated_function_artifact_detail::parse_imported_call(imported_call));
         }
         artifact.entries = value.at("entries").array();
         artifact.instruction_mappings = value.at("instructionMappings").array();

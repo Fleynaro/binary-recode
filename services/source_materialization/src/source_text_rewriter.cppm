@@ -15,6 +15,8 @@ using GeneratedTextRange = std::pair<std::size_t, std::size_t>;
 struct DeclaredVariable final {
     std::string type_spelling;
     std::string name;
+    bool is_array{};
+    std::size_t array_rank{};
 };
 
 /// Describes a by-value aggregate field that had to be emitted as bytes because its type header was omitted from a
@@ -82,11 +84,43 @@ public:
                 continue;
             auto type = trim(line.substr(0U, split));
             auto declarator = trim(line.substr(split + 1U));
+            bool is_array{};
+            std::size_t array_rank{};
+            // Decompiled declarations commonly include whitespace before an array suffix, for example
+            // `undefined4 old_protection [2]`. In that form the final whitespace split isolates `[2]` instead of
+            // the identifier, so peel the suffix and recover the identifier from the preceding type/declarator.
+            if (!declarator.empty() && declarator.front() == '[') {
+                auto suffix = declarator;
+                while (!suffix.empty() && suffix.front() == '[') {
+                    const auto close = suffix.find(']');
+                    if (close == std::string_view::npos)
+                        break;
+                    is_array = true;
+                    ++array_rank;
+                    suffix = trim(suffix.substr(close + 1U));
+                }
+                if (suffix.empty()) {
+                    const auto name_split = type.find_last_of(" \t\r\n");
+                    if (name_split == std::string_view::npos)
+                        continue;
+                    declarator = trim(type.substr(name_split + 1U));
+                    type = trim(type.substr(0U, name_split));
+                } else {
+                    declarator = suffix;
+                }
+            }
             while (!declarator.empty() && declarator.back() == ']') {
                 const auto bracket = declarator.rfind('[');
                 if (bracket == std::string_view::npos)
                     break;
+                is_array = true;
+                ++array_rank;
                 declarator = trim(declarator.substr(0U, bracket));
+            }
+            std::string pointer_indirection;
+            while (!declarator.empty() && (declarator.front() == '*' || declarator.front() == '&')) {
+                pointer_indirection.push_back(declarator.front());
+                declarator = trim(declarator.substr(1U));
             }
             if (!is_identifier(declarator) || type.empty() ||
                 type.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:*& \t") !=
@@ -95,7 +129,13 @@ public:
                     return candidate.name == declarator;
                 }) != result.end())
                 continue;
-            result.push_back({.type_spelling = std::string{type}, .name = std::string{declarator}});
+            std::string type_spelling{type};
+            if (!pointer_indirection.empty()) {
+                type_spelling.push_back(' ');
+                type_spelling += pointer_indirection;
+            }
+            result.push_back({.type_spelling = std::move(type_spelling), .name = std::string{declarator},
+                              .is_array = is_array, .array_rank = array_rank});
         }
         return result;
     }
@@ -636,10 +676,31 @@ public:
         const auto parameters_text = std::string_view{declaration}.substr(
             open_parenthesis + 1U, parameter_close - open_parenthesis - 1U);
         if (const auto parameters = TypeRendering::parse_source_parameters(parameters_text);
-            parameters && std::ranges::any_of(*parameters, [hidden_parameter_name](const auto& parameter) {
-                return parameter.name == hidden_parameter_name || parameter.name == "rethidden";
-            }))
-            return false;
+            parameters && !parameters->empty()) {
+            const auto& first_parameter = parameters->front();
+            if (first_parameter.name == hidden_parameter_name)
+                return false;
+            if (first_parameter.name == "rethidden") {
+                // The native decompiler uses `rethidden` in its prototype while generated function bodies use the
+                // stable source spelling. Keep the declaration and body names in sync when ABI recovery confirms
+                // that the first parameter is compiler-managed return storage.
+                std::optional<std::size_t> legacy_name_offset;
+                static_cast<void>(for_each_code_identifier(parameters_text, [&](std::size_t start, std::size_t end) {
+                    if (parameters_text.substr(start, end - start) != "rethidden")
+                        return true;
+                    const auto next = parameters_text.find_first_not_of(" \t\r\n", end);
+                    if (next != std::string_view::npos && parameters_text[next] != ',')
+                        return true;
+                    legacy_name_offset = start;
+                    return false;
+                }));
+                if (legacy_name_offset) {
+                    declaration.replace(open_parenthesis + 1U + *legacy_name_offset, std::string_view{"rethidden"}.size(),
+                                        hidden_parameter_name);
+                    return true;
+                }
+            }
+        }
 
         std::size_t return_type_end = name_offset;
         while (return_type_end > 0U && std::isspace(static_cast<unsigned char>(declaration[return_type_end - 1U])))
@@ -4590,18 +4651,607 @@ public:
         return changed;
     }
 
-    /// Calls an imported function through its generated IAT slot without including Windows SDK declarations in the
-    /// recovered type namespace.
+    /// Calls a verified import through its generated declaration and adapts only incompatible argument or store types.
     /// @param source One generated decompiler function source.
-    /// @param bindings Bounded, verified IAT-to-function bindings; unknown imports keep the generic adapter.
-    /// @return True when at least one imported call expression was rewritten.
+    /// @param bindings Bounded, address-verified imported function names and C++ signatures.
+    /// @param resolve_integral_expression Optional type evidence for operands not described by simple declarations.
+    /// @param resolve_pointer_target Optional type evidence for store targets declared with pointer aliases.
+    /// @return True when a call expression or a pointer assignment was rewritten.
     [[nodiscard]] static bool rewrite_imported_function_calls(
         std::string& source,
-        std::span<const core::SourceMaterializationImportedFunctionCall> bindings = {}) {
+        std::span<const core::SourceMaterializationImportedFunctionCall> bindings = {},
+        const std::function<bool(std::string_view)>& resolve_integral_expression = {},
+        const std::function<bool(std::string_view)>& resolve_pointer_target = {}) {
         constexpr std::string_view import_prefix{"__imp_"};
+        auto local_variables = collect_simple_declared_variables(source, 16U * 1024U * 1024U);
+        // The same argument-type evidence is needed for formal parameters and function locals. Recover the
+        // parameter list from the definition's opening brace using the bounded source-parameter parser; this does
+        // not infer a type for expressions or variables outside a simple declaration.
+        const auto body_open = source.find('{');
+        if (body_open != std::string_view::npos) {
+            auto close = body_open;
+            while (close > 0U && std::isspace(static_cast<unsigned char>(source[close - 1U])) != 0)
+                --close;
+            if (close > 0U && source[close - 1U] == ')') {
+                --close;
+                std::size_t nesting{1U};
+                auto open = close;
+                while (open > 0U) {
+                    --open;
+                    if (source[open] == ')') {
+                        ++nesting;
+                    } else if (source[open] == '(' && --nesting == 0U) {
+                        break;
+                    }
+                }
+                if (nesting == 0U) {
+                    const auto parsed = TypeRendering::parse_source_parameters(
+                        source.substr(open + 1U, close - open - 1U));
+                    if (parsed) {
+                        for (const auto& parameter : *parsed) {
+                            if (parameter.name.empty() || parameter.type_spelling.empty() ||
+                                std::ranges::find(local_variables, parameter.name, &DeclaredVariable::name) !=
+                                    local_variables.end())
+                                continue;
+                            local_variables.push_back({.type_spelling = parameter.type_spelling,
+                                                       .name = parameter.name,
+                                                       .is_array = false,
+                                                       .array_rank = 0U});
+                        }
+                    }
+                }
+            }
+        }
         const auto is_identifier = [](char value) {
             const auto character = static_cast<unsigned char>(value);
             return std::isalnum(character) != 0 || value == '_';
+        };
+        const auto is_integral_type = [](std::string_view type) {
+            if (type.find_first_of("*&[]") != std::string_view::npos)
+                return false;
+            if (const auto namespace_separator = type.rfind("::"); namespace_separator != std::string_view::npos)
+                type.remove_prefix(namespace_separator + 2U);
+            std::string normalized;
+            normalized.reserve(type.size());
+            for (const auto character : type) {
+                if (std::isspace(static_cast<unsigned char>(character)) == 0)
+                    normalized.push_back(character);
+            }
+            while (normalized.starts_with("const"))
+                normalized.erase(0U, 5U);
+            while (normalized.starts_with("volatile"))
+                normalized.erase(0U, 8U);
+            static constexpr std::array integral_spellings{
+                std::string_view{"bool"},       std::string_view{"char"},        std::string_view{"signedchar"},
+                std::string_view{"unsignedchar"}, std::string_view{"short"},       std::string_view{"shortint"},
+                std::string_view{"unsignedshort"}, std::string_view{"unsignedshortint"}, std::string_view{"int"},
+                std::string_view{"signed"},     std::string_view{"signedint"},   std::string_view{"unsigned"},
+                std::string_view{"unsignedint"}, std::string_view{"long"},        std::string_view{"longint"},
+                std::string_view{"unsignedlong"}, std::string_view{"unsignedlongint"}, std::string_view{"longlong"},
+                std::string_view{"longlongint"}, std::string_view{"unsignedlonglong"},
+                std::string_view{"unsignedlonglongint"}, std::string_view{"int1"}, std::string_view{"int2"},
+                std::string_view{"int4"}, std::string_view{"int8"}, std::string_view{"uint1"},
+                std::string_view{"uint2"}, std::string_view{"uint4"}, std::string_view{"uint8"},
+                std::string_view{"undefined"}, std::string_view{"undefined1"}, std::string_view{"undefined2"},
+                std::string_view{"undefined4"}, std::string_view{"undefined8"}, std::string_view{"byte"},
+                std::string_view{"word"}, std::string_view{"dword"}, std::string_view{"qword"},
+                std::string_view{"ulong"}, std::string_view{"ulong64"}, std::string_view{"long64"},
+                std::string_view{"int8_t"}, std::string_view{"int16_t"}, std::string_view{"int32_t"},
+                std::string_view{"int64_t"}, std::string_view{"uint8_t"}, std::string_view{"uint16_t"},
+                std::string_view{"uint32_t"}, std::string_view{"uint64_t"}, std::string_view{"uintptr_t"},
+                std::string_view{"intptr_t"}, std::string_view{"size_t"}, std::string_view{"DWORD"},
+                std::string_view{"WORD"}, std::string_view{"BYTE"}, std::string_view{"ULONG"},
+                std::string_view{"UINT"}, std::string_view{"LONG"}, std::string_view{"BOOL"},
+                std::string_view{"INT"}, std::string_view{"USHORT"}, std::string_view{"SHORT"},
+                std::string_view{"CHAR"}, std::string_view{"UCHAR"}};
+            return std::ranges::find(integral_spellings, normalized) != integral_spellings.end();
+        };
+        const auto is_integral_local = [&](std::string_view expression) {
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return false;
+            expression.remove_prefix(first);
+            const auto last = expression.find_last_not_of(" \t\r\n");
+            expression = expression.substr(0U, last + 1U);
+            if (expression.empty())
+                return false;
+            const auto first_bracket = expression.find('[');
+            if (first_bracket == std::string_view::npos) {
+                if ((std::isalpha(static_cast<unsigned char>(expression.front())) == 0 && expression.front() != '_') ||
+                    !std::ranges::all_of(expression, [&](char value) { return is_identifier(value); }))
+                    return false;
+                const auto found = std::ranges::find(local_variables, expression, &DeclaredVariable::name);
+                if (found == local_variables.end() || found->is_array)
+                    return false;
+                return is_integral_type(found->type_spelling);
+            }
+            const auto array_name = expression.substr(0U, first_bracket);
+            if (array_name.empty() ||
+                !std::ranges::all_of(array_name, [&](char value) { return is_identifier(value); }))
+                return false;
+            const auto found = std::ranges::find(local_variables, array_name, &DeclaredVariable::name);
+            if (found == local_variables.end())
+                return false;
+            std::size_t depth{};
+            std::optional<std::size_t> closing_bracket;
+            for (std::size_t cursor = first_bracket; cursor < expression.size(); ++cursor) {
+                if (expression[cursor] == '[') {
+                    ++depth;
+                } else if (expression[cursor] == ']') {
+                    if (depth == 0U)
+                        return false;
+                    if (--depth == 0U) {
+                        closing_bracket = cursor;
+                        break;
+                    }
+                }
+            }
+            if (!closing_bracket ||
+                expression.find_first_not_of(" \t\r\n", *closing_bracket + 1U) != std::string_view::npos)
+                return false;
+            if (found->is_array)
+                return found->array_rank == 1U && is_integral_type(found->type_spelling);
+            auto element_type = std::string_view{found->type_spelling};
+            const auto pointer_count = static_cast<std::size_t>(std::ranges::count(element_type, '*'));
+            if (pointer_count != 1U || element_type.find_first_of("&[]()") != std::string_view::npos)
+                return false;
+            const auto pointer = element_type.find('*');
+            element_type = element_type.substr(0U, pointer);
+            return is_integral_type(element_type);
+        };
+        const auto is_pointer_width_integer_local = [&](std::string_view name) {
+            const auto variable = std::ranges::find(local_variables, name, &DeclaredVariable::name);
+            if (variable == local_variables.end() || variable->is_array)
+                return false;
+            auto type = std::string_view{variable->type_spelling};
+            if (type.find_first_of("*&[]") != std::string_view::npos)
+                return false;
+            if (const auto separator = type.rfind("::"); separator != std::string_view::npos)
+                type.remove_prefix(separator + 2U);
+            std::string normalized;
+            for (const auto character : type) {
+                if (std::isspace(static_cast<unsigned char>(character)) == 0)
+                    normalized.push_back(character);
+            }
+            if (normalized.starts_with("const"))
+                normalized.erase(0U, 5U);
+            if (normalized.starts_with("volatile"))
+                normalized.erase(0U, 8U);
+            static constexpr std::array pointer_width_integer_types{
+                std::string_view{"int8"}, std::string_view{"uint8"}, std::string_view{"undefined8"},
+                std::string_view{"int64_t"}, std::string_view{"uint64_t"}, std::string_view{"intptr_t"},
+                std::string_view{"uintptr_t"}, std::string_view{"size_t"}, std::string_view{"long64"},
+                std::string_view{"ulong64"}, std::string_view{"longlong"}, std::string_view{"longlongint"},
+                std::string_view{"unsignedlonglong"}, std::string_view{"unsignedlonglongint"},
+                std::string_view{"__int64"}, std::string_view{"unsigned__int64"}, std::string_view{"qword"}};
+            return std::ranges::find(pointer_width_integer_types, normalized) !=
+                   pointer_width_integer_types.end();
+        };
+        const auto find_direct_assignment_target = [&](std::size_t expression_start) -> std::optional<std::string> {
+            if (expression_start > source.size())
+                return std::nullopt;
+            const auto boundary = source.find_last_of(";{}(", expression_start == 0U ? 0U : expression_start - 1U);
+            const auto left = boundary == std::string::npos ? 0U : boundary + 1U;
+            auto prefix = std::string_view{source}.substr(left, expression_start - left);
+            const auto first = prefix.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::nullopt;
+            prefix.remove_prefix(first);
+            const auto last = prefix.find_last_not_of(" \t\r\n");
+            prefix = prefix.substr(0U, last + 1U);
+            const auto equals = prefix.rfind('=');
+            if (equals == std::string_view::npos ||
+                prefix.find_first_not_of(" \t\r\n", equals + 1U) != std::string_view::npos || equals == 0U)
+                return std::nullopt;
+            if (prefix[equals - 1U] == '=' || prefix[equals - 1U] == '!' || prefix[equals - 1U] == '<' ||
+                prefix[equals - 1U] == '>' || prefix[equals - 1U] == '+' || prefix[equals - 1U] == '-' ||
+                prefix[equals - 1U] == '*' || prefix[equals - 1U] == '/' || prefix[equals - 1U] == '%' ||
+                prefix[equals - 1U] == '&' || prefix[equals - 1U] == '|' || prefix[equals - 1U] == '^')
+                return std::nullopt;
+            auto target = prefix.substr(0U, equals);
+            const auto target_first = target.find_first_not_of(" \t\r\n");
+            const auto target_last = target.find_last_not_of(" \t\r\n");
+            if (target_first == std::string_view::npos)
+                return std::nullopt;
+            target = target.substr(target_first, target_last - target_first + 1U);
+            if ((std::isalpha(static_cast<unsigned char>(target.front())) == 0 && target.front() != '_') ||
+                !std::ranges::all_of(target, [&](char value) { return is_identifier(value); }) ||
+                !is_integral_local(target) || !is_pointer_width_integer_local(target))
+                return std::nullopt;
+            return std::string{target};
+        };
+        const auto find_call_close = [&](std::size_t opening_parenthesis) -> std::optional<std::size_t> {
+            if (opening_parenthesis >= source.size() || source[opening_parenthesis] != '(')
+                return std::nullopt;
+            std::size_t depth{};
+            for (std::size_t cursor = opening_parenthesis; cursor < source.size(); ++cursor) {
+                if (source[cursor] == '"' || source[cursor] == '\'') {
+                    const auto quote = source[cursor++];
+                    while (cursor < source.size()) {
+                        if (source[cursor] == '\\') {
+                            cursor = std::min(source.size(), cursor + 2U);
+                            continue;
+                        }
+                        if (source[cursor++] == quote)
+                            break;
+                    }
+                    continue;
+                }
+                if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                    const auto end = source.find('\n', cursor + 2U);
+                    cursor = end == std::string::npos ? source.size() : end;
+                    continue;
+                }
+                if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                    const auto end = source.find("*/", cursor + 2U);
+                    if (end == std::string::npos)
+                        return std::nullopt;
+                    cursor = end + 1U;
+                    continue;
+                }
+                if (source[cursor] == '(') {
+                    ++depth;
+                } else if (source[cursor] == ')' && --depth == 0U) {
+                    return cursor;
+                }
+            }
+            return std::nullopt;
+        };
+        const auto is_nonzero_integer_literal = [](std::string_view expression) {
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return false;
+            expression.remove_prefix(first);
+            const auto last = expression.find_last_not_of(" \t\r\n");
+            expression = expression.substr(0U, last + 1U);
+            if (expression.empty() || std::isdigit(static_cast<unsigned char>(expression.front())) == 0)
+                return false;
+
+            unsigned base{10U};
+            std::size_t cursor{};
+            if (expression.size() >= 2U && expression[0] == '0' &&
+                (expression[1] == 'x' || expression[1] == 'X')) {
+                base = 16U;
+                cursor = 2U;
+            } else if (expression.size() >= 2U && expression[0] == '0' &&
+                       (expression[1] == 'b' || expression[1] == 'B')) {
+                base = 2U;
+                cursor = 2U;
+            } else if (expression.size() > 1U && expression[0] == '0') {
+                base = 8U;
+            }
+
+            const auto digit_value = [](char value) -> int {
+                const auto character = static_cast<unsigned char>(value);
+                if (std::isdigit(character) != 0)
+                    return static_cast<int>(value - '0');
+                if (std::isalpha(character) != 0)
+                    return static_cast<int>(std::tolower(character) - 'a') + 10;
+                return -1;
+            };
+            bool has_digit{};
+            bool nonzero{};
+            while (cursor < expression.size()) {
+                const auto digit = digit_value(expression[cursor]);
+                if (digit >= 0 && static_cast<unsigned>(digit) < base) {
+                    has_digit = true;
+                    nonzero = nonzero || digit != 0;
+                    ++cursor;
+                    continue;
+                }
+                if (expression[cursor] == '\'' && has_digit && cursor + 1U < expression.size()) {
+                    const auto next_digit = digit_value(expression[cursor + 1U]);
+                    if (next_digit >= 0 && static_cast<unsigned>(next_digit) < base) {
+                        ++cursor;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (!has_digit)
+                return false;
+
+            std::string suffix;
+            suffix.reserve(expression.size() - cursor);
+            for (; cursor < expression.size(); ++cursor) {
+                const auto character = static_cast<unsigned char>(expression[cursor]);
+                if (std::isalpha(character) == 0)
+                    return false;
+                suffix.push_back(static_cast<char>(std::tolower(character)));
+            }
+            static constexpr std::array valid_suffixes{
+                std::string_view{""}, std::string_view{"u"}, std::string_view{"l"}, std::string_view{"ll"},
+                std::string_view{"ul"}, std::string_view{"lu"}, std::string_view{"ull"},
+                std::string_view{"llu"}, std::string_view{"z"}, std::string_view{"uz"},
+                std::string_view{"zu"}};
+            return std::ranges::find(valid_suffixes, suffix) != valid_suffixes.end() && nonzero;
+        };
+        const auto is_zero_integer_literal = [](std::string_view expression) {
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return false;
+            expression.remove_prefix(first);
+            const auto last = expression.find_last_not_of(" \t\r\n");
+            expression = expression.substr(0U, last + 1U);
+            if (expression.empty() || std::isdigit(static_cast<unsigned char>(expression.front())) == 0)
+                return false;
+
+            auto suffix_start = expression.size();
+            while (suffix_start > 0U && std::isalpha(static_cast<unsigned char>(expression[suffix_start - 1U])) != 0)
+                --suffix_start;
+            auto suffix = expression.substr(suffix_start);
+            std::string normalized_suffix;
+            normalized_suffix.reserve(suffix.size());
+            for (const auto character : suffix)
+                normalized_suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
+            static constexpr std::array valid_suffixes{
+                std::string_view{""}, std::string_view{"u"}, std::string_view{"l"}, std::string_view{"ll"},
+                std::string_view{"ul"}, std::string_view{"lu"}, std::string_view{"ull"},
+                std::string_view{"llu"}, std::string_view{"z"}, std::string_view{"uz"},
+                std::string_view{"zu"}};
+            if (std::ranges::find(valid_suffixes, normalized_suffix) == valid_suffixes.end())
+                return false;
+
+            auto digits = expression.substr(0U, suffix_start);
+            unsigned base{10U};
+            if (digits.size() >= 2U && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+                base = 16U;
+                digits.remove_prefix(2U);
+            } else if (digits.size() >= 2U && digits[0] == '0' && (digits[1] == 'b' || digits[1] == 'B')) {
+                base = 2U;
+                digits.remove_prefix(2U);
+            } else if (digits.size() > 1U && digits[0] == '0') {
+                base = 8U;
+            }
+            bool has_digit{};
+            for (const auto character : digits) {
+                if (character == '\'')
+                    continue;
+                int digit{-1};
+                if (std::isdigit(static_cast<unsigned char>(character)) != 0)
+                    digit = character - '0';
+                else if (std::isalpha(static_cast<unsigned char>(character)) != 0)
+                    digit = static_cast<int>(std::tolower(static_cast<unsigned char>(character)) - 'a') + 10;
+                if (digit < 0 || static_cast<unsigned>(digit) >= base)
+                    return false;
+                has_digit = true;
+                if (digit != 0)
+                    return false;
+            }
+            return has_digit;
+        };
+        const auto trim_type = [](std::string_view type) {
+            const auto first = type.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::string{};
+            type.remove_prefix(first);
+            const auto last = type.find_last_not_of(" \t\r\n");
+            type = type.substr(0U, last + 1U);
+            std::string normalized;
+            normalized.reserve(type.size());
+            for (std::size_t cursor{}; cursor < type.size();) {
+                if (type.compare(cursor, 2U, "::") == 0) {
+                    cursor += 2U;
+                    continue;
+                }
+                if (std::isspace(static_cast<unsigned char>(type[cursor])) == 0)
+                    normalized.push_back(type[cursor]);
+                ++cursor;
+            }
+            if (normalized.starts_with("::"))
+                normalized.erase(0U, 2U);
+            return normalized;
+        };
+        const auto remove_cv_qualifiers = [](std::string type) {
+            const auto remove_prefix = [&](std::string_view prefix) {
+                if (type.starts_with(prefix))
+                    type.erase(0U, prefix.size());
+            };
+            remove_prefix("const");
+            remove_prefix("volatile");
+            return type;
+        };
+        const auto local_pointer_pointee = [&](std::string_view expression) -> std::optional<std::string> {
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::nullopt;
+            expression.remove_prefix(first);
+            const auto last = expression.find_last_not_of(" \t\r\n");
+            expression = expression.substr(0U, last + 1U);
+            bool address_of{};
+            if (expression.starts_with('&')) {
+                address_of = true;
+                expression.remove_prefix(1U);
+                const auto name_start = expression.find_first_not_of(" \t\r\n");
+                if (name_start == std::string_view::npos)
+                    return std::nullopt;
+                expression.remove_prefix(name_start);
+            }
+            if (expression.empty() ||
+                (std::isalpha(static_cast<unsigned char>(expression.front())) == 0 && expression.front() != '_') ||
+                !std::ranges::all_of(expression, is_identifier))
+                return std::nullopt;
+            const auto found = std::ranges::find(local_variables, expression, &DeclaredVariable::name);
+            if (found == local_variables.end() || (address_of && found->is_array))
+                return std::nullopt;
+            if (found->is_array || address_of)
+                return trim_type(found->type_spelling);
+            auto type = trim_type(found->type_spelling);
+            if (!type.ends_with('*'))
+                return std::nullopt;
+            // Dereference or array decay removes one layer, not every pointer layer. `*T**` is still a pointer.
+            type.pop_back();
+            return type;
+        };
+        const auto is_integral_expression = [&](auto&& self, std::string_view expression) -> bool {
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return false;
+            expression.remove_prefix(first);
+            const auto last = expression.find_last_not_of(" \t\r\n");
+            expression = expression.substr(0U, last + 1U);
+            if (expression.empty())
+                return false;
+            if (is_integral_local(expression) || is_nonzero_integer_literal(expression) ||
+                is_zero_integer_literal(expression) ||
+                (resolve_integral_expression && resolve_integral_expression(expression)))
+                return true;
+
+            // Parentheses do not change the expression's integral type when they enclose the entire operand.
+            if (expression.front() == '(') {
+                std::size_t depth{};
+                bool encloses_all{};
+                for (std::size_t cursor{}; cursor < expression.size(); ++cursor) {
+                    if (expression[cursor] == '(')
+                        ++depth;
+                    else if (expression[cursor] == ')') {
+                        if (depth == 0U)
+                            return false;
+                        if (--depth == 0U) {
+                            encloses_all = cursor + 1U == expression.size();
+                            break;
+                        }
+                    }
+                }
+                if (encloses_all)
+                    return self(self, expression.substr(1U, expression.size() - 2U));
+
+                // A C-style scalar cast establishes the operand's integral result type even when its source
+                // operand is a member expression that the bounded type resolver cannot parse in cast context.
+                // Accept only a known integral type spelling followed by a nonempty operand.
+                depth = 0U;
+                for (std::size_t cursor{}; cursor < expression.size(); ++cursor) {
+                    if (expression[cursor] == '(')
+                        ++depth;
+                    else if (expression[cursor] == ')' && --depth == 0U) {
+                        const auto cast_type = trim_type(expression.substr(1U, cursor - 1U));
+                        if (!cast_type.empty() && is_integral_type(cast_type) &&
+                            expression.find_first_not_of(" \t\r\n", cursor + 1U) != std::string_view::npos)
+                            return true;
+                        break;
+                    }
+                }
+            }
+
+            // A single dereference is integral only when the declared pointer's pointee is a known integer type.
+            if (expression.front() == '*') {
+                auto operand = expression.substr(1U);
+                const auto operand_first = operand.find_first_not_of(" \t\r\n");
+                if (operand_first == std::string_view::npos)
+                    return false;
+                operand.remove_prefix(operand_first);
+                if (operand.starts_with('(')) {
+                    const auto type_end = operand.find(')');
+                    if (type_end == std::string_view::npos)
+                        return false;
+                    auto cast_type = trim_type(operand.substr(1U, type_end - 1U));
+                    if (std::ranges::count(cast_type, '*') != 1 ||
+                        cast_type.find_first_of("&[]()") != std::string::npos)
+                        return false;
+                    cast_type.erase(cast_type.find('*'), 1U);
+                    if (!is_integral_type(cast_type) ||
+                        operand.find_first_not_of(" \t\r\n", type_end + 1U) == std::string_view::npos)
+                        return false;
+                    return true;
+                }
+                if (operand.empty() ||
+                    (std::isalpha(static_cast<unsigned char>(operand.front())) == 0 && operand.front() != '_') ||
+                    !std::ranges::all_of(operand, is_identifier))
+                    return false;
+                const auto pointee = local_pointer_pointee(operand);
+                return pointee && is_integral_type(*pointee);
+            }
+
+            // Unary arithmetic preserves an already established integer operand type.
+            if (expression.front() == '+' || expression.front() == '-' || expression.front() == '~')
+                return self(self, expression.substr(1U));
+
+            std::size_t parentheses{};
+            std::size_t brackets{};
+            std::size_t braces{};
+            char quote{};
+            for (std::size_t cursor{}; cursor < expression.size(); ++cursor) {
+                const auto character = expression[cursor];
+                if (quote != 0) {
+                    if (character == '\\') {
+                        ++cursor;
+                        continue;
+                    }
+                    if (character == quote)
+                        quote = 0;
+                    continue;
+                }
+                if (character == '\'' || character == '"') {
+                    quote = character;
+                    continue;
+                }
+                if (character == '(') {
+                    ++parentheses;
+                    continue;
+                }
+                if (character == ')') {
+                    if (parentheses == 0U)
+                        return false;
+                    --parentheses;
+                    continue;
+                }
+                if (character == '[') {
+                    ++brackets;
+                    continue;
+                }
+                if (character == ']') {
+                    if (brackets == 0U)
+                        return false;
+                    --brackets;
+                    continue;
+                }
+                if (character == '{') {
+                    ++braces;
+                    continue;
+                }
+                if (character == '}') {
+                    if (braces == 0U)
+                        return false;
+                    --braces;
+                    continue;
+                }
+                if (parentheses != 0U || brackets != 0U || braces != 0U)
+                    continue;
+                if (character == '/' && cursor + 1U < expression.size() &&
+                    (expression[cursor + 1U] == '/' || expression[cursor + 1U] == '*'))
+                    return false;
+
+                std::size_t operator_size{1U};
+                if ((character == '<' || character == '>') && cursor + 1U < expression.size() &&
+                    expression[cursor + 1U] == character)
+                    operator_size = 2U;
+                else if (character == '+' || character == '-') {
+                    if (cursor + 1U < expression.size() && expression[cursor + 1U] == character)
+                        continue;
+                    if (character == '-' && cursor + 1U < expression.size() && expression[cursor + 1U] == '>')
+                        continue;
+                } else if (character == '*' || character == '/' || character == '%' || character == '&' ||
+                           character == '|' || character == '^') {
+                    if (cursor + 1U < expression.size() && expression[cursor + 1U] == character)
+                        continue;
+                } else if (operator_size == 1U) {
+                    continue;
+                }
+
+                if (cursor + operator_size >= expression.size())
+                    continue;
+                auto left = expression.substr(0U, cursor);
+                auto right = expression.substr(cursor + operator_size);
+                const auto left_end = left.find_last_not_of(" \t\r\n");
+                const auto right_start = right.find_first_not_of(" \t\r\n");
+                if (left_end == std::string_view::npos || right_start == std::string_view::npos)
+                    continue;
+                const auto previous = left[left_end];
+                if (std::string_view{"+-*/%&|^~!<>=,?"}.find(previous) != std::string_view::npos)
+                    continue;
+                return self(self, left) && self(self, right);
+            }
+            return false;
         };
         const auto cast_import_call_arguments = [&](std::size_t opening_parenthesis,
                                                     const core::SourceMaterializationImportedFunctionCall& binding,
@@ -4609,8 +5259,13 @@ public:
             const auto& parameter_types = binding.parameter_type_spellings;
             if (parameter_types.empty() || opening_parenthesis >= source.size() ||
                 source[opening_parenthesis] != '(' ||
-                (erased_pointers_only && std::ranges::none_of(binding.typed_object_pointer_parameters,
-                                                              [](bool typed_pointer) { return typed_pointer; })))
+                (erased_pointers_only &&
+                 std::ranges::none_of(binding.typed_object_pointer_parameters,
+                                      [](bool typed_pointer) { return typed_pointer; }) &&
+                 std::ranges::none_of(binding.pointer_parameters,
+                                      [](bool pointer_parameter) { return pointer_parameter; }) &&
+                 std::ranges::none_of(binding.integral_union_member_names,
+                                      [](const std::string& member) { return !member.empty(); })))
                 return false;
             std::vector<std::pair<std::size_t, std::size_t>> arguments;
             std::size_t argument_start = opening_parenthesis + 1U;
@@ -4648,18 +5303,12 @@ public:
                 }
                 if (erased_pointers_only && character == '<' && parenthesis_depth == 1U &&
                     bracket_depth == 0U && brace_depth == 0U) {
-                    // A raw top-level '<' may begin a template argument list with its own commas.
-                    // Allow only the standard cast prefixes here, whose type has no nested template arguments.
-                    const auto cast_prefix = std::string_view{source}.substr(argument_start, cursor - argument_start);
-                    const auto first = cast_prefix.find_first_not_of(" \t\r\n");
-                    if (first == std::string_view::npos || !cast_prefix.substr(first).starts_with("static_cast") ||
-                        cast_prefix.find_first_not_of(" \t\r\n", first + std::string_view{"static_cast"}.size()) !=
-                            std::string_view::npos)
+                    // A cast inserted by an earlier source pass must not hide a different bad argument. Skip
+                    // the complete named type-id, but keep declining ambiguous template/comparison syntax.
+                    const auto cast_end = named_cast_type_end(source, cursor, argument_start);
+                    if (!cast_end)
                         return false;
-                    const auto cast_end = source.find('>', cursor + 1U);
-                    if (cast_end == std::string::npos || source.find_first_of("<,;", cursor + 1U) < cast_end)
-                        return false;
-                    cursor = cast_end;
+                    cursor = *cast_end;
                     continue;
                 }
                 if (character == '(') {
@@ -4735,17 +5384,59 @@ public:
                 }
                 if (type_end != ')')
                     return false;
-                if (operand.starts_with('&') || operand.starts_with('*')) {
+                while (operand.starts_with('&') || operand.starts_with('*')) {
                     operand.remove_prefix(1U);
                     const auto first_name = operand.find_first_not_of(" \t\r\n");
                     if (first_name == std::string_view::npos)
                         return false;
                     operand.remove_prefix(first_name);
                 }
-                return (std::isalpha(static_cast<unsigned char>(operand.front())) != 0 || operand.front() == '_') &&
-                       std::ranges::all_of(operand, [](unsigned char value) {
-                           return std::isalnum(value) != 0 || value == '_';
-                       });
+                std::size_t bracket_depth{};
+                std::size_t parenthesis_depth{};
+                bool has_identifier{};
+                for (std::size_t cursor{}; cursor < operand.size(); ++cursor) {
+                    const auto value = static_cast<unsigned char>(operand[cursor]);
+                    if (std::isalnum(value) != 0 || operand[cursor] == '_') {
+                        has_identifier = true;
+                        continue;
+                    }
+                    if (std::isspace(value) != 0)
+                        continue;
+                    if (operand[cursor] == '[') {
+                        ++bracket_depth;
+                        continue;
+                    }
+                    if (operand[cursor] == ']') {
+                        if (bracket_depth == 0U)
+                            return false;
+                        --bracket_depth;
+                        continue;
+                    }
+                    if (operand[cursor] == '(') {
+                        ++parenthesis_depth;
+                        continue;
+                    }
+                    if (operand[cursor] == ')') {
+                        if (parenthesis_depth == 0U)
+                            return false;
+                        --parenthesis_depth;
+                        continue;
+                    }
+                    if (operand.compare(cursor, 2U, "::") == 0) {
+                        ++cursor;
+                        continue;
+                    }
+                    if (operand.compare(cursor, 2U, "->") == 0) {
+                        ++cursor;
+                        continue;
+                    }
+                    if (operand[cursor] == '.' ||
+                        (bracket_depth != 0U && std::string_view{"+-*/%&|^~"}.find(operand[cursor]) !=
+                                                     std::string_view::npos))
+                        continue;
+                    return false;
+                }
+                return has_identifier && bracket_depth == 0U && parenthesis_depth == 0U;
             };
 
             std::string rewritten_arguments;
@@ -4765,6 +5456,73 @@ public:
                     rewritten_arguments.append(expression.substr(first));
                     rewritten_arguments.push_back(')');
                     converted = true;
+                } else if (erased_pointers_only && index < parameter_types.size() &&
+                           !parameter_types[index].empty() && index < binding.pointer_parameters.size() &&
+                           binding.pointer_parameters[index] && is_integral_expression(is_integral_expression, expression) &&
+                           !is_zero_integer_literal(expression)) {
+                    const auto first = expression.find_first_not_of(" \t\r\n");
+                    rewritten_arguments.append(expression.substr(0U, first));
+                    rewritten_arguments += "reinterpret_cast<" + parameter_types[index] + ">(";
+                    rewritten_arguments.append(expression.substr(first));
+                    rewritten_arguments.push_back(')');
+                    converted = true;
+                } else if (erased_pointers_only && index < parameter_types.size() &&
+                           !parameter_types[index].empty() && index < binding.integral_union_member_names.size() &&
+                           !binding.integral_union_member_names[index].empty() &&
+                           is_integral_expression(is_integral_expression, expression) &&
+                           !is_zero_integer_literal(expression)) {
+                    // A union-valued ABI argument may be provided as its integral register value by native C output.
+                    // Rebuild it through the unique full-width scalar union arm recorded from the formal type.
+                    rewritten_arguments += parameter_types[index] + "{." +
+                                           binding.integral_union_member_names[index] + " = ";
+                    rewritten_arguments.append(source, begin, end - begin);
+                    rewritten_arguments.push_back('}');
+                    converted = true;
+                } else if (erased_pointers_only && index < parameter_types.size() &&
+                           !parameter_types[index].empty() && index < binding.pointer_parameters.size() &&
+                           binding.pointer_parameters[index] &&
+                           index < binding.pointer_pointee_type_spellings.size() &&
+                           !binding.pointer_pointee_type_spellings[index].empty() &&
+                           ((index < binding.typed_object_pointer_parameters.size() &&
+                             binding.typed_object_pointer_parameters[index]) ||
+                            (index < binding.void_pointer_parameters.size() &&
+                             binding.void_pointer_parameters[index]))) {
+                    const auto source_pointee = local_pointer_pointee(expression);
+                    const auto target_pointee = trim_type(binding.pointer_pointee_type_spellings[index]);
+                    if (source_pointee && !target_pointee.empty()) {
+                        const auto source_unqualified = remove_cv_qualifiers(*source_pointee);
+                        const auto target_unqualified = remove_cv_qualifiers(target_pointee);
+                        const bool same_pointee = source_unqualified == target_unqualified;
+                        const bool source_is_const = source_pointee->starts_with("const");
+                        const bool target_is_const = target_pointee.starts_with("const");
+                        const bool source_is_volatile = source_pointee->starts_with("volatile");
+                        const bool target_is_volatile = target_pointee.starts_with("volatile");
+                        const bool cv_compatible = (!source_is_const || target_is_const) &&
+                                                   (!source_is_volatile || target_is_volatile);
+                        const bool target_is_void = index < binding.void_pointer_parameters.size() &&
+                                                    binding.void_pointer_parameters[index];
+                        const bool source_is_void = source_unqualified == "void" || source_unqualified == "void_t";
+                        // C++ already permits an object pointer to convert to a suitably cv-qualified void
+                        // pointer. Preserve that concise source expression; only restore a cast when an erased
+                        // void pointer must become a typed object pointer or when two known object pointees are
+                        // incompatible.
+                        const bool implicit_object_to_void = target_is_void && !source_is_void && cv_compatible;
+                        if (!implicit_object_to_void && (!same_pointee || !cv_compatible) && (target_is_void ||
+                            (index < binding.typed_object_pointer_parameters.size() &&
+                             binding.typed_object_pointer_parameters[index]))) {
+                            const auto first = expression.find_first_not_of(" \t\r\n");
+                            rewritten_arguments.append(expression.substr(0U, first));
+                            rewritten_arguments += (target_is_void || source_is_void) ? "static_cast<" : "reinterpret_cast<";
+                            rewritten_arguments += parameter_types[index] + ">(";
+                            rewritten_arguments.append(expression.substr(first));
+                            rewritten_arguments.push_back(')');
+                            converted = true;
+                        } else {
+                            rewritten_arguments.append(source, begin, end - begin);
+                        }
+                    } else {
+                        rewritten_arguments.append(source, begin, end - begin);
+                    }
                 } else if (!erased_pointers_only && index < parameter_types.size() && !parameter_types[index].empty()) {
                     rewritten_arguments.push_back('(');
                     rewritten_arguments += parameter_types[index];
@@ -4928,18 +5686,161 @@ public:
                         qualified_name.remove_prefix(2U);
                     const bool qualify_call = !already_qualified && binding != bindings.end() &&
                                               binding->call_name != imported_name;
-                    if (binding != bindings.end() && (!already_qualified || qualified_name == binding->call_name)) {
+                    const bool verified_import_call = binding != bindings.end() &&
+                                                      (!already_qualified || qualified_name == binding->call_name);
+                    std::optional<std::string> pointer_result_target;
+                    if (verified_import_call) {
+                        if (binding->pointer_return)
+                            pointer_result_target = find_direct_assignment_target(qualified_start);
                         changed |= cast_import_call_arguments(call_start, *binding, true);
                     }
                     if (qualify_call) {
                         source.replace(cursor, name_end - cursor, binding->call_name);
-                        cursor += binding->call_name.size();
                         changed = true;
+                    }
+                    if (pointer_result_target) {
+                        const auto call_open = source.find('(', qualified_start);
+                        const auto call_close = call_open == std::string::npos
+                                                    ? std::nullopt
+                                                    : find_call_close(call_open);
+                        if (call_close) {
+                            auto after_call = *call_close + 1U;
+                            while (after_call < source.size() &&
+                                   std::isspace(static_cast<unsigned char>(source[after_call])) != 0)
+                                ++after_call;
+                            // Limit this conversion to a complete assignment statement. Nested calls, comparisons,
+                            // and larger arithmetic expressions keep their original expression semantics.
+                            if (after_call < source.size() && source[after_call] == ';') {
+                                const auto prefix = "reinterpret_cast<decltype(" + *pointer_result_target + ")>(";
+                                source.insert(qualified_start, prefix);
+                                source.insert(*call_close + prefix.size() + 1U, ")");
+                                cursor = *call_close + prefix.size() + 2U;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if (qualify_call) {
+                        cursor = qualified_start + binding->call_name.size();
                         continue;
                     }
                 }
             }
             ++cursor;
+        }
+        struct AssignmentEdit final {
+            std::size_t start{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<AssignmentEdit> assignment_edits;
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t name_start, std::size_t name_end) {
+            const auto variable = std::ranges::find(
+                local_variables, std::string_view{source}.substr(name_start, name_end - name_start),
+                &DeclaredVariable::name);
+            if (variable == local_variables.end() || variable->is_array ||
+                (variable->type_spelling.find('*') == std::string::npos &&
+                 (!resolve_pointer_target || !resolve_pointer_target(variable->name))))
+                return true;
+            if (name_start != 0U && (is_identifier(source[name_start - 1U]) || source[name_start - 1U] == '.' ||
+                                     source[name_start - 1U] == '>'))
+                return true;
+            // This pass repairs stores into a pointer variable. A pointer identifier can also occur at the end
+            // of an lvalue such as `*pointer = integer` or `*(integer_type*)object = address`; those stores target
+            // the pointed-to object, not the pointer itself. Accept only a bare variable target or a declaration
+            // initializer prefix, whose tokens are limited to a type spelling and pointer declarators.
+            const auto prefix_boundary = source.find_last_of(";{}(", name_start == 0U ? 0U : name_start - 1U);
+            auto target_prefix = std::string_view{source}.substr(
+                prefix_boundary == std::string::npos ? 0U : prefix_boundary + 1U,
+                name_start - (prefix_boundary == std::string::npos ? 0U : prefix_boundary + 1U));
+            const auto prefix_first = target_prefix.find_first_not_of(" \t\r\n");
+            if (prefix_first != std::string_view::npos) {
+                target_prefix.remove_prefix(prefix_first);
+                bool has_type_identifier{};
+                bool is_declaration_prefix = true;
+                for (const auto character : target_prefix) {
+                    if (is_identifier(character)) {
+                        has_type_identifier = true;
+                        continue;
+                    }
+                    if (character == ':' || character == '*' ||
+                        std::isspace(static_cast<unsigned char>(character)) != 0)
+                        continue;
+                    is_declaration_prefix = false;
+                    break;
+                }
+                if (!is_declaration_prefix || !has_type_identifier)
+                    return true;
+            }
+            auto assignment = name_end;
+            while (assignment < source.size() && std::isspace(static_cast<unsigned char>(source[assignment])) != 0)
+                ++assignment;
+            if (assignment >= source.size() || source[assignment] != '=' ||
+                (assignment + 1U < source.size() && source[assignment + 1U] == '=') ||
+                (assignment != 0U && (source[assignment - 1U] == '=' || source[assignment - 1U] == '!' ||
+                                      source[assignment - 1U] == '<' || source[assignment - 1U] == '>')))
+                return true;
+            auto expression_start = assignment + 1U;
+            while (expression_start < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[expression_start])) != 0)
+                ++expression_start;
+            std::size_t parentheses{};
+            std::size_t brackets{};
+            std::size_t braces{};
+            char quote{};
+            auto statement_end = expression_start;
+            for (; statement_end < source.size(); ++statement_end) {
+                const auto character = source[statement_end];
+                if (quote != 0) {
+                    if (character == '\\') {
+                        ++statement_end;
+                        continue;
+                    }
+                    if (character == quote)
+                        quote = 0;
+                    continue;
+                }
+                if (character == '"' || character == '\'') {
+                    quote = character;
+                    continue;
+                }
+                if (character == '/' && statement_end + 1U < source.size() && source[statement_end + 1U] == '/') {
+                    const auto line_end = source.find('\n', statement_end + 2U);
+                    statement_end = line_end == std::string::npos ? source.size() : line_end;
+                    continue;
+                }
+                if (character == '/' && statement_end + 1U < source.size() && source[statement_end + 1U] == '*') {
+                    const auto comment_end = source.find("*/", statement_end + 2U);
+                    if (comment_end == std::string::npos)
+                        return true;
+                    statement_end = comment_end + 1U;
+                    continue;
+                }
+                if (character == '(') ++parentheses;
+                else if (character == ')' && parentheses != 0U) --parentheses;
+                else if (character == '[') ++brackets;
+                else if (character == ']' && brackets != 0U) --brackets;
+                else if (character == '{') ++braces;
+                else if (character == '}' && braces != 0U) --braces;
+                else if (character == ';' && parentheses == 0U && brackets == 0U && braces == 0U) break;
+            }
+            if (statement_end == source.size() || statement_end == expression_start)
+                return true;
+            const auto expression = std::string_view{source}.substr(expression_start, statement_end - expression_start);
+            if (!is_integral_expression(is_integral_expression, expression) || is_zero_integer_literal(expression))
+                return true;
+            const auto first = expression.find_first_not_of(" \t\r\n");
+            assignment_edits.push_back({expression_start, statement_end,
+                                        "reinterpret_cast<decltype(" + variable->name + ")>(" +
+                                            std::string{expression.substr(first)} + ")"});
+            return true;
+        }));
+        std::ranges::sort(assignment_edits, [](const AssignmentEdit& left, const AssignmentEdit& right) {
+            return left.start > right.start;
+        });
+        for (const auto& edit : assignment_edits) {
+            source.replace(edit.start, edit.end - edit.start, edit.replacement);
+            changed = true;
         }
         return changed;
     }
@@ -6066,38 +6967,7 @@ public:
         add_name(TypeRendering::source_qualified_function_name(callee.name, callee.namespace_name));
 
         const auto skip_non_code = [&](std::size_t offset) {
-            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '/') {
-                const auto line_end = source.find('\n', offset + 2U);
-                return line_end == std::string::npos ? source.size() : line_end + 1U;
-            }
-            if (offset + 1U < source.size() && source[offset] == '/' && source[offset + 1U] == '*') {
-                const auto comment_end = source.find("*/", offset + 2U);
-                return comment_end == std::string::npos ? source.size() : comment_end + 2U;
-            }
-            if (source[offset] == '"' || source[offset] == '\'') {
-                const auto quote = source[offset];
-                if (quote == '"' && offset > 0U && source[offset - 1U] == 'R') {
-                    const auto delimiter_end = source.find('(', offset + 1U);
-                    if (delimiter_end != std::string::npos && delimiter_end - offset <= 18U) {
-                        const auto delimiter = std::string_view{source}.substr(offset + 1U,
-                                                                               delimiter_end - offset - 1U);
-                        const auto terminator = ")" + std::string{delimiter} + "\"";
-                        const auto literal_end = source.find(terminator, delimiter_end + 1U);
-                        return literal_end == std::string::npos ? source.size() : literal_end + terminator.size();
-                    }
-                }
-                auto cursor = offset + 1U;
-                while (cursor < source.size()) {
-                    if (source[cursor] == '\\') {
-                        cursor = std::min(source.size(), cursor + 2U);
-                        continue;
-                    }
-                    if (source[cursor++] == quote)
-                        break;
-                }
-                return cursor;
-            }
-            return offset;
+            return skip_call_comment_or_literal(source, offset);
         };
         const auto count_arguments = [&](std::size_t opening_parenthesis)
             -> std::optional<std::pair<std::size_t, std::size_t>> {
@@ -6120,49 +6990,11 @@ public:
                 if (character == '<' && parentheses == 0U && brackets == 0U && braces == 0U) {
                     // A named C++ cast unambiguously opens a type-id. Do not count commas in that type as
                     // call arguments; for other '<' tokens the text cannot distinguish templates from comparisons.
-                    const auto prefix_end = source.find_last_not_of(" \t\r\n", cursor - 1U);
-                    auto prefix_start = prefix_end + 1U;
-                    while (prefix_start > opening_parenthesis + 1U) {
-                        const auto token = static_cast<unsigned char>(source[prefix_start - 1U]);
-                        if (std::isalnum(token) == 0 && token != '_')
-                            break;
-                        --prefix_start;
-                    }
-                    const auto prefix = std::string_view{source}.substr(prefix_start, prefix_end + 1U - prefix_start);
-                    if (prefix != "static_cast" && prefix != "reinterpret_cast" && prefix != "const_cast" &&
-                        prefix != "dynamic_cast")
-                        return std::nullopt;
-                    std::size_t angle_depth{1U};
-                    std::size_t type_parentheses{};
-                    while (++cursor < source.size()) {
-                        const auto after_non_code = skip_non_code(cursor);
-                        if (after_non_code != cursor) {
-                            cursor = after_non_code - 1U;
-                            continue;
-                        }
-                        const auto type_token = source[cursor];
-                        if (type_token == '(')
-                            ++type_parentheses;
-                        else if (type_token == ')') {
-                            if (type_parentheses == 0U)
-                                return std::nullopt;
-                            --type_parentheses;
-                        } else if (type_token == ';') {
-                            return std::nullopt;
-                        } else if (type_parentheses == 0U) {
-                            if (type_token == '<')
-                                ++angle_depth;
-                            else if (type_token == '>' && --angle_depth == 0U)
-                                break;
-                        }
-                    }
-                    if (cursor == source.size())
-                        return std::nullopt;
-                    const auto operand_start = source.find_first_not_of(" \t\r\n", cursor + 1U);
-                    if (operand_start == std::string::npos || source[operand_start] != '(')
+                    const auto cast_end = named_cast_type_end(source, cursor, opening_parenthesis + 1U);
+                    if (!cast_end)
                         return std::nullopt;
                     has_argument = true;
-                    ++cursor;
+                    cursor = *cast_end + 1U;
                     continue;
                 }
                 if (character == ',' && parentheses == 0U && brackets == 0U && braces == 0U) {
@@ -6851,6 +7683,96 @@ public:
     }
 
 private:
+    /// Skips a comment or literal so punctuation in non-code text cannot change call or cast boundaries.
+    /// @param source Bounded function text being parsed.
+    /// @param offset Candidate opening character within source.
+    /// @return First byte after the token (or end for unterminated text), or offset for ordinary code.
+    [[nodiscard]] static std::size_t skip_call_comment_or_literal(std::string_view source, std::size_t offset) {
+        if (source.substr(offset).starts_with("//")) {
+            const auto line_end = source.find('\n', offset + 2U);
+            return line_end == std::string_view::npos ? source.size() : line_end + 1U;
+        }
+        if (source.substr(offset).starts_with("/*")) {
+            const auto comment_end = source.find("*/", offset + 2U);
+            return comment_end == std::string_view::npos ? source.size() : comment_end + 2U;
+        }
+        const auto quote = source[offset];
+        if (quote != '"' && quote != '\'')
+            return offset;
+        if (quote == '"' && offset > 0U && source[offset - 1U] == 'R') {
+            const auto delimiter_end = source.find('(', offset + 1U);
+            if (delimiter_end != std::string_view::npos && delimiter_end - offset <= 18U) {
+                const auto delimiter = source.substr(offset + 1U, delimiter_end - offset - 1U);
+                const auto terminator = ")" + std::string{delimiter} + "\"";
+                const auto literal_end = source.find(terminator, delimiter_end + 1U);
+                return literal_end == std::string_view::npos ? source.size() : literal_end + terminator.size();
+            }
+        }
+        auto cursor = offset + 1U;
+        while (cursor < source.size()) {
+            if (source[cursor] == '\\') {
+                cursor = std::min(source.size(), cursor + 2U);
+                continue;
+            }
+            if (source[cursor++] == quote)
+                break;
+        }
+        return cursor;
+    }
+
+    /// Finds the closing angle of a named C++ cast so commas in its type-id are not mistaken for call arguments.
+    /// @param source Bounded function text containing the call.
+    /// @param opening_angle Position of the candidate `<` token.
+    /// @param lower_bound First byte that can belong to the cast name, within the current call or argument.
+    /// @return Closing angle offset when both the cast keyword and following operand are present; otherwise empty.
+    [[nodiscard]] static std::optional<std::size_t> named_cast_type_end(
+        std::string_view source, std::size_t opening_angle, std::size_t lower_bound) {
+        const auto prefix_end = source.find_last_not_of(" \t\r\n", opening_angle - 1U);
+        if (prefix_end == std::string_view::npos || prefix_end < lower_bound)
+            return std::nullopt;
+        auto prefix_start = prefix_end + 1U;
+        while (prefix_start > lower_bound) {
+            const auto token = static_cast<unsigned char>(source[prefix_start - 1U]);
+            if (std::isalnum(token) == 0 && token != '_')
+                break;
+            --prefix_start;
+        }
+        const auto prefix = source.substr(prefix_start, prefix_end + 1U - prefix_start);
+        if (prefix != "static_cast" && prefix != "reinterpret_cast" && prefix != "const_cast" &&
+            prefix != "dynamic_cast")
+            return std::nullopt;
+
+        std::size_t angle_depth{1U};
+        std::size_t type_parentheses{};
+        for (auto cursor = opening_angle + 1U; cursor < source.size(); ++cursor) {
+            const auto after_non_code = skip_call_comment_or_literal(source, cursor);
+            if (after_non_code != cursor) {
+                cursor = after_non_code - 1U;
+                continue;
+            }
+            const auto token = source[cursor];
+            if (token == '(') {
+                ++type_parentheses;
+            } else if (token == ')') {
+                if (type_parentheses == 0U)
+                    return std::nullopt;
+                --type_parentheses;
+            } else if (token == ';') {
+                return std::nullopt;
+            } else if (type_parentheses == 0U) {
+                if (token == '<')
+                    ++angle_depth;
+                else if (token == '>' && --angle_depth == 0U) {
+                    const auto operand_start = source.find_first_not_of(" \t\r\n", cursor + 1U);
+                    if (operand_start != std::string_view::npos && source[operand_start] == '(')
+                        return cursor;
+                    return std::nullopt;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
     /// Distinguishes block-comment continuation lines from pointer declarators that begin with `*`.
     /// @param line One source line visited while walking a wrapped declaration backwards.
     /// @param inside_block_comment State carried from later lines in the declaration.

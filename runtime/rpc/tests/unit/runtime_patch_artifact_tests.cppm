@@ -205,7 +205,7 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesOnlyMappedFunction
     EXPECT_NE(editable_source.find("function_reference<int4 (*)()>(0x1ed0ULL)"), std::string::npos)
         << editable_source;
     EXPECT_NE(editable_source.find("data_reference<decltype(state)>"), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("return engine_Ped_reference() + state_reference;"),
+    EXPECT_NE(editable_source.find("return engine_Ped_reference() + state_reference.get();"),
               std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("recode_function_reference_0"), std::string::npos) << editable_source;
