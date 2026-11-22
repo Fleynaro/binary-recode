@@ -2,11 +2,105 @@
 
 ## Scope and Result
 
+The current latest result is round four: 144 errors across 70 function units, zero header errors, and 176 warnings after selecting 717 manifest files. The round-three paragraph below is historical; the complete round-four evidence is in the `Latest Verification` section that follows this scope summary.
+
 Latest verification is round three of the exact no-PDB profile using the retained guarded x64 return correction and without the rejected IAT experiment: **717 artifacts selected**, **187 MSVC errors across 89 function translation units**, and **174 warnings**. The generated build remains failed. Compared with the prior retained-source **243 errors / 103 units** run, this is 56 fewer errors and 14 fewer affected units; compared with the **260 errors / 110 units** rejected IAT experiment, it is 73 fewer errors and 21 fewer units. The 328/120 and 243/103 inventories below remain historical evidence, and 260/110 remains explicitly labeled as the rejected experiment.
 
 The project has no PDB. The no-PDB Ghidra reports at [`tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb) are comparison evidence, not a requirement that oracle output itself compile. Error groups are compiler symptoms, not asserted root causes.
 
-## Latest Verification: 2026-11-21 22:20 UTC (Retained Guarded-Return Fix)
+## Latest Verification: 2026-11-22 00:37 UTC (Same-Input ABI Reuse and String Address Cast)
+
+The exact `pnpm run dev:extension:test_analyzers_integration_no_pdb` command was invoked once from `C:\RE\re-vscode`. Its shell call returned `Unknown: ChildProcess.kill`, so that return was not treated as the command's exit status. Independent evidence confirms the rebuilt executable at `C:\RE\re\build\recode-backend.exe` (19,428,864 bytes; timestamp 2026-11-22 00:27:42 UTC), the live current-tree RPC instance, and the open/ready persisted project `C:\RE\projects\test_analyzers_integration_no_pdb` (`migration-project-664758088251100`). The backend startup record reports both global logging level and component overrides sourced from `dotenv`.
+
+Four bounded `workspace/load` pages returned 395 unique function IDs; exactly 343 were internal `FUN_140...` functions. Forced-native admission covered all 343 in five bounded batches. The latest runs for all 343 unique matching `decompile_function` tasks started after this backend launch and completed; queue pending/running/retry/failed counts were zero. Eight `taskQueue/enqueueSourceFilePage(limit=100)` calls refreshed 717 artifacts at project revision 4649 (100 each for seven pages, then 17); all eight page coordinators completed with aggregate progress 717/717 and no active or failed queue work.
+
+The current batch reused the prior ABI exactly during same-input forced refresh and emitted an explicit C++ cast for a string address stored in an integer cell. The `FUN_14000819C` output now uses `reinterpret_cast<undefined8>("bad exception")`; its prior string-literal-to-`undefined8` C2440 is absent. A pointer fallback input is still not populated, so this run does not validate that unpopulated fallback path.
+
+From `C:\RE\projects\test_analyzers_integration_no_pdb`, the exact `cmd.exe /d /c recode\build\build_materialized_sources.bat` command exited 1 in 10.858 seconds. `recode\build\materialized_sources.json` selected `all` with all headers and no path rules; CMake confirmed that 717 read-only source/header files were selected. The run found 144 errors in 70 function translation units, zero header errors, and 176 warnings. Warnings are reported separately and are not counted as errors.
+
+| Run | Errors | Function units | Warnings | Change from this run |
+| --- | ---: | ---: | ---: | ---: |
+| Current round (same-input ABI reuse and string-address cast) | 144 | 70 | 176 | — |
+| Round three, retained guarded-return source | 187 | 89 | 174 | +43 errors, +19 units |
+| Retained-source baseline | 243 | 103 | Not recorded here | +99 errors, +33 units |
+| Rejected IAT experiment | 260 | 110 | 169 | +116 errors, +40 units |
+| Original historical baseline | 328 | 120 | Not recorded here | +184 errors, +50 units |
+
+| Compiler code | Current | Round three | Change |
+| --- | ---: | ---: | ---: |
+| C2065 | 12 | 12 | 0 |
+| C2440 | 53 | 60 | -7 |
+| C2446 | 23 | 22 | +1 |
+| C2593 | 2 | 2 | 0 |
+| C2660 | 37 | 44 | -7 |
+| C2664 | 17 | 47 | -30 |
+| C3861 | 0 | 0 | 0 |
+| **Total errors** | **144** | **187** | **-43** |
+
+The following table accounts for all 144 errors in 58 exact `(code, message)` groups. Paths are relative to the generated project's `recode/` directory; line and column are the MSVC diagnostic coordinates.
+
+| Code | Exact MSVC message | Count | Locations |
+| --- | --- | ---: | --- |
+| `C2065` | `'DAT_140010dc0': undeclared identifier` | 2 | `functions/FUN_140006690/FUN_140006690.cpp:29:58`; `functions/FUN_140006690/FUN_140006690.cpp:30:52` |
+| `C2065` | `'DAT_140010dd0': undeclared identifier` | 2 | `functions/FUN_140006690/FUN_140006690.cpp:31:53`; `functions/FUN_140006690/FUN_140006690.cpp:32:59` |
+| `C2065` | `'DAT_140010e20': undeclared identifier` | 1 | `functions/FUN_140006690/FUN_140006690.cpp:33:60` |
+| `C2065` | `'DAT_140010e30': undeclared identifier` | 2 | `functions/FUN_140006690/FUN_140006690.cpp:34:61`; `functions/FUN_140006690/FUN_140006690.cpp:35:62` |
+| `C2065` | `'DAT_140010e40': undeclared identifier` | 2 | `functions/FUN_140006690/FUN_140006690.cpp:36:62`; `functions/FUN_140006690/FUN_140006690.cpp:37:62` |
+| `C2065` | `'heap_graph_published': undeclared identifier` | 1 | `functions/FUN_140001550/FUN_140001550.cpp:27:3` |
+| `C2065` | `'heap_published_object': undeclared identifier` | 1 | `functions/FUN_140001500/FUN_140001500.cpp:24:3` |
+| `C2065` | `'output_only_global': undeclared identifier` | 1 | `functions/FUN_1400015D0/FUN_1400015D0.cpp:10:3` |
+| `C2440` | `'=': cannot convert from 'Demangler::__crt_multibyte_data *' to 'uintptr_t'` | 1 | `functions/FUN_140004384/FUN_140004384.cpp:199:29` |
+| `C2440` | `'=': cannot convert from 'uintptr_t' to 'int8 *'` | 2 | `functions/FUN_140009A08/FUN_140009A08.cpp:32:26`; `functions/FUN_140009A08/FUN_140009A08.cpp:33:17` |
+| `C2440` | `'=': cannot convert from 'uintptr_t' to 're::array<undefined1,32> *'` | 2 | `functions/FUN_140003E08/FUN_140003E08.cpp:44:15`; `functions/FUN_140003E08/FUN_140003E08.cpp:80:15` |
+| `C2440` | `'=': cannot convert from 'undefined8 [4]' to 'uintptr_t'` | 1 | `functions/FUN_140008D50/FUN_140008D50.cpp:54:21` |
+| `C2440` | `'=': cannot convert from 'void *' to 'uintptr_t'` | 2 | `functions/FUN_140009708/FUN_140009708.cpp:31:31`; `functions/FUN_140009708/FUN_140009708.cpp:35:33` |
+| `C2440` | `'=': cannot convert from 'void_t' to 'basetsd_h::INT_PTR'` | 1 | `functions/FUN_140003C30/FUN_140003C30.cpp:27:24` |
+| `C2440` | `'=': cannot convert from 'void_t' to 'int8'` | 4 | `functions/FUN_140002B38/FUN_140002B38.cpp:25:36`; `functions/FUN_140002E24/FUN_140002E24.cpp:23:26`; `functions/FUN_140004FD0/FUN_140004FD0.cpp:17:26`; `functions/FUN_140005004/FUN_140005004.cpp:17:26` |
+| `C2440` | `'=': cannot convert from 'void_t' to 'uint8'` | 5 | `functions/FUN_140005500/FUN_140005500.cpp:53:24`; `functions/FUN_140005500/FUN_140005500.cpp:101:26`; `functions/FUN_140005500/FUN_140005500.cpp:155:36`; `functions/FUN_140005500/FUN_140005500.cpp:162:34`; `functions/FUN_140005500/FUN_140005500.cpp:188:30` |
+| `C2440` | `'=': cannot convert from 'void_t' to 'undefined8'` | 23 | `functions/FUN_140001C30/FUN_140001C30.cpp:93:36`; `functions/FUN_140002CE8/FUN_140002CE8.cpp:27:24`; `functions/FUN_140002CE8/FUN_140002CE8.cpp:31:28`; `functions/FUN_140003CB0/FUN_140003CB0.cpp:30:26`; `functions/FUN_140004D44/FUN_140004D44.cpp:55:24`; `functions/FUN_140004D44/FUN_140004D44.cpp:98:26`; `functions/FUN_1400052B0/FUN_1400052B0.cpp:18:26`; `functions/FUN_140005500/FUN_140005500.cpp:94:26`; `functions/FUN_140005500/FUN_140005500.cpp:142:32`; `functions/FUN_1400063F4/FUN_1400063F4.cpp:14:24`; `functions/FUN_140006420/FUN_140006420.cpp:22:24`; `functions/FUN_140006484/FUN_140006484.cpp:26:24`; `functions/FUN_140006550/FUN_140006550.cpp:25:24`; `functions/FUN_140007104/FUN_140007104.cpp:36:35`; `functions/FUN_140007104/FUN_140007104.cpp:39:59`; `functions/FUN_14000868C/FUN_14000868C.cpp:21:24`; `functions/FUN_140008AD0/FUN_140008AD0.cpp:15:24`; `functions/FUN_140008B80/FUN_140008B80.cpp:15:24`; `functions/FUN_140009170/FUN_140009170.cpp:31:30`; `functions/FUN_140009170/FUN_140009170.cpp:47:35`; `functions/FUN_140009170/FUN_140009170.cpp:53:30`; `functions/FUN_14000A1BC/FUN_14000A1BC.cpp:223:26`; `functions/FUN_14000A874/FUN_14000A874.cpp:66:26` |
+| `C2440` | `'=': cannot convert from 'winnt_h::HANDLE' to 'uintptr_t'` | 3 | `functions/FUN_140005400/FUN_140005400.cpp:17:47`; `functions/FUN_14000B21C/FUN_14000B21C.cpp:21:35`; `functions/FUN_14000B28C/FUN_14000B28C.cpp:29:35` |
+| `C2440` | `'type cast': cannot convert from 'void_t' to 'code (__cdecl *)'` | 3 | `functions/FUN_140008AD0/FUN_140008AD0.cpp:13:12`; `functions/FUN_140008B20/FUN_140008B20.cpp:12:12`; `functions/FUN_140008B80/FUN_140008B80.cpp:13:12` |
+| `C2440` | `'type cast': cannot convert from 'void_t' to 'Demangler::acrt::ptd *'` | 4 | `functions/FUN_140002E68/FUN_140002E68.cpp:33:16`; `functions/FUN_140002E68/FUN_140002E68.cpp:48:16`; `functions/FUN_140002EF8/FUN_140002EF8.cpp:23:14`; `functions/FUN_1400046AC/FUN_1400046AC.cpp:26:14` |
+| `C2440` | `'type cast': cannot convert from 'void_t' to 'void_t *'` | 1 | `functions/FUN_14000828C/FUN_14000828C.cpp:51:12` |
+| `C2440` | `'type cast': cannot convert from 'void_t' to 'WinDef_h::LPVOID'` | 1 | `functions/FUN_140007104/FUN_140007104.cpp:32:14` |
+| `C2446` | `'!=': no conversion from 'uintptr_t' to 'WinDef_h::LPVOID'` | 19 | `functions/FUN_140002DA0/FUN_140002DA0.cpp:23:18`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:29:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:32:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:35:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:38:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:41:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:44:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:47:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:50:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:53:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:56:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:59:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:62:47`; `functions/FUN_1400049F0/FUN_1400049F0.cpp:65:47`; `functions/FUN_140004AFC/FUN_140004AFC.cpp:21:36`; `functions/FUN_140004AFC/FUN_140004AFC.cpp:24:38`; `functions/FUN_140004AFC/FUN_140004AFC.cpp:27:38`; `functions/FUN_140004AFC/FUN_140004AFC.cpp:30:40`; `functions/FUN_140004AFC/FUN_140004AFC.cpp:33:40` |
+| `C2446` | `'!=': no conversion from 'winnt_h::HANDLE' to 'uintptr_t'` | 1 | `functions/FUN_14000B21C/FUN_14000B21C.cpp:24:24` |
+| `C2446` | `'<': no conversion from 'winnt_h::HANDLE' to 'uintptr_t'` | 2 | `functions/FUN_14000B270/FUN_14000B270.cpp:17:21`; `functions/FUN_14000B28C/FUN_14000B28C.cpp:25:23` |
+| `C2446` | `'==': no conversion from 'winnt_h::HANDLE' to 'uintptr_t'` | 1 | `functions/FUN_14000B21C/FUN_14000B21C.cpp:19:21` |
+| `C2593` | `'operator =' is ambiguous` | 2 | `functions/FUN_140006690/FUN_140006690.cpp:29:23`; `functions/FUN_140006690/FUN_140006690.cpp:32:24` |
+| `C2660` | `'_CallSettingFrame': function does not take 3 arguments` | 2 | `functions/FUN_14000828C/FUN_14000828C.cpp:51:21`; `functions/FUN_140008500/FUN_140008500.cpp:60:7` |
+| `C2660` | `'_NLG_Notify': function does not take 2 arguments` | 2 | `functions/FUN_140008AD0/FUN_140008AD0.cpp:13:20`; `functions/FUN_140008B20/FUN_140008B20.cpp:12:20` |
+| `C2660` | `'_NLG_Notify': function does not take 3 arguments` | 5 | `functions/FUN_140006144/FUN_140006144.cpp:69:9`; `functions/FUN_140008AD0/FUN_140008AD0.cpp:16:3`; `functions/FUN_140008B50/FUN_140008B50.cpp:9:3`; `functions/FUN_140008B80/FUN_140008B80.cpp:13:20`; `functions/FUN_140008B80/FUN_140008B80.cpp:16:3` |
+| `C2660` | `'acrt::LCMapStringA': function does not take 4 arguments` | 2 | `functions/FUN_14000418C/FUN_14000418C.cpp:105:11`; `functions/FUN_14000418C/FUN_14000418C.cpp:108:11` |
+| `C2660` | `'FUN_140002b20': function does not take 1 arguments` | 1 | `functions/FUN_140002200/FUN_140002200.cpp:44:5` |
+| `C2660` | `'FUN_140003104': function does not take 2 arguments` | 1 | `functions/FUN_14000327C/FUN_14000327C.cpp:9:3` |
+| `C2660` | `'FUN_140003ca0': function does not take 2 arguments` | 4 | `functions/FUN_140002CE8/FUN_140002CE8.cpp:27:11`; `functions/FUN_140002CE8/FUN_140002CE8.cpp:31:15`; `functions/FUN_140002CE8/FUN_140002CE8.cpp:33:9`; `functions/FUN_140002CE8/FUN_140002CE8.cpp:44:5` |
+| `C2660` | `'FUN_140003ca8': function does not take 3 arguments` | 1 | `functions/FUN_140009708/FUN_140009708.cpp:45:5` |
+| `C2660` | `'FUN_140003cb0': function does not take 4 arguments` | 3 | `functions/FUN_140005500/FUN_140005500.cpp:101:13`; `functions/FUN_140005500/FUN_140005500.cpp:142:19`; `functions/FUN_140005500/FUN_140005500.cpp:188:17` |
+| `C2660` | `'FUN_140006690': function does not take 4 arguments` | 1 | `functions/FUN_1400076EC/FUN_1400076EC.cpp:217:11` |
+| `C2660` | `'FUN_140008f40': function does not take 1 arguments` | 1 | `functions/FUN_1400026B8/FUN_1400026B8.cpp:68:5` |
+| `C2660` | `'FUN_1400090ac': function does not take 2 arguments` | 3 | `functions/FUN_140008204/FUN_140008204.cpp:14:5`; `functions/FUN_140008248/FUN_140008248.cpp:14:5`; `functions/FUN_140008FB0/FUN_140008FB0.cpp:12:5` |
+| `C2660` | `'FUN_140009cac': function does not take 1 arguments` | 1 | `functions/FUN_140009828/FUN_140009828.cpp:25:3` |
+| `C2660` | `'FUN_14000b3e0': function does not take 1 arguments` | 4 | `functions/FUN_140003218/FUN_140003218.cpp:24:5`; `functions/FUN_140003300/FUN_140003300.cpp:141:7`; `functions/FUN_1400050C4/FUN_1400050C4.cpp:47:11`; `functions/FUN_1400052B0/FUN_1400052B0.cpp:18:13` |
+| `C2660` | `'FUN_14000b3e0': function does not take 2 arguments` | 3 | `functions/FUN_140003300/FUN_140003300.cpp:138:7`; `functions/FUN_140003C30/FUN_140003C30.cpp:27:11`; `functions/FUN_140003DA4/FUN_140003DA4.cpp:28:5` |
+| `C2660` | `'FUN_14000b3e0': function does not take 3 arguments` | 1 | `functions/FUN_140003044/FUN_140003044.cpp:28:7` |
+| `C2660` | `'FUN_14000b3e0': function does not take 5 arguments` | 1 | `functions/FUN_1400028C4/FUN_1400028C4.cpp:31:3` |
+| `C2660` | `'FUN_14000b3e0': function does not take 9 arguments` | 1 | `functions/FUN_140003CB0/FUN_140003CB0.cpp:34:5` |
+| `C2664` | `'re::array<undefined1,32> *FUN_140005c80(re::array<undefined1,32> *,uint1,uint8)': cannot convert argument 1 from 'uintptr_t' to 're::array<undefined1,32> *'` | 2 | `functions/FUN_140003E08/FUN_140003E08.cpp:40:7`; `functions/FUN_140003E08/FUN_140003E08.cpp:113:5` |
+| `C2664` | `'size_t _msize_base(void *) noexcept': cannot convert argument 1 from 'int8' to 'void *'` | 1 | `functions/FUN_1400059D0/FUN_1400059D0.cpp:23:15` |
+| `C2664` | `'undefined1 **_updatetlocinfoEx_nolock(int8 *,undefined1 **)': cannot convert argument 2 from 'uintptr_t' to 'undefined1 **'` | 1 | `functions/FUN_14000396C/FUN_14000396C.cpp:27:15` |
+| `C2664` | `'void_t acrt::locale::free_time(undefined8 *)': cannot convert argument 1 from 'int8' to 'undefined8 *'` | 1 | `functions/FUN_140003864/FUN_140003864.cpp:15:19` |
+| `C2664` | `'void_t FUN_1400035e0(WinDef_h::LPVOID)': cannot convert argument 1 from 'uintptr_t' to 'WinDef_h::LPVOID'` | 1 | `functions/FUN_140009828/FUN_140009828.cpp:34:3` |
+| `C2664` | `'void_t FUN_14000889c(undefined8,code (__cdecl *),undefined8)': cannot convert argument 2 from 'void_t *' to 'code (__cdecl *)'` | 1 | `functions/FUN_140007558/FUN_140007558.cpp:35:5` |
+| `C2664` | `'void_t FUN_14000996c(undefined8,int8 *,undefined8 *,int8 *)': cannot convert argument 2 from 'undefined8 *' to 'int8 *'` | 1 | `functions/FUN_140009A08/FUN_140009A08.cpp:43:9` |
+| `C2664` | `'void_t operator__2(undefined8,int4 *,undefined8 *,int4 *)': cannot convert argument 3 from 'undefined8' to 'undefined8 *'` | 1 | `functions/FUN_140003104/FUN_140003104.cpp:52:3` |
+| `C2664` | `'WinDef_h::BOOL KERNEL32_DLL::CloseHandle(winnt_h::HANDLE)': cannot convert argument 1 from 'uintptr_t' to 'winnt_h::HANDLE'` | 2 | `functions/FUN_14000B270/FUN_14000B270.cpp:18:19`; `functions/FUN_14000B28C/FUN_14000B28C.cpp:26:21` |
+| `C2664` | `'WinDef_h::BOOL KERNEL32_DLL::HeapFree(winnt_h::HANDLE,WinDef_h::DWORD,WinDef_h::LPVOID)': cannot convert argument 1 from 'uintptr_t' to 'winnt_h::HANDLE'` | 1 | `functions/FUN_1400035E0/FUN_1400035E0.cpp:26:48` |
+| `C2664` | `'WinDef_h::BOOL KERNEL32_DLL::WriteConsoleW(winnt_h::HANDLE,void_t *,WinDef_h::DWORD,WinDef_h::LPDWORD,WinDef_h::LPVOID)': cannot convert argument 1 from 'uintptr_t' to 'winnt_h::HANDLE'` | 2 | `functions/FUN_14000B28C/FUN_14000B28C.cpp:22:25`; `functions/FUN_14000B28C/FUN_14000B28C.cpp:31:27` |
+| `C2664` | `'WinDef_h::LPVOID KERNEL32_DLL::HeapAlloc(winnt_h::HANDLE,WinDef_h::DWORD,basetsd_h::SIZE_T)': cannot convert argument 1 from 'uintptr_t' to 'winnt_h::HANDLE'` | 2 | `functions/FUN_140003560/FUN_140003560.cpp:36:30`; `functions/FUN_140004CB0/FUN_140004CB0.cpp:34:30` |
+| `C2664` | `'WinDef_h::LPVOID KERNEL32_DLL::HeapReAlloc(winnt_h::HANDLE,WinDef_h::DWORD,WinDef_h::LPVOID,basetsd_h::SIZE_T)': cannot convert argument 1 from 'uintptr_t' to 'winnt_h::HANDLE'` | 1 | `functions/FUN_140005BD0/FUN_140005BD0.cpp:41:34` |
+
+## Previous Verification: 2026-11-21 22:20 UTC (Retained Guarded-Return Fix)
 
 The exact profile rebuilt and launched the backend after the retained `services/decompiler/src/interface_actions.cppm` guarded-return correction; the IAT experiment in `services/decompiler/decompiler_service.cppm` has no current diff. The full refresh restored `FUN_140003C8C` and `FUN_140003CA0` to their original `void_t(void)` unverified-call materialization, confirming the rejected typed-IAT output did not persist. The generated guarded-return wrappers now preserve their successful pointer-valued call results. From `C:\RE\projects\test_analyzers_integration_no_pdb`, `cmd.exe /d /c recode\build\build_materialized_sources.bat` exited 1 after 9.824 seconds; 717 manifest-selected artifacts were compiled, with zero header errors. This result is not a compile-success claim.
 

@@ -24,6 +24,8 @@ Grouped function files keep the composer's implicit address-backed storage at fi
 
 When a cyclic include is omitted, inline expansion of an imported callback alias preserves whether it names a function or a pointer to one. Callback signatures can declare by-value aggregate parameters and results using forward declarations; actual stored aggregate fields still need their definitions. The compile-only call-arity adapter recognizes named C++ cast type-ids (including nested templates) as part of an argument without changing any argument expressions. It still declines to infer arity for arbitrary top-level templates and is disabled for execution with `RECODE_STRICT_MATERIALIZED_EXECUTION`.
 
+The [function composer](src/materialization_service.cppm) can retain bytes of an unmodeled read-only image object when the caller establishes the whole mapping, bounds, and initialization. It emits one file-scope, byte-addressable object; generated slices do not create independent integer cells. Grouped source retains these declarations in its shared preamble.
+
 Function prototypes that return a pointer to a GZF function type use that type's generated alias. This keeps the callback return type readable and avoids nesting its pointer declarator inside an implicit `__thiscall` method declarator.
 
 The same bounded closure maps native qualified type namespaces to their collision-resolved emitted C++ namespaces and rewrites unqualified C-style enum constants to the matching scoped `enum class` member when the value name is unambiguous. Duplicate names across multiple scoped enums remain unchanged instead of being rebound to an arbitrary enum.

@@ -3308,16 +3308,20 @@ public:
 
     /// Reads a durable source/CFG/DFG result only when it matches the current pinned function input identity.
     /// @param function_identity Stable function ID selected by the current query model.
+    /// @param prototype_revision Optional caller revision for ABI-only reuse during an identical forced refresh.
     /// @return Current matching artifact, empty on a cache miss or removed function, or a storage diagnostic.
     [[nodiscard]] core::Result<std::optional<decompilation_index::FunctionArtifactEnvelope>>
-    durable_artifact(std::string_view function_identity) const {
+    durable_artifact(std::string_view function_identity,
+                     std::optional<core::Revision> prototype_revision = std::nullopt) const {
         if (!dependency_index_ || function_identity.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Durable artifact lookup requires an open index and function ID"));
         const auto pinned = projection_->pinned_snapshot();
         if (!pinned)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "No immutable project query is available for artifact lookup"));
+                                                      "No immutable project query is available for artifact lookup"));
+        if (prototype_revision && pinned->current_revision() != *prototype_revision)
+            return std::optional<decompilation_index::FunctionArtifactEnvelope>{};
         const auto function = pinned->function_by_identity(function_identity);
         if (!function)
             return std::unexpected(function.error());
@@ -3325,7 +3329,9 @@ public:
             return std::optional<decompilation_index::FunctionArtifactEnvelope>{};
         const auto fingerprint =
             decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function->value());
-        return dependency_index_->get_artifact(function_identity, fingerprint);
+        return dependency_index_->get_artifact(function_identity, fingerprint,
+                                               prototype_revision ? std::optional{prototype_revision->value}
+                                                                  : std::nullopt);
     }
 
     /// Reads terminal no-code identities so source publication can omit functions without a valid instruction.

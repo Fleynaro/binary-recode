@@ -4368,18 +4368,22 @@ TEST(DecompilerDatatests, GenericPointerConstantsFilterNonTextAndRenderStoredStr
     const PrototypeDescription store_root =
         make_prototype("__cdecl", "void", std::nullopt,
                        {PrototypeParameterDescription{"object", "uint8 *", Storage{"register", 8U, 8U}}});
-    ProviderContext store_metadata =
-        make_metadata({{store_entry, "stored_string_root", ""}},
-                      {integer_type("uint8", 8U, false), pointer_type("uint8 *", "uint8")},
-                      {{store_entry, store_root}});
-    store_metadata.analysis_options.readonly_propagate = true;
-    const DecompilationResult store_result = decompile_embedded(
-        store_entry, std::move(store_image), 28U, "stored_string_root", std::move(store_metadata),
-        make_x86_64_architecture(), {MemoryRangeDescription{"ram", string_address, 64U}});
+    for (const auto cpp : {false, true}) {
+        ProviderContext store_metadata =
+            make_metadata({{store_entry, "stored_string_root", ""}},
+                          {integer_type("uint8", 8U, false), pointer_type("uint8 *", "uint8")},
+                          {{store_entry, store_root}});
+        store_metadata.analysis_options.readonly_propagate = true;
+        store_metadata.analysis_options.cpp_features_enabled = cpp;
+        const DecompilationResult store_result = decompile_embedded(
+            store_entry, store_image, 28U, "stored_string_root", std::move(store_metadata),
+            make_x86_64_architecture(), {MemoryRangeDescription{"ram", string_address, 64U}});
 
-    expect_complete_analysis(store_result);
-    expect_function_body_contains(store_result, "stored_string_root", "\"bad exception\"");
-    expect_excludes(store_result.c_source, "\"@!\"");
+        expect_complete_analysis(store_result);
+        expect_function_body_contains(store_result, "stored_string_root",
+                                      cpp ? "reinterpret_cast<uint8>(\"bad exception\")" : "= \"bad exception\"");
+        expect_excludes(store_result.c_source, "\"@!\"");
+    }
 }
 
 /// Renders the empty-string fallback when a byte pointer is selected through a control-flow merge.

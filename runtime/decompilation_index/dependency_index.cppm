@@ -232,7 +232,11 @@ private:
 }
 
 /// Restores one legacy raw field or validates and decodes a versioned compressed wrapper.
-[[nodiscard]] core::Result<std::string> restore_artifact_field(std::string_view stored) {
+/// @param stored Field from the durable artifact row.
+/// @param decoded_limit Maximum expanded bytes the caller can consume from this field.
+/// @return Decoded portable text, or a diagnostic for invalid or oversized data.
+[[nodiscard]] core::Result<std::string> restore_artifact_field(
+    std::string_view stored, std::size_t decoded_limit = maximum_decoded_artifact_bytes) {
     if (!stored.starts_with(compressed_artifact_prefix))
         return std::string{stored};
     const auto size_begin = compressed_artifact_prefix.size();
@@ -244,7 +248,7 @@ private:
     const auto [size_end, size_error] =
         std::from_chars(stored.data() + size_begin, stored.data() + separator, expected_size);
     if (size_error != std::errc{} || size_end != stored.data() + separator ||
-        expected_size > maximum_decoded_artifact_bytes)
+        expected_size > decoded_limit)
         return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                  "Compressed artifact declares an invalid or excessive decoded size"));
     const auto payload = stored.substr(separator + 1U);
@@ -1245,9 +1249,12 @@ public:
     /// Reads one durable artifact only when its current input fingerprint matches the requested generation.
     /// @param function_identity Stable function ID to read.
     /// @param input_fingerprint Exact binary/type/prototype/decompiler input fingerprint required by the caller.
+    /// @param prototype_revision Native ABI consumers only: allow the last completed result during a forced refresh
+    ///        at this exact pinned revision. This cannot be used to publish a source or graph result.
     /// @return Matching complete artifact, an empty optional on a cache miss/stale generation, or a storage error.
     [[nodiscard]] core::Result<std::optional<FunctionArtifactEnvelope>>
-    get_artifact(std::string_view function_identity, std::string_view input_fingerprint) const {
+    get_artifact(std::string_view function_identity, std::string_view input_fingerprint,
+                 std::optional<std::uint64_t> prototype_revision = std::nullopt) const {
         if (function_identity.empty() || input_fingerprint.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Artifact reads require a function and input fingerprint"));
@@ -1275,13 +1282,46 @@ public:
         const auto latest_run_id = latest_function_run_locked(function_identity);
         if (!latest_run_id)
             return std::unexpected(latest_run_id.error());
-        // Any later durable execution invalidates this result immediately, including pending/retrying runs.
-        if (*latest_run_id > *run_id)
-            return std::optional<FunctionArtifactEnvelope>{};
-        auto artifact_json = dependency_index_detail::restore_artifact_field(row[5]);
-        auto cfg_json = dependency_index_detail::restore_artifact_field(row[6]);
-        auto dfg_json = dependency_index_detail::restore_artifact_field(row[7]);
-        auto inferred_prototype_json = dependency_index_detail::restore_artifact_field(row[8]);
+        const bool superseded = *latest_run_id > *run_id;
+        constexpr std::size_t abi_field_limit = 1U * 1024U * 1024U;
+        if (superseded) {
+            // Scheduling another execution does not erase exact same-revision ABI evidence. Only an active forced
+            // rerun without a source overlay can borrow it. Ordinary source readers still see a cache miss.
+            if (!prototype_revision || *revision != *prototype_revision)
+                return std::optional<FunctionArtifactEnvelope>{};
+            const auto refresh = connection_->query_text_rows(
+                "SELECT 1 FROM runtime_task_runs r JOIN runtime_tasks t ON t.task_id=r.task_id "
+                "AND t.current_run_id=r.run_id WHERE r.run_id=? AND r.requested_revision=? "
+                "AND r.status IN ('pending','running','retry_wait') AND t.task_kind='decompile_function' "
+                "AND CASE WHEN json_valid(t.payload_json) THEN "
+                "json_type(t.payload_json,'$.forceNativeDecompilation')='true' AND "
+                "json_type(t.payload_json,'$.sourceOverlayRevision') IS NULL ELSE 0 END;",
+                std::array{std::to_string(*latest_run_id), std::to_string(*prototype_revision)});
+            if (!refresh)
+                return std::unexpected(refresh.error());
+            if (refresh->empty())
+                return std::optional<FunctionArtifactEnvelope>{};
+            // Bound the *additional* inflation and hashing on top of the existing keyed row read. A large
+            // result remains available from the normal path once its new generation completes.
+            const auto exceeds_expansion_budget = [](std::string_view value) {
+                if (value.size() > abi_field_limit)
+                    return true;
+                if (!value.starts_with(dependency_index_detail::compressed_artifact_prefix))
+                    return false;
+                value.remove_prefix(dependency_index_detail::compressed_artifact_prefix.size());
+                std::size_t decoded_size{};
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), decoded_size);
+                return parsed.ec == std::errc{} && decoded_size > abi_field_limit;
+            };
+            if (std::ranges::any_of(std::span{row}.subspan(5U, 4U), exceeds_expansion_budget))
+                return std::optional<FunctionArtifactEnvelope>{};
+        }
+        const auto decoded_limit = superseded ? abi_field_limit
+                                              : dependency_index_detail::maximum_decoded_artifact_bytes;
+        auto artifact_json = dependency_index_detail::restore_artifact_field(row[5], decoded_limit);
+        auto cfg_json = dependency_index_detail::restore_artifact_field(row[6], decoded_limit);
+        auto dfg_json = dependency_index_detail::restore_artifact_field(row[7], decoded_limit);
+        auto inferred_prototype_json = dependency_index_detail::restore_artifact_field(row[8], decoded_limit);
         if (!artifact_json || !cfg_json || !dfg_json || !inferred_prototype_json)
             return std::unexpected(!artifact_json      ? artifact_json.error()
                                    : !cfg_json          ? cfg_json.error()
@@ -1293,6 +1333,9 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "Runtime decompilation artifact failed its digest check",
                 "Requeue this function for decompilation; the sidecar artifact cannot be trusted."));
+        if (superseded)
+            telemetry::log(telemetry::Severity::trace, "decompiler", "Reused exact native ABI during forced refresh",
+                           std::array{telemetry::Field{"recode.decompiler.abi.same_revision_refresh", true}});
         return std::optional<FunctionArtifactEnvelope>{FunctionArtifactEnvelope{
             std::string(function_identity), row[0], *revision, std::move(*artifact_json), std::move(*cfg_json),
             std::move(*dfg_json), std::move(*inferred_prototype_json), *task_id, *run_id, row[10]}};

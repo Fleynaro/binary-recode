@@ -167,7 +167,7 @@ BackendSourceRpcService::durable_source_for_signature_recovery(const JsonValue& 
 }
 
 [[nodiscard]] std::optional<core::FunctionSignature>
-BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query, bool allow_source_reconstruction, bool retain_recovered_signature, std::uint64_t artifact_source_run_id_exclusive_ceiling) const {
+BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnapshot& function, std::shared_ptr<const core::contracts::IProjectQuery> project_query, bool allow_source_reconstruction, bool retain_recovered_signature, std::uint64_t artifact_source_run_id_exclusive_ceiling, bool reuse_native_abi_during_refresh) const {
     if (function.signature)
         return function.signature;
     const auto function_id = function.key.entity.value();
@@ -176,6 +176,7 @@ BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnap
         const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
         if (const auto cached = context_.source_state.recovered_function_signatures.find(function_id);
             cached != context_.source_state.recovered_function_signatures.end() &&
+             (!reuse_native_abi_during_refresh || cached->second.signature.has_value()) &&
             cached->second.source_version == current_source_version &&
             (artifact_source_run_id_exclusive_ceiling == 0U ||
              (cached->second.durable_artifact_source &&
@@ -188,7 +189,10 @@ BackendSourceRpcService::recoverable_function_signature(const core::FunctionSnap
         if (const auto override = context_.source_state.local_type_signature_overrides.find(function_id);
             override != context_.source_state.local_type_signature_overrides.end())
             return override->second;
-        const auto durable = context_.project_state.facade->durable_artifact(function_id);
+        const auto prototype_revision = reuse_native_abi_during_refresh && project_query
+                                            ? std::optional{project_query->current_revision()}
+                                            : std::nullopt;
+        const auto durable = context_.project_state.facade->durable_artifact(function_id, prototype_revision);
         if (!durable)
             throw RpcError{-32000, durable.error().message};
         if (durable->has_value() && signature_artifact_precedes_run_watermark(

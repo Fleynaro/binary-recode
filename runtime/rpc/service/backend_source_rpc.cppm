@@ -924,6 +924,8 @@ public:
     /// @param project_query Optional caller query reused by source generation and type recovery.
     /// @param allow_source_reconstruction Whether an absent durable artifact may queue source reconstruction.
     /// @param retain_recovered_signature Whether a newly parsed signature may enter the session cache.
+    /// @param artifact_source_run_id_exclusive_ceiling Existing dependency generation fence, zero if unbounded.
+    /// @param reuse_native_abi_during_refresh Whether a pinned native caller can consult a same-input prior ABI.
     /// @return Stored or recovered signature, or no value when native source has no complete prototype.
     /// @throws RpcError when native source generation cannot be queued or completed.
     /// @post When retention is enabled, a completed recovery, including an unparseable or absent prototype, is cached
@@ -934,7 +936,8 @@ public:
     recoverable_function_signature(const core::FunctionSnapshot& function,
                                    std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
                                    bool allow_source_reconstruction = true, bool retain_recovered_signature = true,
-                                   std::uint64_t artifact_source_run_id_exclusive_ceiling = 0U) const;
+                                   std::uint64_t artifact_source_run_id_exclusive_ceiling = 0U,
+                                   bool reuse_native_abi_during_refresh = false) const;
 
     /// Restores a function ABI from the indexed prototype column or its equivalent portable artifact member.
     /// @param artifact Durable native artifact whose optional inferred-prototype column may be empty.

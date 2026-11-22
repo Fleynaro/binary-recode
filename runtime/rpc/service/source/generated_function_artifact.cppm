@@ -175,8 +175,9 @@ struct GeneratedFunctionArtifact final {
     // version 21 invalidates source generated before thiscall receiver arguments were included in call-arity checks;
     // version 22 persists structured hidden-return ABI metadata for declaration and header regeneration;
     // version 23 rebuilds import bindings and implicit global declarations from native address provenance;
-    // version 24 counts arity through named C++ casts in call arguments.
-    static constexpr std::int64_t presentation_schema_version{24};
+    // version 24 counts arity through named C++ casts in call arguments;
+    // version 25 preserves the initialized bytes of whole unmodeled read-only mappings used through slices.
+    static constexpr std::int64_t presentation_schema_version{25};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.

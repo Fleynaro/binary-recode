@@ -2971,8 +2971,8 @@ private:
                                              !project_state_.descriptor.fixtureProfile.empty());
         // Initial image/fixture writes and stable source publishers precede durable decompilation admission.
         config.defer_task_dispatch_until_callbacks_registered = true;
-        // Signature recovery is a single exact artifact read used only by direct-tail ABI forwarding. Disallowing
-        // source reconstruction keeps queue preparation bounded and prevents nested decompilation work.
+        // Native call and tail ABI recovery reads an exact durable result without starting a nested decompilation.
+        // Explicit same-input refreshes may reuse the previous ABI until the replacement publishes.
         config.recover_existing_function_signature =
             [this](const core::FunctionSnapshot& function,
                    std::shared_ptr<const core::contracts::IProjectQuery> project_query,
@@ -2980,7 +2980,7 @@ private:
                 // Decompiler call-site recovery runs across many functions in large projects. Reuse any existing
                 // metadata cache entry, but do not retain every newly touched callee ABI in a project-sized map.
                 return source_rpc_.recoverable_function_signature(
-                    function, std::move(project_query), false, false, artifact_source_run_id_exclusive_ceiling);
+                    function, std::move(project_query), false, false, artifact_source_run_id_exclusive_ceiling, true);
             };
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)

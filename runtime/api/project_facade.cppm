@@ -341,10 +341,12 @@ public:
 
     /// Reads a revision-matching durable decompilation artifact for one function identity.
     /// @param function_identity Stable function ID to resolve from the current project revision.
+    /// @param prototype_revision Pinned revision, only for ABI-only reuse during a same-input forced refresh.
     /// @return Complete matching artifact, empty for a cold or removed function, or a storage diagnostic.
     [[nodiscard]] core::Result<std::optional<decompilation_index::FunctionArtifactEnvelope>>
-    durable_artifact(std::string_view function_identity) const {
-        return session_->durable_artifact(function_identity);
+    durable_artifact(std::string_view function_identity,
+                     std::optional<core::Revision> prototype_revision = std::nullopt) const {
+        return session_->durable_artifact(function_identity, prototype_revision);
     }
 
     /// Returns terminal no-code identities so generated-source inventory can omit functions with no decodable body.

@@ -1764,6 +1764,73 @@ TEST(SourceMaterializationService, PreservesComposedFunctionNamespaceSpelling) {
     EXPECT_NE(content.find("return;"), std::string::npos) << content;
 }
 
+/// Verifies native-proven pointer fallbacks retain their pointer types while an unclassified cell stays an integer.
+TEST(SourceMaterializationService, ComposesVerifiedPointerFallbacksAndPreservesIntegerFallbacks) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source =
+        "void update(void) {\n"
+        "  if (DAT_buffer != static_cast<WinDef_h::LPVOID>(nullptr)) consume(DAT_buffer);\n"
+        "  consume(DAT_table); consume(DAT_locale);\n"
+        "  HeapAlloc(DAT_heap); CloseHandle(DAT_heap);\n"
+        "  DAT_count = 2;\n"
+        "}\n";
+    request.function_name = "update";
+    request.implicit_global_integer_names = {"DAT_count"};
+    request.verified_global_pointer_fallbacks = {
+        {"DAT_buffer", "int8*"},
+        {"DAT_table", "re::array<undefined1,32U>*"},
+        {"DAT_locale", "undefined1**"},
+        {"DAT_heap", "winnt_h::HANDLE"},
+    };
+
+    const auto output = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(output) << (output ? "" : output.error().message);
+    EXPECT_NE(output->source.find("inline int8* DAT_buffer{}; // ReCode verified native pointer fallback"),
+              std::string::npos)
+        << output->source;
+    EXPECT_NE(output->source.find(
+                  "inline re::array<undefined1,32U>* DAT_table{}; // ReCode verified native pointer fallback"),
+              std::string::npos)
+        << output->source;
+    EXPECT_NE(output->source.find("inline undefined1** DAT_locale{}; // ReCode verified native pointer fallback"),
+              std::string::npos)
+        << output->source;
+    EXPECT_NE(output->source.find("inline winnt_h::HANDLE DAT_heap{}; // ReCode verified native pointer fallback"),
+              std::string::npos)
+        << output->source;
+    EXPECT_NE(output->source.find("inline ::std::uintptr_t DAT_count{};"), std::string::npos) << output->source;
+    EXPECT_NE(output->source.find(
+                  "if (DAT_buffer != static_cast<WinDef_h::LPVOID>(nullptr)) consume(DAT_buffer);"),
+              std::string::npos)
+        << output->source;
+    EXPECT_NE(output->source.find("consume(DAT_table); consume(DAT_locale);"), std::string::npos) << output->source;
+    EXPECT_NE(output->source.find("DAT_count = 2;"), std::string::npos) << output->source;
+    EXPECT_NE(output->source.find("HeapAlloc(DAT_heap); CloseHandle(DAT_heap);"), std::string::npos)
+        << output->source;
+}
+
+/// Rejects fallback declarations that could inject source or classify one name as both pointer and integer storage.
+TEST(SourceMaterializationService, RejectsUnsafeOrConflictingVerifiedPointerFallbacks) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void update(void) {}\n";
+    request.function_name = "update";
+    request.verified_global_pointer_fallbacks = {{"DAT_buffer", "int8*; inline void injected{};"}};
+
+    const auto unsafe = renderer.compose_function_source(request);
+
+    EXPECT_FALSE(unsafe);
+    request.verified_global_pointer_fallbacks = {{"DAT_buffer", "int8*"}};
+    request.implicit_global_integer_names = {"DAT_buffer"};
+
+    const auto conflicting = renderer.compose_function_source(request);
+
+    EXPECT_FALSE(conflicting);
+}
+
+/// Keeps unresolved fallback storage at file scope and deduplicates both pointer and integer declarations when grouping.
 TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFunctions) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
@@ -1779,12 +1846,16 @@ TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFu
     input.decompilations.clear();
     input.include_paired_header = false;
     constexpr std::string_view storage{"inline ::std::uintptr_t DAT_401000{};"};
+    constexpr std::string_view pointer_storage{
+        "inline int8* DAT_401008{}; // ReCode verified native pointer fallback"};
+    /// Composes one grouped member with identical unresolved integer and pointer cells to test file-level deduplication.
     const auto compose = [&](std::string id, std::string name) {
         core::SourceMaterializationFunctionSourceRequest request;
-        request.source = "void " + name + "() { DAT_401000 = 0; }\n";
+        request.source = "void " + name + "() { DAT_401000 = 0; consume(DAT_401008); }\n";
         request.function_name = name;
         request.function_namespace = "engine";
         request.implicit_global_integer_names = {"DAT_401000"};
+        request.verified_global_pointer_fallbacks = {{"DAT_401008", "int8*"}};
         const auto result = renderer.compose_function_source(std::move(request));
         EXPECT_TRUE(result);
         return core::SourceMaterializationFunctionArtifact{std::move(id), result ? result->source : std::string{}};
@@ -1795,13 +1866,18 @@ TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFu
     ASSERT_EQ(output->files.size(), 1U);
     const auto& content = output->files.front().content;
     const auto declaration = content.find(storage);
+    const auto pointer_declaration = content.find(pointer_storage);
     const auto name_space = content.find("namespace engine {");
     ASSERT_NE(declaration, std::string::npos) << content;
+    ASSERT_NE(pointer_declaration, std::string::npos) << content;
     ASSERT_NE(name_space, std::string::npos) << content;
     EXPECT_LT(declaration, name_space);
+    EXPECT_LT(pointer_declaration, name_space);
     EXPECT_EQ(declaration, content.rfind(storage)) << content;
+    EXPECT_EQ(pointer_declaration, content.rfind(pointer_storage)) << content;
     EXPECT_NE(content.find("\nvoid update()"), std::string::npos) << content;
     EXPECT_NE(content.find("\nvoid reset()"), std::string::npos) << content;
+    EXPECT_NE(content.find("consume(DAT_401008);"), std::string::npos) << content;
 }
 
 TEST(SourceMaterializationService, StripsArchivedNamespaceWithoutAddingProjectCollisionSuffix) {

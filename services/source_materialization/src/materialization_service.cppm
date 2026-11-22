@@ -18,6 +18,42 @@ import recode.services.source_materialization.text_builder;
 import recode.services.source_materialization.type_rendering;
 import std;
 
+namespace {
+
+/// Checks a source type spelling before it is interpolated into an address-backed pointer declaration.
+/// @param spelling Bounded native or project type spelling supplied for one semantically verified pointer value.
+/// @return True only when the text is a single safe type-id without declarator injection or unbalanced templates.
+[[nodiscard]] bool is_safe_pointer_type_spelling(std::string_view spelling) {
+    if (spelling.empty() || spelling.size() > 4096U)
+        return false;
+    std::size_t template_depth{};
+    for (const auto character : spelling) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (std::isalnum(byte) != 0 || character == '_' || character == ':' || character == '*' ||
+            character == ' ' || character == '\t' || character == ',')
+            continue;
+        if (character == '<') {
+            ++template_depth;
+            continue;
+        }
+        if (character == '>') {
+            if (template_depth == 0U)
+                return false;
+            --template_depth;
+            continue;
+        }
+        return false;
+    }
+    return template_depth == 0U && spelling.find_first_not_of(" \t") != std::string_view::npos;
+}
+
+/// Identifies a declaration marker that lets grouped files deduplicate verified pointer fallbacks at file scope.
+constexpr std::string_view verified_pointer_fallback_comment{" // ReCode verified native pointer fallback"};
+/// Identifies initialized image bytes when collecting declarations from member translation units.
+constexpr std::string_view verified_byte_storage_comment{" // ReCode verified native byte storage"};
+
+} // namespace
+
 export namespace recode::services::source_materialization {
 
 namespace core = recode::core;
@@ -485,6 +521,11 @@ public:
             return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
                                                "Function-source implicit-global declarations exceed their 32768-entry limit",
                                                {}});
+        if (request.verified_global_pointer_fallbacks.size() >
+            maximum_implicit_global_count - request.implicit_global_integer_names.size())
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function-source verified pointer fallbacks exceed their combined entry limit",
+                                               {}});
         if (!request.imported_function_calls.empty())
             static_cast<void>(SourceTextRewriter::rewrite_imported_function_calls(
                 request.source, request.imported_function_calls));
@@ -532,6 +573,8 @@ public:
         request.implicit_global_integer_names.erase(
             std::unique(request.implicit_global_integer_names.begin(), request.implicit_global_integer_names.end()),
             request.implicit_global_integer_names.end());
+        std::ranges::sort(request.verified_global_pointer_fallbacks, {},
+                          &core::SourceMaterializationFunctionPointerFallback::name);
         std::size_t implicit_global_name_bytes{};
         for (const auto& name : request.implicit_global_integer_names) {
             if (name.empty() || name.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes ||
@@ -540,6 +583,26 @@ public:
                     core::DiagnosticCode::invalid_argument,
                     "Function-source implicit-global declaration has an unsafe name or exceeds its text budget", {}});
             implicit_global_name_bytes += name.size();
+        }
+        // Only this explicitly verified set can become pointer declarations; unknown types remain integer-backed.
+        for (std::size_t index{}; index < request.verified_global_pointer_fallbacks.size(); ++index) {
+            const auto& fallback = request.verified_global_pointer_fallbacks[index];
+            if (fallback.name.empty() || TypeRendering::source_identifier(fallback.name) != fallback.name ||
+                !is_safe_pointer_type_spelling(fallback.type_spelling) ||
+                std::ranges::binary_search(request.implicit_global_integer_names, fallback.name) ||
+                (index != 0U && request.verified_global_pointer_fallbacks[index - 1U].name == fallback.name) ||
+                fallback.name.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes) {
+                return std::unexpected(core::Error{
+                    core::DiagnosticCode::invalid_argument,
+                    "Function-source verified pointer fallback has an unsafe, duplicate, or conflicting declaration",
+                    {}});
+            }
+            implicit_global_name_bytes += fallback.name.size();
+            if (fallback.type_spelling.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes)
+                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                   "Function-source verified pointer type spellings exceed their text budget",
+                                                   {}});
+            implicit_global_name_bytes += fallback.type_spelling.size();
         }
         std::set<std::string, std::less<>> emitted_include_lines;
         std::string includes;
@@ -579,7 +642,8 @@ public:
             !append_project_headers(request.imported_library_header_paths))
             return std::unexpected(core::Error{
                 core::DiagnosticCode::invalid_argument, "Function-source project header path is invalid", {}});
-        if (!request.implicit_global_integer_names.empty() && emitted_include_lines.emplace("#include <cstdint>").second)
+        if ((!request.implicit_global_integer_names.empty() || !request.verified_global_pointer_fallbacks.empty()) &&
+            emitted_include_lines.emplace("#include <cstdint>").second)
             includes += "#include <cstdint>\n";
         includes.push_back('\n');
 
@@ -596,6 +660,38 @@ public:
             implicit_global_declarations.append(prefix);
             implicit_global_declarations.append(name);
             implicit_global_declarations.append(suffix);
+        }
+        for (const auto& fallback : request.verified_global_pointer_fallbacks) {
+            // A real pointer declarator preserves the analyzed target ABI instead of modeling the cell as an integer.
+            const auto declaration = "inline " + fallback.type_spelling + " " + fallback.name + "{};" +
+                                     std::string{verified_pointer_fallback_comment};
+            if (declaration.size() > request.maximum_output_bytes -
+                                         std::min(request.maximum_output_bytes, implicit_global_declarations.size()))
+                return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                                   "Function-source verified pointer fallbacks exceed the output byte budget",
+                                                   {}});
+            implicit_global_declarations.append(declaration);
+            implicit_global_declarations.push_back('\n');
+        }
+        for (const auto& storage : request.verified_global_byte_storage) {
+            if (storage.name.empty() || source_identifier(storage.name) != storage.name || storage.bytes.empty() ||
+                storage.bytes.size() > 64U || request.verified_global_byte_storage.size() > 64U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Invalid verified native byte storage"));
+            std::string declaration = "inline constexpr unsigned char " + storage.name + "[]{";
+            for (const auto byte : storage.bytes.view()) {
+                if (declaration.back() != '{')
+                    declaration += ", ";
+                declaration += std::format("0x{:02x}", static_cast<unsigned int>(byte));
+            }
+            declaration += "};";
+            declaration += verified_byte_storage_comment;
+            declaration += '\n';
+            if (declaration.size() > request.maximum_output_bytes -
+                                         std::min(request.maximum_output_bytes, implicit_global_declarations.size()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Native byte storage exceeds the source output budget"));
+            implicit_global_declarations += declaration;
         }
         if (!implicit_global_declarations.empty())
             implicit_global_declarations.push_back('\n');
@@ -2779,6 +2875,33 @@ private:
                         if (!name.empty() && TypeRendering::source_identifier(name) == name) {
                             implicit_global_declarations.emplace(declaration);
                             continue;
+                        }
+                    }
+                    const auto pointer_marker = declaration.find(verified_pointer_fallback_comment);
+                    if (declaration.starts_with("inline constexpr unsigned char ") &&
+                        declaration.ends_with(verified_byte_storage_comment)) {
+                        implicit_global_declarations.emplace(declaration);
+                        continue;
+                    }
+                    if (pointer_marker != std::string_view::npos &&
+                        pointer_marker + verified_pointer_fallback_comment.size() == declaration.size()) {
+                        // The marker distinguishes this generated file-scope declaration from arbitrary function text.
+                        const auto pointer_declaration = declaration.substr(0U, pointer_marker);
+                        if (pointer_declaration.starts_with("inline ") && pointer_declaration.ends_with(suffix)) {
+                            const auto body = pointer_declaration.substr(
+                                std::string_view{"inline "}.size(), pointer_declaration.size() -
+                                                                       std::string_view{"inline "}.size() -
+                                                                       suffix.size());
+                            const auto name_start = body.find_last_of(" \t");
+                            if (name_start != std::string_view::npos && name_start + 1U < body.size()) {
+                                const auto type_spelling = body.substr(0U, name_start);
+                                const auto name = body.substr(name_start + 1U);
+                                if (is_safe_pointer_type_spelling(type_spelling) &&
+                                    TypeRendering::source_identifier(name) == name) {
+                                    implicit_global_declarations.emplace(declaration);
+                                    continue;
+                                }
+                            }
                         }
                     }
                     if (first != std::string::npos && line[first] != '\r' &&

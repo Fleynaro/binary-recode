@@ -1043,6 +1043,25 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                        ? nullptr
                        : std::addressof((*selected_data_objects)[found->second]);
         },
+        .read_readonly_global_bytes = [query, facade = context_.project_state.facade](std::uint64_t address,
+                                                                                    std::uint32_t size)
+            -> std::optional<core::Bytes> {
+            if (!query || !facade || size == 0U || size > 64U ||
+                address > std::numeric_limits<std::uint64_t>::max() - (size - 1U))
+                return std::nullopt;
+            const core::Address start{core::AddressSpaceId{"ram"}, address};
+            const core::Address end{start.space, address + size - 1U};
+            const auto regions = query->memory_regions_in_range({start, end}, 2U);
+            // Never invent bytes for ambiguous storage, uninitialized ranges, or writable memory.
+            if (!regions || regions->size() != 1U)
+                return std::nullopt;
+            const auto& region = regions->front();
+            if (!region.range.contains(start) || !region.range.contains(end) || !region.initialized ||
+                !region.permissions.readable || region.permissions.writable || region.permissions.executable)
+                return std::nullopt;
+            auto bytes = facade->read_project_memory(start, size);
+            return bytes && bytes->size() == size ? std::optional{std::move(*bytes)} : std::nullopt;
+        },
         .find_named_global_symbol = [&function_global_symbols, &symbols_by_address](
                                         std::string_view space, std::uint64_t offset) -> const core::Symbol* {
             const auto found = symbols_by_address.find({std::string{space}, offset});

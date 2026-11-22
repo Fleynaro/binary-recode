@@ -31896,6 +31896,34 @@ bool PrintC::pushAddressStringConstant(uintb val, int4 addressSize, Datatype* ch
     if (!printCharacterConstant(str, stringaddr, charType))
         return false; // Can we get a nice ASCII string
 
+    if (option_cpp_features && vn != nullptr && op != nullptr) {
+        // A string substitution happens after ordinary type comparison. When the exact consumer stores or
+        // accepts raw address bits, retain the address as an integer instead of emitting an implicit conversion.
+        const auto slot = op->getSlot(vn);
+        Datatype* target = nullptr;
+        if (op->code() == CPUI_STORE && slot == 2) {
+            const auto* pointer = dynamic_cast<const TypePointer*>(cppEffectiveSourceType(op->getIn(1), op));
+            if (pointer != nullptr)
+                target = pointer->getPtrTo();
+        } else if (op->code() == CPUI_COPY && slot == 0 && op->getOut() != nullptr) {
+            target = op->getOut()->getHighTypeDefFacing();
+        } else if (op->isCall() && slot > 0) {
+            const auto* call = op->getParent()->getFuncdata()->getCallSpecs(op);
+            if (call != nullptr && call->isInputLocked() && slot <= call->numParams())
+                target = call->getParam(slot - 1)->getType();
+        }
+        auto* resolved = target;
+        while (resolved != nullptr && resolved->getTypedef() != nullptr)
+            resolved = resolved->getTypedef();
+        if (resolved != nullptr && resolved->getSize() == glb->types->getSizeOfPointer() &&
+            (resolved->getMetatype() == TYPE_INT || resolved->getMetatype() == TYPE_UINT ||
+             resolved->getMetatype() == TYPE_UNKNOWN) && cppRequiredCastTarget(target, vn, op) == nullptr) {
+            pushCppReinterpretCastStart(target, op);
+            telemetry::log(telemetry::Severity::trace, "decompiler", "Emitted string address for an integer consumer",
+                           std::array{telemetry::Field{"recode.decompiler.cpp.address_size",
+                                                       static_cast<std::int64_t>(resolved->getSize())}});
+        }
+    }
     pushAtom(Atom(str.str(), vartoken, EmitMarkup::const_color, op, vn));
     return true;
 }

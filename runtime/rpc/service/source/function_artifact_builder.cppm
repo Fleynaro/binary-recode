@@ -7,11 +7,13 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.protocol.error;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
 
 /// Selects whether one build retains the complete debugger graph or only source-presentation data.
 enum class GeneratedFunctionArtifactBuildMode {
@@ -559,6 +561,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol;
     /// Optional function-scoped lookup for a typed-data object beginning at an exact address.
     std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object;
+    /// Reads the full requested extent only from a proven, non-executable read-only image region.
+    std::function<std::optional<core::Bytes>(std::uint64_t, std::uint32_t)> read_readonly_global_bytes;
     /// Optional function-scoped lookup for a named data/label symbol at an exact address.
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol;
     /// Revision-pinned instruction set for the function whose source map is being constructed.
@@ -1382,6 +1386,7 @@ public:
         std::set<std::string, std::less<>> ambiguous_global_qualified_native_names;
         std::set<std::string, std::less<>> non_global_native_names;
         std::map<std::string, std::uint64_t, std::less<>> unmodeled_global_addresses_by_name;
+        std::map<std::string, std::pair<std::uint64_t, std::uint32_t>, std::less<>> unmodeled_whole_storage;
         std::set<std::string, std::less<>> ambiguous_unmodeled_global_names;
         const function_artifact_builder_detail::GlobalVarnodeOrigins global_origins{result->varnode_provenance};
         const auto is_native_address_label = [](std::string_view name) {
@@ -1525,6 +1530,43 @@ public:
                     named_global_symbol_for(context, global_address_space_for_varnode(varnode), varnode.offset) ==
                         nullptr &&
                     data_object_for(context, global_address_space_for_varnode(varnode), varnode.offset) == nullptr) {
+                    // A single whole RAM mapping identifies the underlying object even when each SSA varnode
+                    // reads a different subrange. Do not infer storage from a printed name or wider use alone.
+                    const auto identity = std::string_view{varnode.stable_symbol_identity};
+                    const auto separator = identity.find('.');
+                    if (varnode.space == "ram" && separator != std::string_view::npos) {
+                        std::uint32_t identity_length{};
+                        const auto length = std::from_chars(identity.data(), identity.data() + separator,
+                                                            identity_length);
+                        auto mapping = identity.substr(separator + 1U);
+                        constexpr std::string_view prefix{"mapped.ram."};
+                        constexpr std::string_view suffix{".unknown."};
+                        if (length.ec == std::errc{} && length.ptr == identity.data() + separator &&
+                            mapping.size() == static_cast<std::size_t>(identity_length) + 1U &&
+                            mapping.starts_with(prefix) && mapping.ends_with(suffix)) {
+                            mapping.remove_prefix(prefix.size());
+                            mapping.remove_suffix(suffix.size());
+                            const auto dot = mapping.find('.');
+                            if (dot != std::string_view::npos) {
+                                std::uint64_t base{};
+                                std::uint32_t width{};
+                                const auto base_parse = std::from_chars(mapping.data(), mapping.data() + dot, base);
+                                const auto width_parse = std::from_chars(mapping.data() + dot + 1U,
+                                                                            mapping.data() + mapping.size(), width);
+                                constexpr std::uint32_t maximum_bytes{64U};
+                                if (base_parse.ec == std::errc{} && base_parse.ptr == mapping.data() + dot &&
+                                    width_parse.ec == std::errc{} && width_parse.ptr == mapping.data() + mapping.size() &&
+                                    width > varnode.size && varnode.size != 0U && width <= maximum_bytes &&
+                                    varnode.offset >= base && varnode.offset - base <= width - varnode.size) {
+                                    const auto storage = std::pair{base, width};
+                                    const auto [existing, added] = unmodeled_whole_storage.try_emplace(
+                                        varnode.high_variable_name, storage);
+                                    if (!added && existing->second != storage)
+                                        existing->second.second = 0U;
+                                }
+                            }
+                        }
+                    }
                     const auto [entry, inserted] = unmodeled_global_addresses_by_name.try_emplace(
                         varnode.high_variable_name, varnode.offset);
                     if (!inserted && entry->second != varnode.offset) {
@@ -1556,6 +1598,39 @@ public:
         }
         for (const auto& name : non_global_native_names)
             global_names_by_native_name.erase(name);
+        std::vector<core::SourceMaterializationFunctionByteStorage> verified_global_byte_storage;
+        if (context.read_readonly_global_bytes) {
+            constexpr std::size_t maximum_objects{64U};
+            for (const auto& [name, storage] : unmodeled_whole_storage) {
+                if (verified_global_byte_storage.size() >= maximum_objects)
+                    break;
+                const auto [base, width] = storage;
+                if (width == 0U || non_global_native_names.contains(name) || global_names_by_native_name.contains(name) ||
+                    ambiguous_global_native_names.contains(name))
+                    continue;
+                // The label itself must identify the same base. Do not shadow existing project symbols or objects.
+                auto label_address = std::string_view{name};
+                label_address.remove_prefix(label_address.starts_with("PTR_DAT_") ? 8U : 4U);
+                label_address = label_address.substr(0U, label_address.find('_'));
+                std::uint64_t address{};
+                const auto parsed = std::from_chars(label_address.data(), label_address.data() + label_address.size(),
+                                                    address, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != label_address.data() + label_address.size() ||
+                    address != base || named_global_symbol_for(context, "ram", base) != nullptr ||
+                    typed_global_symbol_for(context, "ram", base) != nullptr ||
+                    data_object_for(context, "ram", base) != nullptr)
+                    continue;
+                auto bytes = context.read_readonly_global_bytes(base, width);
+                if (!bytes || bytes->size() != width)
+                    continue;
+                verified_global_byte_storage.push_back({name, std::move(*bytes)});
+                unmodeled_global_addresses_by_name.erase(name);
+            }
+        }
+        if (!verified_global_byte_storage.empty())
+            telemetry::log(telemetry::Severity::trace, "source", "Materialized exact native byte storage",
+                           std::array{telemetry::Field{"recode.source.global.byte_storage_count",
+                               static_cast<std::int64_t>(verified_global_byte_storage.size())}});
         std::vector<std::string> implicit_global_integer_names;
         implicit_global_integer_names.reserve(unmodeled_global_addresses_by_name.size());
         for (const auto& [name, unused_address] : unmodeled_global_addresses_by_name) {
@@ -1682,6 +1757,7 @@ public:
         core::SourceMaterializationFunctionSourceRequest source_request;
         source_request.source = std::move(artifact.source);
         source_request.implicit_global_integer_names = std::move(implicit_global_integer_names);
+        source_request.verified_global_byte_storage = std::move(verified_global_byte_storage);
         source_request.function_name = function.name;
         if (context.timings != nullptr)
             stage_started_at = Clock::now();

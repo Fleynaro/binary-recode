@@ -264,6 +264,7 @@ namespace {
 /// @param decompilation Native C source that may still contain an address-derived fallback name.
 /// @param data_types Optional project types needed to resolve member accesses while building source-map entries.
 /// @param durable_envelope Optional persisted native artifact used to verify cold-session reconstruction.
+/// @param read_readonly_global_bytes Optional fixture mirror of the verified read-only image bytes callback.
 /// @return Generated source after the production text builder reconciles its declaration.
 [[nodiscard]] source::GeneratedFunctionArtifact build_named_function_artifact(
     const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
@@ -280,7 +281,8 @@ namespace {
     std::map<std::string, std::string> type_source_paths = {},
     std::span<const core::Symbol> symbols = {},
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol = {},
-    std::span<const core::DataObject> data_objects = {}) {
+    std::span<const core::DataObject> data_objects = {},
+    std::function<std::optional<core::Bytes>(std::uint64_t, std::uint32_t)> read_readonly_global_bytes = {}) {
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
     const std::map<std::string, std::pair<std::string, std::string>> global_renames;
     const std::map<std::string, std::pair<std::string, std::string>> function_renames;
@@ -330,6 +332,7 @@ namespace {
         .symbols = symbols,
         .find_typed_global_symbol = std::move(find_typed_global_symbol),
         .find_data_object = std::move(find_data_object),
+        .read_readonly_global_bytes = std::move(read_readonly_global_bytes),
         .find_named_global_symbol = std::move(find_named_global_symbol),
         .variable_renames = variable_renames,
         .global_renames = global_renames,
@@ -1049,6 +1052,38 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DeclaresUnmodeledAddressGlobalsInTheTr
     ASSERT_NE(function_definition, std::string::npos) << artifact.source;
     EXPECT_LT(declaration, function_definition) << artifact.source;
     EXPECT_NE(artifact.source.find("DAT_140001100 = 0x140002000;"), std::string::npos) << artifact.source;
+}
+
+/// Keeps two interior references on the same image-backed object; an unavailable byte read must not fabricate data.
+TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesExactReadOnlyBytesForNativeSlices) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"slice-reader"}, {ram, 0x1000U}};
+    function.name = "read_slices";
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_1000(void) { consume(DAT_2000._0_8_, DAT_2000._8_8_); }\n";
+    constexpr std::string_view mapping{"mapped.ram.8192.16.unknown"};
+    std::uint32_t index{};
+    for (const auto offset : {0x2000U, 0x2008U})
+        decompilation.varnode_provenance.push_back({.create_index = ++index, .space = "ram", .offset = offset, .size = 8U,
+            .high_variable_name = "DAT_2000",
+            .stable_symbol_identity = std::to_string(mapping.size()) + "." + std::string{mapping} + "."});
+    const auto unavailable = build_named_function_artifact(function, decompilation);
+    EXPECT_FALSE(unavailable.source.contains("inline constexpr unsigned char DAT_2000"));
+    const auto reader = [](std::uint64_t base, std::uint32_t size) -> std::optional<core::Bytes> {
+        EXPECT_EQ(base, 0x2000U);
+        EXPECT_EQ(size, 16U);
+        std::vector<core::Byte> bytes(size, 0U);
+        bytes[0] = 0x12U;
+        bytes[8] = 0xabU;
+        return core::Bytes{std::move(bytes)};
+    };
+    const auto artifact = build_named_function_artifact(function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
+        source::GeneratedFunctionArtifactBuildMode::complete, {}, {}, {}, {}, {}, {}, {}, reader);
+    EXPECT_TRUE(artifact.source.contains("inline constexpr unsigned char DAT_2000[]{0x12, 0x00")) << artifact.source;
+    EXPECT_TRUE(artifact.source.contains("0xab, 0x00")) << artifact.source;
+    EXPECT_FALSE(artifact.source.contains("uintptr_t DAT_2000")) << artifact.source;
 }
 
 TEST(RuntimeRpcGeneratedFunctionArtifact, AvoidsImplicitGlobalWhenNativeNameAlsoBelongsToLocalValue) {

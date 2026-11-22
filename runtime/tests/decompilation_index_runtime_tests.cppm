@@ -167,6 +167,54 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     EXPECT_FALSE(invalidated->has_value());
 }
 
+/// Keeps a completed ABI visible to a caller while forcing a new run on the same revision, without allowing
+/// ordinary source reads, mismatched fingerprints, changed revisions, or source overlays to reuse that result.
+TEST(RuntimeDependencyIndex, ForcedRefreshReusesOnlyExactPriorAbi) {
+    for (const auto& [force, overlay, revision, expect_abi] : {
+             std::tuple{true, false, 5U, true}, {false, false, 5U, false}, {true, true, 5U, false},
+             {true, false, 6U, false}}) {
+        ScopedDependencyIndexDirectory directory{"forced-abi"};
+        const auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+        ASSERT_TRUE(queue);
+        ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+        const auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                          "project:forced-abi");
+        ASSERT_TRUE(index);
+        queue::TaskRequest request{"decompilation", "decompile_function", "function:consumer",
+                                      "function:consumer", R"({"schemaVersion":1})", "input:5", 5U, 10,
+                                      std::nullopt};
+        const auto queued = (*queue)->enqueue_page(std::span{&request, 1U});
+        ASSERT_TRUE(queued && queued->size() == 1U);
+        const auto claimed = (*queue)->claim_next("decompilation", "lease:old", std::chrono::minutes{1});
+        ASSERT_TRUE(claimed && *claimed);
+        auto [artifact, dependencies] = make_nested_generation(queued->front().task_id);
+        artifact.run_id = static_cast<std::uint64_t>(claimed->value().active_run_id);
+        const auto old_run = artifact.run_id;
+        const auto publication = (*index)->publish_and_complete(std::move(artifact), std::move(dependencies),
+                                                                claimed->value().lease_owner);
+        ASSERT_TRUE(publication && *publication == decompilation_index::ArtifactPublicationStatus::published);
+
+        request.requested_revision = revision;
+        request.input_fingerprint = "successor";
+        request.payload_json = !force ? R"({"schemaVersion":1})"
+            : overlay ? R"({"schemaVersion":1,"forceNativeDecompilation":true,"sourceOverlayRevision":1})"
+                      : R"({"schemaVersion":1,"forceNativeDecompilation":true})";
+        const auto successor = (*queue)->enqueue_page(std::span{&request, 1U});
+        ASSERT_TRUE(successor && successor->size() == 1U && successor->front().new_run);
+        const auto ordinary = (*index)->get_artifact("function:consumer", "input:5");
+        ASSERT_TRUE(ordinary);
+        EXPECT_FALSE(ordinary->has_value());
+        const auto abi = (*index)->get_artifact("function:consumer", "input:5", revision);
+        ASSERT_TRUE(abi) << (abi ? "" : abi.error().message);
+        EXPECT_EQ(abi->has_value(), expect_abi);
+        if (*abi)
+            EXPECT_EQ(abi->value().run_id, old_run);
+        const auto wrong_input = (*index)->get_artifact("function:consumer", "different-fingerprint", 5U);
+        ASSERT_TRUE(wrong_input);
+        EXPECT_FALSE(wrong_input->has_value());
+    }
+}
+
 /// Verifies function-task completion is atomic with the native artifact and dependency snapshot only.
 TEST(RuntimeDependencyIndex, FunctionArtifactAndTaskCompleteWithoutSourcePublication) {
     ScopedDependencyIndexDirectory directory{"artifact-only-completion"};

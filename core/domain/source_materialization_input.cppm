@@ -3,6 +3,7 @@
 export module recode.core.source_materialization_input;
 
 import recode.core.data_type;
+import recode.core.bytes;
 import recode.core.decompilation;
 import recode.core.function;
 import recode.core.instruction;
@@ -32,6 +33,22 @@ struct SourceMaterializationImportedFunctionCall final {
     std::vector<std::string> parameter_type_spellings;
     /// Parameter slots whose resolved type is a non-void object pointer, including pointer typedefs.
     std::vector<bool> typed_object_pointer_parameters;
+};
+
+/// Carries one unresolved address label whose native HighVariable metatype proves it is a pointer value.
+struct SourceMaterializationFunctionPointerFallback final {
+    /// Exact generated source identifier for the unresolved native address label.
+    std::string name;
+    /// Resolved C++ type spelling for the native pointer, including pointer aliases; never infer this from byte width.
+    std::string type_spelling;
+};
+
+/// Carries exact backing bytes for an unmodeled, read-only native object referenced through byte slices.
+struct SourceMaterializationFunctionByteStorage final {
+    /// Emitted identifier proven to refer to the mapped object, not an interior slice.
+    std::string name;
+    /// Bytes read at the mapped base across the complete native extent; always nonempty.
+    Bytes bytes;
 };
 
 /// Carries the source and effective signature needed to render one declaration from a captured native artifact.
@@ -140,8 +157,12 @@ struct SourceMaterializationFunctionSourceRequest final {
     /// Per-library stub/SDK adapter headers required by verified imported calls in this translation unit.
     std::vector<std::string> imported_library_header_paths;
     /// Unresolved native address labels that have no project symbol or data-object declaration.
-    /// These receive one compile-only pointer-width definition in this translation unit, shared across TUs by ODR.
+    /// These receive compile-only `std::uintptr_t` storage in this translation unit, shared across TUs by ODR.
     std::vector<std::string> implicit_global_integer_names;
+    /// Unresolved labels with a native HighVariable pointer type; the caller must never infer this from byte width.
+    std::vector<SourceMaterializationFunctionPointerFallback> verified_global_pointer_fallbacks;
+    /// Small read-only objects with exact on-image bytes, separate from integer and pointer fallbacks.
+    std::vector<SourceMaterializationFunctionByteStorage> verified_global_byte_storage;
     /// Maximum native source bytes admitted before composition.
     std::size_t maximum_source_bytes{64U * 1024U * 1024U};
     /// Maximum complete translation-unit bytes returned by composition.
