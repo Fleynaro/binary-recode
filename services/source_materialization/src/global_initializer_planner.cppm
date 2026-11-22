@@ -13,6 +13,7 @@ namespace core = recode::core;
 class GlobalInitializerPlanner final {
 public:
     /// Formats one bounded, NUL-terminated byte sequence as an exact C++ narrow string literal.
+    /// Printable ASCII is emitted directly for readability; quotes, backslashes, and other bytes use escapes.
     [[nodiscard]] static std::optional<std::string>
     render_terminated_c_string_literal(std::span<const std::uint8_t> bytes) {
         if (bytes.empty() || bytes.back() != 0U)
@@ -21,6 +22,12 @@ public:
         literal.reserve(2U + (bytes.size() - 1U) * 4U);
         for (std::size_t index{}; index + 1U < bytes.size(); ++index) {
             const auto byte = bytes[index];
+            if (byte >= 0x20U && byte <= 0x7eU) {
+                if (byte == static_cast<std::uint8_t>('"') || byte == static_cast<std::uint8_t>('\\'))
+                    literal.push_back('\\');
+                literal.push_back(static_cast<char>(byte));
+                continue;
+            }
             literal.push_back('\\');
             literal.push_back(static_cast<char>('0' + ((byte >> 6U) & 0x07U)));
             literal.push_back(static_cast<char>('0' + ((byte >> 3U) & 0x07U)));

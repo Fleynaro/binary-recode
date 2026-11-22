@@ -10,17 +10,42 @@ import std;
 
 namespace recode::services::source_materialization::tests {
 
-TEST(GlobalInitializerPlanner, EscapesTerminatedNarrowStringBytesWithoutChangingTheirValues) {
+TEST(GlobalInitializerPlanner, EmitsPrintableAsciiDirectlyAndEscapesNarrowStringBytesExactly) {
     const std::array bytes{static_cast<std::uint8_t>('_'), static_cast<std::uint8_t>('\\'),
                            static_cast<std::uint8_t>(0x7fU), static_cast<std::uint8_t>(0U)};
 
     const auto literal = GlobalInitializerPlanner::render_terminated_c_string_literal(bytes);
 
     ASSERT_TRUE(literal.has_value());
-    EXPECT_EQ(*literal, "\"\\137\\134\\177\"");
+    EXPECT_EQ(*literal, "\"_\\\\\\177\"");
     EXPECT_FALSE(GlobalInitializerPlanner::render_terminated_c_string_literal(
                      std::span<const std::uint8_t>{bytes}.first(2U))
                      .has_value());
+}
+
+TEST(GlobalInitializerPlanner, RendersAsciiRttiNamesAsReadableStringLiterals) {
+    constexpr std::string_view rtti_name{" Base Class Array'"};
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(rtti_name.size() + 1U);
+    for (const auto character : rtti_name)
+        bytes.push_back(static_cast<std::uint8_t>(character));
+    bytes.push_back(0U);
+
+    const auto literal = GlobalInitializerPlanner::render_terminated_c_string_literal(bytes);
+
+    ASSERT_TRUE(literal.has_value());
+    EXPECT_EQ(*literal, "\" Base Class Array'\"");
+}
+
+TEST(GlobalInitializerPlanner, EscapesQuotesAndLeavesNonAsciiBytesAsFixedWidthOctal) {
+    const std::array bytes{static_cast<std::uint8_t>('A'), static_cast<std::uint8_t>('"'),
+                           static_cast<std::uint8_t>(0xc3U), static_cast<std::uint8_t>(0xa9U),
+                           static_cast<std::uint8_t>(0U)};
+
+    const auto literal = GlobalInitializerPlanner::render_terminated_c_string_literal(bytes);
+
+    ASSERT_TRUE(literal.has_value());
+    EXPECT_EQ(*literal, "\"A\\\"\\303\\251\"");
 }
 
 TEST(GlobalInitializerPlanner, EmitsTypedFiniteFloatArrayValuesFromBinaryBytes) {
