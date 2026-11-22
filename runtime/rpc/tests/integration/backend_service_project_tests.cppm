@@ -389,6 +389,35 @@ TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoratio
     EXPECT_EQ(pointer->at("byteLength").integer(), 8);
     EXPECT_EQ(pointer->at("bytes").string(), "a0 20 00 40 01 00 00 00");
 
+    const auto player_vtable_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", "0x14000C360"}}));
+    const auto player_vtable_page = migration_service.handle(
+        "listing/range", object({{"imageId", image},
+                                 {"startPosition", player_vtable_position.at("position").integer()},
+                                 {"count", std::int64_t{1}}}));
+    ASSERT_EQ(player_vtable_page.at("entries").array().size(), 1U) << player_vtable_page.stringify();
+    const auto& player_vtable_pointer = player_vtable_page.at("entries").array().front();
+    ASSERT_NE(player_vtable_pointer.find("dataReferenceTarget"), nullptr) << player_vtable_page.stringify();
+    EXPECT_EQ(player_vtable_pointer.at("symbolName").string(), "__7Player_engine_6B");
+    EXPECT_EQ(player_vtable_pointer.at("bytes").string(), "90 21 00 40 01 00 00 00");
+    EXPECT_EQ(player_vtable_pointer.at("value").string(), "engine::Player::update");
+    EXPECT_EQ(player_vtable_pointer.at("dataReferenceTarget").at("name").string(), "engine::Player::update");
+
+    const auto console_pointer_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", "0x14000C260"}}));
+    const auto console_pointer_page = migration_service.handle(
+        "listing/range", object({{"imageId", image},
+                                 {"startPosition", console_pointer_position.at("position").integer()},
+                                 {"count", std::int64_t{1}}}));
+    ASSERT_EQ(console_pointer_page.at("entries").array().size(), 1U) << console_pointer_page.stringify();
+    const auto& console_pointer = console_pointer_page.at("entries").array().front();
+    ASSERT_NE(console_pointer.find("dataReferenceTarget"), nullptr) << console_pointer_page.stringify();
+    EXPECT_EQ(console_pointer.at("symbolName").string(), "__dcrt_console_output_terminator");
+    EXPECT_EQ(console_pointer.at("bytes").string(), "70 B2 00 40 01 00 00 00");
+    EXPECT_EQ(console_pointer.at("value").string(), "__dcrt_terminate_console_output");
+    EXPECT_EQ(console_pointer.at("dataReferenceTarget").at("name").string(),
+              "__dcrt_terminate_console_output");
+
     for (std::uint64_t offset = 1U; offset < 8U; ++offset) {
         const auto covered_address = std::format("0x{:X}", preferred_base + 0xC350U + offset);
         const auto covered = std::ranges::find_if(entries, [&](const auto& entry) {

@@ -4554,45 +4554,9 @@ private:
                 return project_query->listing_view_resolve_position(std::move(address), expand_unknown_bytes);
             },
             project_state_.descriptor.architecture.find("64") != std::string::npos ? 8U : 4U,
-            [project_query](std::span<const core::Address> addresses)
+            [this, project_query](std::span<const core::Address> addresses)
                 -> core::Result<std::vector<std::optional<ListingReferenceDestination>>> {
-                if (!project_query)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                              "Project reference destination query is unavailable"));
-                std::vector<std::optional<ListingReferenceDestination>> result(addresses.size());
-                if (addresses.empty())
-                    return result;
-                std::map<core::Address, ListingReferenceDestination> resolved;
-                for (std::size_t offset{}; offset < addresses.size(); offset += 64U) {
-                    const auto count = std::min<std::size_t>(64U, addresses.size() - offset);
-                    const auto functions = project_query->function_prototypes_at(addresses.subspan(offset, count));
-                    if (!functions)
-                        return std::unexpected(functions.error());
-                    for (const auto& function : *functions) {
-                        const auto name = function.namespace_name.empty()
-                                              ? function.name
-                                              : function.namespace_name + "::" + function.name;
-                        resolved.insert_or_assign(function.entry,
-                            ListingReferenceDestination{function.entry, "function", name});
-                    }
-                }
-                std::vector<core::AddressRange> ranges;
-                ranges.reserve(addresses.size());
-                for (const auto& address : addresses)
-                    ranges.push_back(core::AddressRange{address, address});
-                for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
-                    const auto symbols = project_query->symbols_of_kind_in_address_ranges(kind, ranges);
-                    if (!symbols)
-                        return std::unexpected(symbols.error());
-                    for (const auto& symbol : *symbols)
-                        if (symbol.address && !resolved.contains(*symbol.address))
-                            resolved.insert_or_assign(*symbol.address,
-                                ListingReferenceDestination{*symbol.address, "global", symbol.name});
-                }
-                for (std::size_t index{}; index < addresses.size(); ++index)
-                    if (const auto found = resolved.find(addresses[index]); found != resolved.end())
-                        result[index] = found->second;
-                return result;
+                return resolve_listing_reference_destinations(project_query, addresses);
             }}};
     }
 
@@ -5110,35 +5074,125 @@ private:
         }
     }
 
-    /// Replaces nested pointer-field address literals with bounded function/global names while retaining the address
-    /// in a navigation target. Pointer nodes are collected recursively and resolved in batches per containing root.
-    void decorate_listing_nested_pointer_fields(
-        JsonValue::Array& children,
+    /// Resolves bounded destination addresses to exact functions, symbols, or owning function names.
+    /// Exact function prototypes handle entry points. Function containment is a fallback because some migrated or
+    /// analyzer-created functions are indexed by body range but omitted from the compact prototype lookup.
+    /// @param project_query Pinned query over the current project's function and symbol indexes.
+    /// @param addresses Distinct or repeated destination addresses from one bounded listing request.
+    /// @return One optional named destination per input address, preserving input order and target address.
+    [[nodiscard]] core::Result<std::vector<std::optional<ListingReferenceDestination>>>
+    resolve_listing_reference_destinations(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
+        std::span<const core::Address> addresses) const {
+        if (!project_query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                      "Project reference destination query is unavailable"));
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                      "Reference destination lookup exceeds the listing page limit"));
+        std::vector<std::optional<ListingReferenceDestination>> result(addresses.size());
+        if (addresses.empty())
+            return result;
+
+        std::map<core::Address, ListingReferenceDestination> resolved;
+        std::map<std::string, std::vector<core::Address>, std::less<>> address_groups;
+        for (const auto& address : addresses)
+            address_groups[std::string{address.space.name()}].push_back(address);
+        for (const auto& [space, group] : address_groups) {
+            static_cast<void>(space);
+            for (std::size_t offset{}; offset < group.size(); offset += 64U) {
+                const auto count = std::min<std::size_t>(64U, group.size() - offset);
+                const auto functions = project_query->function_prototypes_at(
+                    std::span<const core::Address>{group}.subspan(offset, count));
+                if (!functions)
+                    return std::unexpected(functions.error());
+                for (const auto& function : *functions) {
+                    const auto name = function.namespace_name.empty()
+                                          ? function.name
+                                          : function.namespace_name + "::" + function.name;
+                    resolved.insert_or_assign(function.entry,
+                        ListingReferenceDestination{function.entry, "function", name});
+                }
+            }
+        }
+
+        std::vector<core::AddressRange> ranges;
+        ranges.reserve(addresses.size());
+        for (const auto& address : addresses)
+            ranges.push_back(core::AddressRange{address, address});
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto symbols = project_query->symbols_of_kind_in_address_ranges(kind, ranges);
+            if (!symbols)
+                return std::unexpected(symbols.error());
+            for (const auto& symbol : *symbols)
+                if (symbol.address && !resolved.contains(*symbol.address))
+                    resolved.insert_or_assign(*symbol.address,
+                        ListingReferenceDestination{*symbol.address, "global", symbol.name});
+        }
+
+        std::vector<core::Address> unresolved_addresses;
+        unresolved_addresses.reserve(addresses.size());
+        for (const auto& address : addresses)
+            if (!resolved.contains(address))
+                unresolved_addresses.push_back(address);
+        if (!unresolved_addresses.empty()) {
+            const auto owners = project_query->function_candidates_containing_batch(unresolved_addresses);
+            if (!owners)
+                return std::unexpected(owners.error());
+            for (const auto& owner : *owners) {
+                if (owner.address_index >= unresolved_addresses.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function ownership lookup returned an invalid destination ordinal"));
+                const auto& function = owner.function;
+                const auto name = function.namespace_name.empty()
+                                      ? function.name
+                                      : function.namespace_name + "::" + function.name;
+                resolved.insert_or_assign(unresolved_addresses[owner.address_index],
+                    ListingReferenceDestination{unresolved_addresses[owner.address_index], "function", name});
+            }
+        }
+
+        for (std::size_t index{}; index < addresses.size(); ++index)
+            if (const auto found = resolved.find(addresses[index]); found != resolved.end())
+                result[index] = found->second;
+        return result;
+    }
+
+    /// Replaces typed root and child pointer address literals with destination names while retaining navigation.
+    /// All pointer nodes in the current Listing page are resolved together, within its existing field-node budget.
+    void decorate_listing_pointer_fields(
+        JsonValue::Array& entries,
         const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) const {
         struct Candidate final {
             JsonValue* field{};
             core::Address target;
         };
         std::vector<Candidate> candidates;
-        const auto collect = [&](const auto& self, JsonValue::Array& fields) -> void {
-            for (auto& field : fields) {
-                const auto* type_id = field.find("typeId");
-                const auto* value = field.find("value");
-                if (type_id != nullptr && type_id->is_string() && value != nullptr && value->is_string()) {
-                    const auto type = type_query->data_type(type_id->string());
-                    if (type && type->kind == core::DataTypeKind::pointer) {
-                        try {
-                            candidates.push_back(Candidate{std::addressof(field), parse_address(value->string())});
-                        } catch (const std::exception&) {
-                            // Keep non-address pointer spellings as-is; they may represent imports or opaque values.
-                        }
+        const auto collect_field = [&](const auto& self, JsonValue& field, bool root) -> void {
+            const auto* type_id = field.find(root ? "dataTypeId" : "typeId");
+            const auto* value = field.find("value");
+            const auto* existing_target = field.find("dataReferenceTarget");
+            if (type_id != nullptr && type_id->is_string() && value != nullptr && value->is_string() &&
+                existing_target == nullptr) {
+                const auto type = type_query->data_type(type_id->string());
+                if (type && type->kind == core::DataTypeKind::pointer) {
+                    try {
+                        candidates.push_back(Candidate{std::addressof(field), parse_address(value->string())});
+                    } catch (const std::exception&) {
+                        // Keep opaque and non-address pointer spellings as-is (for example unresolved imports).
                     }
                 }
-                if (auto* nested = field.find("children"); nested != nullptr && nested->is_array())
-                    self(self, nested->array());
             }
+            if (auto* nested = field.find("children"); nested != nullptr && nested->is_array())
+                for (auto& child : nested->array())
+                    self(self, child, false);
         };
-        collect(collect, children);
+        for (auto& entry : entries) {
+            const auto* kind = entry.find("kind");
+            if (kind != nullptr && kind->is_string() && kind->string() == "data")
+                collect_field(collect_field, entry, true);
+        }
         if (candidates.empty())
             return;
 
@@ -5146,47 +5200,18 @@ private:
         addresses.reserve(candidates.size());
         for (const auto& candidate : candidates)
             addresses.push_back(candidate.target);
-        std::ranges::sort(addresses);
-        addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-        std::map<core::Address, ListingReferenceDestination> resolved;
-        for (std::size_t offset{}; offset < addresses.size(); offset += 64U) {
-            const auto count = std::min<std::size_t>(64U, addresses.size() - offset);
-            const auto functions = type_query->function_prototypes_at(std::span<const core::Address>{addresses}.subspan(offset, count));
-            if (!functions)
+        auto destinations = resolve_listing_reference_destinations(type_query, addresses);
+        if (!destinations)
+            return;
+        for (std::size_t index{}; index < candidates.size(); ++index) {
+            if (index >= destinations->size() || !(*destinations)[index])
                 continue;
-            for (const auto& function : *functions) {
-                const auto name = function.namespace_name.empty()
-                                      ? function.name
-                                      : function.namespace_name + "::" + function.name;
-                resolved.insert_or_assign(function.entry,
-                    ListingReferenceDestination{function.entry, "function", name});
-            }
-        }
-        for (std::size_t offset{}; offset < addresses.size(); offset += 64U) {
-            const auto count = std::min<std::size_t>(64U, addresses.size() - offset);
-            std::vector<core::AddressRange> ranges;
-            ranges.reserve(count);
-            for (const auto& address : std::span<const core::Address>{addresses}.subspan(offset, count))
-                ranges.push_back(core::AddressRange{address, address});
-            for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
-                const auto symbols = type_query->symbols_of_kind_in_address_ranges(kind, ranges);
-                if (!symbols)
-                    continue;
-                for (const auto& symbol : *symbols)
-                    if (symbol.address && !resolved.contains(*symbol.address))
-                        resolved.insert_or_assign(*symbol.address,
-                            ListingReferenceDestination{*symbol.address, "global", symbol.name});
-            }
-        }
-        for (const auto& candidate : candidates) {
-            const auto found = resolved.find(candidate.target);
-            if (found == resolved.end())
-                continue;
-            auto& fields = candidate.field->object();
-            fields["value"] = found->second.name;
-            fields["dataReferenceTarget"] = object({{"address", address_string(found->second.address)},
-                                                      {"kind", found->second.kind},
-                                                      {"name", found->second.name}});
+            const auto& destination = *(*destinations)[index];
+            auto& fields = candidates[index].field->object();
+            fields["value"] = destination.name;
+            fields["dataReferenceTarget"] = object({{"address", address_string(destination.address)},
+                                                      {"kind", destination.kind},
+                                                      {"name", destination.name}});
         }
     }
 
@@ -5751,7 +5776,6 @@ private:
                 remaining_field_nodes -= initial_field_budget - field_budget;
                 children_truncated = listing_data_children_truncated(type_id, children.size(), 0U, type_query);
                 update_listing_data_fields(children, bytes, type_query);
-                decorate_listing_nested_pointer_fields(children, type_query);
             }
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
@@ -5759,6 +5783,8 @@ private:
             data_object_ranges.push_back(
                 DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
         }
+
+        decorate_listing_pointer_fields(entries, type_query);
 
         for (auto& entry : entries) {
             const auto* kind_value = entry.find("kind");
