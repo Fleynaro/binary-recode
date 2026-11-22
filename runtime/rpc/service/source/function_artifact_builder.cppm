@@ -549,6 +549,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     const core::contracts::ISourceMaterializationService* materialization_service{};
     /// The data types associated with this generated function artifact build context.
     std::span<const core::DataTypeDescriptor> data_types;
+    /// Target ABI pointer width, used only when a pointer descriptor omits its storage extent.
+    std::size_t target_pointer_size{};
     /// Sparse namespace paths captured for this artifact's pinned project revision.
     std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
     /// The data objects associated with this generated function artifact build context.
@@ -1772,6 +1774,7 @@ public:
         source_request.implicit_global_integer_names = std::move(implicit_global_integer_names);
         source_request.verified_global_byte_storage = std::move(verified_global_byte_storage);
         source_request.function_name = function.name;
+        source_request.target_pointer_size = context.target_pointer_size;
         if (context.timings != nullptr)
             stage_started_at = Clock::now();
         if (context.source_qualified_function_name) {

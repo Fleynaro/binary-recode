@@ -2232,6 +2232,21 @@ struct ImportedTailCallEvidence final {
     return std::nullopt;
 }
 
+/// Identifies importer bookkeeping names that preserve a source-row identity without providing a callable name.
+/// @param name Raw GZF symbol name or its identifier-normalized spelling.
+/// @return True only for the complete placeholder pattern with a decimal row ID.
+[[nodiscard]] bool is_unnamed_project_symbol(std::string_view name) noexcept {
+    if (name.starts_with("<unnamed symbol ") && name.ends_with('>')) {
+        name.remove_prefix(std::string_view{"<unnamed symbol "}.size());
+        name.remove_suffix(1U);
+    } else if (name.starts_with("_unnamed_symbol_")) {
+        name.remove_prefix(std::string_view{"_unnamed_symbol_"}.size());
+    } else {
+        return false;
+    }
+    return !name.empty() && std::ranges::all_of(name, [](char digit) { return digit >= '0' && digit <= '9'; });
+}
+
 /// Resolves a named function symbol only at its exact project address and code address space.
 /// @param symbols Current symbol projection already captured from the pinned project query.
 /// @param target Exact direct-transfer target whose project function name is requested.
@@ -2240,7 +2255,9 @@ struct ImportedTailCallEvidence final {
 project_function_symbol_description(std::span<const core::Symbol> symbols, const core::Address& target) {
     const core::Symbol* selected = nullptr;
     for (const auto& symbol : symbols) {
-        if (symbol.kind != core::SymbolKind::function || symbol.name.empty() || !symbol.address ||
+        // A name-missing GZF row can be primary, but its display placeholder cannot name a C++ call target.
+        if (symbol.kind != core::SymbolKind::function || symbol.name.empty() || is_unnamed_project_symbol(symbol.name) ||
+            !symbol.address ||
             symbol.address->space != target.space || symbol.address->offset != target.offset)
             continue;
         const bool stronger_symbol =
@@ -2278,22 +2295,39 @@ project_function_identity_symbol_description(const std::optional<core::FunctionS
                                                   .space = target.space.name()};
 }
 
+/// Recognizes the default address-derived name so exact symbol aliases do not override user-defined names.
+/// @param name Function name from the current project snapshot.
+/// @param address Exact code-entry offset encoded by the default name.
+/// @return True only when the complete hexadecimal suffix equals the entry offset.
+[[nodiscard]] bool is_default_function_name_at(std::string_view name, std::uint64_t address) noexcept {
+    constexpr std::string_view prefix{"FUN_"};
+    if (!name.starts_with(prefix) || name.size() == prefix.size())
+        return false;
+    std::uint64_t named_address{};
+    const auto digits = name.substr(prefix.size());
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), named_address, 16);
+    return error == std::errc{} && end == digits.data() + digits.size() && named_address == address;
+}
+
 /// Builds symbol entries for exact direct transfers while leaving child-body discovery to FunctionProvider.
 /// @tparam FunctionResolver Callable that resolves one exact call target to its project function snapshot.
 /// @tparam DecodedResolver Callable that returns a cached decode only for direct transfers missing a listing target.
 /// @tparam SymbolResolver Callable that resolves an exact target through the pinned project symbol snapshot.
+/// @tparam ExactSymbolBatchResolver Callable that loads exact function aliases for selected targets in one batch.
 /// @param root_instructions Instructions already restricted to the selected function's candidate body.
 /// @param code_space Address space whose call targets can name local project functions.
 /// @param resolve_function Lookup that returns the function owning an exact call target, if present.
 /// @param resolve_decoded Lookup that decodes a root instruction only when listing flow omitted its exact target.
 /// @param resolve_symbol Lookup that supplies the exact project function symbol when no named function row exists.
+/// @param resolve_exact_symbols Bounded lookup for aliases of targets with empty or address-derived function names.
 /// @return One entry-address-ordered function symbol for each distinct named direct callee or tail target.
-template <typename FunctionResolver, typename DecodedResolver, typename SymbolResolver>
+template <typename FunctionResolver, typename DecodedResolver, typename SymbolResolver,
+          typename ExactSymbolBatchResolver>
 [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> direct_callee_symbol_descriptions(
     std::span<const core::Instruction* const> root_instructions, const core::AddressSpaceId& code_space,
-    FunctionResolver&& resolve_function, DecodedResolver&& resolve_decoded, SymbolResolver&& resolve_symbol) {
-    std::map<std::uint64_t, recode::decompiler::SymbolDescription> symbols_by_entry;
-    std::set<std::uint64_t> resolved_entries;
+    FunctionResolver&& resolve_function, DecodedResolver&& resolve_decoded, SymbolResolver&& resolve_symbol,
+    ExactSymbolBatchResolver&& resolve_exact_symbols) {
+    std::map<std::uint64_t, core::Address> targets_by_entry;
     for (const core::Instruction* instruction : root_instructions) {
         if (instruction == nullptr || instruction->flow.kind == core::FlowKind::indirect_branch ||
             instruction->flow.kind == core::FlowKind::indirect_call) {
@@ -2313,26 +2347,62 @@ template <typename FunctionResolver, typename DecodedResolver, typename SymbolRe
             target = direct_transfer_target(*instruction, code_space, std::invoke(resolve_decoded, *instruction));
         if (!target)
             continue;
-        if (!resolved_entries.insert(target->offset).second)
-            continue;
+        targets_by_entry.try_emplace(target->offset, *target);
+    }
 
-        // Exact function-entry lookup excludes direct branches into the middle of a function body.
-        const std::optional<core::FunctionSnapshot> function = std::invoke(resolve_function, *target);
-        if (function && function->key.entry == *target && !function->name.empty()) {
-            symbols_by_entry.insert_or_assign(
-                target->offset,
-                recode::decompiler::SymbolDescription{.address = target->offset,
-                                                      .name = function->name,
-                                                      .namespace_name = function->namespace_name,
-                                                      .kind = recode::decompiler::SymbolKind::function,
-                                                      .space = target->space.name()});
+    // Exact function-entry lookup excludes direct branches into the middle of a function body.
+    // Retain only the bounded identity needed by the symbol adapter, not each callee's potentially large body/CFG.
+    std::map<std::uint64_t, std::optional<recode::decompiler::SymbolDescription>> functions_by_entry;
+    std::vector<core::Address> alias_candidates;
+    for (const auto& [entry, target] : targets_by_entry) {
+        std::optional<core::FunctionSnapshot> function = std::invoke(resolve_function, target);
+        std::optional<recode::decompiler::SymbolDescription> function_symbol;
+        if (function && function->key.entry == target) {
+            const bool has_callable_name = !function->name.empty() && !is_unnamed_project_symbol(function->name);
+            if (!has_callable_name || is_default_function_name_at(function->name, target.offset))
+                alias_candidates.push_back(target);
+            if (has_callable_name)
+                function_symbol.emplace(recode::decompiler::SymbolDescription{
+                    .address = target.offset, .name = function->name, .namespace_name = function->namespace_name,
+                    .kind = recode::decompiler::SymbolKind::function, .space = target.space.name()});
+        }
+        functions_by_entry.emplace(entry, std::move(function_symbol));
+    }
+    // Resolve aliases together; per-callee symbol SQL queries would turn a caller into an N-query request.
+    const auto exact_aliases = std::invoke(resolve_exact_symbols, std::span<const core::Address>{alias_candidates});
+    std::map<std::uint64_t, recode::decompiler::SymbolDescription> exact_aliases_by_entry;
+    for (const auto& symbol : exact_aliases) {
+        if (symbol.kind == recode::decompiler::SymbolKind::function && !symbol.name.empty() &&
+            !is_unnamed_project_symbol(symbol.name))
+            exact_aliases_by_entry.try_emplace(symbol.address, symbol);
+    }
+
+    std::map<std::uint64_t, recode::decompiler::SymbolDescription> symbols_by_entry;
+    for (const auto& [entry, target] : targets_by_entry) {
+        const auto function = functions_by_entry.find(entry);
+        const auto exact_alias = exact_aliases_by_entry.find(target.offset);
+        const bool has_exact_alias = exact_alias != exact_aliases_by_entry.end() &&
+                                     exact_alias->second.space == target.space.name();
+        if (function != functions_by_entry.end() && function->second) {
+            if (!is_default_function_name_at(function->second->name, target.offset)) {
+                symbols_by_entry.insert_or_assign(entry, *function->second);
+            } else if (has_exact_alias && !is_default_function_name_at(exact_alias->second.name, target.offset)) {
+                symbols_by_entry.insert_or_assign(entry, exact_alias->second);
+            } else {
+                // Keep the stable address-derived identity if the bounded alias lookup has no named result.
+                symbols_by_entry.insert_or_assign(entry, *function->second);
+            }
             continue;
         }
-        const auto symbol = std::invoke(resolve_symbol, *target);
-        if (!symbol || symbol->address != target->offset || symbol->space != target->space.name() ||
-            symbol->kind != recode::decompiler::SymbolKind::function || symbol->name.empty())
+        if (has_exact_alias) {
+            symbols_by_entry.insert_or_assign(entry, exact_alias->second);
             continue;
-        symbols_by_entry.insert_or_assign(target->offset, *symbol);
+        }
+        const auto symbol = std::invoke(resolve_symbol, target);
+        if (symbol && symbol->address == target.offset && symbol->space == target.space.name() &&
+            symbol->kind == recode::decompiler::SymbolKind::function && !symbol->name.empty() &&
+            !is_unnamed_project_symbol(symbol->name))
+            symbols_by_entry.insert_or_assign(entry, *symbol);
     }
 
     std::vector<recode::decompiler::SymbolDescription> result;
@@ -2406,6 +2476,28 @@ identify_indirect_branch_storage_slots(std::span<const core::Instruction> instru
     auto result = *match;
     result.address = slot;
     return result;
+}
+
+/// Adapts focused pure-helper callers that have no exact project-symbol batch available.
+/// @tparam FunctionResolver Exact function-entry query used during direct-transfer discovery.
+/// @tparam DecodedResolver Cached decoder used when listing flow omitted a direct target.
+/// @tparam SymbolResolver Exact project symbol lookup when no function row exists.
+/// @param root_instructions Instructions already restricted to the selected function body.
+/// @param code_space Address space whose direct targets are resolved.
+/// @param resolve_function Exact project function-entry query.
+/// @param resolve_decoded Optional decode lookup for incomplete listing flow metadata.
+/// @param resolve_symbol Exact project symbol lookup for targets without a function row.
+/// @return Address-ordered direct callee symbols, without requesting alias pages.
+template <typename FunctionResolver, typename DecodedResolver, typename SymbolResolver>
+[[nodiscard]] std::vector<recode::decompiler::SymbolDescription> direct_callee_symbol_descriptions(
+    std::span<const core::Instruction* const> root_instructions, const core::AddressSpaceId& code_space,
+    FunctionResolver&& resolve_function, DecodedResolver&& resolve_decoded, SymbolResolver&& resolve_symbol) {
+    const auto no_exact_aliases = [](std::span<const core::Address>) {
+        return std::vector<recode::decompiler::SymbolDescription>{};
+    };
+    return direct_callee_symbol_descriptions(root_instructions, code_space, std::forward<FunctionResolver>(resolve_function),
+                                             std::forward<DecodedResolver>(resolve_decoded),
+                                             std::forward<SymbolResolver>(resolve_symbol), no_exact_aliases);
 }
 
 /// Finds indirect unconditional jumps whose p-code names an exact imported IAT cell.
@@ -3430,13 +3522,51 @@ public:
             }
         }
         evidence_.root_instruction_count = root_instruction_count;
+        const auto resolve_exact_direct_function_aliases = [&](std::span<const core::Address> addresses) {
+            if (addresses.empty())
+                return std::vector<recode::decompiler::SymbolDescription>{};
+            telemetry::Span alias_span{"decompiler.provider.direct_function_aliases", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "decompiler"};
+            alias_span.attribute("recode.decompiler.provider.direct_function_aliases.candidate_count",
+                                 static_cast<std::int64_t>(addresses.size()));
+            constexpr std::size_t alias_range_batch_size{64U};
+            std::vector<recode::decompiler::SymbolDescription> aliases;
+            aliases.reserve(addresses.size());
+            std::size_t query_batch_count{};
+            for (std::size_t batch_start = 0; batch_start < addresses.size(); batch_start += alias_range_batch_size) {
+                const std::size_t batch_size = std::min(alias_range_batch_size, addresses.size() - batch_start);
+                std::vector<core::AddressRange> exact_ranges;
+                exact_ranges.reserve(batch_size);
+                for (const core::Address& address : addresses.subspan(batch_start, batch_size))
+                    exact_ranges.emplace_back(address, address);
+                const auto symbols = query->symbols_of_kind_in_address_ranges(
+                    core::SymbolKind::function, std::span<const core::AddressRange>{exact_ranges});
+                if (!symbols)
+                    throw_listing_query_error("Unable to resolve exact direct-callee symbol aliases", symbols.error());
+                ++query_batch_count;
+                for (const core::Address& address : addresses.subspan(batch_start, batch_size)) {
+                    auto alias = project_function_symbol_description(*symbols, address);
+                    // Ordinary calls keep the same canonical name as their generated headers. Only an exact CFG
+                    // alias is relevant here because it selects special call lowering, not a general source rename.
+                    if (alias && is_guard_dispatch_function_name(alias->name, alias->namespace_name))
+                        aliases.push_back(std::move(*alias));
+                }
+            }
+            alias_span.attribute("recode.decompiler.provider.direct_function_aliases.query_batch_count",
+                                 static_cast<std::int64_t>(query_batch_count));
+            alias_span.attribute("recode.decompiler.provider.direct_function_aliases.resolved_count",
+                                 static_cast<std::int64_t>(aliases.size()));
+            alias_span.result(aliases.empty() ? "no_named_alias" : "exact_aliases_loaded");
+            return aliases;
+        };
         if (!pcode || scoped_instructions.empty()) {
             exception_stage = "imported_direct_callee_projection";
             direct_callee_symbols_ = direct_callee_symbol_descriptions(
                 std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
                 [&](core::Address target) { return query->function_at(std::move(target)); },
                 [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
-                [&](core::Address target) { return project_function_symbol_description(project_symbols, target); });
+                [&](core::Address target) { return project_function_symbol_description(project_symbols, target); },
+                resolve_exact_direct_function_aliases);
             return;
         }
         std::map<std::uint64_t, std::optional<core::DecodedInstruction>> decoded_instruction_cache;
@@ -3460,7 +3590,8 @@ public:
             std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
             [&](core::Address target) { return query->function_at(std::move(target)); },
             [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); },
-            [&](core::Address target) { return project_function_symbol_description(project_symbols, target); });
+            [&](core::Address target) { return project_function_symbol_description(project_symbols, target); },
+            resolve_exact_direct_function_aliases);
         const std::optional<std::uint64_t> terminal_instruction =
             scoped_instructions.empty()
                 ? std::nullopt
@@ -5433,11 +5564,14 @@ public:
              signature.calling_convention.name == "default") && signature.calling_convention.compiler_spec_id.empty();
         // An exact durable native prototype with concrete parameters can retain its inputs at its callers.
         // The architecture's default convention supplies the model when recovery did not name one.
-        const bool has_recovered_fixed_callee_inputs = has_callee_artifact_signature &&
-                                                        !signature.parameters.empty() &&
-                                                        !generated_signature_has_unclassified_parameters;
+        // A durable generated artifact records its complete formal list, including an intentionally empty list.
+        // Re-inferring caller registers for that exact zero-parameter target invents arguments that the callee does
+        // not consume and can recursively contaminate the caller's own generated signature.
+        const bool has_recovered_fixed_callee_inputs =
+            has_callee_artifact_signature && !generated_signature_has_unclassified_parameters;
         const bool projected_import_abi = imported_entry && found->external && found->key.entry == *imported_entry;
-        result.infer_inputs = imported_empty_prototype || generated_signature_has_unclassified_parameters ||
+        result.infer_inputs = (imported_empty_prototype && !has_callee_artifact_signature) ||
+                              generated_signature_has_unclassified_parameters ||
                               (non_authoritative_unknown_abi && !imported_thunk_has_fixed_parameters &&
                                !has_recovered_fixed_callee_inputs);
         if (projected_import_abi || has_forwarded_import || has_forwarded_external_callee)

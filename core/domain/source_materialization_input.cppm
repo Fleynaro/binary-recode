@@ -155,6 +155,9 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::string source;
     /// Canonical function name used for namespace wrapping.
     std::string function_name;
+    /// Target pointer width used only when the selected pointer descriptor omits its storage extent.
+    /// Zero keeps such pointer-field byte-slice repairs conservative.
+    std::uint32_t target_pointer_size{};
     /// Canonical namespace captured from the owning function snapshot.
     std::string function_namespace;
     /// True for member-function declarations that must remain outside namespace wrappers.

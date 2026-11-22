@@ -13,7 +13,10 @@ The project type provider recognizes Ghidra's reserved `DataType.DEFAULT` identi
 An imported local function with no body ranges has no instructions to lift. The service emits a clearly labeled compile-only empty C body with an `unsupported` warning so generated headers and sources remain buildable; this output does not represent recovered behavior. [`BodylessFunctionProducesCompileOnlySourceFallback`](tests/decompiler_service_provider_tests.cppm) covers the diagnostic and source shape. The behavior difference from Ghidra is recorded in [`GHIDRA_PORT.md`](GHIDRA_PORT.md).
 
 For Windows x64, the provider retains the compiler's CFG dispatch call-fixup across namespace projection and checks
-verified CFG destinations before small indirect-tail heuristics. Imported Windows `FARPROC` values remain
+verified CFG destinations before small indirect-tail heuristics. It checks exact function-symbol aliases for known
+direct targets in batches of at most 64 address ranges, selects only recognized dispatcher aliases, and does not use
+GZF missing-name display placeholders or rename ordinary callees. The `decompiler.provider.direct_function_aliases`
+span records candidate, batch and resolved counts when lookup is needed. Imported Windows `FARPROC` values remain
 unprototyped in native analysis so a saved empty signature cannot erase arguments at a resolved procedure call site.
 See [the port notes](GHIDRA_PORT.md#windows-cfg-dispatcher-calls) and the
 [provider tests](tests/decompiler_service_provider_tests.cppm).

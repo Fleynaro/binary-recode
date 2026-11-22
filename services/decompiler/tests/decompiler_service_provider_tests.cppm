@@ -3719,6 +3719,14 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
             .ordinal = static_cast<std::uint32_t>(index),
         });
     }
+    core::FunctionSnapshot zero_parameter_callee;
+    zero_parameter_callee.key = core::FunctionKey{core::EntityId{"zero-parameter-callee"},
+                                                  core::Address{code_space, 0x5100U}};
+    zero_parameter_callee.name = "zero_parameter_callee";
+    zero_parameter_callee.source = "fixture";
+    zero_parameter_callee.analysis_status = "ready";
+    zero_parameter_callee.body.add(core::AddressRange{zero_parameter_callee.key.entry,
+                                                       zero_parameter_callee.key.entry});
     core::Instruction tail_jump;
     tail_jump.key = core::InstructionKey{core::EntityId{"direct-tail-jump"}, root.key.entry};
     tail_jump.length = 5U;
@@ -3764,6 +3772,7 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
     drafts.push_back(core::events::function_state_changed(project_id, root, correlation));
     drafts.push_back(core::events::function_state_changed(project_id, target, correlation));
     drafts.push_back(core::events::function_state_changed(project_id, ordinary_callee, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, zero_parameter_callee, correlation));
     drafts.push_back(std::move(*listing_chunk));
     const auto committed = coordinator.commit(project_id, drafts);
     ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
@@ -3803,12 +3812,19 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
             ++ordinary_callee_signature_recovery_count;
             return std::optional<core::FunctionSignature>{ordinary_callee_signature};
         }
+        if (function.key.entity.value() == "zero-parameter-callee") {
+            core::FunctionSignature signature;
+            signature.return_type = core::DataTypeId{"type.void"};
+            signature.source = "generated_source";
+            return std::optional<core::FunctionSignature>{std::move(signature)};
+        }
         ADD_FAILURE() << "Unexpected signature recovery for " << function.key.entity.value();
         return std::optional<core::FunctionSignature>{};
     };
     QueryPrototypeProvider inferred{query, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
                                     {}, false, pcode, instruction_cache, recover_signature, false, false, 57U};
-    const std::array prototype_prefetch_entries{target.key.entry.offset, ordinary_callee.key.entry.offset};
+    const std::array prototype_prefetch_entries{target.key.entry.offset, ordinary_callee.key.entry.offset,
+                                                zero_parameter_callee.key.entry.offset};
     inferred.prefetch(prototype_prefetch_entries);
     const auto forwarded = inferred.prototype_at(root.key.entry.offset);
     ASSERT_TRUE(forwarded);
@@ -3839,6 +3855,14 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
     const auto cached_ordinary_callee = inferred.prototype_at(ordinary_callee.key.entry.offset);
     ASSERT_TRUE(cached_ordinary_callee);
     EXPECT_EQ(ordinary_callee_signature_recovery_count, 1U);
+
+    // The generated body has already classified this callee as zero-argument; treating arbitrary caller registers as
+    // new inputs would break its C++ call contract, while the unknown return must remain available from live RAX.
+    const auto recovered_zero_parameter_callee = inferred.prototype_at(zero_parameter_callee.key.entry.offset);
+    ASSERT_TRUE(recovered_zero_parameter_callee);
+    EXPECT_FALSE(recovered_zero_parameter_callee->infer_inputs);
+    EXPECT_TRUE(recovered_zero_parameter_callee->parameters.empty());
+    EXPECT_EQ(recovered_zero_parameter_callee->return_type, "type.undefined8");
 
     root_signature.source = "user";
     root.signature = root_signature;
@@ -5590,6 +5614,75 @@ TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesWithoutAcceptingIndirect
     EXPECT_EQ(symbols.front().namespace_name, "engine");
     EXPECT_EQ(symbols.front().space, "ram");
     EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
+}
+
+/// Refines a dispatcher identity without renaming ordinary callees or preferring higher-priority GZF placeholders.
+TEST(DecompilerServiceSymbolProvider, ExactFunctionAliasesDistinguishGuardDispatchFromSimilarTargets) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t dispatch_address{0xB3E0U};
+    constexpr std::uint64_t ordinary_address{0xB400U};
+    core::FunctionSnapshot dispatch_function;
+    dispatch_function.key.entry = core::Address{code_space, dispatch_address};
+    dispatch_function.name = "FUN_0000B3E0";
+    core::FunctionSnapshot ordinary_function;
+    ordinary_function.key.entry = core::Address{code_space, ordinary_address};
+    ordinary_function.name = "FUN_0000B400";
+    std::array<core::Instruction, 2U> instructions{};
+    instructions[0].flow.kind = core::FlowKind::call;
+    instructions[0].flow.target = dispatch_function.key.entry;
+    instructions[1].flow.kind = core::FlowKind::call;
+    instructions[1].flow.target = ordinary_function.key.entry;
+    const std::array<const core::Instruction*, 2U> instruction_pointers{
+        std::addressof(instructions[0]), std::addressof(instructions[1])};
+    std::size_t exact_alias_batches{};
+    std::size_t exact_alias_target_count{};
+    const std::array projected_symbols{
+        core::Symbol{.address = dispatch_function.key.entry, .name = "<unnamed symbol 24>",
+                     .kind = core::SymbolKind::function, .primary = true},
+        core::Symbol{.address = dispatch_function.key.entry, .name = "_guard_dispatch_icall",
+                     .kind = core::SymbolKind::function},
+        core::Symbol{.address = ordinary_function.key.entry, .name = "_unnamed_symbol_25",
+                     .kind = core::SymbolKind::function, .primary = true},
+        core::Symbol{.address = ordinary_function.key.entry, .name = "_unnamed_symbol_callback",
+                     .kind = core::SymbolKind::function},
+    };
+
+    const auto symbols = direct_callee_symbol_descriptions(
+        std::span<const core::Instruction* const>{instruction_pointers}, code_space,
+        [&](core::Address target) -> std::optional<core::FunctionSnapshot> {
+            if (target.offset == dispatch_address)
+                return dispatch_function;
+            if (target.offset == ordinary_address)
+                return ordinary_function;
+            return std::nullopt;
+        },
+        [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
+        [](core::Address) -> std::optional<recode::decompiler::SymbolDescription> { return std::nullopt; },
+        [&](std::span<const core::Address> targets) {
+            ++exact_alias_batches;
+            exact_alias_target_count = targets.size();
+            std::vector<recode::decompiler::SymbolDescription> result;
+            for (const auto& target : targets) {
+                if (auto alias = project_function_symbol_description(projected_symbols, target);
+                    alias && is_guard_dispatch_function_name(alias->name, alias->namespace_name))
+                    result.push_back(std::move(*alias));
+            }
+            return result;
+        });
+
+    ASSERT_EQ(symbols.size(), 2U);
+    EXPECT_EQ(exact_alias_batches, 1U);
+    EXPECT_EQ(exact_alias_target_count, 2U);
+    EXPECT_EQ(symbols[0].name, "_guard_dispatch_icall");
+    EXPECT_TRUE(is_guard_dispatch_function_name(symbols[0].name, symbols[0].namespace_name));
+    EXPECT_EQ(symbols[1].name, ordinary_function.name);
+    EXPECT_FALSE(is_guard_dispatch_function_name(symbols[1].name, symbols[1].namespace_name));
+    const auto ordinary_alias = project_function_symbol_description(projected_symbols, ordinary_function.key.entry);
+    ASSERT_TRUE(ordinary_alias);
+    EXPECT_EQ(ordinary_alias->name, "_unnamed_symbol_callback");
+    EXPECT_FALSE(project_function_symbol_description(std::span{projected_symbols}.first(1),
+                                                     dispatch_function.key.entry));
+    EXPECT_FALSE(is_default_function_name_at("FUN_0000B3E0", ordinary_address));
 }
 
 /// Loads target bodies only for control-flow edges; direct-call ABI data comes from symbol/prototype providers.

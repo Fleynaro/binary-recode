@@ -65,8 +65,11 @@ namespace {
 class FunctionExpressionTypes final {
 public:
     /// @param find_type Borrowed, bounded descriptor lookup, valid for this composition only.
+    /// @param target_pointer_size Native pointer width for this source target, or zero when unknown.
     explicit FunctionExpressionTypes(
-        const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type) : find_type_{find_type} {}
+        const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type,
+        std::size_t target_pointer_size = 0U)
+        : find_type_{find_type}, target_pointer_size_{target_pointer_size} {}
 
     /// Records one visible source root without doing lookups for unused names.
     /// @param name Exact emitted identifier, including its namespace for qualified globals.
@@ -200,8 +203,13 @@ public:
         if (field == nullptr || field->bit_size != 0U)
             return {};
         const auto* type = resolve_alias(field->type_id);
-        if (!type || type->kind != core::DataTypeKind::pointer ||
-            (type->size != 0U ? type->size : field->length) != width)
+        if (!type || type->kind != core::DataTypeKind::pointer)
+            return {};
+        const auto descriptor_width = type->size != 0U ? type->size : field->length;
+        // Some recovered pointer descriptors omit both their natural width and field extent. Their semantic pointer
+        // kind remains positive type evidence; accept only a slice matching the separately known target ABI width.
+        if (descriptor_width != 0U ? descriptor_width != width
+                                   : target_pointer_size_ == 0U || target_pointer_size_ != width)
             return {};
         return "decltype(" + std::string{receiver} + (through_pointer ? "->" : ".") + std::string{member} + ")";
     }
@@ -315,6 +323,8 @@ private:
 
     /// Borrowed identity lookup; no ownership of the project's descriptor cache.
     const std::function<const core::DataTypeDescriptor*(std::string_view)>& find_type_;
+    /// Known native pointer width; zero disables unknown-extent pointer repairs.
+    std::size_t target_pointer_size_{};
     /// Only names from selected parameters, locals, and resolved globals; released after this function.
     std::map<std::string, Root, std::less<>> roots_;
 };
@@ -811,7 +821,7 @@ public:
         // Match grouped composition: declaration-based repair must see C++ type tokens, not a native provider ID.
         static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(request.source));
         if (request.find_expression_type) {
-            FunctionExpressionTypes types{request.find_expression_type};
+            FunctionExpressionTypes types{request.find_expression_type, request.target_pointer_size};
             std::size_t remaining_expression_root_bytes = maximum_expression_root_bytes;
             for (const auto& root : request.expression_roots) {
                 if (root.name.size() > remaining_expression_root_bytes ||
@@ -3203,7 +3213,8 @@ private:
             }
         };
         std::set<std::string> implicit_global_declarations;
-        const auto remove_source_preamble = [&](std::string_view source) {
+        // Return address-cell evidence for this member only; a later member can declare a same-named local.
+        const auto remove_source_preamble = [&](std::string_view source, std::vector<std::string>& address_cells) {
             std::string body;
             std::istringstream lines{std::string{source}};
             std::string line;
@@ -3225,6 +3236,7 @@ private:
                                                                          suffix.size());
                         if (!name.empty() && TypeRendering::source_identifier(name) == name) {
                             implicit_global_declarations.emplace(declaration);
+                            address_cells.emplace_back(name);
                             continue;
                         }
                     }
@@ -3443,7 +3455,9 @@ private:
             }
             definition = GeneratedSourceTextBuilder::rewrite_nested_parameter_member_paths_in_function(
                 definition, signature, render_context);
-            definition = remove_source_preamble(definition);
+            std::vector<std::string> address_cells;
+            definition = remove_source_preamble(definition, address_cells);
+            std::ranges::sort(address_cells);
             static_cast<void>(SourceTextRewriter::rewrite_native_type_id_spellings(definition));
             constexpr std::size_t maximum_definition_bytes = 72U * 1024U * 1024U;
             std::vector<std::string> enum_index_variables;
@@ -3517,7 +3531,7 @@ private:
             };
             const std::function<const core::DataTypeDescriptor*(std::string_view)> find_expression_type =
                 find_type_by_identity_or_source_name;
-            FunctionExpressionTypes expression_types{find_expression_type};
+            FunctionExpressionTypes expression_types{find_expression_type, render_context.target_pointer_size};
             for (const auto& variable : mapped_function.variables)
                 expression_types.add(TypeRendering::source_identifier(variable.name), variable.type.value());
             if (signature)
@@ -3774,22 +3788,12 @@ private:
                     if (selected == nullptr || !is_enum_type(selected->type_id) || !render_context.source_type_spelling)
                         return std::string{};
                     return render_context.source_type_spelling(selected->type_id);
-                }, [&](auto receiver, auto member_name, bool pointer, std::size_t width) {
-                    const auto* selected = resolve_member(receiver, member_name, pointer);
-                    if (!selected || width != render_context.target_pointer_size || !render_context.source_type_spelling)
-                        return std::string{};
-                    auto id = std::string_view{selected->type_id};
-                    for (std::size_t i = 0; i < 16U && !id.empty(); ++i) {
-                        const auto* type = render_context.find_type(id);
-                        if (!type)
-                            break;
-                        if (type->kind == core::DataTypeKind::pointer)
-                            return render_context.source_type_spelling(selected->type_id);
-                        if (type->kind != core::DataTypeKind::typedef_type)
-                            break;
-                        id = type->element_type;
-                    }
-                    return std::string{};
+                 }, [&](auto receiver, auto member_name, bool pointer, std::size_t width) {
+                     // `decltype(member)` also works for anonymous pointer descriptors, which need not own a
+                     // name or a header. The selected field and slice width still have to prove a complete store.
+                     return width == render_context.target_pointer_size
+                                ? expression_types.pointer_field_cast(receiver, member_name, pointer, width)
+                                : std::string{};
                 }));
             static_cast<void>(SourceTextRewriter::rewrite_invalid_integral_reinterpret_casts(
                 definition, maximum_definition_bytes));
@@ -3819,7 +3823,8 @@ private:
                                       artifact->second->imported_function_calls}
                                 : std::span<const core::SourceMaterializationImportedFunctionCall>{},
                  [&expression_types](auto expression) { return expression_types.is_integral_member(expression); },
-                 [&expression_types](auto name) { return expression_types.is_pointer(name); }));
+                  [&expression_types](auto name) { return expression_types.is_pointer(name); }, address_cells,
+                  [&expression_types](auto spelling) { return expression_types.is_pointer_alias(spelling); }));
             const auto typed_parameters = typed_function_pointer_parameters(signature, render_context);
             static_cast<void>(SourceTextRewriter::rewrite_erased_indirect_calls(
                 definition, maximum_definition_bytes, typed_parameters));

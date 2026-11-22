@@ -122,9 +122,26 @@ public:
                 pointer_indirection.push_back(declarator.front());
                 declarator = trim(declarator.substr(1U));
             }
-            if (!is_identifier(declarator) || type.empty() ||
-                type.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:*& \t") !=
-                    std::string_view::npos ||
+            // ReCode spells recovered fixed arrays as re::array<T, N>; allow nested template arguments only
+            // within that generated type, not arbitrary expressions containing relational operators or commas.
+            constexpr std::string_view type_characters{"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:*& \t"};
+            const auto is_supported_type = [&] {
+                if (type.empty())
+                    return false;
+                if (type.find_first_not_of(type_characters) == std::string_view::npos)
+                    return true;
+                if (!type.starts_with("re::array<") && !type.starts_with("::re::array<"))
+                    return false;
+                std::size_t depth{};
+                for (const char ch : type) {
+                    if (ch == '<') ++depth;
+                    else if (ch == '>') { if (depth == 0U) return false; --depth; }
+                    else if (ch == ',') { if (depth == 0U) return false; }
+                    else if (type_characters.find(ch) == std::string_view::npos) return false;
+                }
+                return depth == 0U;
+            };
+            if (!is_identifier(declarator) || !is_supported_type() ||
                 std::ranges::find_if(result, [&](const DeclaredVariable& candidate) {
                     return candidate.name == declarator;
                 }) != result.end())
@@ -5741,15 +5758,16 @@ public:
         };
         std::vector<AssignmentEdit> assignment_edits;
         static_cast<void>(for_each_code_identifier(source, [&](std::size_t name_start, std::size_t name_end) {
+            const auto name = std::string_view{source}.substr(name_start, name_end - name_start);
             const auto variable = std::ranges::find(
-                local_variables, std::string_view{source}.substr(name_start, name_end - name_start),
-                &DeclaredVariable::name);
-            if (variable == local_variables.end() || variable->is_array ||
+                local_variables, name, &DeclaredVariable::name);
+            const bool address_cell = variable == local_variables.end() && std::ranges::binary_search(address_storage, name);
+            if (!address_cell && (variable == local_variables.end() || variable->is_array ||
                 (variable->type_spelling.find('*') == std::string::npos &&
-                 (!resolve_pointer_target || !resolve_pointer_target(variable->name))))
+                 (!resolve_pointer_target || !resolve_pointer_target(name)))))
                 return true;
             if (name_start != 0U && (is_identifier(source[name_start - 1U]) || source[name_start - 1U] == '.' ||
-                                     source[name_start - 1U] == '>'))
+                                     source[name_start - 1U] == '>' || source[name_start - 1U] == ':'))
                 return true;
             // This pass repairs stores into a pointer variable. A pointer identifier can also occur at the end
             // of an lvalue such as `*pointer = integer` or `*(integer_type*)object = address`; those stores target
@@ -5839,11 +5857,21 @@ public:
             if (statement_end == source.size() || statement_end == expression_start)
                 return true;
             const auto expression = std::string_view{source}.substr(expression_start, statement_end - expression_start);
-            if (!is_integral_expression(is_integral_expression, expression) || is_zero_integer_literal(expression))
+            if (address_cell) {
+                // The fallback has no declared pointee, so preserve the bits only when the complete RHS is a
+                // declared pointer. Do not reinterpret any integer computations or inferred function results.
+                const auto last = expression.find_last_not_of(" \t\r\n");
+                if (last == std::string_view::npos)
+                    return true;
+                const auto operand = expression.substr(0U, last + 1U);
+                if (!local_pointer_pointee(operand) && (!resolve_pointer_target || !resolve_pointer_target(operand)))
+                    return true;
+            } else if (!is_integral_expression(is_integral_expression, expression) || is_zero_integer_literal(expression)) {
                 return true;
+            }
             const auto first = expression.find_first_not_of(" \t\r\n");
             assignment_edits.push_back({expression_start, statement_end,
-                                        "reinterpret_cast<decltype(" + variable->name + ")>(" +
+                                         "reinterpret_cast<decltype(" + std::string{name} + ")>(" +
                                             std::string{expression.substr(first)} + ")"});
             return true;
         }));

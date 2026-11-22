@@ -1,12 +1,198 @@
 # Current Compiler Errors: test_analyzers_integration_no_pdb
 
-## Scope and Result
+## Task Statement
 
-The latest exact no-PDB round-three run selected **717 artifacts**, and the manifest build emitted **82 errors across 49 function translation units**, zero header errors, and **180 warnings**. The build did not succeed. The preceding round-two **115 errors / 56 units / 180 warnings** baseline remains intact below; round three removes 33 error instances and 7 affected units, with no new error identities and no warning-count change. Earlier 120/60/180, 131/67/177, 130/66, 132/67, 144/70, 187/89, 243/103, 260/110, and 328/120 inventories remain historical evidence, with 260/110 still labeled as the rejected IAT experiment.
+Run verification only: from the frontend checkout resolved by `scripts\show_project_paths.bat`, invoke exactly `pnpm run dev:extension:test_analyzers_integration_no_pdb`; force-decompile every internal function, regenerate every source file, and compile all files selected by the generated `materialized_sources.json` using the existing build tree and round-five procedure. Update this report with the fresh round-six totals, complete diagnostic locations, and compiler log while retaining round-five and older history. Do not edit implementation files. Round five reported 485 errors, including 464 `_unnamed_symbol_*` C3861 diagnostics, so compare the remaining diagnostics precisely against both round four and round five. The source is frozen: the alias filter now rejects GZF placeholder symbols and considers only real CFG aliases, so ordinary targets should use canonical declarations. The old round-five backend PID 41816 was already terminated. Check C: free space before and after large operations, use the existing build tree, preserve user data, and stop if disk space becomes unsafe. If the profile runner again reports `Unknown: ChildProcess.kill`, resolve the result with live project/backend checks rather than treating the runner message as proof of failure. Do not speculate on fixes or perform telemetry analysis unless blocked.
+
+## Latest Findings: Round Six
+
+**53 errors / 38 function translation units / 180 warnings** remain; all 464 round-five placeholder-name C3861 errors are absent. The manifest selected all 717 files, but compilation exited 1. This is **27 fewer errors than round four** and **432 fewer than round five**. Exact location and identity deltas follow. [Full round-six compiler log](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/no-pdb-round6-2026-11-22.log>).
+
+## Execution Timeline
+
+- The round-six verification began at `2026-11-22T20:56:16Z`. `scripts\show_project_paths.bat` resolved backend `C:\RE\re` and frontend `C:\RE\re-vscode`. Before the profile, C: had **7,844,171,776 bytes** free (about 7.30 GiB). `rpc-agent.bat discover` found no live instance; PID 41816 was not running, so no process was terminated.
+- Invoked the exact command `pnpm run dev:extension:test_analyzers_integration_no_pdb` once from `C:\RE\re-vscode`. As in round five, the command runner returned `Unknown: ChildProcess.kill` without a shell exit code or duration. Independent discovery found live backend instance `op_e083ab6d685d8030ad1f04da40427caa`, PID 53628, worktree `C:\RE\re`; its executable was 19,550,208 bytes with timestamp `2026-11-22T21:01:07.5247083Z`, newer than the observed frozen `decompiler_service.cppm` (`20:50:02Z`), `materialization_service.cppm` (`19:29:27Z`), and `source_text_rewriter.cppm` (`18:47:03Z`). `project/status` confirmed project `migration-project-664758088251100` open and analysis-ready at `C:\RE\projects\test_analyzers_integration_no_pdb`. Recursive search found zero `.pdb` files.
+- `workspace/load` returned the complete 395-function catalog. Forced native decompilation used five bounded `taskQueue/enqueueFunctions(forceNativeDecompilation=true)` requests of 80, 80, 80, 80, and 75 IDs. The backend accepted **343 internal functions**, skipped **52 external functions**, and reported zero unknown IDs. Eight `taskQueue/enqueueSourceFilePage(limit=100)` requests admitted **717/717** paths at project revision **4649**. After one 90-second wait, `taskQueue/status` reported zero active workers and zero pending, running, retry-wait, or failed tasks; decompilation readiness was true and pending functions was zero.
+- The preserved manifest selected `mode: all`, all headers, and no path rules. From the generated project root, `cmd.exe /d /c recode\build\build_materialized_sources.bat` ran once at `2026-11-22T21:11:03.6174067Z`, ended at `2026-11-22T21:11:16.3859810Z`, took **12.769 seconds**, selected all **717** paths, and exited **1**. The full transcript is [`no-pdb-round6-2026-11-22.log`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/no-pdb-round6-2026-11-22.log>) (138,324 bytes; timestamp `2026-11-22T21:11:15.8846246Z`). C: had **7,803,129,856 bytes** free before compilation and **7,490,850,816 bytes** after it; no cleanup or user-data deletion was performed.
+
+## Implementation Details
+
+This round changed no implementation, test, or generated source files in the source checkout. The profile rebuilt/launched the backend, the requested RPCs refreshed generated project artifacts under `C:\RE\projects\test_analyzers_integration_no_pdb\recode`, and the round-six compiler transcript was added beside the older round logs. Pre-existing staged and unstaged source changes were left untouched.
+
+Round six emitted **53 errors in 38 function `.cpp` translation units**, zero header errors, and **180 warning diagnostic lines**. It has 41 exact `(compiler code, relative source path, full message)` error groups. Counts and deltas:
+
+| Compiler code | Round four | Round five | Round six | Delta vs. round four | Delta vs. round five |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C2065 | 3 | 3 | 3 | 0 | 0 |
+| C2440 | 40 | 12 | 38 | -2 | +26 |
+| C2446 | 0 | 0 | 0 | 0 | 0 |
+| C2660 | 29 | 4 | 5 | -24 | +1 |
+| C2664 | 8 | 2 | 7 | -1 | +5 |
+| C3861 | 0 | 464 | 0 | 0 | -464 |
+| **Total errors** | **80** | **485** | **53** | **-27** | **-432** |
+| Warning diagnostic lines | 180 | 159 | 180 | 0 | +21 |
+| Affected function `.cpp` units | 49 | 180 | 38 | -11 | -142 |
+| Header errors | 0 | 0 | 0 | 0 | 0 |
+
+Exact identity comparison uses `(compiler code, relative source path, full compiler message)` and ignores line shifts. Against round four, **41 groups / 53 error instances** are retained, **24 groups / 27 instances** disappeared (two C2440, 24 C2660, and one C2664), and no new error identity appeared. Of the retained instances, 43 stayed at the same source location and ten moved. Against round five, **16 groups / 19 instances** are retained (17 exact locations and two moved); **341 groups / 466 instances** disappeared, comprising all 464 C3861 placeholder-name errors and two `_CallSettingFrame` C2660 errors; **25 new groups / 34 instances** appeared (26 C2440, three C2660, and five C2664). The two same-identity line shifts from round five are `FUN_140004384.cpp:194:29` to `:197:29` and `FUN_14000828C.cpp:51:12` to `:49:12`. No C3861 `_unnamed_symbol_*` error remains in round six.
+
+Every round-six error location follows. The complete compiler message for each entry is in the linked log.
+
+| Code | Complete generated source locations (line:column) |
+| --- | --- |
+| C2065 (3) | `functions/FUN_140001500/FUN_140001500.cpp(24,3)`; `functions/FUN_140001550/FUN_140001550.cpp(27,3)`; `functions/FUN_1400015D0/FUN_1400015D0.cpp(10,3)`. |
+| C2440 (38) | `FUN_140002B38.cpp(25,36)`; `FUN_140002E68.cpp(48,16)`; `FUN_140003C30.cpp(27,24)`; `FUN_140003CB0.cpp(30,26)`; `FUN_140004384.cpp(197,29)`; `FUN_1400046AC.cpp(26,14)`; `FUN_140004D44.cpp(55,24),(98,26)`; `FUN_140004FD0.cpp(17,26)`; `FUN_140005004.cpp(17,26)`; `FUN_1400052B0.cpp(18,26)`; `FUN_140005500.cpp(54,24),(95,26),(102,26),(142,32),(154,36),(161,34),(187,30)`; `FUN_1400063F4.cpp(14,24)`; `FUN_140006420.cpp(22,24)`; `FUN_140006484.cpp(26,24)`; `FUN_140006550.cpp(25,24)`; `FUN_140006690.cpp(39,51)`; `FUN_140007104.cpp(32,14),(36,35),(39,59)`; `FUN_14000828C.cpp(49,12)`; `FUN_14000868C.cpp(21,24)`; `FUN_140008AD0.cpp(12,12)`; `FUN_140008B20.cpp(12,12)`; `FUN_140008B80.cpp(12,12)`; `FUN_140009170.cpp(31,30),(47,35),(53,30)`; `FUN_140009708.cpp(33,31),(37,33)`; `FUN_14000A1BC.cpp(222,26)`; `FUN_14000A874.cpp(65,26)`. Each basename is under its matching `functions/<basename-without-.cpp>/` directory. |
+| C2660 (5) | `functions/FUN_14000327C/FUN_14000327C.cpp(9,3)`; `functions/FUN_14000418C/FUN_14000418C.cpp(105,11),(108,11)`; `functions/FUN_1400076EC/FUN_1400076EC.cpp(217,11)`; `functions/FUN_140009828/FUN_140009828.cpp(25,3)`. |
+| C2664 (7) | `functions/FUN_140001630/FUN_140001630.cpp(14,3)`; `functions/FUN_14000396C/FUN_14000396C.cpp(27,15)`; `functions/FUN_140003E08/FUN_140003E08.cpp(40,7),(113,5)`; `functions/FUN_1400059D0/FUN_1400059D0.cpp(23,15)`; `functions/FUN_140007558/FUN_140007558.cpp(35,5)`; `functions/FUN_140009828/FUN_140009828.cpp(34,3)`. |
+
+The 38 C2440 locations above are relative to the generated `recode/functions/` tree as well; the complete directory-qualified paths and exact diagnostics are preserved in the round-six transcript. Compiler messages remain symptoms only; this report does not infer a root cause or propose a fix.
+
+## Problems and Resolutions
+
+- The requested profile command returned `Unknown: ChildProcess.kill` without an exit status, so the command result remained ambiguous. A live RPC instance from the expected main-checkout executable, an open/ready intended project, fresh backend build timestamp, successful forced decompilation/source refresh, and manifest compilation independently verified the requested workflow. This is the same runner caveat documented in round five.
+- A first attempt to send all 395 function IDs in one `call-base64` command exceeded the Windows command-line length before making an RPC request. It was retried as five bounded pages; all 343 internal functions were accepted with zero unknown IDs.
+- The first diagnostic-comparison script used an invalid PowerShell `ForEach-Object path -Unique` form and emitted errors. The comparison was rerun with explicit path projection; the corrected result above reports exact groups, instances, and location shifts. These analysis-command failures did not alter the build or generated project data.
+- The queue was still active at the first post-enqueue status check (50 running and three retry-wait tasks); after a fixed 90-second wait, a fresh status showed an idle queue and no failed work. No telemetry investigation was needed.
+
+## Validation
+
+- `scripts\show_project_paths.bat` — passed; resolved `C:\RE` and `C:\RE-vscode`.
+- `pnpm run dev:extension:test_analyzers_integration_no_pdb` — invoked exactly once from `C:\RE\re-vscode`; command runner returned `Unknown: ChildProcess.kill`. Independent project/backend checks passed as described above.
+- `project/status` — open and analysis-ready target project; operation `op_ad3d4ee3118044d39e480ddde9a7f773`, trace `7b9d01648c7583ec9f9b3418fe0241ca`.
+- `workspace/load` and forced `taskQueue/enqueueFunctions` pages — complete 395-function catalog; 343 accepted internal functions, 52 external skips, zero unknown IDs. Final `taskQueue/status` had `activeWorkers=0`, `pending=0`, `running=0`, `retryWait=0`, and `failed=0`.
+- Eight `taskQueue/enqueueSourceFilePage(limit=100)` pages — admitted all 717 paths at revision 4649; final queue status confirmed completion.
+- `cmd.exe /d /c recode\build\build_materialized_sources.bat` from `C:\RE\projects\test_analyzers_integration_no_pdb` — selected all 717 manifest paths; exited 1 with 53 errors, zero header errors, and 180 warning diagnostic lines. Full output: [`no-pdb-round6-2026-11-22.log`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/no-pdb-round6-2026-11-22.log>).
+- Recursive `*.pdb` search — zero files found in the target project. Disk checks recorded about 7.30 GiB free before the profile, 7.27 GiB before compilation, and 6.98 GiB after compilation.
+- Grafana/Tempo were not used. No failed backend RPC or diagnostic blocker required telemetry analysis.
+
+## Performance and Process Reflection
+
+From the supplied task-start timestamp `20:56:16Z` through final report editing and validation, total wall time was **approximately 19 minutes**. Compilation completed at `21:11:16.386Z`, approximately **15 minutes** after task start. The profile runner exposed no command duration or exit status; the rebuilt backend executable timestamp was `21:01:07.525Z`, but that is not treated as the profile's exact duration. The forced-decompilation and source-refresh queue settled after one **90-second** fixed wait. The materialized-source compile ran once for **12.769 seconds**. Exact durations for RPC calls, inspection, report comparison, and report editing were not exposed. The bulk-enqueue command-line-length failure and first comparison-script syntax failure returned without usable duration metrics. No tests beyond the requested integrated profile and generated-source compiler verification were run; no full-project build or test suite was appropriate. No parallel-agent/worktree conflicts or merges occurred, and no user data was deleted. For a repeat, chunk the function-ID request before invoking the Windows RPC wrapper and use property projection directly in the first comparison script.
+
+## Final Outcome
+
+The exact requested profile was invoked, all **343/343** internal functions were force-decompiled, all **717/717** generated paths were refreshed, and all 717 manifest-selected files were compiled. Compilation failed with **53 errors in 38 function translation units**, no header errors, and 180 warning lines. The report now contains the exact round-six locations, full-log link, and comparisons with both rounds four and five; prior histories are retained below. No implementation changes or speculative fixes were made.
+
+### Original Round-Five Task Statement
+
+Run the explicitly requested full no-PDB integrated verification without editing implementation or source files. Locate the paired frontend checkout with `scripts\show_project_paths.bat`, invoke exactly `pnpm run dev:extension:test_analyzers_integration_no_pdb`, redecompile and refresh all generated artifacts from the backend built in the main checkout, and compile every translation unit selected by the generated project's `materialized_sources.json` configured from [`materialized_sources.json.in`](../sdk/patch/materialized_sources.json.in). Update this existing compiler report, preserve its historical content and any staged/user changes, and distinguish the fresh result from the retained round-four snapshot. Record the exact commands and available timings, profile/setup outcomes, refresh status, complete compiler counts/categories and affected source locations, and any new trace/operation IDs. Do not use Grafana/Tempo absent a live diagnostic blocker.
+
+## Round-Five Execution Timeline (Historical)
+
+- The verification turn began at `2026-11-22T19:59:50Z`. [`scripts/show_project_paths.bat`](../scripts/show_project_paths.bat) resolved backend `C:\RE\re` and frontend `C:\RE\re-vscode`.
+- Invoked `pnpm run dev:extension:test_analyzers_integration_no_pdb` once from `C:\RE\re-vscode`. The command runner returned `Unknown: ChildProcess.kill` without an exit code or elapsed time. Independent process/RPC checks found the newly launched no-PDB VS Code window, backend PID 41816 from `C:\RE\re\build\recode-backend.exe`, and the requested open, analysis-ready project `migration-project-664758088251100` at `C:\RE\projects\test_analyzers_integration_no_pdb`.
+- `workspace/load` identified 395 catalog functions and backend build timestamp `2026-11-22T20:01:00Z`. The executable's filesystem timestamp was `2026-11-22 20:04:17Z`; the final `services/decompiler/decompiler_service.cppm` filesystem timestamp was `2026-11-22 20:03:48Z`. The executable timestamp is newer than that source revision. A recursive project glob found no `.pdb` files.
+- Forced native decompilation admitted all **343/343** internal functions (zero skipped external, zero unknown). Eight bounded `taskQueue/enqueueSourceFilePage(limit=100)` requests refreshed **717/717** generated paths at project revision **4649**. The queue finished with zero active workers and zero pending, failed, retry-wait, or running work.
+- The generated manifest and source template both select `mode: all`, all headers, and no path exclusions. One `cmd.exe /d /c recode\build\build_materialized_sources.bat` compile ran from the project root at `2026-11-22T20:35:55.1367428Z`, ended `2026-11-22T20:36:07.0644200Z`, took **11.923 seconds**, and exited **1**. It selected all **717** files and wrote the full transcript to [`no-pdb-round5-2026-11-22.log`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/no-pdb-round5-2026-11-22.log>) (185,585 bytes; timestamp `2026-11-22 20:36:06Z`).
+
+## Round-Five Implementation Details (Historical)
+
+This was verification/report maintenance only. No implementation, test, or source files were edited. Generated test-project artifacts and the new compiler log were refreshed under `C:\RE\projects\test_analyzers_integration_no_pdb\recode`; the existing round-four log and report section were retained. The complete transcript contains every diagnostic's generated source path, line, column, and compiler message.
+
+The fresh round-five build emitted **485 errors in 180 function `.cpp` translation units**, no header errors, and **159 warning diagnostic lines**. Error categories are:
+
+| Compiler code | Round five | Retained round four | Delta | Category |
+| --- | ---: | ---: | ---: | --- |
+| C2065 | 3 | 3 | 0 | Undeclared identifiers |
+| C2440 | 12 | 40 | -28 | Invalid conversions/casts |
+| C2446 | 0 | 0 | 0 | Invalid comparisons |
+| C2660 | 4 | 29 | -25 | Function arity mismatch |
+| C2664 | 2 | 8 | -6 | Invalid argument conversions |
+| C3861 | 464 | 0 | +464 | Identifier not found |
+| **Total errors** | **485** | **80** | **+405** | |
+| Warnings | 159 | 180 | -21 | |
+| Affected function `.cpp` units | 180 | 49 | +131 | |
+| Header errors | 0 | 0 | 0 | |
+
+All **464 C3861** diagnostics are unresolved `_unnamed_symbol_*` names. Their complete 464 source locations, including line and column, are in the linked transcript at its diagnostic lines 12-651; all error locations in the transcript are under generated function `.cpp` paths. The remaining locations are:
+
+| Compiler code | Complete affected source locations |
+| --- | --- |
+| C2065 (3) | `FUN_140001500.cpp(24,3)`; `FUN_140001550.cpp(27,3)`; `FUN_1400015D0.cpp(10,3)`. |
+| C2440 (12) | `FUN_140002B38.cpp(25,36)`; `FUN_140004384.cpp(194,29)`; `FUN_140006690.cpp(39,51)`; `FUN_140007104.cpp(32,14)`, `(36,35)`, `(39,59)`; `FUN_14000828C.cpp(51,12)`; `FUN_140008AD0.cpp(12,12)`; `FUN_140008B20.cpp(12,12)`; `FUN_140008B80.cpp(12,12)`; `FUN_140009708.cpp(33,31)`, `(37,33)`. |
+| C2660 (4) | `FUN_14000418C.cpp(105,11)`, `(108,11)`; `FUN_14000828C.cpp(51,21)`; `FUN_140008500.cpp(60,7)`. |
+| C2664 (2) | `FUN_14000396C.cpp(27,15)`; `FUN_1400059D0.cpp(23,15)`. |
+
+The C2065 names are `heap_published_object`, `heap_graph_published`, and `output_only_global`. The C2660 messages are two four-argument `acrt::LCMapStringA` calls and two three-argument `_CallSettingFrame` calls. The C2664 messages are an argument-2 `uintptr_t`-to-`uint8_t **` mismatch and an argument-1 `int8`-to-`void *` mismatch. Compiler symptoms are recorded without assigning root causes. Round four remains a separate, retained snapshot and is not the fresh result for this backend revision.
+
+## Round-Five Problems and Resolutions (Historical)
+
+- The exact integrated profile's command runner returned `Unknown: ChildProcess.kill`, so its shell exit status and total duration are unavailable. The expected VS Code project window and a live backend from the main checkout were independently confirmed; fresh backend RPCs, decompilation, source refresh, and manifest compilation then completed as recorded above.
+- The first UTC clock probe used unsupported Windows PowerShell 5.1 syntax (`Get-Date -AsUTC -Format o`). It failed immediately; timestamps thereafter used `[DateTime]::UtcNow`.
+- A first log-counting script attempted `rg` from PowerShell, where `rg` was not available on `PATH`; it failed immediately. The diagnostic counts and grouped source locations were recomputed from the retained transcript with `Select-String` and regular-expression matching. No source or prior report content was reverted.
+
+## Round-Five Validation (Historical)
+
+- `scripts\show_project_paths.bat` — passed; resolved the paired checkouts.
+- `pnpm run dev:extension:test_analyzers_integration_no_pdb` — invoked once from the frontend checkout; the runner returned the `Unknown: ChildProcess.kill` setup/exit ambiguity noted above, while independent checks confirmed the requested window, project readiness, and live main-checkout backend.
+- Runtime `project/status`, `workspace/load`, and `taskQueue/status` — confirmed the intended open/ready project, current catalog, and idle queue. Forced decompilation accepted 343 internal functions; eight refresh pages admitted 717 generated files at revision 4649.
+- `cmd.exe /d /c recode\build\build_materialized_sources.bat` — invoked once from the generated project root; all 717 configured files selected; failed compilation with 485 errors, zero header errors, and 159 warning diagnostic lines. Full output is retained in the linked round-five log.
+- Recursive `**/*.pdb` glob in the generated project — no files found.
+- Grafana/Tempo were not used because the live execution produced no diagnostic blocker requiring telemetry investigation. Newly observed RPC IDs were `op_85f23227536c473f8eedf4dfd8987bdc` / `39e950a7fe9e9b208f617ea3fa9ff6a1` (project status), `op_454474f61c4243e688f6ad3f900b4b88` / `5c94542cce0dfe81a891704849fb0a37` (queue status), `op_1abfc76598ba437795c2d71ca1b37276` / `9bf8d3cb2a25a0a3de06db84e850e41f` (workspace build metadata), and `op_cc5f65120ec64904bf2f8e0bf70ef3d7` / `780ebf147308e580996084f19b7abe3e` (final queue status). No failed RPC response required trace diagnosis.
+
+## Round-Five Performance and Process Reflection (Historical)
+
+The elapsed wall time from the supplied turn-start timestamp (`19:59:50Z`) to manifest compile completion (`20:36:07Z`) was approximately **36 minutes 17 seconds**. The integrated profile's own duration and exit code were not exposed by the command runner; its backend build completion time is inferred only from the executable's `20:04:17Z` filesystem timestamp. The forced native decompilation and source refresh proceeded asynchronously; an explicit **60-second** wait was used once before checking the final idle queue. The manifest compiler ran once and took **11.923 seconds**. Investigation and RPC verification occupied the remaining elapsed interval; exact per-RPC durations were not available. Report editing was limited to this existing report and its time was not separately measured. No focused unit or integration tests were run because this task requested full integrated/compiler verification only. The runner error and initial unavailable `rg` command were tooling limitations, not product-test failures. Concurrent backend source work was preserved; there were no merges, rebases, or source-file edits by this verification.
+
+## Round-Five Final Outcome (Historical)
+
+The exact requested integrated profile launched the expected no-PDB project/backend, and all 343 internal functions plus all 717 generated source paths were freshly decompiled/refreshed before compilation. The 717-file generated target did **not** compile: fresh round five has 485 errors across 180 function translation units, including a new dominant C3861 category. The old round-four record remains explicitly historical below. Only this report and generated project/build outputs were changed; implementation/source changes were intentionally omitted. No root-cause diagnosis or fixes were in scope.
+
+## Prior Round-Five Scope and Result
+
+The latest fresh round-five no-PDB run selected **717 artifacts** and emitted **485 errors across 180 function translation units**, zero header errors, and **159 warning diagnostic lines**. The build did not succeed. These are fresh-revision results from the executable observed in the main checkout; they do not replace or revise the retained round-four snapshot below. Earlier 80/49/180 (round four), 82/49/180 (round three), 115/56/180, 120/60/180, 131/67/177, 130/66, 132/67, 144/70, 187/89, 243/103, 260/110, and 328/120 inventories remain historical evidence, with 260/110 still labeled as the rejected IAT experiment.
 
 The project has no PDB. The no-PDB Ghidra reports at [`tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb`](../tests/ghidra_analysis_oracle/data/report/analyzers_integration_no_pdb) are comparison evidence, not a requirement that oracle output itself compile. Error groups are compiler symptoms, not asserted root causes.
 
-## Latest Verification: 2026-11-22 17:57 UTC (Round-Three Exact No-PDB Verification)
+## Retained Round-Four Snapshot: 2026-11-22 19:12 UTC (Exact No-PDB Verification)
+
+### Fresh Profile And Regeneration
+
+At invocation, `runtime/rpc/rpc-agent.bat discover` returned no live ReCode instance and PID 25416 was absent; no process termination was needed. From `C:\RE\re-vscode`, the exact command `pnpm run dev:extension:test_analyzers_integration_no_pdb` was invoked once. Its wrapper returned `Unknown: ChildProcess.kill`; independent checks verified the rebuilt `C:\RE\re\build\recode-backend.exe` at **19,543,552 bytes**, timestamped **2026-11-22 18:59:25 UTC**, new PID 23964, and RPC instance `op_acf662b55ab705a70457c77067dba3b1` for worktree `C:\RE\re`. The binary is newer than frozen inputs `materialization_service.cppm` (18:35:59 UTC) and `source_text_rewriter.cppm` (18:47:03 UTC). The intended project `migration-project-664758088251100` was open/analysis-ready at `C:\RE\projects\test_analyzers_integration_no_pdb`; recursive project search found zero `.pdb` files.
+
+Four bounded `workspace/load` pages returned 395 functions. Forced native decompilation accepted **343/343** unique internal functions (zero external skipped, zero unknown), and the latest task records verified all 343 completed after the new binary timestamp. Eight bounded `taskQueue/enqueueSourceFilePage(limit=100)` requests admitted all **717** generated paths at revision 4649 (seven pages of 100 and one of 17). All eight refresh coordinators completed, and the queue was idle.
+
+The same project manifest [`materialized_sources.json`](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/materialized_sources.json>) remained `mode: all`, `includeAllHeaders: true`, and without path rules. `cmd.exe /d /c recode\build\build_materialized_sources.bat` ran once from `C:\RE\projects\test_analyzers_integration_no_pdb`, selected all **717** manifest files, exited **1** in **12.770 seconds**, and wrote `C:\RE\projects\test_analyzers_integration_no_pdb\recode\build\no-pdb-round4-2026-11-22.log` (77,145 bytes, 19:12:29 UTC). The single disk check immediately before this build showed **24,107,941,888 bytes free on C:**. No files were cleaned; all prior round logs remain intact.
+
+### Compiler Delta From Round Three
+
+Round four reports **80 errors in 49 function `.cpp` translation units**, zero header errors, and **180 warnings**. Exact `(code,file,message)` groups are 65 versus round three's 66, with one added and two removed identities. Code counts:
+
+| Compiler code | Round four | Round-three baseline | Delta |
+| --- | ---: | ---: | ---: |
+| C2065 | 3 | 3 | 0 |
+| C2440 | 40 | 43 | -3 |
+| C2446 | 0 | 0 | 0 |
+| C2660 | 29 | 29 | 0 |
+| C2664 | 8 | 7 | +1 |
+| **Total errors** | **80** | **82** | **-2** |
+| Warnings | 180 | 180 | 0 |
+| Affected function `.cpp` units | 49 | 49 | 0 |
+| Header errors | 0 | 0 | 0 |
+
+The requested pointer-boundary changes are partial:
+
+| Change | Round-three diagnostic | Round-four evidence |
+| --- | --- | --- |
+| `uintptr_t` to `re::array<undefined1,32> *` stores | Two `C2440`s at `FUN_140003E08.cpp:44:15` and `80:15`. | Both store `C2440`s disappeared. Two calls to `FUN_140005c80` in the same file still produce `C2664` because their first argument remains `uintptr_t`, not `re::array<undefined1,32> *`. |
+| Reverse array to integer store | `C2440` converting `undefined8 [4]` to `uintptr_t` at `FUN_140008D50.cpp:54:21`. | No longer emitted. |
+| `FUN_140006690` exception-record field | `C2440` assigning `re::subpiece::Result` to `excpt_h::EXCEPTION::RECORD *`. | Still present at `FUN_140006690.cpp:39:51`. |
+
+The one new exact diagnostic is `C2664` at `FUN_140001630.cpp:14:3`: argument 1 is `int4 *`, but `FUN_140002200` expects `undefined1 *`. The two `re::array` store fixes plus the reverse array-to-integer fix remove **three `C2440` instances**; the unrelated new `C2664` leaves the total down by two. No `C2446` errors remain. The generated no-PDB project still does not compile, and no product source or manifest was modified by this verification.
+
+### Round Log Index
+
+| Evidence round | Errors / function units / warnings | Full compiler log |
+| --- | --- | --- |
+| Previous 131-error baseline | 131 / 67 / 177 | `no-pdb-baseline-2026-11-22.log` |
+| Round one | 120 / 60 / 180 | `no-pdb-round1-2026-11-22.log` |
+| Round two | 115 / 56 / 180 | `no-pdb-round2-2026-11-22.log` |
+| Round three | 82 / 49 / 180 | `no-pdb-round3-2026-11-22.log` |
+| Round four | 80 / 49 / 180 | `no-pdb-round4-2026-11-22.log` |
+| Fresh round five | 485 / 180 / 159 | `no-pdb-round5-2026-11-22.log` |
+| Fresh round six | 53 / 38 / 180 | `no-pdb-round6-2026-11-22.log` |
+
+## Prior Verification: 2026-11-22 17:57 UTC (Round-Three Exact No-PDB Verification)
 
 ### Fresh Profile And Regeneration
 

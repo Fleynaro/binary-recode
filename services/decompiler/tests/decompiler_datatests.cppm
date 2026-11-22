@@ -5187,6 +5187,47 @@ TEST(DecompilerDatatests, PortedDirectTailThunkPreservesUnstoredForwardedParamet
     expect_excludes(result.c_source, "callreturn_unstored_target()");
 }
 
+/// Preserves a constant register argument on a multi-instruction direct tail transfer.
+TEST(DecompilerDatatests, DirectTailTransferCarriesRegisterConstantsIntoCalleeArguments) {
+    const std::uint64_t entry = 0x485480U;
+    const std::uint64_t child = entry + 0x20U;
+    std::vector<std::uint8_t> image(0x21U, 0x90U);
+    write_fixture_bytes(image, 0U, {0xB9U, 0x01U, 0x00U, 0x00U, 0x00U}); // mov ecx, 1
+    write_fixture_bytes(image, 5U, {0xBAU, 0x02U, 0x00U, 0x00U, 0x00U}); // mov edx, 2
+    write_fixture_bytes(image, 10U, {0x45U, 0x33U, 0xC0U});             // xor r8d, r8d
+    write_fixture_bytes(image, 13U, {0xE9U, 0x0EU, 0x00U, 0x00U, 0x00U}); // jmp child
+    write_fixture_bytes(image, 0x20U, {0xC3U});                           // child: ret
+
+    auto root_prototype = make_prototype(
+        "__fastcall", "void", std::nullopt,
+        {PrototypeParameterDescription{"first", "uint4", {}},
+         PrototypeParameterDescription{"second", "uint4", {}}});
+    root_prototype.infer_inputs = false;
+    auto target_prototype = make_prototype(
+        "__fastcall", "void", std::nullopt,
+        {PrototypeParameterDescription{"first", "uint4", {}},
+         PrototypeParameterDescription{"second", "uint4", {}},
+         PrototypeParameterDescription{"third", "uint4", {}}});
+    target_prototype.infer_inputs = false;
+
+    auto metadata = make_metadata(
+        {{entry, "tail_constant_root", ""}, {child, "tail_constant_target", ""}},
+        {integer_type("uint4", 4U, false)}, {{entry, root_prototype}, {child, target_prototype}});
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry + 13U, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"tail_constant_target", child, child + 1U}});
+
+    const DecompilationResult result = decompile_embedded(entry, std::move(image), 18U, "tail_constant_root",
+                                                         std::move(metadata));
+
+    expect_complete_analysis(result);
+    const std::string_view body = generated_function_body(result.c_source, "tail_constant_root");
+    expect_contains(body, "tail_constant_target(1,2,0)");
+}
+
 /// Uses CodeView's declared member offsets and size when the record is smaller than host-native tail padding.
 TEST(DecompilerDatatests, ProviderExplicitStructureLayoutPreservesPdbSizeAndOffsets) {
     const std::uint64_t entry = 0x485200;

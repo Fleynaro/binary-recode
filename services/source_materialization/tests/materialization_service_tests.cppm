@@ -2147,6 +2147,47 @@ TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFu
     EXPECT_NE(content.find("consume(DAT_401008);"), std::string::npos) << content;
 }
 
+/// Exercises the final grouped pass, where verified address cells are removed from the body preamble and native
+/// byte fields are converted to subpiece proxies. Neither step may discard the type evidence for later repairs.
+TEST(SourceMaterializationService, RepairsTypedStoresAfterGroupedPreambleExtraction) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.target_pointer_size = 8U;
+    input.types.push_back({.id = "type.recovered-record", .name = "native_record", .kind = core::DataTypeKind::structure,
+                           .size = 8U, .fields = {{.id = "field.link", .name = "link",
+                                                  .type_id = "type.unnamed-link", .length = 8U}}});
+    input.types.push_back({.id = "type.unnamed-link", .kind = core::DataTypeKind::pointer,
+                           .element_type = "type.recovered-record"});
+    const std::array record_types{std::string{"type.recovered-record"}};
+    input.generated_source_files.push_back(type_source_file("file.recovered-record", "types/native_record.h",
+                                                             record_types));
+    input.function_artifacts = {{"function.main",
+        "inline ::std::uintptr_t address_cell{};\n"
+        "void update(void) {\n"
+        "  re::array<undefined1, 32U>* buffer;\n"
+        "  void* live;\n"
+        "  native_record value;\n"
+        "  buffer = address_cell;\n"
+        "  address_cell = live;\n"
+        "  address_cell = address_cell + 1;\n"
+        "  value.link = raw._8_8_;\n"
+        "  value.link = raw._4_4_;\n"
+        "}\n"}};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& text = result->files.front().content;
+    EXPECT_TRUE(text.contains("buffer = reinterpret_cast<decltype(buffer)>(address_cell);")) << text;
+    EXPECT_TRUE(text.contains("address_cell = reinterpret_cast<decltype(address_cell)>(live);")) << text;
+    EXPECT_TRUE(text.contains("address_cell = address_cell + 1;")) << text;
+    EXPECT_TRUE(text.contains("value.link = reinterpret_cast<decltype(value.link)>(static_cast<uint8>(")) << text;
+    EXPECT_TRUE(text.contains("value.link = re::subpiece<4U, 4U>(raw);")) << text;
+}
+
 TEST(SourceMaterializationService, StripsArchivedNamespaceWithoutAddingProjectCollisionSuffix) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);

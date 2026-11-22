@@ -990,6 +990,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     const source::GeneratedFunctionArtifactBuildContext context{
         .materialization_service = std::addressof(function_materializer),
         .data_types = std::span<const core::DataTypeDescriptor>{metadata->data_types},
+        .target_pointer_size = target_pointer_size(),
         .namespace_path_mappings = function_source_text_context.namespace_path_mappings,
         .data_objects = std::span<const core::DataObject>{*selected_data_objects},
         .symbols = std::span<const core::Symbol>{function_global_symbols},

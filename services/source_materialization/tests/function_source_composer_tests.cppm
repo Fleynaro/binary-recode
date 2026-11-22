@@ -125,19 +125,22 @@ TEST(SourceMaterializationFunctionSource, RewritesVerifiedImportsAtTheTranslatio
 }
 
 /// Ordinary function publication must use canonical parameter and global types before writing a standalone file.
-/// The scenario covers a pointer alias parameter, a native stable-ID local, and both matching and partial-width
-/// byte stores to an aliased pointer field.
+/// The scenario covers a pointer alias parameter, an unsized pointer field proven by the target ABI, a native local,
+/// and rejection of partial-width byte stores even when the destination is pointer-typed.
 TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversions) {
     const service::SourceMaterializationService renderer;
     const std::array types{
         core::DataTypeDescriptor{.id = "address", .name = "uint8", .kind = core::DataTypeKind::unsigned_integer},
         core::DataTypeDescriptor{.id = "ptr", .name = "address_ptr", .kind = core::DataTypeKind::pointer, .size = 8,
                                  .element_type = "address"},
+        core::DataTypeDescriptor{.id = "unsized_ptr", .name = "unsized_address_ptr",
+                                 .kind = core::DataTypeKind::pointer, .element_type = "address"},
         core::DataTypeDescriptor{.id = "alias", .name = "Handle", .kind = core::DataTypeKind::typedef_type,
                                  .element_type = "ptr"},
         core::DataTypeDescriptor{.id = "entry", .name = "Entry", .kind = core::DataTypeKind::structure,
                                  .fields = {{.name = "value", .type_id = "address"},
-                                            {.name = "pointer", .type_id = "alias"}}},
+                                            {.name = "pointer", .type_id = "alias"},
+                                            {.name = "unsized_pointer", .type_id = "unsized_ptr"}}},
         core::DataTypeDescriptor{.id = "row", .name = "entry_ptr", .kind = core::DataTypeKind::pointer,
                                  .element_type = "entry"},
         core::DataTypeDescriptor{.id = "table", .name = "entries", .kind = core::DataTypeKind::array,
@@ -151,10 +154,13 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
                      "  platform::Use(reinterpret_cast<Handle>(123U), entry->value);\n"
                      "  platform::Use(out, entry->pointer);\n"
                      "  entry->pointer = re::subpiece<0U, 8U>(data);\n"
+                     "  entry->unsized_pointer = re::subpiece<8U, 8U>(data);\n"
+                     "  entry->unsized_pointer = re::subpiece<0U, 4U>(data);\n"
                      "  entry->pointer = re::subpiece<0U, 4U>(data);\n"
                      "  entry->value = re::subpiece<0U, 8U>(data);\n"
                      "}";
     request.function_name = "f";
+    request.target_pointer_size = 8U;
     request.expression_roots = {{"out", "alias"}, {"entry", "row"}, {"data::entries", "table"}};
     request.find_expression_type = [&types](auto id) -> const core::DataTypeDescriptor* {
         const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
@@ -177,6 +183,10 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
     EXPECT_TRUE(result->source.contains(
         "entry->pointer = reinterpret_cast<decltype(entry->pointer)>(static_cast<uint8>(re::subpiece<0U, 8U>(data)));"))
         << result->source;
+    EXPECT_TRUE(result->source.contains(
+        "entry->unsized_pointer = reinterpret_cast<decltype(entry->unsized_pointer)>(static_cast<uint8>(re::subpiece<8U, 8U>(data)));"))
+        << result->source;
+    EXPECT_TRUE(result->source.contains("entry->unsized_pointer = re::subpiece<0U, 4U>(data);")) << result->source;
     EXPECT_TRUE(result->source.contains("entry->pointer = re::subpiece<0U, 4U>(data);")) << result->source;
     EXPECT_TRUE(result->source.contains("entry->value = re::subpiece<0U, 8U>(data);")) << result->source;
 }
