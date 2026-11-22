@@ -1134,8 +1134,11 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     })) << global_dependents.stringify();
     const auto global_before = service().handle("global/get", object({{"globalId", global_id}}));
     const auto original_path = global_before.at("relativePath").string();
+    const auto original_definition_path = global_before.at("definitionPath").string();
     ASSERT_FALSE(original_path.empty());
+    ASSERT_FALSE(original_definition_path.empty());
     const std::string moved_path{"globals/custom/engine_state.h"};
+    const std::string moved_definition_path{"globals/custom/engine_state.cpp"};
     const auto location_params = [&](std::string_view path) {
         return object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "declaration"},
                        {"relativePath", std::string{path}}});
@@ -1147,6 +1150,10 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         }
     } restore_global_location{[&] {
         try {
+            static_cast<void>(service().handle(
+                "source/entity/location/set",
+                object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                        {"relativePath", original_definition_path}})));
             static_cast<void>(service().handle("source/entity/location/set", location_params(original_path)));
         } catch (...) {
         }
@@ -1202,6 +1209,28 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         return file.is_string() && file.string() == function_file->at("relativePath").string();
     })) << moved.stringify();
 
+    const auto moved_definition = service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                {"relativePath", moved_definition_path}}));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
+                  .at("definitionPath").string(),
+              moved_definition_path) << moved_definition.stringify();
+    const auto new_definition_file = project_root_ / "recode" / moved_definition_path;
+    std::ifstream new_definition_input{new_definition_file, std::ios::binary};
+    ASSERT_TRUE(new_definition_input) << new_definition_file.string();
+    const std::string new_definition_text{std::istreambuf_iterator<char>{new_definition_input},
+                                          std::istreambuf_iterator<char>{}};
+    EXPECT_NE(new_definition_text.find(global_marker), std::string::npos) << new_definition_text;
+    new_definition_input.close();
+
+    const auto restored_definition = service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                {"relativePath", original_definition_path}}));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
+                  .at("definitionPath").string(),
+              original_definition_path) << restored_definition.stringify();
     const auto restored = service().handle("source/entity/location/set", location_params(original_path));
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               original_path);

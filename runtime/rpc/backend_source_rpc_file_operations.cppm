@@ -1395,15 +1395,27 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
                 default_layout.relative_path = default_path;
                 default_layout.kind = core::GeneratedSourceFileKind::implementation;
             }
+            std::vector<core::GeneratedSourceFileMember> declaration_definitions;
             for (const auto& declaration_member : declaration_owner->members)
                 if (declaration_member.entity_kind == core::GeneratedSourceEntityKind::global &&
-                    declaration_member.role == core::GeneratedSourceEntityRole::declaration) {
-                    const core::GeneratedSourceFileMember definition_member{
-                        core::GeneratedSourceEntityKind::global, declaration_member.entity_id,
-                        core::GeneratedSourceEntityRole::definition};
-                    if (std::ranges::find(default_layout.members, definition_member) == default_layout.members.end())
+                    declaration_member.role == core::GeneratedSourceEntityRole::declaration)
+                    declaration_definitions.push_back({core::GeneratedSourceEntityKind::global,
+                                                       declaration_member.entity_id,
+                                                       core::GeneratedSourceEntityRole::definition});
+            if (!declaration_definitions.empty()) {
+                const auto definition_owners = snapshot->generated_source_member_owners(declaration_definitions);
+                if (!definition_owners)
+                    throw RpcError{-32001, "Unable to inspect existing global definition owners: " +
+                                               definition_owners.error().message};
+                for (const auto& definition_member : declaration_definitions) {
+                    const bool already_owned = std::ranges::any_of(*definition_owners, [&](const auto& owner) {
+                        return owner.member == definition_member;
+                    });
+                    if (!already_owned &&
+                        std::ranges::find(default_layout.members, definition_member) == default_layout.members.end())
                         default_layout.members.push_back(definition_member);
                 }
+            }
             if (!existing_default->has_value() ||
                 default_layout.members.size() != existing_default->value().members.size()) {
                 const auto committed = context_.project_state.facade->mutate_generated_source_files(
