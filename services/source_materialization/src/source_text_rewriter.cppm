@@ -4688,7 +4688,7 @@ public:
         // The same argument-type evidence is needed for formal parameters and function locals. Recover the
         // parameter list from the definition's opening brace using the bounded source-parameter parser; this does
         // not infer a type for expressions or variables outside a simple declaration.
-        const auto body_open = source.find('{');
+        const auto body_open = function_definition_body_open(source);
         if (body_open != std::string_view::npos) {
             auto close = body_open;
             while (close > 0U && std::isspace(static_cast<unsigned char>(source[close - 1U])) != 0)
@@ -5694,7 +5694,8 @@ public:
                     (cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) ||
                     (cursor >= 2U && source.compare(cursor - 2U, 2U, "->") == 0) ||
                     (cursor >= 1U && source[cursor - 1U] == '.');
-                if (call_start < source.size() && source[call_start] == '(') {
+                if (body_open != std::string_view::npos && cursor > body_open &&
+                    call_start < source.size() && source[call_start] == '(') {
                     const auto imported_name = std::string_view{source}.substr(cursor, name_end - cursor);
                     auto qualified_start = cursor;
                     if (cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) {
@@ -5703,8 +5704,10 @@ public:
                             --qualified_start;
                     }
                     auto qualified_name = std::string_view{source}.substr(qualified_start, name_end - qualified_start);
+                    const bool global_scope_qualified = qualified_name.starts_with("::");
                     if (qualified_name.starts_with("::"))
                         qualified_name.remove_prefix(2U);
+                    const bool global_unqualified_symbol = global_scope_qualified && qualified_name == imported_name;
                     const bool member_access = already_qualified && qualified_start == cursor;
                     const bool shadowed = !already_qualified &&
                         std::ranges::find(local_variables, imported_name, &DeclaredVariable::name) !=
@@ -5714,9 +5717,11 @@ public:
                             return body_open != std::string::npos && cursor > body_open && !member_access &&
                                    !shadowed && candidate.call_name == qualified_name;
                         return candidate.imported_symbol_name == imported_name &&
-                               (!already_qualified || qualified_name == candidate.call_name);
+                               (!already_qualified || global_unqualified_symbol ||
+                                qualified_name == candidate.call_name);
                     });
-                    const bool qualify_call = !already_qualified && binding != bindings.end() && !binding->exact_direct_call &&
+                    const bool qualify_call = (!already_qualified || global_unqualified_symbol) &&
+                                              binding != bindings.end() && !binding->exact_direct_call &&
                                               binding->call_name != imported_name;
                     std::optional<std::string> pointer_result_target;
                     if (binding != bindings.end()) {
@@ -5725,7 +5730,8 @@ public:
                         changed |= cast_import_call_arguments(call_start, *binding, true);
                     }
                     if (qualify_call) {
-                        source.replace(cursor, name_end - cursor, binding->call_name);
+                        const auto replacement_start = global_unqualified_symbol ? qualified_start : cursor;
+                        source.replace(replacement_start, name_end - replacement_start, binding->call_name);
                         changed = true;
                     }
                     if (pointer_result_target) {
@@ -6031,6 +6037,37 @@ public:
             }
         }
         return changed;
+    }
+
+    /// Finds the opening brace of the function body after generated markers and namespace wrappers, so function
+    /// declarators remain outside the executable-expression rewrite range.
+    [[nodiscard]] static std::size_t function_definition_body_open(std::string_view source) noexcept {
+        constexpr std::string_view marker_prefix{"// <recode-function id=\""};
+        const auto marker = source.rfind(marker_prefix);
+        auto line_start = marker == std::string_view::npos ? 0U : source.find('\n', marker);
+        if (line_start == std::string_view::npos)
+            return std::string_view::npos;
+        if (marker != std::string_view::npos)
+            ++line_start;
+
+        while (line_start < source.size()) {
+            const auto line_end = source.find('\n', line_start);
+            const auto length = (line_end == std::string_view::npos ? source.size() : line_end) - line_start;
+            const auto line = source.substr(line_start, length);
+            const auto first = line.find_first_not_of(" \t\r");
+            const auto trimmed = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+            if (trimmed.empty() || trimmed.starts_with("//") || trimmed.starts_with("#include") ||
+                trimmed.starts_with("#pragma")) {
+                line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (trimmed.starts_with("namespace ") && trimmed.find('{') != std::string_view::npos) {
+                line_start = line_end == std::string_view::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            return source.find('{', line_start);
+        }
+        return std::string_view::npos;
     }
 
     /// Returns the canonical source spelling of a function with its namespace path attached.

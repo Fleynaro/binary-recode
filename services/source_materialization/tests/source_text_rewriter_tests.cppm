@@ -285,6 +285,23 @@ TEST(SourceMaterializationTextRewrite, RewritesVerifiedImportCallsToDirectFuncti
     EXPECT_NE(text.find("\"__imp_WriteFile(fake)\""), std::string::npos) << text;
 }
 
+/// Imported-call binding must never rename a wrapper definition and must qualify a globally qualified import use.
+TEST(SourceMaterializationTextRewrite, PreservesWrapperDefinitionAndQualifiesGlobalImportCall) {
+    std::string text =
+        "namespace runtime_ns {\n"
+        "void_t* __cdecl GetValue(unsigned long index) {\n"
+        "  return ::GetValue(index);\n"
+        "}\n"
+        "}\n";
+    const std::vector<core::SourceMaterializationImportedFunctionCall> imports{
+        {"GetValue", "platform_api::GetValue", "PLATFORM.DLL", "types/libs/platform.h"}};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, imports));
+    EXPECT_NE(text.find("void_t* __cdecl GetValue(unsigned long index)"), std::string::npos) << text;
+    EXPECT_NE(text.find("return platform_api::GetValue(index);"), std::string::npos) << text;
+    EXPECT_EQ(text.find("platform_api::GetValue(unsigned long index)"), std::string::npos) << text;
+}
+
 TEST(SourceMaterializationTextRewrite, RebindsImportedSlotInsideRecoveredFunctionPointerCast) {
     std::string text =
         "uint8 f() { return (*reinterpret_cast<uint8 (*)(undefined8,undefined8,void_t*)>(__imp_HeapSize))"

@@ -2,7 +2,108 @@
 
 ## Task Statement
 
-Run verification only. Resolve the paired frontend checkout through `scripts\show_project_paths.bat` and invoke exactly `pnpm run dev:extension:test_analyzers_integration_no_pdb`. Force-decompile every internal function, regenerate every generated path, and compile every source selected by the generated `materialized_sources.json`, whose policy comes from [`materialized_sources.json.in`](../sdk/patch/materialized_sources.json.in), using the existing build tree and round-six procedure. Update this report with current round-seven totals, categorized diagnostics, exact generated-source locations, comparisons with prior rounds, and real project revision, trace, and operation IDs. Preserve the report history and make no source edits. The round-six backend PID 53628 has been stopped. New source changes handle narrowly selected direct pointer arguments, byte-slice pointer-field stores, and proven straight-line tail returns; verify their current compiler outcome without speculating on fixes. Check C: free space before and after large operations (15.53 GiB was free at task start), preserve user data, and stop if disk space becomes unsafe. If the profile runner reports `Unknown: ChildProcess.kill`, verify the expected live backend and project independently rather than treating that message as proof that launch failed. Do not perform telemetry analysis unless blocked.
+Perform verification only. Resolve the paired frontend checkout through `scripts\show_project_paths.bat` and invoke exactly `pnpm run dev:extension:test_analyzers_integration_no_pdb`. Force-redecompile all 343 internal functions, then regenerate all 717 generated paths only after the native batch is idle. Compile every file selected by the generated `materialized_sources.json`, using the existing build tree and round-eight procedure. Update this report with round-eight diagnostic totals, categories, exact generated-source locations, comparisons with prior rounds, runtime trace/operation IDs, and the complete compiler log. Preserve all round history and make no implementation/source changes. The source changes under verification correct three invalid C++ cast-type spellings and enable exact pointer-result assignment repair; record their compiler outcome without speculative fixes. The previously reported main PID 49896 is stopped; do not disturb the separate `materialized-global-init-plan` worktree backend. Check disk space, preserve project data, verify the actual no-PDB instance if the profile runner reports `Unknown: ChildProcess.kill`, minimize setup, and finish once this report is recorded.
+
+## Round Eight: Latest Results
+
+Round eight emitted **42 errors in 29 function translation units**, **zero header errors**, and **182 warning diagnostic lines**. The generated manifest selected all **717** source/header paths; compilation exited 1. This is **four fewer errors than round seven**, **11 fewer than round six**, **38 fewer than round four**, and **443 fewer than round five**. The full transcript is [no-pdb-round8-2026-11-22.log](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/no-pdb-round8-2026-11-22.log>).
+
+### Round Eight Execution Timeline
+
+- The task began at `2026-11-22T22:19:26Z`. [`scripts/show_project_paths.bat`](../scripts/show_project_paths.bat) resolved backend `C:\RE\re` and frontend `C:\RE\re-vscode`. The frontend checkout was clean. Existing backend/source modifications and the already-modified historical report were preserved. Initial C: free space was approximately **15.04 GiB**; F: had approximately **0.04 GiB**, so all builds and outputs remained on C:.
+- Invoked the exact command `pnpm run dev:extension:test_analyzers_integration_no_pdb` once from `C:\RE\re-vscode`. The launcher returned `Unknown: ChildProcess.kill` without a shell exit status or duration. Independent runtime discovery found live main-checkout instance `op_5a06cb0258777eaf77eb66cd7ed15317`, PID **49424**, executable `C:\RE\re\build\recode-backend.exe`; the requested former PID 49896 was absent. The frontend backend output log confirmed project `migration-project-664758088251100` opened at `C:\RE\projects\test_analyzers_integration_no_pdb` using the no-PDB GZF source. A recursive project search found zero `.pdb` files. The other worktree backend was not operated on.
+- Because the launcher result was ambiguous, checked the backend startup telemetry before using runtime RPC: Loki's `Structured logging configuration initialized` record for this backend reported `recode_telemetry_global_level_source=dotenv`, `recode_telemetry_component_levels_source=dotenv`, global minimum `TRACE`, and TRACE overrides for `decompiler`, `project`, `rpc`, `worker_pool`, and other backend components. This satisfied the RPC diagnostic prerequisite; no telemetry diagnosis was otherwise needed.
+- `project/status` confirmed the intended project open and analysis-ready. A nested-JSON `workspace/load` call initially failed at the RPC wrapper's argument parser with `Usage` before dispatch. The corrected base64 `workspace/load` returned all **395** catalog functions. A first attempt to send all 395 IDs in one Windows command line failed with `The command line is too long` before enqueue dispatch. It was retried as five bounded requests; together they accepted **343/343 internal functions**, skipped **52 external functions**, and reported zero unknown IDs.
+- After the forced-decompilation requests, `taskQueue/status` showed zero active workers, pending, running, retry-wait, or failed tasks. Only then were eight `taskQueue/enqueueSourceFilePage(limit=100)` requests submitted. They admitted **717/717** paths at project revision **4649**. The first post-refresh status showed active source-generation work (12 workers, 448 running tasks, 3 retry-wait), so compilation was deferred. After one fixed **90-second** wait, the queue was idle with zero active workers, pending, running, retry-wait, or failed tasks.
+- The generated manifest remained `mode: all`, `includeAllHeaders: true`, with no path rules. From the generated project root, `cmd.exe /d /c recode\build\build_materialized_sources.bat` ran once with its complete output redirected to the round-eight transcript. It started at `2026-11-22T22:35:19.2669466Z`, ended at `2026-11-22T22:35:32.3078887Z`, took **13.041 seconds**, selected all **717** paths, and exited **1**. The log is **66,207 bytes**. C: had **16,101,023,744 bytes** free immediately before compilation and **16,100,302,848 bytes** afterward, a decrease of **720,896 bytes**.
+
+Runtime operation and trace IDs for the profile and verification calls:
+
+| RPC work | Operation ID | Trace ID |
+| --- | --- | --- |
+| Profile `workspace/load` | `op_34009dc9-fcca-47ca-a8c0-bdd65958b0e9` | `c64e2223619840bf8d17f34a0a0f834e` |
+| Profile `project/status` | `op_34d5fce1-44e9-494c-9ec6-1c9b9dc1d649` | `72cd35664172f6ae9a219e16b0ce8cf8` |
+| Profile `workspace/initialize` | `op_f74ddb21-ba73-45b0-9c30-36f68167bd76` | `8847c1eab6fd72c72b90b27719e3c390` |
+| Verification `project/status` | `op_628b284bcae842a59b4a567482b36ea1` | `98f495cbeb2d155ee6f0549e3c379e48` |
+| Profile/verification queue status | `op_fbb25b36f9754daa934f37f53bf20187` | `50854d00ed866afbfb412614d76c510b` |
+| Initial full-catalog read during oversized enqueue attempt | `op_7ab23fa834594f44ae1e1c9cefb021a8` | `1c33c13c294a14c90ae50de1309175c3` |
+| Full 395-function `workspace/load` | `op_da29103216dc4101911018e2e0a2caba` | `ca8807ad6fff8454fa53dab9ca3f13d3` |
+| Force-decompile batch 1 (80 IDs; 28 internal, 52 external) | `op_6a87c56f7fda4b4086814ff2d19b0968` | `39e74d03fdc4abfb8d068b40e6919d15` |
+| Force-decompile batch 2 (80 IDs) | `op_6e7475eccb234ffbbb624f245bd54693` | `b9cb58e4493697d634119a0d5c24a8b4` |
+| Force-decompile batch 3 (80 IDs) | `op_b2d73ead4ade48368c6255c31049893e` | `b3d0b4804f332198d29642881672a077` |
+| Force-decompile batch 4 (80 IDs) | `op_34f086a712ab43caa19b8c235aca0da7` | `0b16dad7fa5fbe65ddb99ecdd0503cc2` |
+| Force-decompile batch 5 (75 IDs) | `op_242b29c4d5f64f4db5b100a84e0d06d8` | `8c14250ef7ae5f8dc69e5331d76363c8` |
+| Idle check before source refresh | `op_a8e52992c9f24035bf06201d33750a0a` | `50826812ed5f4aa013778c0f2b9d0cdd` |
+| Source refresh page 1 (100 paths) | `op_7f71a69032e64ed0b8f691f6f866367b` | `a688197ac771102c033b22719f6f855a` |
+| Source refresh page 2 (100 paths) | `op_2957fb98dc5349abb9fb3e4b65ea410b` | `68960d1922a7753010b6c7e45045e100` |
+| Source refresh page 3 (100 paths) | `op_66254160467f413d871ef223793680eb` | `78b8e2dc88f505b48ed1eff4b6318817` |
+| Source refresh page 4 (100 paths) | `op_c995d900b8044609bbf3c6d67c08af43` | `1d72a5ff4a11274ad9a47f3c25621e37` |
+| Source refresh page 5 (100 paths) | `op_919864cb7e834369beca270cf1c5bd3b` | `b104ed0186ad5ae8cb7f29907e91982a` |
+| Source refresh page 6 (100 paths) | `op_f3de5e9afbb24dbbbccc075191d18016` | `77a5d9f94aa08a5434eb83a3bd39d7b4` |
+| Source refresh page 7 (100 paths) | `op_2bea60cb35b64dbdba70d1873ad85f1e` | `a1155175d4fe719a73fa48d80f632f5b` |
+| Source refresh page 8 (17 paths) | `op_67b4137db30241888f6dc9aaf792803f` | `91796c693a617ad1a633595878717c16` |
+| Final idle queue status | `op_09c9ebc3cf844358b624fa90f698359e` | `0fa0898499d4c6d57cf187bc4871a388` |
+
+### Round Eight Implementation Details
+
+This round was verification and report maintenance only. No backend/frontend implementation, test, or manifest source files were edited. Existing source changes were left intact; regenerated artifacts and the compiler log were written only under `C:\RE\projects\test_analyzers_integration_no_pdb\recode`. The generated manifest matched [`materialized_sources.json.in`](../sdk/patch/materialized_sources.json.in), selecting all source and header files.
+
+| Compiler code | Category | Round four | Round five | Round six | Round seven | Round eight | Delta vs. round seven |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| C2059 | Syntax error | 0 | 0 | 0 | 2 | 0 | -2 |
+| C2061 | Syntax error | 0 | 0 | 0 | 1 | 0 | -1 |
+| C2065 | Undeclared identifier | 3 | 3 | 3 | 3 | 3 | 0 |
+| C2440 | Invalid conversion or cast | 40 | 12 | 38 | 32 | 30 | -2 |
+| C2660 | Function argument-count mismatch | 29 | 4 | 5 | 5 | 5 | 0 |
+| C2664 | Invalid function argument conversion | 8 | 2 | 7 | 3 | 4 | +1 |
+| C3861 | Identifier not found | 0 | 464 | 0 | 0 | 0 | 0 |
+| **Total errors** | | **80** | **485** | **53** | **46** | **42** | **-4** |
+| Warning diagnostic lines | | 180 | 159 | 180 | 182 | 182 | 0 |
+| Affected function `.cpp` units | | 49 | 180 | 38 | 31 | 29 | -2 |
+| Header errors | | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Diagnostic identity comparison uses `(compiler code, relative generated source path, full compiler message)` and ignores line shifts. Against round seven, **31 groups / 41 instances** remain with all 41 at the same locations; **three groups / five instances** disappeared; and **one group / one instance** is new. The five removed instances are the two `C2059` syntax diagnostics at `functions/FUN_140003E08/FUN_140003E08.cpp(40,38)` and `(113,36)`, the `C2061` at `functions/FUN_14000396C/FUN_14000396C.cpp(27,86)`, and two `C2440` pointer-result assignments at `functions/FUN_140009708/FUN_140009708.cpp(33,31)` and `(37,33)`. The new diagnostic is a `C2664` at `functions/FUN_140001630/FUN_140001630.cpp(14,3)`, converting argument 1 from `int4 *` to `undefined1 *`. Thus the three syntax diagnostics and two pointer-assignment diagnostics are absent in the fresh output, while one argument-conversion error has reappeared.
+
+Against round six, **32 groups / 42 instances** remain at the same locations, **nine groups / 11 instances** disappeared, and no new error identity appeared. The removed round-six instances are two `C2664` calls in `FUN_140003E08.cpp`, one `C2664` in `FUN_14000396C.cpp`, and eight `C2440` errors: one each in `FUN_1400063F4.cpp`, `FUN_140006420.cpp`, `FUN_140006484.cpp`, `FUN_140006550.cpp`, and `FUN_140006690.cpp`, plus two in `FUN_140009708.cpp`. Against round four, **32 groups / 42 instances** remain, **33 groups / 38 instances** disappeared, and no new error identity appeared. Against round five, **13 groups / 15 instances** remain, **344 groups / 470 instances** disappeared, and **19 groups / 27 instances** are new. All round-five `C3861` placeholder-name diagnostics remain absent.
+
+Every round-eight error location follows. Paths are relative to the generated `recode/` directory; each function basename is under `functions/<basename-without-.cpp>/`.
+
+| Code | Exact generated source locations (line:column) |
+| --- | --- |
+| C2065 (3) | `functions/FUN_140001500/FUN_140001500.cpp(24,3)`; `functions/FUN_140001550/FUN_140001550.cpp(27,3)`; `functions/FUN_1400015D0/FUN_1400015D0.cpp(10,3)`. |
+| C2440 (30) | `FUN_140002B38.cpp(25,36)`; `FUN_140002E68.cpp(48,16)`; `FUN_140003C30.cpp(27,24)`; `FUN_140003CB0.cpp(30,26)`; `FUN_140004384.cpp(197,29)`; `FUN_1400046AC.cpp(26,14)`; `FUN_140004D44.cpp(55,24),(98,26)`; `FUN_140004FD0.cpp(17,26)`; `FUN_140005004.cpp(17,26)`; `FUN_1400052B0.cpp(18,26)`; `FUN_140005500.cpp(54,24),(95,26),(102,26),(142,32),(154,36),(161,34),(187,30)`; `FUN_140007104.cpp(32,14),(36,35),(39,59)`; `FUN_14000828C.cpp(49,12)`; `FUN_140008AD0.cpp(12,12)`; `FUN_140008B20.cpp(12,12)`; `FUN_140008B80.cpp(12,12)`; `FUN_140009170.cpp(31,30),(47,35),(53,30)`; `FUN_14000A1BC.cpp(222,26)`; `FUN_14000A874.cpp(65,26)`. |
+| C2660 (5) | `functions/FUN_14000327C/FUN_14000327C.cpp(9,3)`; `functions/FUN_14000418C/FUN_14000418C.cpp(105,11),(108,11)`; `functions/FUN_1400076EC/FUN_1400076EC.cpp(217,11)`; `functions/FUN_140009828/FUN_140009828.cpp(25,3)`. |
+| C2664 (4) | `functions/FUN_140001630/FUN_140001630.cpp(14,3)`; `functions/FUN_1400059D0/FUN_1400059D0.cpp(23,15)`; `functions/FUN_140007558/FUN_140007558.cpp(35,5)`; `functions/FUN_140009828/FUN_140009828.cpp(34,3)`. |
+
+### Round Eight Problems and Resolutions
+
+- The exact integrated profile returned `Unknown: ChildProcess.kill` without a shell status or duration. Independent discovery, the extension's backend output log, the ready project RPC, current main-checkout executable, complete forced-decompilation requests, source refresh, and compilation confirmed the intended no-PDB workflow. PID 49896 was absent; PID 49424 was the live main-checkout backend. The `materialized-global-init-plan` backend was not stopped, queried, or changed.
+- The first nested-JSON RPC invocation was rejected by the command wrapper's argument parsing before dispatch. The next 395-ID enqueue exceeded the Windows command-line length before dispatch. Both attempts were retried safely: the workspace catalog was read successfully, and function IDs were submitted in five bounded batches. These command failures did not alter project state.
+- A first local diagnostic-comparison command failed because the escaped regular expression was invalid in PowerShell/.NET; no project or repository files were affected. The corrected comparison parsed round-eight and historical compiler transcripts and produced the exact identity, category, and location deltas recorded above.
+- A separate comparison-script revision used an invalid inline PowerShell `if` expression and emitted errors; those partial counts were discarded. An explicit-branch calculation completed the four prior-round comparisons recorded above.
+- The first queue status after source-page submission showed live work and retry-wait tasks, so compilation did not begin. One fixed 90-second wait was followed by a queue status confirming idle and zero failed tasks; no telemetry investigation was needed.
+- A best-effort `taskQueue/status` call after compilation failed before RPC dispatch because the backend instance was no longer discoverable. The pre-compilation idle result remains the validated queue barrier; the profile was not relaunched, preserving the exact-once command requirement.
+
+### Round Eight Validation
+
+- `scripts\show_project_paths.bat` — passed; resolved `C:\RE\re` and `C:\RE\re-vscode`.
+- `pnpm run dev:extension:test_analyzers_integration_no_pdb` — invoked exactly once from the resolved frontend checkout; runner returned `Unknown: ChildProcess.kill`. Backend discovery and project verification confirmed the live target instance and project.
+- `project/status` — intended project `migration-project-664758088251100` open and analysis-ready; operation `op_628b284bcae842a59b4a567482b36ea1`, trace `98f495cbeb2d155ee6f0549e3c379e48`.
+- `workspace/load` — complete **395**-function catalog; five force-native batches accepted **343** internal IDs, skipped **52** external IDs, and returned zero unknown IDs. The five operation/trace pairs are recorded in the execution timeline table.
+- `taskQueue/status` immediately before final source refresh — idle with zero active workers, pending, running, retry-wait, and failed tasks; operation `op_a8e52992c9f24035bf06201d33750a0a`, trace `50826812ed5f4aa013778c0f2b9d0cdd`.
+- Eight `taskQueue/enqueueSourceFilePage(limit=100)` calls — accepted all **717** generated paths at revision **4649**. The follow-up queue was allowed to finish; final status had zero active workers, pending, running, retry-wait, and failed tasks; operation `op_09c9ebc3cf844358b624fa90f698359e`, trace `0fa0898499d4c6d57cf187bc4871a388`.
+- `cmd.exe /d /c recode\build\build_materialized_sources.bat` from `C:\RE\projects\test_analyzers_integration_no_pdb` — selected all 717 manifest files and exited 1 with **42 errors**, zero header errors, and **182 warning diagnostic lines**. Compile duration was **13.041 seconds**. Full output: [no-pdb-round8-2026-11-22.log](<C:/RE/projects/test_analyzers_integration_no_pdb/recode/build/no-pdb-round8-2026-11-22.log>).
+- Post-compile `runtime\rpc\rpc-agent.bat call op_5a06cb0258777eaf77eb66cd7ed15317 taskQueue/status "{}"` — failed before dispatch with `Backend instance ... was not found`; no RPC operation or trace ID was created. The final idle check before compilation is recorded above.
+- Recursive `*.pdb` search — zero files found under the generated no-PDB project. C: had approximately **15.04 GiB** free at the initial check, **16,101,023,744 bytes** immediately before compilation, and **16,100,302,848 bytes** after compilation. No cleanup or user-data deletion was performed.
+- No unit suite or full repository build was run; this verification targeted the exact integrated profile and complete 717-file generated-source compile. No source changes were made.
+
+### Round Eight Performance and Process Reflection
+
+Elapsed wall time from the supplied task start (`2026-11-22T22:19:26Z`) through final repository validation (`22:48:01Z`) was approximately **28 minutes 35 seconds**. The exact profile runner exposed no duration or exit status; the main backend executable timestamp was `22:21:48Z`, about **2 minutes 22 seconds** after task start, which is only a build-timestamp estimate of setup time. The requested native/source queue wait was one **90-second** fixed wait. The manifest compile ran once for **13.041 seconds**. Runtime RPC and report-edit durations were not individually instrumented; remaining time was spent on independent launch verification, five bounded decompilation requests, eight source refresh pages, diagnostic comparison, and report preparation. The integrated profile command ran once, the full 717-file compiler ran once, and no broader test/build was repeated. Validation failures were the ambiguous launcher return, one wrapper JSON-argument rejection, one oversized command-line attempt, two corrected local comparison-script errors, and the unavailable post-compile status RPC; durations for the failures were not exposed. Each retry occurred before dispatch or was read-only, and neither the integrated profile nor compiler was rerun. There were no agent/worktree operations, merges, or rebases by this task; unrelated user changes were left untouched. Initial round setup is faster when nested JSON and large identifier sets are base64-encoded and chunked before calling the Windows RPC wrapper.
+
+### Round Eight Final Outcome
+
+The requested integrated profile was invoked exactly once. The live main-checkout no-PDB project was independently verified after the runner's `Unknown: ChildProcess.kill` result. All **343/343** internal functions were force-queued and all **717/717** generated paths were refreshed; the native batch was idle before final source refresh, and all source work was idle before compilation. The complete 717-file compile failed with **42 errors in 29 function translation units**, zero header errors, and **182 warning lines**. Five round-seven errors disappeared (three syntax diagnostics and two pointer-result assignments), while one `C2664` reappeared. The full locations, round comparisons, exact runtime IDs, disk measurements, and complete log are recorded above. Round history remains intact and no implementation/source changes were made.
 
 ## Latest Findings: Round Seven
 
