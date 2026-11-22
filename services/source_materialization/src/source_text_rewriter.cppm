@@ -2214,10 +2214,17 @@ public:
         return true;
     }
 
-    /// Converts an integral assignment only when its receiver and member resolve to a scoped enum.
-    [[nodiscard]] static bool rewrite_enum_member_assignments(
+    /// Repairs only assignments whose exact destination member requires an explicit scalar conversion.
+    /// @param source Bounded generated definition to edit in place.
+    /// @param maximum_output_bytes Maximum size after applying all edits atomically.
+    /// @param resolve_enum_member Maps a receiver/member and access kind to its emitted enum spelling.
+    /// @param resolve_pointer_slice Maps a receiver/member and byte width to its proven object-pointer type.
+    /// @return Whether any exact assignment needed an explicit conversion.
+    [[nodiscard]] static bool rewrite_typed_member_assignments(
         std::string& source, std::size_t maximum_output_bytes,
-        const std::function<std::string(std::string_view, std::string_view, bool)>& resolve_enum_member) {
+        const std::function<std::string(std::string_view, std::string_view, bool)>& resolve_enum_member,
+        const std::function<std::string(std::string_view, std::string_view, bool, std::size_t)>&
+            resolve_pointer_slice = {}) {
         if (source.empty() || source.size() > maximum_output_bytes)
             return false;
 
@@ -2317,9 +2324,10 @@ public:
                                           source[receiver_start - 1U] == '>')))
                 return true;
             const auto view = std::string_view{source};
-            const auto enum_type = resolve_enum_member(view.substr(receiver_start, receiver_end + 1U - receiver_start),
-                                                       view.substr(start, end - start), pointer);
-            if (enum_type.empty())
+            const auto receiver = view.substr(receiver_start, receiver_end + 1U - receiver_start);
+            const auto member = view.substr(start, end - start);
+            const auto enum_type = resolve_enum_member ? resolve_enum_member(receiver, member, pointer) : std::string{};
+            if (enum_type.empty() && !resolve_pointer_slice)
                 return true;
             auto expression_start = assignment + 1U;
             while (expression_start < source.size() &&
@@ -2329,6 +2337,46 @@ public:
             if (statement_end == std::string::npos || statement_end == expression_start)
                 return true;
             const auto expression = std::string_view{source}.substr(expression_start, statement_end - expression_start);
+            if (enum_type.empty()) {
+                // Recognize only the complete scalar proxy produced by the subpiece rewrite, not an explicit
+                // pointer expression or a larger expression that happens to contain a byte slice.
+                constexpr std::string_view prefix{"re::subpiece<"};
+                if (!expression.starts_with(prefix) || expression.find_last_not_of(" \t\r\n") == std::string_view::npos)
+                    return true;
+                const auto comma = expression.find(',', prefix.size());
+                const auto separator = expression.find(">(", prefix.size());
+                if (comma == std::string_view::npos || separator == std::string_view::npos || comma >= separator)
+                    return true;
+                auto width_text = expression.substr(comma + 1U, separator - comma - 1U);
+                const auto width_start = width_text.find_first_not_of(" \t");
+                if (width_start == std::string_view::npos || width_text.back() != 'U')
+                    return true;
+                width_text.remove_prefix(width_start);
+                width_text.remove_suffix(1U);
+                std::size_t width{};
+                const auto parsed = std::from_chars(width_text.data(), width_text.data() + width_text.size(), width);
+                if (width == 0U || width > 8U || parsed.ec != std::errc{} ||
+                    parsed.ptr != width_text.data() + width_text.size())
+                    return true;
+                const auto last = expression.find_last_not_of(" \t\r\n");
+                if (expression[last] != ')' || last <= separator + 2U)
+                    return true;
+                std::size_t depth{1U};
+                for (auto position = separator + 2U; position < last; ++position) {
+                    const auto ch = expression[position];
+                    if (ch == '(') ++depth;
+                    else if (ch == ')' && --depth == 0U) return true;
+                }
+                if (depth != 1U)
+                    return true;
+                const auto target = resolve_pointer_slice(receiver, member, pointer, width);
+                if (!target.empty()) {
+                    const auto scalar = width <= 4U ? "uint4" : "uint8";
+                    edits.push_back({expression_start, statement_end, "reinterpret_cast<" + target +
+                        ">(static_cast<" + scalar + ">(" + std::string{expression} + "))"});
+                }
+                return true;
+            }
             const bool integral_literal = std::isdigit(static_cast<unsigned char>(expression.front())) != 0 &&
                 expression.find_first_not_of("0123456789abcdefABCDEFxXuUlL \t") == std::string_view::npos;
             const bool boolean_comparison = expression.find(" == ") != std::string_view::npos ||

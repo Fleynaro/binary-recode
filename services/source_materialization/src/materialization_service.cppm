@@ -673,11 +673,20 @@ public:
             implicit_global_declarations.append(declaration);
             implicit_global_declarations.push_back('\n');
         }
+        if (request.verified_global_byte_storage.size() > 64U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Verified native byte storage exceeds its object budget"));
+        std::set<std::string_view> byte_storage_names;
         for (const auto& storage : request.verified_global_byte_storage) {
-            if (storage.name.empty() || source_identifier(storage.name) != storage.name || storage.bytes.empty() ||
-                storage.bytes.size() > 64U || request.verified_global_byte_storage.size() > 64U)
+            if (storage.name.empty() || TypeRendering::source_identifier(storage.name) != storage.name ||
+                storage.name.size() > maximum_implicit_global_name_bytes - implicit_global_name_bytes ||
+                storage.bytes.empty() || storage.bytes.size() > 64U || !byte_storage_names.emplace(storage.name).second ||
+                std::ranges::binary_search(request.implicit_global_integer_names, storage.name) ||
+                std::ranges::binary_search(request.verified_global_pointer_fallbacks, storage.name, {},
+                                           &core::SourceMaterializationFunctionPointerFallback::name))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Invalid verified native byte storage"));
+                                                         "Invalid or conflicting verified native byte storage"));
+            implicit_global_name_bytes += storage.name.size();
             std::string declaration = "inline constexpr unsigned char " + storage.name + "[]{";
             for (const auto byte : storage.bytes.view()) {
                 if (declaration.back() != '{')
@@ -3478,13 +3487,6 @@ private:
             }
             static_cast<void>(SourceTextRewriter::rewrite_duplicate_namespace_qualifiers(
                 definition, maximum_definition_bytes));
-            static_cast<void>(SourceTextRewriter::rewrite_enum_member_assignments(
-                definition, maximum_definition_bytes, [&](auto receiver, auto member_name, bool pointer) {
-                    const auto* selected = resolve_member(receiver, member_name, pointer);
-                    if (selected == nullptr || !is_enum_type(selected->type_id) || !render_context.source_type_spelling)
-                        return std::string{};
-                    return render_context.source_type_spelling(selected->type_id);
-                }));
             if (signature && is_enum_type(signature->return_type.value()))
                 static_cast<void>(SourceTextRewriter::rewrite_enum_class_integer_returns(
                     definition, render_context.source_type_spelling(signature->return_type.value()),
@@ -3492,6 +3494,29 @@ private:
             static_cast<void>(SourceTextRewriter::rewrite_raw_subpiece_accesses(
                 definition, maximum_definition_bytes, [&](auto receiver, auto member_name, bool pointer) {
                     return resolve_member(receiver, member_name, pointer) != nullptr;
+                }));
+            static_cast<void>(SourceTextRewriter::rewrite_typed_member_assignments(
+                definition, maximum_definition_bytes, [&](auto receiver, auto member_name, bool pointer) {
+                    const auto* selected = resolve_member(receiver, member_name, pointer);
+                    if (selected == nullptr || !is_enum_type(selected->type_id) || !render_context.source_type_spelling)
+                        return std::string{};
+                    return render_context.source_type_spelling(selected->type_id);
+                }, [&](auto receiver, auto member_name, bool pointer, std::size_t width) {
+                    const auto* selected = resolve_member(receiver, member_name, pointer);
+                    if (!selected || width != render_context.target_pointer_size || !render_context.source_type_spelling)
+                        return std::string{};
+                    auto id = std::string_view{selected->type_id};
+                    for (std::size_t i = 0; i < 16U && !id.empty(); ++i) {
+                        const auto* type = render_context.find_type(id);
+                        if (!type)
+                            break;
+                        if (type->kind == core::DataTypeKind::pointer)
+                            return render_context.source_type_spelling(selected->type_id);
+                        if (type->kind != core::DataTypeKind::typedef_type)
+                            break;
+                        id = type->element_type;
+                    }
+                    return std::string{};
                 }));
             static_cast<void>(SourceTextRewriter::rewrite_invalid_integral_reinterpret_casts(
                 definition, maximum_definition_bytes));

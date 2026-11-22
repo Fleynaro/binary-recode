@@ -1600,9 +1600,9 @@ public:
             global_names_by_native_name.erase(name);
         std::vector<core::SourceMaterializationFunctionByteStorage> verified_global_byte_storage;
         if (context.read_readonly_global_bytes) {
-            constexpr std::size_t maximum_objects{64U};
+            std::size_t remaining_reads{64U};
             for (const auto& [name, storage] : unmodeled_whole_storage) {
-                if (verified_global_byte_storage.size() >= maximum_objects)
+                if (remaining_reads == 0U)
                     break;
                 const auto [base, width] = storage;
                 if (width == 0U || non_global_native_names.contains(name) || global_names_by_native_name.contains(name) ||
@@ -1620,6 +1620,7 @@ public:
                     typed_global_symbol_for(context, "ram", base) != nullptr ||
                     data_object_for(context, "ram", base) != nullptr)
                     continue;
+                --remaining_reads;
                 auto bytes = context.read_readonly_global_bytes(base, width);
                 if (!bytes || bytes->size() != width)
                     continue;

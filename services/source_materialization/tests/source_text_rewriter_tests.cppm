@@ -188,7 +188,7 @@ TEST(SourceMaterializationTextRewrite, ConvertsRecoveredLocaleStatusAssignmentsT
         "if (state._locale_status == uninitialized) {} "
         "// state._locale_status = false;\nconst char* note = \"_locale_status = true;\"; }";
 
-    EXPECT_TRUE(source::SourceTextRewriter::rewrite_enum_member_assignments(
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_typed_member_assignments(
         text, 4096U, [](auto root, auto field, bool pointer) -> std::string {
             return root == "state" && field == "_locale_status" && !pointer
                        ? "::crt::cached_ptd_host::locale_status" : "";
@@ -1765,6 +1765,25 @@ TEST(SourceMaterializationTextRewrite, CountsNamedCastsWithoutChangingArgumentEx
               std::string::npos) << text;
     EXPECT_NE(text.find("consume(static_cast<int4>(value));"), std::string::npos) << text;
     EXPECT_NE(text.find("consume(make<Pair<int4, int8>>(), next(1, 2));"), std::string::npos) << text;
+}
+
+/// Converts an exact native byte slice into a pointer only for the proven pointer-width field assignment.
+TEST(SourceMaterializationTextRewrite, ConvertsOnlyPointerWidthSubpieceAssignedToPointerField) {
+    std::string text = "value.address = re::subpiece<8U, 8U>(data);\n"
+                       "value.code = re::subpiece<8U, 8U>(data);\n"
+                       "value.address = re::subpiece<0U, 4U>(data);\n"
+                       "value.address = re::subpiece<8U, 8U>(data) + delta;\n"
+                       "value.address = compatible_pointer;\n";
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_typed_member_assignments(
+        text, 4096U, {}, [](std::string_view receiver, std::string_view member, bool through_pointer,
+                            std::size_t width) -> std::string {
+            return receiver == "value" && member == "address" && !through_pointer && width == 8U ? "void*" : "";
+        }));
+    EXPECT_EQ(text, "value.address = reinterpret_cast<void*>(static_cast<uint8>(re::subpiece<8U, 8U>(data)));\n"
+                    "value.code = re::subpiece<8U, 8U>(data);\n"
+                    "value.address = re::subpiece<0U, 4U>(data);\n"
+                    "value.address = re::subpiece<8U, 8U>(data) + delta;\n"
+                    "value.address = compatible_pointer;\n");
 }
 
 TEST(SourceMaterializationTextRewrite, KeepsFullReturnTemplateAndFindsExactDeclarator) {

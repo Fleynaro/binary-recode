@@ -1830,7 +1830,7 @@ TEST(SourceMaterializationService, RejectsUnsafeOrConflictingVerifiedPointerFall
     EXPECT_FALSE(conflicting);
 }
 
-/// Keeps unresolved fallback storage at file scope and deduplicates both pointer and integer declarations when grouping.
+/// Groups identical integer, pointer and byte-storage declarations without moving shared objects inside a namespace.
 TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFunctions) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
@@ -1848,7 +1848,9 @@ TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFu
     constexpr std::string_view storage{"inline ::std::uintptr_t DAT_401000{};"};
     constexpr std::string_view pointer_storage{
         "inline int8* DAT_401008{}; // ReCode verified native pointer fallback"};
-    /// Composes one grouped member with identical unresolved integer and pointer cells to test file-level deduplication.
+    constexpr std::string_view byte_storage{
+        "inline constexpr unsigned char DAT_401010[]{0x12, 0xef}; // ReCode verified native byte storage"};
+    /// Composes a member that shares all three kinds of fallback storage with the other member.
     const auto compose = [&](std::string id, std::string name) {
         core::SourceMaterializationFunctionSourceRequest request;
         request.source = "void " + name + "() { DAT_401000 = 0; consume(DAT_401008); }\n";
@@ -1856,6 +1858,7 @@ TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFu
         request.function_namespace = "engine";
         request.implicit_global_integer_names = {"DAT_401000"};
         request.verified_global_pointer_fallbacks = {{"DAT_401008", "int8*"}};
+        request.verified_global_byte_storage = {{"DAT_401010", core::Bytes{std::vector<core::Byte>{0x12U, 0xefU}}}};
         const auto result = renderer.compose_function_source(std::move(request));
         EXPECT_TRUE(result);
         return core::SourceMaterializationFunctionArtifact{std::move(id), result ? result->source : std::string{}};
@@ -1867,14 +1870,18 @@ TEST(SourceMaterializationService, KeepsImplicitStorageAtFileScopeWhenGroupingFu
     const auto& content = output->files.front().content;
     const auto declaration = content.find(storage);
     const auto pointer_declaration = content.find(pointer_storage);
+    const auto byte_declaration = content.find(byte_storage);
     const auto name_space = content.find("namespace engine {");
     ASSERT_NE(declaration, std::string::npos) << content;
     ASSERT_NE(pointer_declaration, std::string::npos) << content;
+    ASSERT_NE(byte_declaration, std::string::npos) << content;
     ASSERT_NE(name_space, std::string::npos) << content;
     EXPECT_LT(declaration, name_space);
     EXPECT_LT(pointer_declaration, name_space);
+    EXPECT_LT(byte_declaration, name_space);
     EXPECT_EQ(declaration, content.rfind(storage)) << content;
     EXPECT_EQ(pointer_declaration, content.rfind(pointer_storage)) << content;
+    EXPECT_EQ(byte_declaration, content.rfind(byte_storage)) << content;
     EXPECT_NE(content.find("\nvoid update()"), std::string::npos) << content;
     EXPECT_NE(content.find("\nvoid reset()"), std::string::npos) << content;
     EXPECT_NE(content.find("consume(DAT_401008);"), std::string::npos) << content;
