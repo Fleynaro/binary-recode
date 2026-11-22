@@ -117,7 +117,8 @@ public:
             const auto& type = *found->second;
             if (type.kind == core::DataTypeKind::pointer) {
                 if (offset <= std::numeric_limits<std::uint32_t>::max() && slots.size() < maximum_slots)
-                    slots.push_back({static_cast<std::uint32_t>(offset), type.id});
+                    slots.push_back({static_cast<std::uint32_t>(offset), type.id,
+                                     type.size == 0U ? target_pointer_size : type.size});
                 return;
             }
             if (type.kind == core::DataTypeKind::typedef_type) {
@@ -462,7 +463,11 @@ public:
                     if (magnitude <= resolved.target_address)
                         adjusted_target = resolved.target_address - magnitude;
                 }
-                if (same_space && (!adjusted_target || *raw_value != *adjusted_target)) {
+                const bool matches_image_relative_target =
+                    resolved.image_relative_base && adjusted_target && *adjusted_target >= *resolved.image_relative_base &&
+                    *raw_value == *adjusted_target - *resolved.image_relative_base;
+                if (same_space && (!adjusted_target ||
+                                   (*raw_value != *adjusted_target && !matches_image_relative_target))) {
                     add_diagnostic(output, "Pointer bytes and reference destination disagree at offset " +
                                                std::to_string(offset) + " in global " + global.id);
                     return "reinterpret_cast<" + type_name(type.id) + ">(std::uintptr_t{0x" +

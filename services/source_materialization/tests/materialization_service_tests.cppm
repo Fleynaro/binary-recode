@@ -2230,6 +2230,74 @@ TEST(SourceMaterializationService, GlobalPointerInitializersIncludeMaterializedG
                                                                    "global.counter", {}}));
 }
 
+TEST(SourceMaterializationService, ImageRelativeGlobalPointerUsesTheResolvedGeneratedGlobal) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    core::DataTypeDescriptor integer;
+    integer.id = "type.u32";
+    integer.name = "uint32_t";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.u32_pointer";
+    pointer.name = "uint32_t *";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = integer.id;
+    // The target is x64, but this RTTI pointer slot stores a 32-bit image-relative RVA.
+    pointer.size = 4U;
+    input.types = {integer, pointer};
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.members = {{core::GeneratedSourceEntityKind::global, "global.counter_pointer",
+                           core::GeneratedSourceEntityRole::declaration}};
+    input.globals = { {"global.counter_pointer", "counter_pointer", pointer.id, "ram", 0x140001000U, 0U},
+                      {"global.counter", "counter", integer.id, "ram", 0x140002000U, 4U, "game"}};
+    input.require_global_initializers = true;
+
+    core::SourceMaterializationGlobalInitializer initializer;
+    initializer.global_id = "global.counter_pointer";
+    initializer.bytes = {0x00U, 0x20U, 0x00U, 0x00U};
+    initializer.bytes_complete = true;
+    initializer.pointer_size = 8U;
+    initializer.pointer_targets = {{.slot_offset = 0U,
+                                    .target_id = "global.counter",
+                                    .target_kind = core::GeneratedSourceEntityKind::global,
+                                    .target_expression = "::game::counter",
+                                    .declaration_header_path = "globals/game.h",
+                                    .target_space = "ram",
+                                    .target_address = 0x140002000U,
+                                    .image_relative_base = 0x140000000U,
+                                    .type_compatible = true}};
+    input.global_initializers = {initializer};
+
+    core::GeneratedSourceFile target_header;
+    target_header.id = "globals.game.header";
+    target_header.relative_path = "globals/game.h";
+    target_header.kind = core::GeneratedSourceFileKind::header;
+    target_header.members = {{core::GeneratedSourceEntityKind::global, "global.counter",
+                              core::GeneratedSourceEntityRole::declaration}};
+    input.dependency_files.push_back(target_header);
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"globals/game.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("static_cast<uint32_t*>(&::game::counter)"), std::string::npos)
+        << definition->content;
+    EXPECT_EQ(definition->content.find("Pointer bytes and reference destination disagree"), std::string::npos)
+        << definition->content;
+    EXPECT_TRUE(std::ranges::contains(definition->included_source_files,
+                                      core::SourceFileIdentity{"globals.game.header"}));
+    EXPECT_TRUE(std::ranges::contains(definition->dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::global_symbol,
+                                                                   "global.counter", {}}));
+}
+
 TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunctionBodyDependencies) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_materialization_input();

@@ -36,6 +36,8 @@ struct SourceMaterializationPointerTarget final {
     /// Address-space name and offset used to check the reference against the initialized bytes.
     std::string target_space;
     std::uint64_t target_address{};
+    /// When present, the stored pointer value is an RVA relative to this preferred image base instead of a VA.
+    std::optional<std::uint64_t> image_relative_base;
     /// Offset within the referenced object when the pointer addresses an interior element or field.
     std::int64_t interior_offset{};
     /// True when the referenced global is emitted as an array object and the address can use array decay.
@@ -82,6 +84,9 @@ struct SourceMaterializationPointerSlot final {
     std::uint32_t offset{};
     /// Stable type identity of this pointer descriptor.
     std::string pointer_type_id;
+    /// Storage width declared by the pointer descriptor, which can be narrower than the target ABI pointer size
+    /// for image-relative encodings such as PE ImageBaseOffset32.
+    std::uint32_t storage_width{};
 };
 
 /// Binds one decompiler IAT spelling to a verified imported function and its per-library generated adapter header.

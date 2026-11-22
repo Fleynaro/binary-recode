@@ -153,6 +153,27 @@ TEST(GlobalInitializerPlanner, InfersNestedArrayPointerExtentsAndSlotsFromCurren
     EXPECT_EQ(slots[1].offset, 16U);
 }
 
+TEST(GlobalInitializerPlanner, RetainsNarrowPointerStorageWidthForImageRelativeSlots) {
+    core::DataTypeDescriptor target;
+    target.id = "type.target";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 8U;
+
+    core::DataTypeDescriptor image_relative_pointer;
+    image_relative_pointer.id = "type.image_relative_pointer";
+    image_relative_pointer.kind = core::DataTypeKind::pointer;
+    image_relative_pointer.element_type = target.id;
+    image_relative_pointer.size = 4U;
+
+    const std::array types{target, image_relative_pointer};
+    const auto slots = GlobalInitializerPlanner::collect_pointer_slots(
+        image_relative_pointer.id, 4U, types, 8U);
+
+    ASSERT_EQ(slots.size(), 1U);
+    EXPECT_EQ(slots.front().offset, 0U);
+    EXPECT_EQ(slots.front().storage_width, 4U);
+}
+
 TEST(GlobalInitializerPlanner, RecursesIntoStructureFieldsAndResolvesFunctionPointerArrays) {
     core::DataTypeDescriptor integer;
     integer.id = "type.u32";

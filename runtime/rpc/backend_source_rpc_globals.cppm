@@ -932,6 +932,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         struct PointerSlotBinding final {
             std::size_t initializer_index{};
             std::string pointer_type_id;
+            std::uint32_t storage_width{};
             core::Address address;
         };
         constexpr std::size_t maximum_initializer_bytes_per_global{4U * 1024U * 1024U};
@@ -1103,10 +1104,11 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 global.type_id, global.size, input.types, input.target_pointer_size,
                 maximum_pointer_slots_per_file - pointer_slot_bindings.size());
             for (const auto& slot : pointer_slots) {
-                if (slot.offset > global.size || input.target_pointer_size > global.size - slot.offset)
+                const auto pointer_width = slot.storage_width;
+                if (slot.offset > global.size || pointer_width > global.size - slot.offset)
                     continue;
                 pointer_slot_bindings.push_back(
-                    {input.global_initializers.size(), slot.pointer_type_id,
+                    {input.global_initializers.size(), slot.pointer_type_id, pointer_width,
                      core::Address{address.space, address.offset + slot.offset}});
             }
             if (pointer_slot_bindings.size() >= maximum_pointer_slots_per_file)
@@ -1204,7 +1206,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             const auto& snapshot = input.global_initializers[binding.initializer_index];
             const auto offset = static_cast<std::size_t>(binding.address.offset -
                                                          input.globals[binding.initializer_index].address);
-            const auto width = static_cast<std::size_t>(input.target_pointer_size);
+            const auto width = static_cast<std::size_t>(binding.storage_width);
             if (width == 0U || width > sizeof(std::uint64_t) || offset > snapshot.bytes.size() ||
                 width > snapshot.bytes.size() - offset)
                 return std::nullopt;
@@ -1627,6 +1629,12 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                                 input.globals[binding.initializer_index].address),
                      binding.pointer_type_id},
                     *function);
+                std::optional<std::uint64_t> image_relative_base;
+                const auto preferred_image_base = context_.query_state.preferred_image_base;
+                if (raw_pointer_value && target_address && target_address->space.name() == function->key.entry.space.name() &&
+                    preferred_image_base != 0U && target_address->offset >= preferred_image_base &&
+                    *raw_pointer_value == target_address->offset - preferred_image_base)
+                    image_relative_base = preferred_image_base;
                 input.global_initializers[binding.initializer_index].pointer_targets.push_back(
                     {.slot_offset = static_cast<std::uint32_t>(binding.address.offset -
                                                                input.globals[binding.initializer_index].address),
@@ -1636,6 +1644,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                      .declaration_header_path = header->second,
                      .target_space = function->key.entry.space.name(),
                      .target_address = function->key.entry.offset,
+                     .image_relative_base = image_relative_base,
                      .type_compatible = compatible});
                 ++resolved_pointer_target_count;
                 continue;
@@ -1659,6 +1668,12 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     continue;
                 }
                 const auto target_address_value = target_address ? target_address->offset : emitted_global.address;
+                std::optional<std::uint64_t> image_relative_base;
+                const auto preferred_image_base = context_.query_state.preferred_image_base;
+                if (raw_pointer_value && target_address && target_address->space.name() == emitted_global.space &&
+                    preferred_image_base != 0U && target_address_value >= preferred_image_base &&
+                    *raw_pointer_value == target_address_value - preferred_image_base)
+                    image_relative_base = preferred_image_base;
                 const auto interior_offset = target_address && target_address->space.name() == emitted_global.space &&
                                                      target_address_value >= emitted_global.address
                                                  ? static_cast<std::int64_t>(target_address_value - emitted_global.address)
@@ -1686,6 +1701,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                      .declaration_header_path = std::move(header_path),
                      .target_space = emitted_global.space,
                      .target_address = emitted_global.address,
+                     .image_relative_base = image_relative_base,
                      .interior_offset = interior_offset,
                      .target_is_array = canonical_global_type != nullptr &&
                                         canonical_global_type->kind == core::DataTypeKind::array,
