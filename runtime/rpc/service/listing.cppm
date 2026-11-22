@@ -1251,13 +1251,13 @@ public:
                         throw RpcError{-32001, "Unified Listing data row has no symbol payload"};
                     const auto pointer_target = pointer_targets.find(row.address);
                     const auto pointer_size = context_.pointer_size == 4U ? 4U : 8U;
-                    // Infer a pointer from a one-byte symbol only when the rest of its pointer-width slot remains
-                    // anonymous. Keep the original data-symbol identity/name in the returned row.
-                    bool pointer_row = symbol->data_type && symbol->data_type->value() == "uint1" &&
-                                       pointer_target != pointer_targets.end() &&
+                    // Render any addressable data reference as a pointer only when its complete slot is otherwise
+                    // anonymous. This also covers typed vtable/import pointer globals, while preserving genuine
+                    // neighboring data and the original symbol identity.
+                    bool pointer_row = pointer_target != pointer_targets.end() &&
                                        row.address.offset <= std::numeric_limits<std::uint64_t>::max() - pointer_size;
                     const auto pointer_end = pointer_row ? row.address.offset + pointer_size : row.address.offset;
-                    // The visible uint1 is only the leading byte's fallback type; do not trust the provider's
+                    // A resolved pointer reference owns exactly the pointer-width slot; do not trust the provider's
                     // compact-row extent when checking whether the following bytes are untyped.
                     auto covered_until = row.address.offset + 1U;
                     for (std::size_t next = index + 1U; pointer_row && next < page->rows.size() &&
@@ -1285,8 +1285,11 @@ public:
                                                        : "Unable to read pointer reference bytes: " +
                                                              raw.error().message};
                         std::string bytes;
-                        for (const auto byte : raw->values())
+                        for (const auto byte : raw->values()) {
+                            if (!bytes.empty())
+                                bytes.push_back(' ');
                             bytes += std::format("{:02x}", static_cast<unsigned int>(byte));
+                        }
                         entry = pointer_reference_entry(row.address, position, std::move(bytes),
                                                         pointer_target->second, symbol);
                         break;
@@ -1407,6 +1410,8 @@ public:
                             for (std::size_t byte_index{}; byte_index < pointer_size; ++byte_index) {
                                 if (!unknown_bytes[index + byte_index])
                                     throw RpcError{-32001, "Pointer reference bytes were not included in the image read"};
+                                if (!pointer_bytes.empty())
+                                    pointer_bytes.push_back(' ');
                                 pointer_bytes += std::format("{:02x}",
                                     static_cast<unsigned int>(*unknown_bytes[index + byte_index]));
                             }

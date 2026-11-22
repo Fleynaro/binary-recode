@@ -572,14 +572,14 @@ TEST(RuntimeRpcListing, MemoryReferencesRenderPointerAndCoverContinuationBytes) 
     EXPECT_EQ(entries.front().at("dataTypeName").string(), "void_t *");
     EXPECT_EQ(entries.front().find("dataTypeId"), nullptr);
     EXPECT_EQ(entries.front().at("byteLength").integer(), 8);
-    EXPECT_EQ(entries.front().at("bytes").string().size(), 16U);
+    EXPECT_EQ(entries.front().at("bytes").string(), "20 04 00 00 00 00 00 00");
     EXPECT_EQ(entries.front().at("dataReferenceTarget").at("kind").string(), "function");
     EXPECT_EQ(entries.front().at("dataReferenceTarget").at("name").string(), "check_icall_nop");
     EXPECT_EQ(entries.front().at("dataReferenceTarget").at("address").string(), "ram:0x420");
     EXPECT_EQ(entries.front().at("value").string(), "check_icall_nop");
     EXPECT_EQ(entries[8].at("dataTypeName").string(), "void_t *");
     EXPECT_EQ(entries[8].at("byteLength").integer(), 8);
-    EXPECT_EQ(entries[8].at("bytes").string().size(), 16U);
+    EXPECT_EQ(entries[8].at("bytes").string(), "30 04 00 00 00 00 00 00");
     EXPECT_EQ(entries[8].at("dataReferenceTarget").at("kind").string(), "global");
     EXPECT_EQ(entries[8].at("dataReferenceTarget").at("name").string(), "pointer_target");
     for (std::size_t index = 1U; index < entries.size(); ++index) {
@@ -597,7 +597,7 @@ TEST(RuntimeRpcListing, MemoryReferencesRenderPointerAndCoverContinuationBytes) 
     EXPECT_EQ(compact_entries.front().at("id").string(), "data.symbol.pointer-byte");
     EXPECT_EQ(compact_entries.front().at("dataTypeName").string(), "void_t *");
     EXPECT_EQ(compact_entries.front().at("byteLength").integer(), 8);
-    EXPECT_EQ(compact_entries.front().at("bytes").string().size(), 16U);
+    EXPECT_EQ(compact_entries.front().at("bytes").string(), "20 04 00 00 00 00 00 00");
     EXPECT_EQ(compact_entries[1].at("coveredByDataType").boolean(), true);
 
     // The viewport can start at a continuation row; it must still resolve the pointer source just before the page.

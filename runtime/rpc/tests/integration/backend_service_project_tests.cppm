@@ -387,7 +387,7 @@ TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoratio
     EXPECT_EQ(pointer->at("dataTypeKind").string(), "pointer");
     EXPECT_EQ(pointer->find("dataTypeId"), nullptr);
     EXPECT_EQ(pointer->at("byteLength").integer(), 8);
-    EXPECT_EQ(pointer->at("bytes").string().size(), 16U);
+    EXPECT_EQ(pointer->at("bytes").string(), "a0 20 00 40 01 00 00 00");
 
     for (std::uint64_t offset = 1U; offset < 8U; ++offset) {
         const auto covered_address = std::format("0x{:X}", preferred_base + 0xC350U + offset);
@@ -1516,6 +1516,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "Function-pointer field type must include its calling convention: " << ctrlc_entry->stringify();
     EXPECT_NE(function_pointer_type_name.find("(" + canonical_int4_name + ")"), std::string::npos)
         << "Function-pointer field type must include its complete parameter signature: " << ctrlc_entry->stringify();
+    const auto& nested_function_pointer = ctrlc_fields->array().front();
+    ASSERT_NE(nested_function_pointer.find("dataReferenceTarget"), nullptr)
+        << "Nested function pointers with a known destination must expose a navigable target: "
+        << ctrlc_entry->stringify();
+    EXPECT_EQ(nested_function_pointer.at("dataReferenceTarget").at("kind").string(), "function")
+        << ctrlc_entry->stringify();
+    EXPECT_FALSE(nested_function_pointer.at("dataReferenceTarget").at("name").string().empty())
+        << ctrlc_entry->stringify();
+    EXPECT_EQ(nested_function_pointer.at("value").string(),
+              nested_function_pointer.at("dataReferenceTarget").at("name").string())
+        << ctrlc_entry->stringify();
     const auto ctrlc_declaration_position = generated_global_text.find("ctrlc_action");
     ASSERT_NE(ctrlc_declaration_position, std::string::npos) << generated_global_text;
     const auto ctrlc_declaration_line_start = generated_global_text.rfind('\n', ctrlc_declaration_position);

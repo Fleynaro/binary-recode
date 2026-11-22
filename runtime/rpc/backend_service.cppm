@@ -5110,6 +5110,86 @@ private:
         }
     }
 
+    /// Replaces nested pointer-field address literals with bounded function/global names while retaining the address
+    /// in a navigation target. Pointer nodes are collected recursively and resolved in batches per containing root.
+    void decorate_listing_nested_pointer_fields(
+        JsonValue::Array& children,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) const {
+        struct Candidate final {
+            JsonValue* field{};
+            core::Address target;
+        };
+        std::vector<Candidate> candidates;
+        const auto collect = [&](const auto& self, JsonValue::Array& fields) -> void {
+            for (auto& field : fields) {
+                const auto* type_id = field.find("typeId");
+                const auto* value = field.find("value");
+                if (type_id != nullptr && type_id->is_string() && value != nullptr && value->is_string()) {
+                    const auto type = type_query->data_type(type_id->string());
+                    if (type && type->kind == core::DataTypeKind::pointer) {
+                        try {
+                            candidates.push_back(Candidate{std::addressof(field), parse_address(value->string())});
+                        } catch (const std::exception&) {
+                            // Keep non-address pointer spellings as-is; they may represent imports or opaque values.
+                        }
+                    }
+                }
+                if (auto* nested = field.find("children"); nested != nullptr && nested->is_array())
+                    self(self, nested->array());
+            }
+        };
+        collect(collect, children);
+        if (candidates.empty())
+            return;
+
+        std::vector<core::Address> addresses;
+        addresses.reserve(candidates.size());
+        for (const auto& candidate : candidates)
+            addresses.push_back(candidate.target);
+        std::ranges::sort(addresses);
+        addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+        std::map<core::Address, ListingReferenceDestination> resolved;
+        for (std::size_t offset{}; offset < addresses.size(); offset += 64U) {
+            const auto count = std::min<std::size_t>(64U, addresses.size() - offset);
+            const auto functions = type_query->function_prototypes_at(std::span<const core::Address>{addresses}.subspan(offset, count));
+            if (!functions)
+                continue;
+            for (const auto& function : *functions) {
+                const auto name = function.namespace_name.empty()
+                                      ? function.name
+                                      : function.namespace_name + "::" + function.name;
+                resolved.insert_or_assign(function.entry,
+                    ListingReferenceDestination{function.entry, "function", name});
+            }
+        }
+        for (std::size_t offset{}; offset < addresses.size(); offset += 64U) {
+            const auto count = std::min<std::size_t>(64U, addresses.size() - offset);
+            std::vector<core::AddressRange> ranges;
+            ranges.reserve(count);
+            for (const auto& address : std::span<const core::Address>{addresses}.subspan(offset, count))
+                ranges.push_back(core::AddressRange{address, address});
+            for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+                const auto symbols = type_query->symbols_of_kind_in_address_ranges(kind, ranges);
+                if (!symbols)
+                    continue;
+                for (const auto& symbol : *symbols)
+                    if (symbol.address && !resolved.contains(*symbol.address))
+                        resolved.insert_or_assign(*symbol.address,
+                            ListingReferenceDestination{*symbol.address, "global", symbol.name});
+            }
+        }
+        for (const auto& candidate : candidates) {
+            const auto found = resolved.find(candidate.target);
+            if (found == resolved.end())
+                continue;
+            auto& fields = candidate.field->object();
+            fields["value"] = found->second.name;
+            fields["dataReferenceTarget"] = object({{"address", address_string(found->second.address)},
+                                                      {"kind", found->second.kind},
+                                                      {"name", found->second.name}});
+        }
+    }
+
     /// Adds selected address-backed data objects and canonical types to one bounded static Listing page.
     /// @param response Static Listing range response whose data and padding entries may be decorated in place.
     /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
@@ -5671,6 +5751,7 @@ private:
                 remaining_field_nodes -= initial_field_budget - field_budget;
                 children_truncated = listing_data_children_truncated(type_id, children.size(), 0U, type_query);
                 update_listing_data_fields(children, bytes, type_query);
+                decorate_listing_nested_pointer_fields(children, type_query);
             }
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
