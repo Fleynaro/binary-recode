@@ -44,6 +44,12 @@ struct SourceMaterializationPointerTarget final {
     bool target_is_array{};
     /// True when the stored pointer is to the whole array object rather than its first element.
     bool target_pointer_to_array{};
+    /// The target is a generated imported API declaration whose address must be resolved at runtime.
+    bool target_is_imported_function{};
+    /// DLL export name passed to `re::imported_api` for imported function pointer initializers.
+    std::string imported_library_name;
+    /// Exact API export name passed to `re::imported_api` for imported function pointer initializers.
+    std::string imported_function_name;
     /// True only when runtime verified that the declaration and pointer type are ABI-compatible.
     bool type_compatible{};
 };

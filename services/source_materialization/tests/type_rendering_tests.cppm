@@ -738,6 +738,7 @@ TEST(SourceMaterializationTypeRendering, EmitsGhidraFloatingPointPrimitiveAliase
     EXPECT_NE(header.find("namespace re {"), std::string::npos) << header;
     EXPECT_NE(header.find("class imported_api_module"), std::string::npos) << header;
     EXPECT_NE(header.find("class imported_api {"), std::string::npos) << header;
+    EXPECT_NE(header.find("FunctionPointer address() const { return resolve(); }"), std::string::npos) << header;
     EXPECT_NE(header.find("::LoadLibraryW(name)"), std::string::npos) << header;
     EXPECT_NE(header.find("::GetProcAddress(imported_api_module<Library>::get(), Name.value)"),
               std::string::npos) << header;

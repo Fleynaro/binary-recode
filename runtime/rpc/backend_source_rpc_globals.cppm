@@ -1219,8 +1219,13 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             }
             return value;
         };
+        const auto address_key = [](const core::Address& address) {
+            return address.space.name() + ":" + std::to_string(address.offset);
+        };
         std::vector<std::string> referenced_entity_ids;
         std::vector<core::Address> referenced_addresses;
+        std::unordered_map<std::string, std::string> imported_function_ids_by_slot_address;
+        std::unordered_set<std::string> ambiguous_import_function_slot_addresses;
         referenced_entity_ids.reserve(selected_pointer_references.size());
         referenced_addresses.reserve(selected_pointer_references.size());
         for (std::size_t index{}; index < pointer_slot_bindings.size(); ++index) {
@@ -1239,6 +1244,38 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     referenced_addresses.push_back(*reference.target);
             } else if (const auto value = pointer_value(binding); value && *value != 0U) {
                 referenced_addresses.emplace_back(binding.address.space, *value);
+            }
+        }
+
+        // IMPORT FunctionSnapshots are indexed at their IAT entry address, which is also the address of the
+        // corresponding pointer global. Resolve these candidates by address, never by parsing a `__imp_*` name.
+        std::map<std::string, std::vector<core::Address>, std::less<>> import_slot_addresses_by_space;
+        for (const auto& binding : pointer_slot_bindings)
+            import_slot_addresses_by_space[binding.address.space.name()].push_back(binding.address);
+        constexpr std::size_t import_function_address_batch_size{64U};
+        for (auto& [unused_space, addresses] : import_slot_addresses_by_space) {
+            static_cast<void>(unused_space);
+            std::ranges::sort(addresses);
+            addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+            for (std::size_t offset{}; offset < addresses.size(); offset += import_function_address_batch_size) {
+                const auto count = std::min(import_function_address_batch_size, addresses.size() - offset);
+                const auto prototypes = query->function_prototypes_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
+                if (!prototypes)
+                    continue;
+                for (const auto& prototype : *prototypes) {
+                    if (!prototype.external || prototype.namespace_name.empty())
+                        continue;
+                    const auto key = address_key(prototype.entry);
+                    const auto [existing, inserted] = imported_function_ids_by_slot_address.emplace(
+                        key, prototype.identity.value());
+                    if (!inserted && existing->second != prototype.identity.value()) {
+                        imported_function_ids_by_slot_address.erase(existing);
+                        ambiguous_import_function_slot_addresses.emplace(key);
+                    }
+                    if (!ambiguous_import_function_slot_addresses.contains(key))
+                        referenced_entity_ids.push_back(prototype.identity.value());
+                }
             }
         }
         std::ranges::sort(referenced_entity_ids);
@@ -1277,9 +1314,6 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         // prototype and data-symbol lookups are set-oriented and chunked; no pointer slot causes its own SQL query.
         std::unordered_map<std::string, core::FunctionSnapshot> functions_by_address;
         std::unordered_map<std::string, std::vector<core::Symbol>> data_symbols_by_address;
-        const auto address_key = [](const core::Address& address) {
-            return address.space.name() + ":" + std::to_string(address.offset);
-        };
         std::map<std::string, std::vector<core::Address>, std::less<>> addresses_by_space;
         for (const auto& address : referenced_addresses)
             addresses_by_space[address.space.name()].push_back(address);
@@ -1388,14 +1422,19 @@ BackendSourceRpcService::materialize_generated_source_header_file(
 
         std::vector<core::FunctionSnapshot> target_functions;
         target_functions.reserve(functions_by_id.size() + functions_by_address.size());
+        const auto has_generated_declaration = [](const core::FunctionSnapshot& function) {
+            return !function.external ||
+                   !source::GeneratedSourceRepository::imported_library_header_relative_path(function).empty();
+        };
         for (const auto& [unused, function] : functions_by_id) {
             static_cast<void>(unused);
-            if (!function.external)
+            if (has_generated_declaration(function))
                 target_functions.push_back(function);
         }
         for (const auto& [unused, function] : functions_by_address) {
             static_cast<void>(unused);
-            if (!function.external && std::ranges::none_of(target_functions, [&](const auto& existing) {
+            if (has_generated_declaration(function) &&
+                std::ranges::none_of(target_functions, [&](const auto& existing) {
                     return existing.key.entity == function.key.entity;
                 }))
                 target_functions.push_back(function);
@@ -1579,6 +1618,20 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     }
                 }
             }
+            if (!function && !global_target) {
+                const auto slot_key = address_key(binding.address);
+                if (ambiguous_import_function_slot_addresses.contains(slot_key)) {
+                    input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                        "Multiple IMPORT functions occupy pointer-slot address " +
+                        std::to_string(binding.address.offset));
+                    continue;
+                }
+                if (const auto imported = imported_function_ids_by_slot_address.find(slot_key);
+                    imported != imported_function_ids_by_slot_address.end()) {
+                    if (const auto found = functions_by_id.find(imported->second); found != functions_by_id.end())
+                        function = found->second;
+                }
+            }
             const auto* pointer_type = find_type(binding.pointer_type_id);
             const auto* pointee = pointer_type == nullptr ? nullptr : find_type(pointer_type->element_type);
             const bool expects_function = pointee != nullptr &&
@@ -1603,14 +1656,6 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 continue;
             }
             if (function) {
-                if (function->external) {
-                    input.global_initializers[binding.initializer_index].diagnostics.push_back(
-                        "External function pointer target has no generated in-image declaration");
-                    add_unresolved_pointer_comment(binding, "function", function->name,
-                                                   function->key.entry.offset,
-                                                   "the function is external and has no generated in-image declaration");
-                    continue;
-                }
                 auto expression = TypeRendering::source_qualified_function_name(function->name,
                                                                                  function->namespace_name,
                                                                                  render_namespace);
@@ -1624,17 +1669,46 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                                    "no generated declaration is available");
                     continue;
                 }
+                std::string imported_library_name;
+                if (function->external) {
+                    const auto library_end = function->namespace_name.find("::");
+                    imported_library_name = function->namespace_name.substr(0U, library_end);
+                    const auto has_suffix = [&](std::string_view suffix) {
+                        if (imported_library_name.size() < suffix.size())
+                            return false;
+                        return std::ranges::equal(
+                            std::string_view{imported_library_name}.substr(imported_library_name.size() - suffix.size()),
+                            suffix, [](unsigned char left, unsigned char right) {
+                                return std::tolower(left) == std::tolower(right);
+                            });
+                    };
+                    if (imported_library_name.empty()) {
+                        input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                            "External function target has no imported-library identity");
+                        add_unresolved_pointer_comment(binding, "function", function->name,
+                                                       function->key.entry.offset,
+                                                       "the imported library identity is unavailable");
+                        continue;
+                    }
+                    if (has_suffix("_DLL"))
+                        imported_library_name.replace(imported_library_name.size() - 4U, 4U, ".DLL");
+                    else if (!has_suffix(".DLL"))
+                        imported_library_name += ".DLL";
+                }
                 const auto compatible = compatible_function_pointer(
                     {static_cast<std::uint32_t>(binding.address.offset -
                                                 input.globals[binding.initializer_index].address),
                      binding.pointer_type_id},
                     *function);
                 std::optional<std::uint64_t> image_relative_base;
-                const auto preferred_image_base = context_.query_state.preferred_image_base;
-                if (raw_pointer_value && target_address && target_address->space.name() == function->key.entry.space.name() &&
-                    preferred_image_base != 0U && target_address->offset >= preferred_image_base &&
-                    *raw_pointer_value == target_address->offset - preferred_image_base)
-                    image_relative_base = preferred_image_base;
+                if (!function->external) {
+                    const auto preferred_image_base = context_.query_state.preferred_image_base;
+                    if (raw_pointer_value && target_address &&
+                        target_address->space.name() == function->key.entry.space.name() &&
+                        preferred_image_base != 0U && target_address->offset >= preferred_image_base &&
+                        *raw_pointer_value == target_address->offset - preferred_image_base)
+                        image_relative_base = preferred_image_base;
+                }
                 input.global_initializers[binding.initializer_index].pointer_targets.push_back(
                     {.slot_offset = static_cast<std::uint32_t>(binding.address.offset -
                                                                input.globals[binding.initializer_index].address),
@@ -1645,6 +1719,9 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                      .target_space = function->key.entry.space.name(),
                      .target_address = function->key.entry.offset,
                      .image_relative_base = image_relative_base,
+                     .target_is_imported_function = function->external,
+                     .imported_library_name = std::move(imported_library_name),
+                     .imported_function_name = function->external ? function->name : std::string{},
                      .type_compatible = compatible});
                 ++resolved_pointer_target_count;
                 continue;

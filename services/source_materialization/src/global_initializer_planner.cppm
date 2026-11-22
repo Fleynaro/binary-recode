@@ -273,6 +273,21 @@ public:
             const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, 16);
             return error == std::errc{} ? std::string{buffer.data(), end} : std::string{"0"};
         };
+        const auto escape_string_literal = [](std::string_view value) {
+            std::string escaped;
+            escaped.reserve(value.size());
+            for (const unsigned char character : value) {
+                if (character == '\\' || character == '"')
+                    escaped.push_back('\\');
+                if (character == '\r' || character == '\n')
+                    escaped.push_back(' ');
+                else if (character >= 0x20U)
+                    escaped.push_back(static_cast<char>(character));
+                else
+                    escaped.push_back('?');
+            }
+            return escaped;
+        };
         const auto signed_literal = [&unsigned_literal](std::uint64_t bits, std::size_t width) {
             if (width == 0U || width >= sizeof(std::uint64_t)) {
                 if ((bits >> 63U) == 0U)
@@ -466,7 +481,7 @@ public:
                 const bool matches_image_relative_target =
                     resolved.image_relative_base && adjusted_target && *adjusted_target >= *resolved.image_relative_base &&
                     *raw_value == *adjusted_target - *resolved.image_relative_base;
-                if (same_space && (!adjusted_target ||
+                if (!resolved.target_is_imported_function && same_space && (!adjusted_target ||
                                    (*raw_value != *adjusted_target && !matches_image_relative_target))) {
                     add_diagnostic(output, "Pointer bytes and reference destination disagree at offset " +
                                                std::to_string(offset) + " in global " + global.id);
@@ -486,13 +501,22 @@ public:
                 const auto spelling = type_name(type.id);
                 std::string pointer_expression;
                 if (resolved.target_kind == core::GeneratedSourceEntityKind::function) {
-                    pointer_expression = "&" + expression;
                     const auto pointee = types_by_id.find(type.element_type);
                     const bool is_typed_function_pointer = pointee != types_by_id.end() &&
                                                            pointee->second->kind ==
                                                                core::DataTypeKind::function_definition;
-                    if (!is_typed_function_pointer || resolved.interior_offset != 0 || !resolved.type_compatible)
-                        pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
+                    if (resolved.target_is_imported_function) {
+                        pointer_expression = "::re::imported_api<decltype(&" + expression + "), \"" +
+                                             escape_string_literal(resolved.imported_library_name) + "\", \"" +
+                                             escape_string_literal(resolved.imported_function_name) +
+                                             "\">{}.address()";
+                        if (!is_typed_function_pointer || !resolved.type_compatible)
+                            pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
+                    } else {
+                        pointer_expression = "&" + expression;
+                        if (!is_typed_function_pointer || resolved.interior_offset != 0 || !resolved.type_compatible)
+                            pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
+                    }
                 } else if (resolved.target_is_array) {
                     const auto object_expression = resolved.target_pointer_to_array ? "&" + expression : expression;
                     if (resolved.interior_offset == 0) {
