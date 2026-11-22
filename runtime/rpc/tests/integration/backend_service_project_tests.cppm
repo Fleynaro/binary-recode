@@ -3947,6 +3947,29 @@ TEST_F(BackendServiceIntegrationTest, EntityDependencyRpcResolvesCurrentNamesToS
         -32602, "No unique current data type");
 }
 
+/// Reproduces native type-expression creation followed by declaration relocation using the public `typeId` field.
+TEST_F(BackendServiceIntegrationTest, TypeCreateHonorsTypeIdForSubsequentSourceLocationMutation) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto type_id = "type.expr.pointer.type_void." + suffix;
+    const auto relative_path = "types/type-expression-pointer-" + suffix + ".h";
+    const auto created = service().handle(
+        "type/create", object({{"typeId", type_id}, {"name", "TypeExpressionPointer"}, {"path", "types"},
+                               {"category", "derived"}, {"kind", "pointer"}, {"size", std::int64_t{8}},
+                               {"alignment", std::int64_t{8}}, {"targetTypeId", "type.void"}}));
+    ASSERT_EQ(created.at("entityId").string(), type_id) << created.stringify();
+
+    const auto moved = service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "type"}, {"entityId", type_id}, {"role", "declaration"},
+                {"relativePath", relative_path}}));
+    EXPECT_EQ(moved.at("revision").integer() > 0, true) << moved.stringify();
+
+    const auto detail = service().handle("type/get", object({{"typeId", type_id}}));
+    EXPECT_EQ(detail.at("sourceFile").at("relativePath").string(), relative_path) << detail.stringify();
+}
+
 /// Verifies generated functions remain deferred until analysis and explicit generation requests stay asynchronous.
 /// Workspace initialization and direct source-tree reads must keep the function directory empty before analysis, while
 /// project close must cancel the observation wait without delaying on native work. A private service and project keep
