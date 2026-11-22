@@ -2979,8 +2979,6 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_EQ(migration_service.handle("source/tree", object({{"backgroundGeneration", true}}))
                   .at("generationPending").boolean(), false);
     static_cast<void>(migration_service.handle(
-        "source/renameSymbol", object({{"symbolId", vtable_global_id}, {"newName", "__7Ped_engine_6B"}})));
-    static_cast<void>(migration_service.handle(
         "type/create", object({{"id", "type.materialized_vtable_test_void_pointer"},
                                {"name", "materialized_vtable_test_void_pointer"},
                                {"kind", "pointer"}, {"targetTypeId", "type.void"},

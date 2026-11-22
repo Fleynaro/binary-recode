@@ -208,10 +208,20 @@ public:
             if (!context.facade || !context.facade->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
             if (target_kind == "global") {
+                auto global_identity = id;
                 bool known_global{};
                 {
                     std::shared_lock symbol_names_lock{context.symbol_names_mutex};
                     known_global = context.global_symbol_names.contains(id);
+                }
+                if (!known_global && context.resolve_project_global) {
+                    const auto project_global = context.resolve_project_global(id);
+                    if (project_global) {
+                        global_identity = project_global->identity;
+                        std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                        context.global_symbol_names.try_emplace(global_identity, project_global->name);
+                        known_global = true;
+                    }
                 }
                 if (!known_global)
                     throw RpcError{-32602, "Unknown global variable: " + id};
@@ -219,12 +229,12 @@ public:
                 if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::unknown ||
                     type->kind == core::DataTypeKind::function_definition)
                     throw RpcError{-32602, "A global variable requires a concrete object data type"};
-                context.global_type_overrides[id] = target;
+                context.global_type_overrides[global_identity] = target;
                 ++context.source_revision;
                 // Publish while the source artifact that exposed this global can still repair a stale header cache.
                 // Queue only functions that read it afterward; the durable tasks apply the session type overlay.
-                auto result = context.publish_global_header(id);
-                context.enqueue_global_symbol_dependents(id);
+                auto result = context.publish_global_header(global_identity);
+                context.enqueue_global_symbol_dependents(global_identity);
                 return result;
             }
             if (target_kind == "return-type") {
