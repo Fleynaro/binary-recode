@@ -351,6 +351,54 @@ TEST_F(BackendServiceIntegrationTest, MigratedControlTransfersPreserveCallbacksA
     }
 }
 
+/// Verifies a migrated vtable pointer keeps its visual width after generic data decoration.
+TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoration) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-listing-pointer-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service;
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "GZF Listing pointer integration"}}));
+    ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+
+    const auto workspace = migration_service.handle("workspace/load", object({{"functionLimit", std::int64_t{0}}}));
+    const auto image = workspace.at("image").at("imageId").string();
+    const auto preferred_base = std::stoull(workspace.at("image").at("preferredImageBase").string(), nullptr, 0);
+    const auto pointer_address = std::format("0x{:X}", preferred_base + 0xC350U);
+    const auto position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", pointer_address}}));
+    const auto page = migration_service.handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", position.at("position").integer()},
+                                 {"count", std::int64_t{8}}}));
+    const auto& entries = page.at("entries").array();
+    const auto pointer = std::ranges::find_if(entries, [&](const auto& entry) {
+        return entry.at("address").string() == pointer_address;
+    });
+    ASSERT_NE(pointer, entries.end()) << page.stringify();
+    ASSERT_NE(pointer->find("dataReferenceTarget"), nullptr) << page.stringify();
+    EXPECT_EQ(pointer->at("dataReferenceTarget").at("kind").string(), "function");
+    EXPECT_EQ(pointer->at("dataReferenceTarget").at("name").string(), "engine::Ped::kind");
+    EXPECT_EQ(pointer->at("value").string(), "engine::Ped::kind");
+    EXPECT_EQ(pointer->at("dataTypeName").string(), "void_t *") << page.stringify();
+    EXPECT_EQ(pointer->at("dataTypeKind").string(), "pointer");
+    EXPECT_EQ(pointer->find("dataTypeId"), nullptr);
+    EXPECT_EQ(pointer->at("byteLength").integer(), 8);
+    EXPECT_EQ(pointer->at("bytes").string().size(), 16U);
+
+    for (std::uint64_t offset = 1U; offset < 8U; ++offset) {
+        const auto covered_address = std::format("0x{:X}", preferred_base + 0xC350U + offset);
+        const auto covered = std::ranges::find_if(entries, [&](const auto& entry) {
+            return entry.at("address").string() == covered_address;
+        });
+        ASSERT_NE(covered, entries.end()) << page.stringify();
+        EXPECT_EQ(covered->at("coveredByDataType").boolean(), true) << covered_address;
+    }
+}
+
 /// Verifies GZF migration is the sole source of canonical entities and instruction chunks, without invoking PE load.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndListingProjections) {
     const auto project_root = std::filesystem::temp_directory_path() /

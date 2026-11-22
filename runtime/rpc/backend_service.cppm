@@ -5286,6 +5286,8 @@ private:
                 address_value == nullptr || !address_value->is_string())
                 continue;
             const auto address = parse_address(address_value->string());
+            const auto* pointer_target = entry.find("dataReferenceTarget");
+            const bool pointer_reference_row = pointer_target != nullptr && pointer_target->is_object();
             const auto persisted = objects_by_start.find(address);
             const core::DataObject* data_object = persisted == objects_by_start.end() ? nullptr : &persisted->second;
             const auto* listing_type_id = entry.find("dataTypeId");
@@ -5303,11 +5305,17 @@ private:
             std::string declaration_global_id;
             const core::GeneratedGlobalSymbol* generated_global{};
             // The raw Listing row carries the symbol's display name in value; preserve it before typed-data
-            // decoding replaces value with the concrete static value (for example, "false").
-            if (kind_value->string() == "data")
+            // decoding replaces value with the concrete static value (for example, "false"). An inferred
+            // pointer row uses value for its destination label, so only its explicit symbolName is a source symbol.
+            if (pointer_reference_row) {
+                if (const auto* existing_symbol_name = entry.find("symbolName");
+                    existing_symbol_name != nullptr && existing_symbol_name->is_string())
+                    symbol_name = existing_symbol_name->string();
+            } else if (kind_value->string() == "data") {
                 if (const auto* initial_value = entry.find("value");
                     initial_value != nullptr && initial_value->is_string())
                     symbol_name = initial_value->string();
+            }
             const auto global_id = global_symbol_id(address.space.name(), address.offset);
             if (generated_globals) {
                 auto generated = generated_globals->symbols.find(global_id);
@@ -5383,6 +5391,18 @@ private:
                     if (global_id.starts_with("Symbols:"))
                         declaration_global_id = global_id;
                 }
+            }
+            if (pointer_reference_row) {
+                // The Listing service has already rendered this address as an inferred pointer and resolved its
+                // destination. Reapplying a one-byte symbol/generated-global type here destroys that visual extent
+                // and replaces the destination label with a scalar value. Preserve pointer fields while still
+                // attaching source identity for a real global at this exact address.
+                auto& fields = entry.object();
+                if (!symbol_name.empty())
+                    fields["symbolName"] = symbol_name;
+                if (!declaration_global_id.empty())
+                    fields["globalId"] = declaration_global_id;
+                continue;
             }
             // Some imported LABEL-backed DataObject records intentionally have no type, while Listing derives a
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.

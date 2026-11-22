@@ -986,26 +986,42 @@ public:
             for (const auto& address : addresses)
                 prefetched.try_emplace(address, core::ReferencePage{});
 
-        // Unknown memory rows are still valid reference sources. Read outgoing references in one bounded
-        // source-indexed query so pointer values can be rendered even when no symbol owns the address.
-        std::vector<core::Address> unknown_sources;
-        for (const auto& row : page->rows)
-            if (row.kind == Kind::unknown_bytes)
-                unknown_sources.push_back(row.address);
-        std::ranges::sort(unknown_sources);
-        unknown_sources.erase(std::unique(unknown_sources.begin(), unknown_sources.end()), unknown_sources.end());
+        // Resolve bounded memory references for anonymous bytes and one-byte data symbols. Data-symbol rows keep
+        // their stable identity and name; a pointer interpretation may enrich the row but never replaces it.
+        std::vector<core::Address> pointer_source_addresses;
+        const auto pointer_width = context_.pointer_size == 4U ? 4U : 8U;
+        for (const auto& row : page->rows) {
+            if (row.kind == Kind::unknown_bytes || row.kind == Kind::data_symbol)
+                pointer_source_addresses.push_back(row.address);
+            // A viewport can begin in the middle of a pointer slot. Include the bounded preceding addresses
+            // when resolving memory references so continuation rows still know which pointer owns them even
+            // when its source row is just outside this page.
+            if (row.kind == Kind::unknown_bytes || row.kind == Kind::data_symbol)
+                for (std::size_t distance = 1U; distance < pointer_width && row.address.offset >= distance;
+                     ++distance)
+                    pointer_source_addresses.push_back(
+                        core::Address{row.address.space, row.address.offset - distance});
+        }
+        std::ranges::sort(pointer_source_addresses);
+        pointer_source_addresses.erase(std::unique(pointer_source_addresses.begin(), pointer_source_addresses.end()),
+                                       pointer_source_addresses.end());
         std::map<core::Address, core::Address> pointer_targets;
-        if (context_.reference_pages_from && !unknown_sources.empty()) {
-            const auto source_pages = context_.reference_pages_from(unknown_sources, 0U, 8U);
-            if (source_pages && source_pages->size() == unknown_sources.size()) {
+        if (context_.reference_pages_from && !pointer_source_addresses.empty()) {
+            const auto source_pages = context_.reference_pages_from(pointer_source_addresses, 0U, 8U);
+            if (source_pages && source_pages->size() == pointer_source_addresses.size()) {
                 for (std::size_t page_index{}; page_index < source_pages->size(); ++page_index)
                     for (const auto& reference : (*source_pages)[page_index].references) {
-                        if (reference.source != unknown_sources[page_index] || !reference.target || reference.external ||
-                            reference.location_kind != core::ReferenceLocationKind::memory)
+                        const bool addressable_memory =
+                            reference.location_kind == core::ReferenceLocationKind::memory ||
+                            reference.location_kind == core::ReferenceLocationKind::offset_memory ||
+                            reference.location_kind == core::ReferenceLocationKind::shifted_memory;
+                        if (reference.source != pointer_source_addresses[page_index] || !reference.target ||
+                            reference.external || !addressable_memory)
                             continue;
                         if (reference.kind != core::ReferenceKind::data &&
                             reference.kind != core::ReferenceKind::data_indirect &&
-                            reference.kind != core::ReferenceKind::read)
+                            reference.kind != core::ReferenceKind::read &&
+                            reference.kind != core::ReferenceKind::read_indirect)
                             continue;
                         pointer_targets.try_emplace(reference.source, *reference.target);
                         break;
@@ -1125,6 +1141,55 @@ public:
             }
         }
 
+        /// Builds the shared pointer DTO. For symbol-backed rows, preserve the symbol's stable row identity/name and
+        /// incoming references while adding the inferred pointer width and clickable destination.
+        const auto pointer_reference_entry = [&](const core::Address& source, std::size_t position,
+                                                 std::string bytes, const core::Address& target,
+                                                 const core::Symbol* symbol = nullptr) {
+            const auto destination = pointer_destinations.find(target);
+            const std::string target_kind = destination == pointer_destinations.end()
+                                                ? "reference"
+                                                : destination->second.kind;
+            const std::string target_name = destination == pointer_destinations.end()
+                                                ? context_.address_string(target)
+                                                : destination->second.name;
+            const auto target_address = context_.address_string(target);
+            const auto region = std::ranges::find_if(context_.memory_regions, [&](const auto& candidate) {
+                return candidate.range.contains(source);
+            });
+            const auto category = region != context_.memory_regions.end() && region->permissions.executable
+                                      ? "CODE"
+                                      : region != context_.memory_regions.end() && region->permissions.writable
+                                            ? "DATA"
+                                            : "RODATA";
+            auto entry = object({{"id", symbol == nullptr ? "pointer." + context_.address_string(source)
+                                                           : "data." + symbol->id.value()},
+                                 {"position", static_cast<std::int64_t>(position)},
+                                 {"address", context_.address_string(source)},
+                                 {"byteLength", static_cast<std::int64_t>(context_.pointer_size == 4U ? 4U : 8U)},
+                                 {"bytes", std::move(bytes)},
+                                 {"region", category},
+                                 {"xrefs", JsonValue::Array{}},
+                                 {"kind", "data"},
+                                 {"dataTypeName", "void_t *"},
+                                 {"dataTypeKind", "pointer"},
+                                 {"value", target_name},
+                                 {"dataReferenceTarget", object({{"address", target_address},
+                                                                   {"kind", target_kind},
+                                                                   {"name", target_name}})},
+                                 {"children", JsonValue::Array{}},
+                                 {"expandable", false}});
+            if (symbol != nullptr) {
+                entry.object().emplace("symbolName", symbol->name);
+                const auto incoming = incoming_xrefs(source, "data." + symbol->id.value(), &prefetched, &source_ids);
+                entry.object().insert_or_assign("xrefs", incoming.references);
+                entry.object().emplace("xrefCount", static_cast<std::int64_t>(incoming.total_count));
+                entry.object().emplace("xrefCountIsLowerBound", !incoming.total_count_is_exact);
+                entry.object().emplace("xrefsTruncated", !incoming.total_count_is_exact || incoming.total_count > 8U);
+            }
+            return entry;
+        };
+
         JsonValue::Array entries;
         entries.reserve(page->rows.size());
         for (std::size_t index{}; index < page->rows.size(); ++index) {
@@ -1184,6 +1249,48 @@ public:
                     const auto* symbol = std::get_if<core::Symbol>(&row.payload);
                     if (!symbol)
                         throw RpcError{-32001, "Unified Listing data row has no symbol payload"};
+                    const auto pointer_target = pointer_targets.find(row.address);
+                    const auto pointer_size = context_.pointer_size == 4U ? 4U : 8U;
+                    // Infer a pointer from a one-byte symbol only when the rest of its pointer-width slot remains
+                    // anonymous. Keep the original data-symbol identity/name in the returned row.
+                    bool pointer_row = symbol->data_type && symbol->data_type->value() == "uint1" &&
+                                       pointer_target != pointer_targets.end() &&
+                                       row.address.offset <= std::numeric_limits<std::uint64_t>::max() - pointer_size;
+                    const auto pointer_end = pointer_row ? row.address.offset + pointer_size : row.address.offset;
+                    // The visible uint1 is only the leading byte's fallback type; do not trust the provider's
+                    // compact-row extent when checking whether the following bytes are untyped.
+                    auto covered_until = row.address.offset + 1U;
+                    for (std::size_t next = index + 1U; pointer_row && next < page->rows.size() &&
+                                                        covered_until < pointer_end; ++next) {
+                        const auto& covered = page->rows[next];
+                        if (covered.address.space != row.address.space) {
+                            pointer_row = false;
+                        } else if (covered.address.offset >= pointer_end) {
+                            covered_until = pointer_end;
+                        } else if (covered.kind == Kind::unknown_bytes &&
+                                   covered.address.offset <= covered_until && covered.byte_length > 0U) {
+                            const auto remaining = pointer_end - covered_until;
+                            covered_until += std::min<std::uint64_t>(remaining, covered.byte_length);
+                        } else {
+                            pointer_row = false;
+                        }
+                    }
+                    pointer_row = pointer_row && covered_until >= pointer_end;
+                    if (pointer_row) {
+                        if (!context_.read_project_memory)
+                            throw RpcError{-32001, "Primary image bytes are unavailable for pointer references"};
+                        const auto raw = context_.read_project_memory(row.address, pointer_size);
+                        if (!raw || raw->size() != pointer_size)
+                            throw RpcError{-32001, raw ? "Primary image returned an incomplete pointer read"
+                                                       : "Unable to read pointer reference bytes: " +
+                                                             raw.error().message};
+                        std::string bytes;
+                        for (const auto byte : raw->values())
+                            bytes += std::format("{:02x}", static_cast<unsigned int>(byte));
+                        entry = pointer_reference_entry(row.address, position, std::move(bytes),
+                                                        pointer_target->second, symbol);
+                        break;
+                    }
                     const auto entry_id = "data." + symbol->id.value();
                     auto incoming = incoming_xrefs(row.address, entry_id, &prefetched, &source_ids);
                     std::string bytes;
@@ -1304,39 +1411,8 @@ public:
                                     static_cast<unsigned int>(*unknown_bytes[index + byte_index]));
                             }
                         }
-                        const auto destination = pointer_destinations.find(pointer_target->second);
-                        const std::string target_kind = destination == pointer_destinations.end()
-                                                            ? "reference"
-                                                            : destination->second.kind;
-                        const std::string target_name = destination == pointer_destinations.end()
-                                                            ? context_.address_string(pointer_target->second)
-                                                            : destination->second.name;
-                        const auto target_address = context_.address_string(pointer_target->second);
-                        const auto display_value = target_kind + " " + target_name + " @ " + target_address;
-                        const auto region = std::ranges::find_if(context_.memory_regions, [&](const auto& candidate) {
-                            return candidate.range.contains(row.address);
-                        });
-                        const auto category = region != context_.memory_regions.end() && region->permissions.executable
-                                                  ? "CODE"
-                                                  : region != context_.memory_regions.end() && region->permissions.writable
-                                                        ? "DATA"
-                                                        : "RODATA";
-                        entry = object({{"id", "pointer." + address_text},
-                                        {"position", static_cast<std::int64_t>(position)},
-                                        {"address", address_text},
-                                        {"byteLength", static_cast<std::int64_t>(pointer_size)},
-                                        {"bytes", std::move(pointer_bytes)},
-                                        {"region", category},
-                                        {"xrefs", JsonValue::Array{}},
-                                        {"kind", "data"},
-                                        {"dataTypeName", "void_t *"},
-                                        {"dataTypeKind", "pointer"},
-                                        {"value", display_value},
-                                        {"dataReferenceTarget", object({{"address", target_address},
-                                                                          {"kind", target_kind},
-                                                                          {"name", target_name}})},
-                                        {"children", JsonValue::Array{}},
-                                        {"expandable", false}});
+                        entry = pointer_reference_entry(row.address, position, std::move(pointer_bytes),
+                                                        pointer_target->second);
                         break;
                     }
                     std::string bytes;
@@ -1373,16 +1449,17 @@ public:
                 if (auto* function = entry.find("function"); function != nullptr && function->is_object())
                     function->object().erase("xrefCount");
             }
-            if (row.kind == Kind::unknown_bytes && !show_unknown_bytes()) {
-                // Compact rows represent a whole run. Do not replace its extent with a pointer-only extent.
-            } else if (row.kind == Kind::unknown_bytes) {
+            if (row.kind == Kind::unknown_bytes) {
                 const auto width = context_.pointer_size == 4U ? 4U : 8U;
                 for (std::size_t distance = 1U; distance < width && row.address.offset >= distance; ++distance) {
                     auto source_address = row.address;
                     source_address.offset -= distance;
                     if (pointer_targets.contains(source_address)) {
-                        entry.object().insert_or_assign("coveredByDataType", true);
-                        break;
+                        const auto source_end = source_address.offset + width;
+                        if (row.byte_length <= source_end - row.address.offset) {
+                            entry.object().insert_or_assign("coveredByDataType", true);
+                            break;
+                        }
                     }
                 }
             }
