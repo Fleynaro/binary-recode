@@ -18,6 +18,12 @@ using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::ListingRow;
 
+struct ListingReferenceDestination final {
+    core::Address address;
+    std::string kind;
+    std::string name;
+};
+
 /// Supplies immutable listing snapshots, process-local marker state, and narrow presentation callbacks.
 struct ListingRpcContext final {
     /// Projected function records owned or indexed by this value.
@@ -110,6 +116,9 @@ struct ListingRpcContext final {
     /// Callback that resolves one address and compact row identity with the same bounded scope read.
     std::function<core::Result<std::optional<core::contracts::ListingViewResolvedPosition>>(core::Address, bool)>
         mixed_listing_resolved_position;
+    std::size_t pointer_size{8U};
+    std::function<core::Result<std::vector<std::optional<ListingReferenceDestination>>>(
+        std::span<const core::Address>)> resolve_reference_destinations;
 
     /// Binds query/state references and callbacks for one request protected by the backend request lock.
     /// @param active_functions Projected functions used to build the listing response.
@@ -180,7 +189,9 @@ struct ListingRpcContext final {
         std::function<JsonValue(const JsonValue&)> bookmark_persister = {},
         std::function<bool(std::string_view)> bookmark_remover = {},
         std::function<core::Result<std::optional<core::contracts::ListingViewResolvedPosition>>(core::Address, bool)>
-            mixed_resolved_position = {})
+            mixed_resolved_position = {}, std::size_t active_pointer_size = 8U,
+        std::function<core::Result<std::vector<std::optional<ListingReferenceDestination>>>(
+            std::span<const core::Address>)> destination_resolver = {})
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           memory_regions(active_memory_regions),
           listing_rows(active_rows), unknown_spans(active_unknown_spans),
@@ -204,7 +215,8 @@ struct ListingRpcContext final {
           load_bookmarks_at_addresses(std::move(bookmark_address_loader)), find_bookmark(std::move(bookmark_finder)),
           persist_bookmark(std::move(bookmark_persister)), remove_bookmark(std::move(bookmark_remover)),
           synchronize_listing_address(std::move(breakpoint_synchronizer)),
-          mixed_listing_resolved_position(std::move(mixed_resolved_position)) {}
+          mixed_listing_resolved_position(std::move(mixed_resolved_position)), pointer_size(active_pointer_size),
+          resolve_reference_destinations(std::move(destination_resolver)) {}
 };
 
 /// Implements listing queries, row projection, process-local markers, settings, and breakpoint presentation.
@@ -974,6 +986,48 @@ public:
             for (const auto& address : addresses)
                 prefetched.try_emplace(address, core::ReferencePage{});
 
+        // Unknown memory rows are still valid reference sources. Read outgoing references in one bounded
+        // source-indexed query so pointer values can be rendered even when no symbol owns the address.
+        std::vector<core::Address> unknown_sources;
+        for (const auto& row : page->rows)
+            if (row.kind == Kind::unknown_bytes)
+                unknown_sources.push_back(row.address);
+        std::ranges::sort(unknown_sources);
+        unknown_sources.erase(std::unique(unknown_sources.begin(), unknown_sources.end()), unknown_sources.end());
+        std::map<core::Address, core::Address> pointer_targets;
+        if (context_.reference_pages_from && !unknown_sources.empty()) {
+            const auto source_pages = context_.reference_pages_from(unknown_sources, 0U, 8U);
+            if (source_pages && source_pages->size() == unknown_sources.size()) {
+                for (std::size_t page_index{}; page_index < source_pages->size(); ++page_index)
+                    for (const auto& reference : (*source_pages)[page_index].references) {
+                        if (reference.source != unknown_sources[page_index] || !reference.target || reference.external ||
+                            reference.location_kind != core::ReferenceLocationKind::memory)
+                            continue;
+                        if (reference.kind != core::ReferenceKind::data &&
+                            reference.kind != core::ReferenceKind::data_indirect &&
+                            reference.kind != core::ReferenceKind::read)
+                            continue;
+                        pointer_targets.try_emplace(reference.source, *reference.target);
+                        break;
+                    }
+            }
+        }
+        std::vector<core::Address> pointer_destination_addresses;
+        pointer_destination_addresses.reserve(pointer_targets.size());
+        for (const auto& [source, target] : pointer_targets) {
+            static_cast<void>(source);
+            pointer_destination_addresses.push_back(target);
+        }
+        std::map<core::Address, ListingReferenceDestination> pointer_destinations;
+        if (context_.resolve_reference_destinations && !pointer_destination_addresses.empty()) {
+            const auto destinations = context_.resolve_reference_destinations(pointer_destination_addresses);
+            if (destinations && destinations->size() == pointer_destination_addresses.size())
+                for (std::size_t index{}; index < destinations->size(); ++index)
+                    if ((*destinations)[index])
+                        pointer_destinations.insert_or_assign(pointer_destination_addresses[index],
+                                                              *(*destinations)[index]);
+        }
+
         std::map<core::Address, core::FunctionSnapshot> owners;
         std::vector<core::Address> owner_addresses(instruction_addresses.begin(), instruction_addresses.end());
         if (context_.function_owners_batch && !owner_addresses.empty()) {
@@ -1228,6 +1282,63 @@ public:
                 }
                 case Kind::unknown_bytes: {
                     const auto expanded = show_unknown_bytes();
+                    const auto pointer_target = pointer_targets.find(row.address);
+                    const std::size_t pointer_size = context_.pointer_size == 4U ? 4U : 8U;
+                    bool pointer_row = expanded && pointer_target != pointer_targets.end();
+                    if (pointer_row && expanded) {
+                        pointer_row = index + pointer_size <= page->rows.size();
+                        for (std::size_t byte_index{}; pointer_row && byte_index < pointer_size; ++byte_index) {
+                            const auto& covered = page->rows[index + byte_index];
+                            pointer_row = covered.kind == Kind::unknown_bytes &&
+                                          covered.address.space == row.address.space &&
+                                          covered.address.offset == row.address.offset + byte_index;
+                        }
+                    }
+                    if (pointer_row) {
+                        std::string pointer_bytes;
+                        if (expanded) {
+                            for (std::size_t byte_index{}; byte_index < pointer_size; ++byte_index) {
+                                if (!unknown_bytes[index + byte_index])
+                                    throw RpcError{-32001, "Pointer reference bytes were not included in the image read"};
+                                pointer_bytes += std::format("{:02x}",
+                                    static_cast<unsigned int>(*unknown_bytes[index + byte_index]));
+                            }
+                        }
+                        const auto destination = pointer_destinations.find(pointer_target->second);
+                        const std::string target_kind = destination == pointer_destinations.end()
+                                                            ? "reference"
+                                                            : destination->second.kind;
+                        const std::string target_name = destination == pointer_destinations.end()
+                                                            ? context_.address_string(pointer_target->second)
+                                                            : destination->second.name;
+                        const auto target_address = context_.address_string(pointer_target->second);
+                        const auto display_value = target_kind + " " + target_name + " @ " + target_address;
+                        const auto region = std::ranges::find_if(context_.memory_regions, [&](const auto& candidate) {
+                            return candidate.range.contains(row.address);
+                        });
+                        const auto category = region != context_.memory_regions.end() && region->permissions.executable
+                                                  ? "CODE"
+                                                  : region != context_.memory_regions.end() && region->permissions.writable
+                                                        ? "DATA"
+                                                        : "RODATA";
+                        entry = object({{"id", "pointer." + address_text},
+                                        {"position", static_cast<std::int64_t>(position)},
+                                        {"address", address_text},
+                                        {"byteLength", static_cast<std::int64_t>(pointer_size)},
+                                        {"bytes", std::move(pointer_bytes)},
+                                        {"region", category},
+                                        {"xrefs", JsonValue::Array{}},
+                                        {"kind", "data"},
+                                        {"dataTypeName", "void_t *"},
+                                        {"dataTypeKind", "pointer"},
+                                        {"value", display_value},
+                                        {"dataReferenceTarget", object({{"address", target_address},
+                                                                          {"kind", target_kind},
+                                                                          {"name", target_name}})},
+                                        {"children", JsonValue::Array{}},
+                                        {"expandable", false}});
+                        break;
+                    }
                     std::string bytes;
                     if (expanded) {
                         if (!unknown_bytes[index])
@@ -1261,6 +1372,19 @@ public:
                 fields.erase("xrefsTruncated");
                 if (auto* function = entry.find("function"); function != nullptr && function->is_object())
                     function->object().erase("xrefCount");
+            }
+            if (row.kind == Kind::unknown_bytes && !show_unknown_bytes()) {
+                // Compact rows represent a whole run. Do not replace its extent with a pointer-only extent.
+            } else if (row.kind == Kind::unknown_bytes) {
+                const auto width = context_.pointer_size == 4U ? 4U : 8U;
+                for (std::size_t distance = 1U; distance < width && row.address.offset >= distance; ++distance) {
+                    auto source_address = row.address;
+                    source_address.offset -= distance;
+                    if (pointer_targets.contains(source_address)) {
+                        entry.object().insert_or_assign("coveredByDataType", true);
+                        break;
+                    }
+                }
             }
             entries.push_back(std::move(entry));
         }

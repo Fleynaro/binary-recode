@@ -77,6 +77,7 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingUnknownSpan;
 using recode::runtime::rpc::service::ListingRpcContext;
 using recode::runtime::rpc::service::ListingRpcService;
+using recode::runtime::rpc::service::ListingReferenceDestination;
 using recode::runtime::rpc::service::ProjectRpcContext;
 using recode::runtime::rpc::service::ProjectRpcService;
 using recode::runtime::rpc::service::ProjectStatusSnapshot;
@@ -4551,6 +4552,47 @@ private:
                         std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                           "Project mixed Listing query is unavailable"))};
                 return project_query->listing_view_resolve_position(std::move(address), expand_unknown_bytes);
+            },
+            project_state_.descriptor.architecture.find("64") != std::string::npos ? 8U : 4U,
+            [project_query](std::span<const core::Address> addresses)
+                -> core::Result<std::vector<std::optional<ListingReferenceDestination>>> {
+                if (!project_query)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                              "Project reference destination query is unavailable"));
+                std::vector<std::optional<ListingReferenceDestination>> result(addresses.size());
+                if (addresses.empty())
+                    return result;
+                std::map<core::Address, ListingReferenceDestination> resolved;
+                for (std::size_t offset{}; offset < addresses.size(); offset += 64U) {
+                    const auto count = std::min<std::size_t>(64U, addresses.size() - offset);
+                    const auto functions = project_query->function_prototypes_at(addresses.subspan(offset, count));
+                    if (!functions)
+                        return std::unexpected(functions.error());
+                    for (const auto& function : *functions) {
+                        const auto name = function.namespace_name.empty()
+                                              ? function.name
+                                              : function.namespace_name + "::" + function.name;
+                        resolved.insert_or_assign(function.entry,
+                            ListingReferenceDestination{function.entry, "function", name});
+                    }
+                }
+                std::vector<core::AddressRange> ranges;
+                ranges.reserve(addresses.size());
+                for (const auto& address : addresses)
+                    ranges.push_back(core::AddressRange{address, address});
+                for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+                    const auto symbols = project_query->symbols_of_kind_in_address_ranges(kind, ranges);
+                    if (!symbols)
+                        return std::unexpected(symbols.error());
+                    for (const auto& symbol : *symbols)
+                        if (symbol.address && !resolved.contains(*symbol.address))
+                            resolved.insert_or_assign(*symbol.address,
+                                ListingReferenceDestination{*symbol.address, "global", symbol.name});
+                }
+                for (std::size_t index{}; index < addresses.size(); ++index)
+                    if (const auto found = resolved.find(addresses[index]); found != resolved.end())
+                        result[index] = found->second;
+                return result;
             }}};
     }
 

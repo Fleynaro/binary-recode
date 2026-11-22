@@ -436,6 +436,97 @@ TEST(RuntimeRpcListing, UnknownBytesExpandByDefaultAndCompactAsDataRows) {
     EXPECT_EQ(compact_position.at("position").integer(), 1);
 }
 
+/// Verifies a source-indexed memory reference turns an unsymbolized eight-byte slot into one navigable pointer row.
+TEST(RuntimeRpcListing, UnknownMemoryReferenceRendersPointerAndCoversContinuationBytes) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address source{space, 0xC350U};
+    const core::Address target{space, 0x420U};
+    std::vector<core::FunctionSnapshot> functions;
+    std::vector<core::Instruction> instructions;
+    std::vector<core::Symbol> symbols;
+    std::vector<core::MemoryRegion> memory_regions;
+    std::vector<rpc_service::ListingRow> rows;
+    std::vector<rpc_service::ListingUnknownSpan> unknown_spans;
+    const std::string image_id{"image.pointer-reference"};
+    std::uint64_t listing_version{1U};
+    JsonValue::Array bookmarks;
+    JsonValue::Array breakpoints;
+    JsonValue settings{rpc_service::ListingRpcService::default_settings()};
+    std::uint64_t marker_sequence{};
+    std::uint64_t service_timestamp{};
+
+    auto mixed_page = [source](std::size_t offset, std::size_t limit, bool)
+        -> core::Result<core::contracts::ListingViewPage> {
+        core::contracts::ListingViewPage page{.offset = offset, .total_count = 8U};
+        const auto end = std::min<std::size_t>(8U, offset + limit);
+        for (auto position = offset; position < end; ++position)
+            page.rows.push_back(core::contracts::ListingViewRow{
+                .kind = core::contracts::ListingViewRowKind::unknown_bytes,
+                .address = core::Address{source.space, source.offset + position},
+                .byte_length = 1U});
+        return page;
+    };
+    rpc_service::ListingRpcContext context{
+        functions, instructions, symbols, memory_regions, rows, unknown_spans, image_id, listing_version,
+        bookmarks, breakpoints, settings, marker_sequence, service_timestamp,
+        [](const JsonValue&) {},
+        [source](std::string_view) { return source; },
+        [](const core::Address& address) { return core::format_address(address); },
+        [](const core::FunctionSnapshot&) { return object({}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({}); },
+        {}, {}, {}, {}, {}, {},
+        [source](core::Address address, std::size_t size) -> core::Result<core::Bytes> {
+            if (address != source || size != 8U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                          "Unexpected pointer byte read"));
+            return core::Bytes{std::vector<core::Byte>{0x20U, 0x04U, 0x00U, 0x40U,
+                                                        0x01U, 0x00U, 0x00U, 0x00U}};
+        },
+        {},
+        [](bool) { return core::Result<std::size_t>{8U}; },
+        mixed_page};
+    context.reference_pages_from = [source, target](std::span<const core::Address> addresses,
+                                                      std::size_t, std::size_t)
+        -> core::Result<std::vector<core::ReferencePage>> {
+        std::vector<core::ReferencePage> pages(addresses.size());
+        for (std::size_t index{}; index < addresses.size(); ++index)
+            if (addresses[index] == source) {
+                core::Reference reference;
+                reference.id = core::EntityId{"reference.pointer-slot"};
+                reference.source = source;
+                reference.target = target;
+                reference.kind = core::ReferenceKind::data;
+                pages[index].total_count = 1U;
+                pages[index].references.push_back(std::move(reference));
+            }
+        return pages;
+    };
+    context.resolve_reference_destinations = [target](std::span<const core::Address> addresses)
+        -> core::Result<std::vector<std::optional<rpc_service::ListingReferenceDestination>>> {
+        std::vector<std::optional<rpc_service::ListingReferenceDestination>> result(addresses.size());
+        for (std::size_t index{}; index < addresses.size(); ++index)
+            if (addresses[index] == target)
+                result[index] = rpc_service::ListingReferenceDestination{target, "function", "check_icall_nop"};
+        return result;
+    };
+    rpc_service::ListingRpcService endpoint{std::move(context)};
+
+    const auto response = endpoint.listing_range(object({{"imageId", image_id},
+                                                         {"startPosition", std::int64_t{0}},
+                                                         {"count", std::int64_t{8}}}));
+    const auto& entries = response.at("entries").array();
+    ASSERT_EQ(entries.size(), 8U);
+    EXPECT_EQ(entries.front().at("kind").string(), "data");
+    EXPECT_EQ(entries.front().at("dataTypeKind").string(), "pointer");
+    EXPECT_EQ(entries.front().at("dataTypeName").string(), "void_t *");
+    EXPECT_EQ(entries.front().at("byteLength").integer(), 8);
+    EXPECT_EQ(entries.front().at("dataReferenceTarget").at("kind").string(), "function");
+    EXPECT_EQ(entries.front().at("dataReferenceTarget").at("name").string(), "check_icall_nop");
+    EXPECT_EQ(entries.front().at("dataReferenceTarget").at("address").string(), "ram:0x420");
+    for (std::size_t index = 1U; index < entries.size(); ++index)
+        EXPECT_EQ(entries[index].at("coveredByDataType").boolean(), true);
+}
+
 /// Verifies an unavailable SQLite reference batch omits optional edge overlays instead of failing the listing request.
 TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     const core::Address address{core::AddressSpaceId{"ram"}, 0x1000U};
