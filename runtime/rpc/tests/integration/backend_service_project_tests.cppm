@@ -426,6 +426,50 @@ TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoratio
         ASSERT_NE(covered, entries.end()) << page.stringify();
         EXPECT_EQ(covered->at("coveredByDataType").boolean(), true) << covered_address;
     }
+
+    // An explicit global array type must replace the migrated one-slot DataObject type in the Listing too.
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"id", "type.rpc.vtable_array.pointer"}, {"name", "vtable_array_pointer"},
+                               {"kind", "pointer"}, {"targetTypeId", "type.void"},
+                               {"size", std::int64_t{8}}, {"alignment", std::int64_t{8}}})));
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"id", "type.rpc.vtable_array.two_pointers"},
+                               {"name", "vtable_array_two_pointers"}, {"kind", "array"},
+                               {"elementTypeId", "type.rpc.vtable_array.pointer"},
+                               {"elementCount", std::int64_t{2}}, {"size", std::int64_t{16}},
+                               {"alignment", std::int64_t{8}}})));
+    static_cast<void>(migration_service.handle(
+        "source/setSymbolType", object({{"symbolId", "Symbols:1390"},
+                                        {"typeId", "type.rpc.vtable_array.two_pointers"},
+                                        {"targetKind", "global"}})));
+    const auto assigned_array_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", "0x14000C348"}}));
+    const auto assigned_array_page = migration_service.handle(
+        "listing/range", object({{"imageId", image},
+                                 {"startPosition", assigned_array_position.at("position").integer()},
+                                 {"count", std::int64_t{10}}}));
+    const auto& assigned_array_entries = assigned_array_page.at("entries").array();
+    const auto assigned_array = std::ranges::find_if(assigned_array_entries, [](const auto& entry) {
+        return entry.at("address").string() == "0x14000C348";
+    });
+    ASSERT_NE(assigned_array, assigned_array_entries.end()) << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_array->at("dataTypeKind").string(), "array") << assigned_array_page.stringify();
+    EXPECT_NE(assigned_array->at("dataTypeName").string().find("[2]"), std::string::npos)
+        << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_array->at("byteLength").integer(), 16) << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_array->at("dataTypeElementCount").integer(), 2) << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_array->at("expandable").boolean(), true) << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_array->at("bytes").string(), "60 21 00 40 01 00 00 00 A0 20 00 40 01 00 00 00")
+        << assigned_array_page.stringify();
+    ASSERT_EQ(assigned_array->at("children").array().size(), 2U) << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_array->at("children").array()[0].at("name").string(), "[0]");
+    EXPECT_EQ(assigned_array->at("children").array()[1].at("name").string(), "[1]");
+    EXPECT_EQ(assigned_array->find("dataReferenceTarget"), nullptr) << assigned_array_page.stringify();
+    const auto assigned_second_slot = std::ranges::find_if(assigned_array_entries, [](const auto& entry) {
+        return entry.at("address").string() == "0x14000C350";
+    });
+    ASSERT_NE(assigned_second_slot, assigned_array_entries.end()) << assigned_array_page.stringify();
+    EXPECT_EQ(assigned_second_slot->at("coveredByDataType").boolean(), true) << assigned_array_page.stringify();
 }
 
 /// Verifies GZF migration is the sole source of canonical entities and instruction chunks, without invoking PE load.

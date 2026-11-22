@@ -5438,13 +5438,32 @@ private:
                 if (generated != generated_globals->symbols.end())
                     generated_global = std::addressof(generated->second);
             }
-            if (data_object != nullptr && data_object->type_state == core::FactState::present) {
+            if (data_object != nullptr && data_object->type_state == core::FactState::present)
                 type_id = data_object->type.value();
-            } else {
-                if (const auto override = source_state_.global_type_overrides.find(global_id);
-                    override != source_state_.global_type_overrides.end())
-                    type_id = override->second;
-            }
+            // An explicit source type assignment is authoritative over the migrated DataObject type. GZF may retain
+            // a one-pointer object at the first vtable slot even after the user retypes its owning global as an
+            // array; preferring the old DataObject here makes the Listing disagree with generated source.
+            const auto apply_global_type_override = [&](std::string_view identity) {
+                if (identity.empty())
+                    return false;
+                const auto override = source_state_.global_type_overrides.find(std::string{identity});
+                if (override == source_state_.global_type_overrides.end())
+                    return false;
+                type_id = override->second;
+                return true;
+            };
+            bool has_global_type_override = apply_global_type_override(global_id);
+            // The Listing's canonical data row normally retains the migrated global symbol ID (for example
+            // `data.Symbols:1390`), while `global_id` above is an address-derived alias. Check that exact identity
+            // as well, with bounded work on this one row.
+            if (!has_global_type_override)
+                if (const auto* listing_id = entry.find("id"); listing_id != nullptr && listing_id->is_string()) {
+                    std::string_view identity = listing_id->string();
+                    constexpr std::string_view data_prefix{"data."};
+                    if (identity.starts_with(data_prefix))
+                        identity.remove_prefix(data_prefix.size());
+                    has_global_type_override = apply_global_type_override(identity);
+                }
 
             const auto consider_symbol = [&](const core::Symbol& candidate) {
                 if (!candidate.address || *candidate.address != address ||
@@ -5497,7 +5516,11 @@ private:
                         declaration_global_id = global_id;
                 }
             }
-            if (pointer_reference_row) {
+            const auto override_type = has_global_type_override ? type_query->data_type(type_id)
+                                                                 : std::optional<core::DataTypeDescriptor>{};
+            const bool explicitly_assigned_array =
+                has_global_type_override && override_type && override_type->kind == core::DataTypeKind::array;
+            if (pointer_reference_row && !explicitly_assigned_array) {
                 // The Listing service has already rendered this address as an inferred pointer and resolved its
                 // destination. Reapplying a one-byte symbol/generated-global type here destroys that visual extent
                 // and replaces the destination label with a scalar value. Preserve pointer fields while still
@@ -5508,6 +5531,13 @@ private:
                 if (!declaration_global_id.empty())
                     fields["globalId"] = declaration_global_id;
                 continue;
+            }
+            if (explicitly_assigned_array) {
+                // The row's destination label and compact-reference styling describe the old scalar interpretation.
+                // The assigned aggregate is rendered normally; its individual pointer elements get their own
+                // destination labels and navigation through the regular nested-field decorator below.
+                entry.object().erase("dataReferenceTarget");
+                entry.object().erase("value");
             }
             // Some imported LABEL-backed DataObject records intentionally have no type, while Listing derives a
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
