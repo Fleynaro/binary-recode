@@ -1541,6 +1541,36 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             }
             return true;
         };
+        const auto render_function_signature_pointer = [this, query](const core::FunctionSignature& signature) {
+            auto parameters = signature.parameters;
+            std::ranges::stable_sort(parameters, {}, &core::FunctionParameter::ordinal);
+            std::string parameter_list;
+            for (std::size_t index{}; index < parameters.size(); ++index) {
+                if (index != 0U)
+                    parameter_list += ", ";
+                parameter_list += source_type_declaration_for_id(
+                    parameters[index].type.value(), "recode_parameter_" + std::to_string(index), query);
+            }
+            if (parameters.empty() && !signature.variadic)
+                parameter_list = "void";
+            else if (signature.variadic) {
+                if (!parameter_list.empty())
+                    parameter_list += ", ";
+                parameter_list += "...";
+            }
+            auto convention = signature.calling_convention.name;
+            if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
+                convention == "thiscall" || convention == "vectorcall")
+                convention = "__" + convention;
+            if (convention != "__cdecl" && convention != "__stdcall" && convention != "__fastcall" &&
+                convention != "__thiscall" && convention != "__vectorcall")
+                convention.clear();
+            if (convention.empty() && signature.this_call)
+                convention = "__thiscall";
+            const auto declarator = "(" + (convention.empty() ? std::string{} : convention + " ") + "*) (" +
+                                    parameter_list + ")";
+            return source_type_declaration_for_id(signature.return_type.value(), declarator, query);
+        };
         const auto add_unresolved_pointer_comment = [&](const PointerSlotBinding& binding, std::string target_kind,
                                                         std::string target_name, std::uint64_t target_address,
                                                         std::string reason) {
@@ -1713,6 +1743,10 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                     {.slot_offset = static_cast<std::uint32_t>(binding.address.offset -
                                                                input.globals[binding.initializer_index].address),
                      .target_id = function->key.entity.value(),
+                     .target_function_signature_type =
+                         !function->external && !compatible && function->signature
+                             ? render_function_signature_pointer(*function->signature)
+                             : std::string{},
                      .target_kind = core::GeneratedSourceEntityKind::function,
                      .target_expression = std::move(expression),
                      .declaration_header_path = header->second,
@@ -1757,6 +1791,14 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                                  : 0;
                 const auto* canonical_pointee = pointee == nullptr ? nullptr : canonical_type(pointee->id);
                 const auto* canonical_global_type = canonical_type(emitted_global.type_id);
+                const bool global_type_overridden =
+                    context_.source_state.global_type_overrides.contains(target_id);
+                const bool target_is_string_storage =
+                    (!global_type_overridden && metadata != nullptr &&
+                     metadata->string_global_addresses.contains(
+                         std::pair{emitted_global.space, emitted_global.address})) ||
+                    (canonical_global_type != nullptr &&
+                     TypeRendering::is_string_type_name(canonical_global_type->name));
                 bool compatible = canonical_pointee != nullptr &&
                                   (canonical_pointee->kind == core::DataTypeKind::void_type ||
                                    (canonical_global_type != nullptr &&
@@ -1780,12 +1822,14 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                      .target_address = emitted_global.address,
                      .image_relative_base = image_relative_base,
                      .interior_offset = interior_offset,
-                     .target_is_array = canonical_global_type != nullptr &&
-                                        canonical_global_type->kind == core::DataTypeKind::array,
+                     .target_is_array = target_is_string_storage ||
+                                        (canonical_global_type != nullptr &&
+                                         canonical_global_type->kind == core::DataTypeKind::array),
                      .target_pointer_to_array = canonical_global_type != nullptr &&
                                                 canonical_global_type->kind == core::DataTypeKind::array &&
                                                 canonical_pointee != nullptr &&
                                                 canonical_pointee->kind == core::DataTypeKind::array,
+                     .target_is_string_storage = target_is_string_storage,
                      .type_compatible = compatible});
                 ++resolved_pointer_target_count;
             }

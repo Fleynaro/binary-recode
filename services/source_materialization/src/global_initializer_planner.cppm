@@ -521,9 +521,27 @@ public:
                             pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
                     } else {
                         pointer_expression = "&" + expression;
-                        if (!is_typed_function_pointer || resolved.interior_offset != 0 || !resolved.type_compatible)
-                            pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
+                        if (!is_typed_function_pointer || resolved.interior_offset != 0 || !resolved.type_compatible) {
+                            if (!resolved.target_function_signature_type.empty() && resolved.interior_offset == 0) {
+                                const auto selected_overload = "static_cast<" +
+                                                               resolved.target_function_signature_type + ">(" +
+                                                               pointer_expression + ")";
+                                pointer_expression = "reinterpret_cast<" + spelling + ">(" + selected_overload + ")";
+                            } else {
+                                pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
+                            }
+                        }
                     }
+                } else if (resolved.target_is_string_storage) {
+                    const auto object_expression = resolved.target_pointer_to_array ? "&" + expression : expression;
+                    const auto byte_pointer = "reinterpret_cast<const std::uint8_t*>(" + object_expression + ")";
+                    const auto adjusted_pointer = resolved.interior_offset == 0
+                                                      ? byte_pointer
+                                                      : byte_pointer + " + " +
+                                                            std::to_string(resolved.interior_offset);
+                    const auto mutable_address = "const_cast<void*>(static_cast<const void*>(" +
+                                                 adjusted_pointer + "))";
+                    pointer_expression = "reinterpret_cast<" + spelling + ">(" + mutable_address + ")";
                 } else if (resolved.target_is_array) {
                     const auto object_expression = resolved.target_pointer_to_array ? "&" + expression : expression;
                     if (resolved.interior_offset == 0) {
@@ -576,7 +594,10 @@ public:
                     return std::nullopt;
                 }
                 auto fields = type.fields;
-                std::ranges::stable_sort(fields, {}, &core::DataTypeField::ordinal);
+                std::ranges::stable_sort(fields, [](const auto& left, const auto& right) {
+                    return left.offset < right.offset ||
+                           (left.offset == right.offset && left.ordinal < right.ordinal);
+                });
                 std::vector<std::pair<std::size_t, std::size_t>> intervals;
                 intervals.reserve(fields.size());
                 for (const auto& field : fields) {
@@ -603,9 +624,19 @@ public:
                 }
                 std::string expression{"{"};
                 bool first{true};
+                std::size_t initialized_extent{};
                 for (const auto& field : fields) {
                     const auto field_type = types_by_id.find(field.type_id);
                     const auto field_width = field.length != 0U ? field.length : storage_size(*field_type->second);
+                    // Generated aggregate types contain explicit byte-array members for recovered layout gaps.
+                    // Include one value-initialized clause for each gap so following source fields keep their
+                    // declared positions, including nested structures and arrays of padded structures.
+                    if (field.offset > initialized_extent) {
+                        if (!first)
+                            expression += ", ";
+                        expression += "{}";
+                        first = false;
+                    }
                     std::optional<std::string> field_expression;
                     if (field.bit_size != 0U) {
                         const auto storage_width = std::min<std::size_t>(field_width, sizeof(std::uint64_t));
@@ -628,6 +659,8 @@ public:
                         expression += ", ";
                     first = false;
                     expression += *field_expression;
+                    initialized_extent = std::max<std::size_t>(
+                        initialized_extent, static_cast<std::size_t>(field.offset) + field_width);
                 }
                 expression += '}';
                 return expression;

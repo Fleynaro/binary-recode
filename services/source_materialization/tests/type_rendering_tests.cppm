@@ -3959,7 +3959,11 @@ TEST(SourceMaterializationTypeRendering, EmitsInitializedExternStringStorageWhen
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;
     symbols.emplace("global.string", source::GeneratedGlobalSymbol{"global.string", "s__", string_type.id,
                                                                    "ram", 0x1000U, 0U});
-    const std::map<std::string, std::string> initializers{{"global.string", "\"\\137\""}};
+    symbols.emplace("global.string_bytes", source::GeneratedGlobalSymbol{"global.string_bytes", "s_bytes",
+                                                                           string_type.id, "ram", 0x1001U, 0U});
+    const std::map<std::string, std::string> initializers{{"global.string", "\"\\137\""},
+                                                          {"global.string_bytes",
+                                                           "{static_cast<int1>(65), static_cast<int1>(66)}"}};
 
     const auto declarations = source::GeneratedSourceTextBuilder::render_global_file(
         symbols, context, {}, {}, {}, nullptr, initializers, {}, true);
@@ -3967,7 +3971,11 @@ TEST(SourceMaterializationTypeRendering, EmitsInitializedExternStringStorageWhen
         symbols, context, {}, {}, {}, nullptr, initializers, {}, false, "globals/default.h", false);
 
     EXPECT_NE(declarations.find("extern const char s__[sizeof(\"\\137\")];"), std::string::npos) << declarations;
+    EXPECT_NE(declarations.find("extern const char s_bytes[2];"), std::string::npos) << declarations;
+    EXPECT_EQ(declarations.find("sizeof({"), std::string::npos) << declarations;
     EXPECT_NE(definitions.find("const char s__[] = \"\\137\";"), std::string::npos) << definitions;
+    EXPECT_NE(definitions.find("const char s_bytes[] = {static_cast<int1>(65), static_cast<int1>(66)};"),
+              std::string::npos) << definitions;
 }
 
 /// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.

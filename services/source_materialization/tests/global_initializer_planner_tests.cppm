@@ -353,6 +353,163 @@ TEST(GlobalInitializerPlanner, DistinguishesArrayDecayFromPointersToArrayObjects
     EXPECT_EQ(whole_array.expression, "reinterpret_cast<std::uint32_t (*)[2]>(&::numbers)");
 }
 
+TEST(GlobalInitializerPlanner, ResolvesPointersToConstStringStorageWithoutTakingTheArrayAddress) {
+    core::DataTypeDescriptor byte;
+    byte.id = "type.int1";
+    byte.name = "int1";
+    byte.kind = core::DataTypeKind::signed_integer;
+    byte.size = 1U;
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.int1_pointer";
+    pointer.name = "int1*";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = byte.id;
+    pointer.size = 8U;
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "global.string_pointer";
+    global.type_id = pointer.id;
+    global.space = "ram";
+    global.address = 0x1000U;
+    global.size = 8U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+    snapshot.pointer_targets = {{.slot_offset = 0U,
+                                 .target_id = "global.string",
+                                 .target_kind = core::GeneratedSourceEntityKind::global,
+                                 .target_expression = "text",
+                                 .declaration_header_path = "globals/default.h",
+                                 .target_space = "ram",
+                                 .target_address = 0x2000U,
+                                 .target_is_array = true,
+                                 .target_is_string_storage = true,
+                                 .type_compatible = true}};
+
+    const std::array types{byte, pointer};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [&](std::string_view type_id) {
+        return type_id == pointer.id ? std::string{"int1*"} : std::string{};
+    });
+
+    EXPECT_TRUE(plan.complete);
+    EXPECT_EQ(plan.expression,
+              "reinterpret_cast<int1*>(const_cast<void*>(static_cast<const void*>("
+              "reinterpret_cast<const std::uint8_t*>(::text))))");
+}
+
+TEST(GlobalInitializerPlanner, AccountsForSyntheticPaddingInRecoveredStructInitializers) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.u32";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+
+    core::DataTypeDescriptor byte;
+    byte.id = "type.int1";
+    byte.kind = core::DataTypeKind::signed_integer;
+    byte.size = 1U;
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.int1_pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = byte.id;
+    pointer.size = 8U;
+
+    core::DataTypeDescriptor structure;
+    structure.id = "type.padded_entry";
+    structure.kind = core::DataTypeKind::structure;
+    structure.size = 16U;
+    structure.fields = {{.id = "field.id", .name = "id", .type_id = integer.id,
+                         .offset = 0U, .length = 4U, .ordinal = 0U},
+                        {.id = "field.name", .name = "name", .type_id = pointer.id,
+                         .offset = 8U, .length = 8U, .ordinal = 1U}};
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "global.padded_entry";
+    global.type_id = structure.id;
+    global.space = "ram";
+    global.address = 0x1000U;
+    global.size = 16U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+                      0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+    snapshot.pointer_targets = {{.slot_offset = 8U,
+                                 .target_id = "global.string",
+                                 .target_kind = core::GeneratedSourceEntityKind::global,
+                                 .target_expression = "text",
+                                 .declaration_header_path = "globals/default.h",
+                                 .target_space = "ram",
+                                 .target_address = 0x2000U,
+                                 .target_is_array = true,
+                                 .target_is_string_storage = true,
+                                 .type_compatible = true}};
+
+    const std::array types{integer, byte, pointer, structure};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [&](std::string_view type_id) {
+        if (type_id == pointer.id)
+            return std::string{"int1*"};
+        if (type_id == integer.id)
+            return std::string{"std::uint32_t"};
+        return std::string{};
+    });
+
+    EXPECT_TRUE(plan.complete);
+    EXPECT_EQ(plan.expression,
+              "{static_cast<std::uint32_t>(1), {}, "
+              "reinterpret_cast<int1*>(const_cast<void*>(static_cast<const void*>("
+              "reinterpret_cast<const std::uint8_t*>(::text))))}");
+}
+
+TEST(GlobalInitializerPlanner, SelectsAnOverloadedFunctionByItsGeneratedSignatureBeforeReinterpreting) {
+    core::DataTypeDescriptor function;
+    function.id = "type.function";
+    function.kind = core::DataTypeKind::function_definition;
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.function_pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = function.id;
+    pointer.size = 8U;
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "global.function_pointer";
+    global.type_id = pointer.id;
+    global.space = "ram";
+    global.address = 0x1000U;
+    global.size = 8U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+    snapshot.pointer_targets = {{.slot_offset = 0U,
+                                 .target_id = "function.memcpy",
+                                 .target_function_signature_type = "void_t (__cdecl *)(void)",
+                                 .target_kind = core::GeneratedSourceEntityKind::function,
+                                 .target_expression = "memcpy",
+                                 .declaration_header_path = "functions/memcpy.h",
+                                 .target_space = "ram",
+                                 .target_address = 0x2000U,
+                                 .type_compatible = false}};
+
+    const std::array types{function, pointer};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [](std::string_view type_id) {
+        return type_id == "type.function_pointer" ? std::string{"void_t (__cdecl *)(uint8)"} : std::string{};
+    });
+
+    EXPECT_EQ(plan.expression,
+              "reinterpret_cast<void_t (__cdecl *)(uint8)>"
+              "(static_cast<void_t (__cdecl *)(void)>(&::memcpy))");
+}
+
 TEST(GlobalInitializerPlanner, ReportsNonzeroUnresolvedPointersAndKeepsACompileableFallback) {
     core::DataTypeDescriptor integer;
     integer.id = "type.u32";

@@ -304,8 +304,13 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
     JsonValue::Array member_function_ids;
     for (const auto& member : member_namespaces)
         member_function_ids.emplace_back(function_id_at_entry(std::get<0>(member)));
-    for (const auto& function_id : member_function_ids)
+    for (const auto& function_id : member_function_ids) {
         static_cast<void>(decompiler_get_when_ready(service(), function_id.string()));
+        // Report generation reads the published source artifact too; the decompiler result can be ready while its
+        // asynchronous generated-source refresh is still queued. Request that refresh before waiting for its files.
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id.string()}})));
+        static_cast<void>(wait_for_function_source_files(function_id.string()));
+    }
     const auto member_reports = service().handle(
         "function/reports/generate", object({{"functionIds", JsonValue{std::move(member_function_ids)}}}));
     ASSERT_EQ(member_reports.at("generatedFunctionCount").integer(), 3) << member_reports.stringify();

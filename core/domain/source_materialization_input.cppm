@@ -27,6 +27,8 @@ struct SourceMaterializationPointerTarget final {
     std::uint32_t slot_offset{};
     /// Stable project identity of the referenced function or data global.
     std::string target_id;
+    /// Exact generated C++ signature used to select an overloaded project function by address.
+    std::string target_function_signature_type;
     /// `function` selects a function declaration; `global` selects an addressable data object.
     GeneratedSourceEntityKind target_kind{GeneratedSourceEntityKind::global};
     /// Fully-qualified C++ spelling, rooted at global scope, after source-name collision handling.
@@ -44,6 +46,8 @@ struct SourceMaterializationPointerTarget final {
     bool target_is_array{};
     /// True when the stored pointer is to the whole array object rather than its first element.
     bool target_pointer_to_array{};
+    /// True when the target is rendered as a const character array backed by a recovered string snapshot.
+    bool target_is_string_storage{};
     /// The target is a generated imported API declaration whose address must be resolved at runtime.
     bool target_is_imported_function{};
     /// DLL export name passed to `re::imported_api` for imported function pointer initializers.

@@ -2805,8 +2805,8 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "function");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), function_id);
 
-    // A structure with no indexed methods still groups successfully as a header-only file. It must not leave an
-    // empty implementation layout that the source materializer cannot publish.
+    // A structure with no indexed methods still groups successfully as a header-only file. Grouping itself must not
+    // emit an empty implementation file; explicitly opening its adjacent .cpp may create an ordinary empty layout.
     constexpr std::string_view empty_structure_id{"type.rpc.empty_group_structure"};
     constexpr std::string_view empty_structure_header{"types/rpc-empty-group-structure.h"};
     static_cast<void>(service().handle(
@@ -2829,11 +2829,15 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         service().handle("source/file/get", object({{"relativePath", empty_group_path}}));
     EXPECT_TRUE(has_member(empty_group_header_layout, "type", empty_structure_id, "declaration"));
     const auto empty_implementation_path = "classes/RpcEmptyGroupStructure/RpcEmptyGroupStructure.cpp";
-    expect_rpc_error(
-        [&] { return service().handle("source/file/get", object({{"relativePath", empty_implementation_path}})); },
-        -32602, "Unknown generated source file");
-    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path{header_layout.at("absolutePath").string()}
-                                             .replace_filename("RpcEmptyGroupStructure.cpp")));
+    const auto empty_implementation_absolute_path =
+        std::filesystem::path{empty_group_header_layout.at("absolutePath").string()}
+            .replace_filename("RpcEmptyGroupStructure.cpp");
+    EXPECT_FALSE(std::filesystem::exists(empty_implementation_absolute_path));
+    const auto empty_implementation_layout =
+        service().handle("source/file/get", object({{"relativePath", empty_implementation_path}}));
+    EXPECT_EQ(empty_implementation_layout.at("relativePath").string(), empty_implementation_path);
+    EXPECT_TRUE(empty_implementation_layout.at("members").array().empty());
+    EXPECT_FALSE(std::filesystem::exists(empty_implementation_absolute_path));
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests
