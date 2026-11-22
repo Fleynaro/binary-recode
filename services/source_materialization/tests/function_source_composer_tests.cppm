@@ -135,12 +135,15 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
                                  .element_type = "address"},
         core::DataTypeDescriptor{.id = "unsized_ptr", .name = "unsized_address_ptr",
                                  .kind = core::DataTypeKind::pointer, .element_type = "address"},
+        core::DataTypeDescriptor{.id = "archive_ptr", .name = "archive_address_ptr", .kind = core::DataTypeKind::pointer,
+                                 .size = 4, .element_type = "address"},
         core::DataTypeDescriptor{.id = "alias", .name = "Handle", .kind = core::DataTypeKind::typedef_type,
                                  .element_type = "ptr"},
         core::DataTypeDescriptor{.id = "entry", .name = "Entry", .kind = core::DataTypeKind::structure,
                                  .fields = {{.name = "value", .type_id = "address"},
                                             {.name = "pointer", .type_id = "alias"},
-                                            {.name = "unsized_pointer", .type_id = "unsized_ptr"}}},
+                                            {.name = "unsized_pointer", .type_id = "unsized_ptr"},
+                                            {.name = "archive_pointer", .type_id = "archive_ptr", .length = 8}}},
         core::DataTypeDescriptor{.id = "row", .name = "entry_ptr", .kind = core::DataTypeKind::pointer,
                                  .element_type = "entry"},
         core::DataTypeDescriptor{.id = "table", .name = "entries", .kind = core::DataTypeKind::array,
@@ -156,6 +159,8 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
                      "  entry->pointer = re::subpiece<0U, 8U>(data);\n"
                      "  entry->unsized_pointer = re::subpiece<8U, 8U>(data);\n"
                      "  entry->unsized_pointer = re::subpiece<0U, 4U>(data);\n"
+                     "  entry->archive_pointer = data._8_8_;\n"
+                     "  entry->archive_pointer = re::subpiece<0U, 4U>(data);\n"
                      "  entry->pointer = re::subpiece<0U, 4U>(data);\n"
                      "  entry->value = re::subpiece<0U, 8U>(data);\n"
                      "}";
@@ -187,6 +192,10 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
         "entry->unsized_pointer = reinterpret_cast<decltype(entry->unsized_pointer)>(static_cast<uint8>(re::subpiece<8U, 8U>(data)));"))
         << result->source;
     EXPECT_TRUE(result->source.contains("entry->unsized_pointer = re::subpiece<0U, 4U>(data);")) << result->source;
+    EXPECT_TRUE(result->source.contains(
+        "entry->archive_pointer = reinterpret_cast<decltype(entry->archive_pointer)>(static_cast<uint8>(re::subpiece<8U, 8U>(data)));"))
+        << result->source;
+    EXPECT_TRUE(result->source.contains("entry->archive_pointer = re::subpiece<0U, 4U>(data);")) << result->source;
     EXPECT_TRUE(result->source.contains("entry->pointer = re::subpiece<0U, 4U>(data);")) << result->source;
     EXPECT_TRUE(result->source.contains("entry->value = re::subpiece<0U, 8U>(data);")) << result->source;
 }

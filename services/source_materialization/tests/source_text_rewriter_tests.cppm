@@ -682,6 +682,55 @@ TEST(SourceMaterializationTextRewrite, ConvertsTypedPointerParameterUsingItsDecl
     EXPECT_NE(text.find("GetString(reinterpret_cast<winnt_h::LPCWSTR>(source_text))"), std::string::npos) << text;
 }
 
+/// Restores pointer arguments and results only for matched direct callees, retaining unrelated scopes and arities.
+TEST(SourceMaterializationTextRewrite, AdaptsPointerArgumentsAtExactDirectCallsOnly) {
+    std::string text = "void f(int4* wrong, byte* matching, byte* shadowed) {\n"
+                       "  uintptr_t address;\n"
+                       "  address = api::get();\n"
+                       "  matching = api::get();\n"
+                       "  consume(raw_address);\n"
+                       "  api::consume(wrong);\n"
+                       "  api::consume(matching);\n"
+                       "  api::consume(0);\n"
+                       "  api::consume(wrong, 7);\n"
+                       "  other::consume(raw_address);\n"
+                       "  object.consume(raw_address);\n"
+                       "  shadowed(raw_address);\n"
+                       "  __imp_consume(raw_address);\n"
+                       "}";
+    core::SourceMaterializationImportedFunctionCall binding;
+    binding.call_name = "consume";
+    binding.parameter_type_spellings = {"byte*"};
+    binding.typed_object_pointer_parameters = {true};
+    binding.pointer_parameters = {true};
+    binding.pointer_pointee_type_spellings = {"byte"};
+    binding.exact_direct_call = true;
+    std::vector bindings{binding, binding, binding, core::SourceMaterializationImportedFunctionCall{}};
+    bindings[1].call_name = "api::consume";
+    bindings[2].call_name = "shadowed";
+    bindings[3].call_name = "api::get";
+    bindings[3].exact_direct_call = true;
+    bindings[3].pointer_return = true;
+    const std::array<std::string, 1> address_cells{"raw_address"};
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_imported_function_calls(text, bindings, {}, {}, address_cells));
+    EXPECT_EQ(text, "void f(int4* wrong, byte* matching, byte* shadowed) {\n"
+                    "  uintptr_t address;\n"
+                    "  address = reinterpret_cast<decltype(address)>(api::get());\n"
+                    "  matching = api::get();\n"
+                    "  consume(reinterpret_cast<byte*>(raw_address));\n"
+                    "  api::consume(reinterpret_cast<byte*>(wrong));\n"
+                    "  api::consume(matching);\n"
+                    "  api::consume(0);\n"
+                    "  api::consume(wrong, 7);\n"
+                    "  other::consume(raw_address);\n"
+                    "  object.consume(raw_address);\n"
+                    "  shadowed(raw_address);\n"
+                    "  __imp_consume(raw_address);\n"
+                    "}");
+}
+
+/// Keeps ordinary object-to-void pointer conversions implicit instead of adding casts to compatible calls.
 TEST(SourceMaterializationTextRewrite, KeepsStandardObjectToVoidPointerConversionImplicit) {
     std::string text = "void f() {\n"
                        "int8* object_address;\n"

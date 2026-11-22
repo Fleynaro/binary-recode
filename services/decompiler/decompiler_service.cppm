@@ -5366,7 +5366,7 @@ public:
                     found.reset();
             }
         }
-        if (is_root && forwarded_root_signature_)
+        if (is_root && forwarded_root_signature_ && !forwarded_root_result_only_)
             found = forwarded_root_signature_;
         bool has_forwarded_external_callee{};
         if (found && !is_root && !is_imported_tail_target && query_ &&
@@ -5508,7 +5508,18 @@ public:
                 // A missing canonical root signature does not describe its inputs, even when analysis already knows
                 // the function never returns. Keep inputs unlocked so native analysis can recover the ABI from
                 // register and stack use; the no-return fact independently constrains control flow.
-                result.return_type = inferred_unknown_return_type();
+                if (forwarded_root_result_only_) {
+                    const auto& tail_signature = *forwarded_root_signature_->signature;
+                    result.return_type = tail_signature.return_type.value();
+                    for (const auto& location : tail_signature.return_storage)
+                        result.return_storage_pieces.push_back({location.space.name(), location.offset, location.size});
+                    if (result.return_storage_pieces.size() == 1U) {
+                        result.return_storage = std::move(result.return_storage_pieces.front());
+                        result.return_storage_pieces.clear();
+                    }
+                } else {
+                    result.return_type = inferred_unknown_return_type();
+                }
                 result.infer_inputs = true;
                 record_prototype_query(address, result);
                 return result;
@@ -5720,9 +5731,8 @@ private:
         return recovered;
     }
 
-    /// Reuses a callee prototype when the root entry is a direct JMP to that exact function entry.
-    /// Small detached body ranges are safe to ignore after an unconditional entry JMP because they are unreachable
-    /// from the function entry. A user-assigned root prototype remains authoritative.
+    /// Reuses a callee ABI for an entry JMP, or only its return for a bounded straight-line tail wrapper.
+    /// @return Exact target with a known signature, or no value when the reachable code does not prove one tail exit.
     [[nodiscard]] std::optional<core::FunctionSnapshot> single_direct_tail_target_signature() {
         if (!query_) {
             direct_tail_prototype_status_ = "missing_project_query";
@@ -5740,14 +5750,14 @@ private:
                                                        return range.start;
                                                    });
         if (entry_range == body_ranges.end() || entry_range->end.offset < entry_range->start.offset ||
-            entry_range->end.offset - entry_range->start.offset >= 15U) {
+            entry_range->end.offset - entry_range->start.offset >= maximum_tail_wrapper_body_bytes) {
             direct_tail_prototype_status_ = "body_not_small";
             return std::nullopt;
         }
         std::size_t body_bytes{};
         for (const auto& range : body_ranges) {
             if (range.start.space != root_.key.entry.space || range.end.offset < range.start.offset ||
-                range.end.offset - range.start.offset >= 15U ||
+                (std::addressof(range) != std::addressof(*entry_range) && range.end.offset - range.start.offset >= 15U) ||
                 (std::addressof(range) != std::addressof(*entry_range) && range.start <= entry_range->end)) {
                 direct_tail_prototype_status_ = "body_not_small";
                 return std::nullopt;
@@ -5769,44 +5779,61 @@ private:
             return std::nullopt;
         }
         const FunctionInstructionStartLookup root_instruction_starts{root_.instruction_starts};
-        const core::Instruction* entry_instruction{};
+        const core::Instruction* tail_instruction{};
+        auto next_instruction = entry_range->start.offset;
         for (const auto& instruction : **instructions) {
             if (!root_.instruction_starts.empty() &&
                 !root_instruction_starts.contains(instruction.key.address.offset))
                 continue;
-            if (instruction.key.address == root_.key.entry) {
-                if (entry_instruction != nullptr) {
-                    direct_tail_prototype_status_ = "multiple_entry_instructions";
+            if (!entry_range->contains(instruction.key.address))
+                continue;
+            if (tail_instruction || instruction.key.address.offset != next_instruction || instruction.length == 0U ||
+                instruction.length - 1U > entry_range->end.offset - next_instruction) {
+                direct_tail_prototype_status_ = "instruction_does_not_cover_body";
+                return std::nullopt;
+            }
+            if (instruction.length - 1U == entry_range->end.offset - next_instruction) {
+                tail_instruction = std::addressof(instruction);
+            } else {
+                // Every prefix instruction must fall through to the next listed byte; a second reachable exit
+                // would make the target's return an unsafe description of this wrapper.
+                if (instruction.flow.kind != core::FlowKind::none || !instruction.flow.has_fallthrough ||
+                    instruction.flow.terminal || is_unconditional_jump_mnemonic(instruction.mnemonic)) {
+                    direct_tail_prototype_status_ = "nonlinear_tail_wrapper";
                     return std::nullopt;
                 }
-                entry_instruction = std::addressof(instruction);
+                next_instruction += instruction.length;
             }
         }
-        const auto entry_instruction_length = static_cast<std::size_t>(entry_range->end.offset - entry_range->start.offset + 1U);
-        if (entry_instruction == nullptr || entry_instruction->length != entry_instruction_length) {
+        if (tail_instruction == nullptr) {
             direct_tail_prototype_status_ = "instruction_does_not_cover_body";
             return std::nullopt;
         }
-        if (!is_unconditional_jump_mnemonic(entry_instruction->mnemonic)) {
+        const bool has_prefix = tail_instruction->key.address != root_.key.entry;
+        if (has_prefix && (root_.signature || root_.no_return || body_ranges.size() != 1U)) {
+            direct_tail_prototype_status_ = "tail_result_not_inferable";
+            return std::nullopt;
+        }
+        if (!is_unconditional_jump_mnemonic(tail_instruction->mnemonic)) {
             direct_tail_prototype_status_ = "not_unconditional_jump";
             return std::nullopt;
         }
         // Some imported/native listing snapshots retain the exact JMP mnemonic and target evidence but omit the
         // FlowKind classification. Accept that bounded case; direct_transfer_target still requires an exact direct
         // target from the listing or a decoded BRANCH P-code op, so an indirect JMP cannot inherit an ABI.
-        if (entry_instruction->flow.kind != core::FlowKind::branch &&
-            entry_instruction->flow.kind != core::FlowKind::none) {
+        if (tail_instruction->flow.kind != core::FlowKind::branch &&
+            tail_instruction->flow.kind != core::FlowKind::none) {
             direct_tail_prototype_status_ = "flow_is_not_direct_branch";
             return std::nullopt;
         }
 
-        auto target = direct_transfer_target(*entry_instruction, address_space_, nullptr);
+        auto target = direct_transfer_target(*tail_instruction, address_space_, nullptr);
         std::optional<core::DecodedInstruction> decoded;
         if (!target && pcode_) {
-            auto result = pcode_->decode(entry_instruction->key.address.offset);
+            auto result = pcode_->decode(tail_instruction->key.address.offset);
             if (result) {
                 decoded = std::move(*result);
-                target = direct_transfer_target(*entry_instruction, address_space_, std::addressof(*decoded));
+                target = direct_transfer_target(*tail_instruction, address_space_, std::addressof(*decoded));
             }
         }
         if (!target) {
@@ -5846,7 +5873,18 @@ private:
                 return std::nullopt;
             }
         }
-        direct_tail_prototype_status_ = "forwarded";
+        if (has_prefix) {
+            const auto return_type = function->signature->return_type.value();
+            if (function->no_return || function->signature->no_return || return_type.empty() ||
+                return_type == "type.void" || return_type == "void" || return_type == "void_t") {
+                direct_tail_prototype_status_ = "tail_result_not_inferable";
+                return std::nullopt;
+            }
+            // The prefix may overwrite or compute outgoing arguments. Keep root inputs unlocked but use the
+            // verified terminal callee result, so CALL_RETURN preserves the value returned in the ABI register.
+            forwarded_root_result_only_ = true;
+        }
+        direct_tail_prototype_status_ = has_prefix ? "forwarded_result_only" : "forwarded";
         return function;
     }
 
@@ -6115,6 +6153,8 @@ private:
         forwarded_thunk_prototype_batch_cache_;
     /// Exact target snapshot whose ABI is forwarded by the root's one-instruction direct JMP, when verified.
     std::optional<core::FunctionSnapshot> forwarded_root_signature_;
+    /// A straight-line prefix can change arguments, so only the target's result applies to the root prototype.
+    bool forwarded_root_result_only_{};
     /// Bounded diagnostic explaining whether this root's direct JMP inherited its exact callee ABI.
     std::string_view direct_tail_prototype_status_{"not_evaluated"};
     /// Distinct parameter slots inferred from the Windows x64 positional XMM convention.

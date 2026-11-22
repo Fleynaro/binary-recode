@@ -65,6 +65,7 @@ TEST(SourceMaterializationTypeRendering, PreservesRecoveredPointerToArrayDeclara
     EXPECT_EQ(source::TypeRendering::source_spelling("undefined1(*)[1048577]", resolve), "std::uint8_t");
 }
 
+/// Ensures parameters and abstract cast targets use the same source representation for recovered pointer types.
 TEST(SourceMaterializationTypeRendering, SharesFixedByteArrayPointerSpellingAcrossFunctionBoundaries) {
     core::DataTypeDescriptor byte;
     byte.id = "type.undefined1";
@@ -80,8 +81,12 @@ TEST(SourceMaterializationTypeRendering, SharesFixedByteArrayPointerSpellingAcro
     pointer.id = "test.pointer";
     pointer.kind = core::DataTypeKind::pointer;
     pointer.element_type = array.id;
+    core::DataTypeDescriptor opaque_pointer;
+    opaque_pointer.id = "test.opaque_pointer";
+    opaque_pointer.kind = core::DataTypeKind::pointer;
+    opaque_pointer.element_type = "ghidra.type.0";
     const auto resolve = [&](std::string_view id) -> const core::DataTypeDescriptor* {
-        for (const auto* candidate : {&byte, &array, &pointer})
+        for (const auto* candidate : {&byte, &array, &pointer, &opaque_pointer})
             if (candidate->id == id)
                 return candidate;
         return nullptr;
@@ -95,6 +100,10 @@ TEST(SourceMaterializationTypeRendering, SharesFixedByteArrayPointerSpellingAcro
     using Builder = source::GeneratedSourceTextBuilder;
     EXPECT_EQ(Builder::render_signature_type_declaration(pointer.id, "block", context, true),
               "::re::array<undefined1, 32U>* block");
+    EXPECT_EQ(Builder::render_signature_type_declaration(pointer.id, {}, context, true),
+              "::re::array<undefined1, 32U>*");
+    EXPECT_EQ(Builder::render_signature_type_declaration(opaque_pointer.id, {}, context, true),
+              "std::uint8_t *");
     EXPECT_EQ(Builder::render_signature_type_declaration("undefined1(*)[32]", "select(int4 i)", context, true),
               "::re::array<undefined1, 32U>* select(int4 i)");
     EXPECT_EQ(Builder::render_signature_type_declaration("int4(*)[32]", "block", context, true),

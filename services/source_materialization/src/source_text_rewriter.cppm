@@ -4668,7 +4668,7 @@ public:
         return changed;
     }
 
-    /// Calls a verified import through its generated declaration and adapts only incompatible argument or store types.
+    /// Adapts proven pointer boundaries at verified imports and uniquely bound internal direct calls.
     /// @param source One generated decompiler function source.
     /// @param bindings Bounded, address-verified imported function names and C++ signatures.
     /// @param resolve_integral_expression Optional type evidence for operands not described by simple declarations.
@@ -5649,8 +5649,9 @@ public:
                      parenthesized_function_pointer || casted_function_pointer)) {
                     const auto imported_name = std::string_view{source}.substr(
                         cursor + import_prefix.size(), name_end - cursor - import_prefix.size());
-                    const auto binding = std::ranges::find(bindings, imported_name,
-                                                           &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
+                    const auto binding = std::ranges::find_if(bindings, [&](const auto& candidate) {
+                        return !candidate.exact_direct_call && candidate.imported_symbol_name == imported_name;
+                    });
                     std::string replacement;
                     if (binding != bindings.end()) {
                         static_cast<void>(cast_import_call_arguments(
@@ -5695,9 +5696,6 @@ public:
                     (cursor >= 1U && source[cursor - 1U] == '.');
                 if (call_start < source.size() && source[call_start] == '(') {
                     const auto imported_name = std::string_view{source}.substr(cursor, name_end - cursor);
-                    const auto binding = std::ranges::find(
-                        bindings, imported_name,
-                        &core::SourceMaterializationImportedFunctionCall::imported_symbol_name);
                     auto qualified_start = cursor;
                     if (cursor >= 2U && source.compare(cursor - 2U, 2U, "::") == 0) {
                         while (qualified_start != 0U &&
@@ -5707,12 +5705,21 @@ public:
                     auto qualified_name = std::string_view{source}.substr(qualified_start, name_end - qualified_start);
                     if (qualified_name.starts_with("::"))
                         qualified_name.remove_prefix(2U);
-                    const bool qualify_call = !already_qualified && binding != bindings.end() &&
+                    const bool member_access = already_qualified && qualified_start == cursor;
+                    const bool shadowed = !already_qualified &&
+                        std::ranges::find(local_variables, imported_name, &DeclaredVariable::name) !=
+                            local_variables.end();
+                    const auto binding = std::ranges::find_if(bindings, [&](const auto& candidate) {
+                        if (candidate.exact_direct_call)
+                            return body_open != std::string::npos && cursor > body_open && !member_access &&
+                                   !shadowed && candidate.call_name == qualified_name;
+                        return candidate.imported_symbol_name == imported_name &&
+                               (!already_qualified || qualified_name == candidate.call_name);
+                    });
+                    const bool qualify_call = !already_qualified && binding != bindings.end() && !binding->exact_direct_call &&
                                               binding->call_name != imported_name;
-                    const bool verified_import_call = binding != bindings.end() &&
-                                                      (!already_qualified || qualified_name == binding->call_name);
                     std::optional<std::string> pointer_result_target;
-                    if (verified_import_call) {
+                    if (binding != bindings.end()) {
                         if (binding->pointer_return)
                             pointer_result_target = find_direct_assignment_target(qualified_start);
                         changed |= cast_import_call_arguments(call_start, *binding, true);

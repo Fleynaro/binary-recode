@@ -549,7 +549,7 @@ struct GeneratedFunctionArtifactBuildContext final {
     const core::contracts::ISourceMaterializationService* materialization_service{};
     /// The data types associated with this generated function artifact build context.
     std::span<const core::DataTypeDescriptor> data_types;
-    /// Target ABI pointer width, used only when a pointer descriptor omits its storage extent.
+    /// Target ABI pointer width used to match native slices to generated pointer declarations.
     std::size_t target_pointer_size{};
     /// Sparse namespace paths captured for this artifact's pinned project revision.
     std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
@@ -602,6 +602,8 @@ struct GeneratedFunctionArtifactBuildContext final {
         render_function_declaration;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Renders the same abstract type declarator as a parameter in an emitted function header.
+    std::function<std::string(std::string_view)> source_parameter_type;
     /// Callback that resolves one referenced type to its generated header without loading the project-wide catalog.
     std::function<std::optional<std::string>(std::string_view)> type_source_path;
     /// Callback that resolves namespace components against source-visible type and host-name collisions.
@@ -1837,6 +1839,65 @@ public:
         source_request.signature = artifact.signature ? std::addressof(*artifact.signature) : nullptr;
         source_request.typed_function_pointer_parameters = typed_function_pointer_parameters;
         source_request.imported_function_calls = imported_function_calls;
+        // Reuse the proven pointer conversion rules for direct project callees, but only when this function's
+        // bounded dependency set supplies one fixed declaration for the exact emitted spelling.
+        std::map<std::string, const core::FunctionSnapshot*, std::less<>> direct_prototypes;
+        for (const auto& callee : callees) {
+            if (callee.external)
+                continue;
+            auto spelling = context.source_qualified_function_name
+                                ? context.source_qualified_function_name(callee)
+                                : context.materialization_service->qualified_function_name(callee);
+            if (spelling.starts_with("::"))
+                spelling.erase(0U, 2U);
+            auto [entry, inserted] = direct_prototypes.try_emplace(std::move(spelling), std::addressof(callee));
+            if (!inserted)
+                entry->second = nullptr;
+        }
+        const auto resolve_call_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            for (std::size_t depth{}; depth < 16U && !id.empty(); ++depth) {
+                const auto* type = type_descriptor(context, id);
+                if (!type || type->kind != core::DataTypeKind::typedef_type)
+                    return type;
+                id = type->element_type;
+            }
+            return nullptr;
+        };
+        std::size_t direct_pointer_binding_count{};
+        for (const auto& [spelling, callee] : direct_prototypes) {
+            if (!callee || !callee->signature || callee->signature->this_call || spelling.empty() ||
+                spelling.find_first_of("<>~() ") != std::string::npos || !context.source_parameter_type)
+                continue;
+            if (source_request.imported_function_calls.size() >= 4096U)
+                break;
+            core::SourceMaterializationImportedFunctionCall binding;
+            binding.call_name = spelling;
+            binding.exact_direct_call = true;
+            const auto* return_type = resolve_call_type(callee->signature->return_type.value());
+            binding.pointer_return = return_type && return_type->kind == core::DataTypeKind::pointer;
+            for (const auto& parameter : callee->signature->parameters) {
+                const auto* type = resolve_call_type(parameter.type.value());
+                const auto* pointee = type && type->kind == core::DataTypeKind::pointer
+                                          ? resolve_call_type(type->element_type) : nullptr;
+                const bool object_pointer = pointee && pointee->kind != core::DataTypeKind::function_definition;
+                const bool void_pointer = object_pointer && pointee->kind == core::DataTypeKind::void_type;
+                binding.pointer_parameters.push_back(object_pointer);
+                binding.typed_object_pointer_parameters.push_back(object_pointer && !void_pointer);
+                binding.void_pointer_parameters.push_back(void_pointer);
+                binding.parameter_type_spellings.push_back(object_pointer ? context.source_parameter_type(parameter.type.value())
+                                                                          : std::string{});
+                binding.pointer_pointee_type_spellings.push_back(object_pointer ? context.source_parameter_type(type->element_type)
+                                                                                : std::string{});
+            }
+            if (binding.pointer_return || std::ranges::any_of(binding.pointer_parameters, std::identity{})) {
+                source_request.imported_function_calls.push_back(std::move(binding));
+                ++direct_pointer_binding_count;
+            }
+        }
+        if (direct_pointer_binding_count != 0U)
+            telemetry::log(telemetry::Severity::trace, "source", "Resolved direct source pointer boundaries",
+                           std::array{telemetry::Field{"recode.source.direct_pointer_binding_count",
+                                                      static_cast<std::int64_t>(direct_pointer_binding_count)}});
         // Queued one-function publication writes this composed artifact directly, without the grouped renderer.
         // Carry only address-resolved globals and effective parameter IDs into synchronous C++ type repair.
         if (artifact.signature) {

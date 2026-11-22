@@ -5187,7 +5187,7 @@ TEST(DecompilerDatatests, PortedDirectTailThunkPreservesUnstoredForwardedParamet
     expect_excludes(result.c_source, "callreturn_unstored_target()");
 }
 
-/// Preserves a constant register argument on a multi-instruction direct tail transfer.
+/// Preserves a proven return value and a constant register argument on a multi-instruction direct tail transfer.
 TEST(DecompilerDatatests, DirectTailTransferCarriesRegisterConstantsIntoCalleeArguments) {
     const std::uint64_t entry = 0x485480U;
     const std::uint64_t child = entry + 0x20U;
@@ -5199,12 +5199,13 @@ TEST(DecompilerDatatests, DirectTailTransferCarriesRegisterConstantsIntoCalleeAr
     write_fixture_bytes(image, 0x20U, {0xC3U});                           // child: ret
 
     auto root_prototype = make_prototype(
-        "__fastcall", "void", std::nullopt,
+        "__fastcall", "undefined4", std::nullopt,
         {PrototypeParameterDescription{"first", "uint4", {}},
          PrototypeParameterDescription{"second", "uint4", {}}});
     root_prototype.infer_inputs = false;
+    root_prototype.direct_tail_thunk = true;
     auto target_prototype = make_prototype(
-        "__fastcall", "void", std::nullopt,
+        "__fastcall", "undefined4", std::nullopt,
         {PrototypeParameterDescription{"first", "uint4", {}},
          PrototypeParameterDescription{"second", "uint4", {}},
          PrototypeParameterDescription{"third", "uint4", {}}});
@@ -5226,6 +5227,8 @@ TEST(DecompilerDatatests, DirectTailTransferCarriesRegisterConstantsIntoCalleeAr
     expect_complete_analysis(result);
     const std::string_view body = generated_function_body(result.c_source, "tail_constant_root");
     expect_contains(body, "tail_constant_target(1,2,0)");
+    expect_contains(body, "return ");
+    expect_excludes(body, "return;");
 }
 
 /// Uses CodeView's declared member offsets and size when the record is smaller than host-native tail padding.

@@ -205,11 +205,11 @@ public:
         const auto* type = resolve_alias(field->type_id);
         if (!type || type->kind != core::DataTypeKind::pointer)
             return {};
-        const auto descriptor_width = type->size != 0U ? type->size : field->length;
-        // Some recovered pointer descriptors omit both their natural width and field extent. Their semantic pointer
-        // kind remains positive type evidence; accept only a slice matching the separately known target ABI width.
-        if (descriptor_width != 0U ? descriptor_width != width
-                                   : target_pointer_size_ == 0U || target_pointer_size_ != width)
+        // The generated declaration has the compiler's pointer width, even if an imported wrapper records a
+        // different width or none. Without a target ABI, only explicitly recovered storage can prove a full slice.
+        const auto pointer_width = target_pointer_size_ != 0U ? target_pointer_size_
+                                 : type->size != 0U ? type->size : field->length;
+        if (pointer_width == 0U || pointer_width != width)
             return {};
         return "decltype(" + std::string{receiver} + (through_pointer ? "->" : ".") + std::string{member} + ")";
     }
@@ -831,6 +831,13 @@ public:
                 remaining_expression_root_bytes -= root.name.size() + root.type_id.size();
                 types.add(root.name, root.type_id);
             }
+            // Normalize native byte-slice pseudo-members before checking the destination type. Otherwise a
+            // separately published function misses the cast that the grouped renderer applies after this step.
+            if (request.source.contains("._") || request.source.contains("->_"))
+                static_cast<void>(SourceTextRewriter::rewrite_raw_subpiece_accesses(
+                    request.source, request.maximum_output_bytes, [&types](auto receiver, auto member, bool pointer) {
+                        return types.member_of(receiver, member, pointer) != nullptr;
+                    }));
             static_cast<void>(SourceTextRewriter::rewrite_typed_member_assignments(
                 request.source, request.maximum_output_bytes, {},
                 [&types](auto receiver, auto member, bool through_pointer, auto width) {

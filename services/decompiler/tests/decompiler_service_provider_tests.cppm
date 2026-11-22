@@ -3864,6 +3864,44 @@ TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetache
     EXPECT_TRUE(recovered_zero_parameter_callee->parameters.empty());
     EXPECT_EQ(recovered_zero_parameter_callee->return_type, "type.undefined8");
 
+    // A short straight-line wrapper sets an outgoing register before its terminal JMP. It shares the target's
+    // result, but borrowing the target's three input slots would turn the wrapper's computed argument into a formal.
+    auto prefixed_root = root;
+    prefixed_root.key.entry.offset = root.key.entry.offset + 0x70U;
+    prefixed_root.body = {};
+    prefixed_root.body.add(core::AddressRange{prefixed_root.key.entry,
+        core::Address{code_space, prefixed_root.key.entry.offset + 7U}});
+    prefixed_root.instruction_starts = {prefixed_root.key.entry.offset, prefixed_root.key.entry.offset + 3U};
+    prefixed_root.signature.reset();
+    auto register_copy = tail_jump;
+    register_copy.key = {core::EntityId{"direct-tail-prefix"}, prefixed_root.key.entry};
+    register_copy.length = 3U;
+    register_copy.bytes = core::Bytes{std::vector<std::uint8_t>{0x4CU, 0x8BU, 0x02U}};
+    register_copy.mnemonic = "MOV";
+    register_copy.assembly = "MOV R8, [RDX]";
+    register_copy.flow = {};
+    auto terminal_jump = tail_jump;
+    terminal_jump.key = {core::EntityId{"direct-tail-prefixed-jump"},
+                         core::Address{code_space, prefixed_root.key.entry.offset + 3U}};
+    terminal_jump.flow.kind = core::FlowKind::branch;
+    terminal_jump.flow.target = target.key.entry;
+    const std::array prefixed_instructions{tail_jump, detached_jump_one, detached_jump_two, register_copy, terminal_jump};
+    auto prefixed_chunk = listing_storage::publish_instruction_chunk(
+        **object_store, project_id, listing_header, prefixed_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(prefixed_chunk);
+    const std::array prefixed_drafts{std::move(*prefixed_chunk)};
+    ASSERT_TRUE(coordinator.commit(project_id, prefixed_drafts));
+    target_signature.return_type = core::DataTypeId{"type.undefined4"};
+    QueryPrototypeProvider prefixed{query, code_space, prefixed_root, {}, recode::decompiler::make_x86_64_architecture(),
+                                     {}, false, pcode, {}, recover_signature, false, false, 57U};
+    const auto forwarded_result = prefixed.prototype_at(prefixed_root.key.entry.offset);
+    ASSERT_TRUE(forwarded_result);
+    EXPECT_TRUE(forwarded_result->direct_tail_thunk);
+    EXPECT_TRUE(forwarded_result->infer_inputs);
+    EXPECT_TRUE(forwarded_result->parameters.empty());
+    EXPECT_EQ(forwarded_result->return_type, "type.undefined4");
+
     root_signature.source = "user";
     root.signature = root_signature;
     QueryPrototypeProvider explicit_user{query, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),

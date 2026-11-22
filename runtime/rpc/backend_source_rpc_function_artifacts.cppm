@@ -1282,6 +1282,10 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 };
                 return TypeRendering::display_name(type_id, resolver);
             },
+        .source_parameter_type = [&function_source_text_context](std::string_view id) {
+            return source::GeneratedSourceTextBuilder::render_signature_type_declaration(
+                id, {}, function_source_text_context, true);
+        },
         .type_source_path = find_function_type_source_path,
         .source_namespace_name = function_source_text_context.source_namespace_name,
         .global_file_path = [this, query, &global_file_path_lookup_count,

@@ -44,6 +44,8 @@ struct SourceMaterializationImportedFunctionCall final {
     /// For a union-valued formal, the unique full-width integral member used when the native caller supplies an
     /// integral value. Empty entries mean the formal does not have one unambiguous scalar representation.
     std::vector<std::string> integral_union_member_names;
+    /// For an internal call, matches the emitted callable spelling exactly without performing IAT or name rewrites.
+    bool exact_direct_call{};
 };
 
 /// Carries one unresolved address label whose native HighVariable metatype proves it is a pointer value.
@@ -155,8 +157,7 @@ struct SourceMaterializationFunctionSourceRequest final {
     std::string source;
     /// Canonical function name used for namespace wrapping.
     std::string function_name;
-    /// Target pointer width used only when the selected pointer descriptor omits its storage extent.
-    /// Zero keeps such pointer-field byte-slice repairs conservative.
+    /// Pointer width of emitted C++ declarations; when zero, byte-slice repairs require a known descriptor extent.
     std::uint32_t target_pointer_size{};
     /// Canonical namespace captured from the owning function snapshot.
     std::string function_namespace;
