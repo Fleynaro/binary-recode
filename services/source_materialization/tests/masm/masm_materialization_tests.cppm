@@ -195,26 +195,22 @@ TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) 
     EXPECT_EQ(output->content.find("; MOV qword ptr"), std::string::npos);
 }
 
-TEST(MasmMaterialization, KeepsSyntheticReferencePlaceholdersLocalToTheAssemblyUnit) {
+TEST(MasmMaterialization, KeepsSyntheticFunctionStubsLocalToTheAssemblyUnit) {
     auto input = mixed_input();
     auto& function = input.functions.front();
     function.public_definition = false;
     function.msvc_link_name = "?__recode_local_function_ram_140002000@@YAXXZ";
     function.instructions = {{core::Address{core::AddressSpaceId{"ram"}, 0x140002000U}, {0xC3U}, "RET",
                               std::nullopt, {}}};
-    auto& global = input.globals.front();
-    global.public_definition = false;
-    global.msvc_link_name = "?__recode_local_data_ram_140003000@@3HA";
+    input.globals.clear();
 
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE\n"), std::string::npos);
     EXPECT_EQ(output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"), std::string::npos);
-    EXPECT_NE(output->content.find("?__recode_local_data_ram_140003000@@3HA LABEL BYTE\n"), std::string::npos);
-    EXPECT_EQ(output->content.find("?__recode_local_data_ram_140003000@@3HA\n?__recode_local_data_ram_140003000@@3HA LABEL"), std::string::npos);
-    EXPECT_EQ(output->content.find("PUBLIC ?__recode_local_data_ram_140003000@@3HA"), std::string::npos);
-    EXPECT_EQ(output->content.find("EXTERN ?__recode_local_data_ram_140003000@@3HA"), std::string::npos);
+    EXPECT_EQ(output->content.find(".data"), std::string::npos);
+    EXPECT_EQ(output->content.find("__recode_local_data"), std::string::npos);
 }
 
 TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefixes) {
@@ -284,6 +280,29 @@ TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedB
     EXPECT_TRUE(output->compile_ready);
     ASSERT_FALSE(output->diagnostics.empty());
     EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
+}
+
+TEST(MasmMaterialization, DoesNotInventDataForUnresolvedReferenceBesideStackOperand) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/stack_store.cpp";
+    masm::Function function;
+    function.entity_id = "fn.stack_store";
+    function.display_name = "stack_store";
+    function.msvc_link_name = "?stack_store@@YAXXZ";
+    const core::Address instruction_address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions.push_back(
+        {instruction_address, {0xC7U, 0x44U, 0x24U, 0x38U, 0x08U, 0U, 0U, 0U},
+         "MOV dword ptr [RSP + 38h], 8h", std::nullopt,
+         {{core::Address{instruction_address.space, 0x140003000U}, masm::ReferenceKind::global,
+           "", ""}}});
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("MOV dword ptr [RSP + 38h], 8h"), std::string::npos);
+    EXPECT_EQ(output->content.find(".data"), std::string::npos);
+    EXPECT_EQ(output->content.find("__recode_local_data"), std::string::npos);
 }
 
 TEST(MasmMaterialization, EnforcesPerFileOutputBudget) {

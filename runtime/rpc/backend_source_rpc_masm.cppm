@@ -19,14 +19,11 @@ constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_file_bytes{16U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
 
-[[nodiscard]] std::string local_masm_reference_name(std::string_view prefix, const core::Address& address,
-                                                     std::string_view database_name = {}) {
-    // These symbols belong only to this assembly object, but the MASM renderer validates every PROC/data
-    // definition against the same MSVC decorated identity grammar. Use valid x64 MSVC linker spellings for
-    // compileable private placeholders (void __cdecl function and int data), without exporting them.
-    const bool function = prefix == "function";
-    std::string result{"?__recode_local_"};
-    result.append(function ? "function_" : "data_");
+[[nodiscard]] std::string local_masm_function_name(const core::Address& address,
+                                                    std::string_view database_name = {}) {
+    // Function stubs belong only to this assembly object. The MASM renderer validates their PROC definitions
+    // against the same MSVC decorated identity grammar, so keep the private stub's linker spelling valid.
+    std::string result{"?__recode_local_function_"};
     const auto append_identifier_fragment = [&result](std::string_view value) {
         for (const unsigned char character : value) {
             if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
@@ -45,8 +42,63 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     if (!result.ends_with('_'))
         result.push_back('_');
     result += std::format("{:x}", address.offset);
-    result += function ? "@@YAXXZ" : "@@3HA";
+    result += "@@YAXXZ";
     return result;
+}
+
+[[nodiscard]] std::string local_masm_literal_name(const core::Address& address) {
+    std::string result{"recode_masm_literal_"};
+    for (const unsigned char character : address.space.name())
+        result.push_back(((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                          (character >= '0' && character <= '9') || character == '_')
+                             ? static_cast<char>(character)
+                             : '_');
+    if (result.back() != '_')
+        result.push_back('_');
+    result += std::format("{:x}", address.offset);
+    return result;
+}
+
+[[nodiscard]] bool contains_absolute_address_literal(std::string_view assembly, std::uint64_t address) {
+    const auto digits = std::format("{:x}", address);
+    auto masm_digits = digits;
+    if (!masm_digits.empty() && masm_digits.front() >= 'a' && masm_digits.front() <= 'f')
+        masm_digits.insert(masm_digits.begin(), '0');
+    const std::array spellings{std::string{"0x"} + digits, masm_digits + 'h'};
+    for (const auto& spelling : spellings) {
+        std::size_t cursor{};
+        while (cursor < assembly.size()) {
+            const auto remaining = assembly.substr(cursor);
+            const auto match = std::ranges::search(remaining, spelling,
+                [](unsigned char left, unsigned char right) { return std::tolower(left) == right; });
+            if (match.empty())
+                break;
+            const auto begin = cursor + static_cast<std::size_t>(match.begin() - remaining.begin());
+            const auto end = begin + spelling.size();
+            const bool left_boundary = begin == 0U ||
+                !(std::isalnum(static_cast<unsigned char>(assembly[begin - 1U])) != 0 || assembly[begin - 1U] == '_');
+            const bool right_boundary = end == assembly.size() ||
+                !(std::isalnum(static_cast<unsigned char>(assembly[end])) != 0 || assembly[end] == '_');
+            if (left_boundary && right_boundary)
+                return true;
+            cursor = end;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::optional<std::size_t> explicit_memory_operand_size(std::string_view assembly) {
+    std::string uppercase{assembly};
+    std::ranges::transform(uppercase, uppercase.begin(), [](unsigned char character) {
+        return static_cast<char>(std::toupper(character));
+    });
+    constexpr std::array<std::pair<std::string_view, std::size_t>, 8U> widths{{
+        {"ZMMWORD PTR", 64U}, {"YMMWORD PTR", 32U}, {"XMMWORD PTR", 16U}, {"TBYTE PTR", 10U},
+        {"QWORD PTR", 8U}, {"DWORD PTR", 4U}, {"WORD PTR", 2U}, {"BYTE PTR", 1U}}};
+    for (const auto& [spelling, size] : widths)
+        if (uppercase.find(spelling) != std::string::npos)
+            return size;
+    return std::nullopt;
 }
 
 [[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
@@ -536,7 +588,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             return std::move(*mangled);
         // Keep the existing compile-only identity for unsupported signatures. Address-based references must
         // use this same decision rather than independently inventing a symbol from the archive's prototype.
-        return local_masm_reference_name("function", function.key.entry);
+        return local_masm_function_name(function.key.entry);
     };
     for (std::size_t index{}; index < functions.size(); ++index) {
         auto link_name = function_link_name(functions[index], input.functions[index].display_name,
@@ -870,11 +922,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         owned_global_ids_by_address.try_emplace(address, id);
     }
 
-    std::map<core::Address, masm::Global> unresolved_global_storage;
     std::map<core::Address, masm::Function> unresolved_function_stubs;
-    std::unordered_map<std::string, std::string> referenced_symbol_names_by_id;
-    for (const auto& symbol : referenced_symbols)
-        referenced_symbol_names_by_id.emplace(symbol.id.value(), symbol.name);
+    std::map<core::Address, masm::Global> unresolved_image_literals;
     std::unordered_map<std::string, std::string> readable_reference_names_by_id;
     for (const auto& function : referenced_functions)
         readable_reference_names_by_id.emplace(function.key.entity.value(), function_name(function));
@@ -892,6 +941,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     for (const auto& [address, references] : references_by_address) {
         const auto instruction = instruction_locations.find(address);
         for (const auto& reference : references) {
+            // A stack-frame reference is already fully represented by the decoded register-plus-offset operand.
+            // It is not an addressable program global and must never acquire a MASM data definition.
+            if (reference.location_kind == core::ReferenceLocationKind::stack ||
+                reference.location_kind == core::ReferenceLocationKind::register_location)
+                continue;
             const auto target_address = reference.target.value_or(address);
             const bool local_branch = is_function_reference(reference.kind) && reference.target &&
                 instruction != instruction_locations.end() &&
@@ -928,31 +982,63 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     stub->second.entity_id = "masm.local.function." + reference.target->space.name() + ":" +
                                              std::format("{:x}", reference.target->offset);
                     stub->second.display_name = reference.location_name;
-                    stub->second.msvc_link_name = local_masm_reference_name("function", *reference.target,
-                                                                              reference.location_name);
+                    stub->second.msvc_link_name = local_masm_function_name(*reference.target,
+                                                                            reference.location_name);
                     stub->second.public_definition = false;
                     stub->second.instructions.push_back(
                         {*reference.target, {0xC3U}, "RET", std::nullopt, {}});
                 }
                 effective_link_name = stub->second.msvc_link_name;
-            } else if (!local_branch && reference.target) {
-                const auto symbol_name = referenced_symbol_names_by_id.find(target_id);
-                const auto [storage, inserted] = unresolved_global_storage.try_emplace(*reference.target);
-                if (inserted) {
-                    storage->second.entity_id = "masm.local.global." + reference.target->space.name() + ":" +
-                                                std::format("{:x}", reference.target->offset);
-                    storage->second.display_name = symbol_name != referenced_symbol_names_by_id.end()
-                                                       ? symbol_name->second
-                                                       : reference.location_name;
-                    storage->second.msvc_link_name = local_masm_reference_name(
-                        "data", *reference.target, storage->second.display_name);
-                    storage->second.address = *reference.target;
-                    storage->second.alignment = 1U;
-                    storage->second.storage_size = 16U;
-                    storage->second.zero_fill = true;
-                    storage->second.public_definition = false;
+            } else if (!local_branch && reference.target && !is_function_reference(reference.kind) &&
+                       reference.location_kind == core::ReferenceLocationKind::memory &&
+                       instruction != instruction_locations.end()) {
+                std::optional<std::size_t> literal_size;
+                for (const auto& [function_index, instruction_index] : instruction->second) {
+                    const auto& source_instruction = input.functions[function_index].instructions[instruction_index];
+                    if (!contains_absolute_address_literal(source_instruction.assembly, reference.target->offset))
+                        continue;
+                    literal_size = explicit_memory_operand_size(source_instruction.assembly);
+                    if (literal_size)
+                        break;
                 }
-                effective_link_name = storage->second.msvc_link_name;
+                if (literal_size) {
+                    auto image_literal = unresolved_image_literals.find(*reference.target);
+                    if (image_literal == unresolved_image_literals.end() ||
+                        image_literal->second.storage_size < *literal_size) {
+                        const auto region = query->memory_region_at(*reference.target);
+                        if (!region)
+                            throw RpcError{-32001, "Unable to classify MASM literal storage: " + region.error().message};
+                        if (region->has_value()) {
+                            masm::Global literal;
+                            literal.entity_id = "masm.image.literal." + reference.target->space.name() + ":" +
+                                                std::format("{:x}", reference.target->offset);
+                            literal.display_name = reference.location_name;
+                            literal.msvc_link_name = local_masm_literal_name(*reference.target);
+                            literal.address = *reference.target;
+                            literal.alignment = 1U;
+                            literal.storage_size = *literal_size;
+                            literal.public_definition = false;
+                            const auto& memory_region = region->value();
+                            if (!memory_region.initialized && !memory_region.file_backed) {
+                                literal.zero_fill = true;
+                            } else {
+                                const auto bytes = context_.project_state.facade->read_project_memory(
+                                    *reference.target, *literal_size);
+                                if (bytes && bytes->size() == *literal_size)
+                                    literal.bytes = bytes->values();
+                            }
+                            if (literal.zero_fill || literal.bytes.size() == literal.storage_size) {
+                                if (image_literal == unresolved_image_literals.end())
+                                    image_literal = unresolved_image_literals.emplace(
+                                        *reference.target, std::move(literal)).first;
+                                else
+                                    image_literal->second = std::move(literal);
+                            }
+                        }
+                    }
+                    if (image_literal != unresolved_image_literals.end())
+                        effective_link_name = image_literal->second.msvc_link_name;
+                }
             }
             masm::ResolvedReference converted;
             converted.target = target_address;
@@ -978,13 +1064,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         }
     }
 
-    for (auto& [address, storage] : unresolved_global_storage) {
-        static_cast<void>(address);
-        input.globals.push_back(std::move(storage));
-    }
     for (auto& [address, stub] : unresolved_function_stubs) {
         static_cast<void>(address);
         input.functions.push_back(std::move(stub));
+    }
+    for (auto& [address, literal] : unresolved_image_literals) {
+        static_cast<void>(address);
+        input.globals.push_back(std::move(literal));
     }
 
     const auto output = masm::MaterializationService{}.materialize(input);
