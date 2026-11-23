@@ -1,0 +1,589 @@
+module recode.runtime.rpc.service.backend_source_rpc;
+
+import std;
+
+namespace recode::runtime::rpc::service {
+namespace {
+
+namespace masm = recode::source_materialization::masm;
+
+constexpr std::size_t maximum_masm_functions_per_file{9'000U};
+constexpr std::size_t maximum_masm_globals_per_file{16'384U};
+constexpr std::size_t maximum_masm_instructions_per_file{25'000U};
+constexpr std::size_t maximum_masm_instruction_bytes_per_file{2U * 1024U * 1024U};
+constexpr std::size_t maximum_masm_references_per_file{8'192U};
+constexpr std::size_t maximum_masm_references_per_address{256U};
+constexpr std::size_t maximum_masm_types_per_file{16'384U};
+constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
+
+[[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
+    return !value.empty() && value.size() <= 4096U && value.front() == '?' &&
+           std::ranges::all_of(value, [](unsigned char character) {
+               return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                      (character >= '0' && character <= '9') || character == '_' || character == '@' ||
+                      character == '$' || character == '?';
+           });
+}
+
+[[nodiscard]] bool is_function_reference(core::ReferenceKind kind) noexcept {
+    switch (kind) {
+    case core::ReferenceKind::conditional_jump:
+    case core::ReferenceKind::unconditional_jump:
+    case core::ReferenceKind::conditional_call:
+    case core::ReferenceKind::unconditional_call:
+    case core::ReferenceKind::computed_jump:
+    case core::ReferenceKind::computed_call:
+    case core::ReferenceKind::call_override_unconditional:
+    case core::ReferenceKind::jump_override_unconditional:
+    case core::ReferenceKind::callother_override_call:
+    case core::ReferenceKind::callother_override_jump:
+    case core::ReferenceKind::thunk:
+    case core::ReferenceKind::conditional_computed_jump:
+    case core::ReferenceKind::conditional_computed_call:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] std::optional<std::string> global_definition_declaration(std::string_view source,
+                                                                        std::string_view entity_id) {
+    if (entity_id.empty() || entity_id.size() > 4096U)
+        return std::nullopt;
+    const std::string marker = "// <recode-global id=\"" + std::string{entity_id} + "\">";
+    const auto begin = source.find(marker);
+    if (begin == std::string_view::npos)
+        return std::nullopt;
+    constexpr std::string_view end_marker{"// </recode-global>"};
+    const auto end = source.find(end_marker, begin + marker.size());
+    if (end == std::string_view::npos)
+        return std::nullopt;
+    const auto first_declaration_line = source.find('\n', begin + marker.size());
+    if (first_declaration_line == std::string_view::npos || first_declaration_line >= end)
+        return std::nullopt;
+    const auto declaration = source.substr(first_declaration_line + 1U, end - first_declaration_line - 1U);
+    if (declaration.empty() || declaration.size() > 64U * 1024U)
+        return std::nullopt;
+    return std::string{declaration};
+}
+
+[[nodiscard]] std::optional<std::string> native_thiscall_pointer_return_spelling(std::string_view source,
+                                                                                   std::string_view entity_id) {
+    if (entity_id.empty() || entity_id.size() > 4096U)
+        return std::nullopt;
+    const std::string marker = "// <recode-function id=\"" + std::string{entity_id} + "\">";
+    const auto begin = source.find(marker);
+    if (begin == std::string_view::npos)
+        return std::nullopt;
+    constexpr std::string_view end_marker{"// </recode-function>"};
+    const auto end = source.find(end_marker, begin + marker.size());
+    const auto declaration_line = source.find('\n', begin + marker.size());
+    if (end == std::string_view::npos || declaration_line == std::string_view::npos || declaration_line >= end ||
+        end - declaration_line > 64U * 1024U)
+        return std::nullopt;
+    const auto definition = source.substr(declaration_line + 1U, end - declaration_line - 1U);
+    const auto convention = definition.find("__thiscall");
+    if (convention == std::string_view::npos || convention > 4096U)
+        return std::nullopt;
+    const auto return_type = definition.substr(0U, convention);
+    if (return_type.find_first_of("*&") == std::string_view::npos ||
+        return_type.find_first_of("\r\n{};") != std::string_view::npos)
+        return std::nullopt;
+    const auto first = return_type.find_first_not_of(" \t");
+    const auto last = return_type.find_last_not_of(" \t");
+    if (first == std::string_view::npos || last == std::string_view::npos)
+        return std::nullopt;
+    return std::string{return_type.substr(first, last - first + 1U)};
+}
+
+} // namespace
+
+void BackendSourceRpcService::publish_masm_companion(const core::SourceMaterializedFile& source_file) const {
+    if (source_file.file_kind != core::GeneratedSourceFileKind::implementation ||
+        std::filesystem::path{source_file.relative_path}.extension() != ".cpp")
+        return;
+
+    auto companion_path = std::filesystem::path{source_file.relative_path};
+    companion_path.replace_extension(".asm");
+    const auto absolute_companion_path = std::filesystem::path{context_.project_state.descriptor.rootPath} /
+                                         "recode" / companion_path;
+    const auto remove_companion = [&] {
+        static_cast<void>(source::GeneratedSourceRepository::remove_generated_file(absolute_companion_path));
+    };
+    if (!context_.project_state.facade)
+        throw RpcError{-32001, "A project must be open before publishing a MASM companion."};
+
+    const auto live_query = context_.project_state.facade->query();
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        throw RpcError{-32001, "Unable to pin the generated source layout for its MASM companion."};
+    const auto selected = query->generated_source_file(source_file.file_id);
+    if (!selected)
+        throw RpcError{-32001, "Unable to read the source layout for its MASM companion: " +
+                                   selected.error().message};
+    if (!selected->has_value() || selected->value().relative_path != source_file.relative_path ||
+        !core::generated_source_file_generates_masm(selected->value())) {
+        remove_companion();
+        return;
+    }
+    const auto& layout = selected->value();
+    // Remove an older generation before capture so a failed regeneration cannot leave a stale sidecar selected by
+    // materialized_sources.json.
+    remove_companion();
+    if (target_pointer_size() != 8U)
+        throw RpcError{-32001, "MSVC MASM materialization currently supports only x64 implementation files."};
+
+    std::vector<std::string> function_ids;
+    std::vector<std::string> global_ids;
+    function_ids.reserve(layout.members.size());
+    global_ids.reserve(layout.members.size());
+    for (const auto& member : layout.members) {
+        if (member.role != core::GeneratedSourceEntityRole::definition)
+            continue;
+        if (member.entity_kind == core::GeneratedSourceEntityKind::function)
+            function_ids.push_back(member.entity_id);
+        else if (member.entity_kind == core::GeneratedSourceEntityKind::global)
+            global_ids.push_back(member.entity_id);
+    }
+    if (function_ids.size() > maximum_masm_functions_per_file || global_ids.size() > maximum_masm_globals_per_file)
+        throw RpcError{-32001, "MASM source-file membership exceeds its bounded definition count."};
+    if (function_ids.empty() && global_ids.empty()) {
+        remove_companion();
+        return;
+    }
+
+    std::vector<core::FunctionSnapshot> functions;
+    functions.reserve(function_ids.size());
+    constexpr std::size_t function_batch_size{core::contracts::maximum_function_snapshot_identity_batch_size};
+    for (std::size_t offset{}; offset < function_ids.size(); offset += function_batch_size) {
+        const auto count = std::min(function_batch_size, function_ids.size() - offset);
+        const auto selected_functions = query->function_snapshots_by_identity(
+            std::span<const std::string>{function_ids}.subspan(offset, count));
+        if (!selected_functions)
+            throw RpcError{-32001, "Unable to resolve MASM function members: " +
+                                       selected_functions.error().message};
+        functions.insert(functions.end(), selected_functions->begin(), selected_functions->end());
+    }
+    if (functions.size() != function_ids.size())
+        throw RpcError{-32001, "A function definition in the MASM file layout no longer exists."};
+
+    std::vector<core::FunctionSignature> signatures;
+    signatures.reserve(functions.size());
+    for (const auto& function : functions) {
+        // The MASM identity must agree with the declaration in the companion C++ translation unit. Persisted native
+        // signatures may omit an explicit thiscall receiver that the C++ materializer has already reconstructed.
+        auto signature = function_signature_for_source(function, source_file.content, query, nullptr, true);
+        if (!signature)
+            signature = function.signature;
+        if (!signature)
+            throw RpcError{-32001, "Unable to recover a compilable ABI signature for MASM function " +
+                                       function.key.entity.value()};
+        // Preserve pointer return spelling from the emitted declaration when source signature recovery loses an
+        // alias pointer (for example `void_t *` on a native thiscall function).
+        if (const auto return_type = native_thiscall_pointer_return_spelling(
+                source_file.content, function.key.entity.value()))
+            signature->return_type = core::DataTypeId{*return_type};
+        signatures.push_back(std::move(*signature));
+    }
+
+    std::map<std::string, GeneratedGlobalSymbol, std::less<>> globals_by_id;
+    constexpr std::size_t global_batch_size{core::contracts::maximum_project_model_symbol_descriptor_lookup_count};
+    for (std::size_t offset{}; offset < global_ids.size(); offset += global_batch_size) {
+        const auto count = std::min(global_batch_size, global_ids.size() - offset);
+        auto resolved = project_global_symbols_by_identity(
+            query, std::span<const std::string>{global_ids}.subspan(offset, count));
+        apply_global_symbol_overlays(resolved);
+        globals_by_id.insert(std::make_move_iterator(resolved.begin()), std::make_move_iterator(resolved.end()));
+    }
+    for (const auto& id : global_ids)
+        if (!globals_by_id.contains(id))
+            throw RpcError{-32001, "Unable to resolve MASM global definition " + id};
+
+    masm::Input input;
+    input.implementation_relative_path = source_file.relative_path;
+    std::unordered_map<std::string, std::string> link_names_by_entity;
+    std::map<core::Address, std::vector<core::Reference>> references_by_address;
+    std::vector<core::Address> reference_addresses;
+    std::map<core::Address, std::vector<std::pair<std::size_t, std::size_t>>> instruction_locations;
+    std::size_t instruction_count{};
+    std::size_t instruction_bytes{};
+    const auto source_text_context = generated_source_text_context(query, {}, false, false);
+    for (std::size_t function_index{}; function_index < functions.size(); ++function_index) {
+        const auto& function = functions[function_index];
+        const auto& signature = signatures[function_index];
+        auto effective_name = function.name;
+        if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
+            rename != context_.source_state.function_renames.end())
+            effective_name = rename->second.second;
+        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+            effective_name, function.namespace_name, source_text_context.source_namespace_name);
+
+        masm::Function masm_function;
+        masm_function.entity_id = function.key.entity.value();
+        masm_function.display_name = qualified_name;
+
+        for (const auto& body_range : function.body.ranges()) {
+            std::size_t offset{};
+            std::optional<std::size_t> expected_total;
+            do {
+                core::contracts::ListingQueryRange range;
+                range.address_space = body_range.start.space;
+                range.start_offset = body_range.start.offset;
+                range.end_offset_inclusive = body_range.end.offset;
+                range.offset = offset;
+                range.limit = core::contracts::maximum_listing_query_page_size;
+                range.direction = core::contracts::ListingQueryDirection::forward;
+                range.include_instructions_overlapping_start = false;
+                const auto page = query->listing_range_page(
+                    range, {}, core::contracts::QueryAccessPattern::bounded_transient);
+                if (!page)
+                    throw RpcError{-32001, "Unable to read MASM function instructions: " + page.error().message};
+                const auto page_valid = core::contracts::validate_listing_query_page(
+                    *page, offset, range.limit, expected_total);
+                if (!page_valid)
+                    throw RpcError{-32001, "MASM Listing range returned an inconsistent page: " +
+                                               page_valid.error().message};
+                expected_total = page->total_count;
+                if (page->records.size() > maximum_masm_instructions_per_file -
+                                               std::min(maximum_masm_instructions_per_file, instruction_count))
+                    throw RpcError{-32001, "MASM file exceeds its 25000-instruction working-set bound."};
+                for (const auto& record : page->records) {
+                    const auto& instruction = record.instruction;
+                    if (instruction.key.address.space != body_range.start.space ||
+                        instruction.key.address.offset < body_range.start.offset ||
+                        instruction.key.address.offset > body_range.end.offset || instruction.bytes.empty() ||
+                        instruction.bytes.size() > 15U || instruction.length != instruction.bytes.size())
+                        throw RpcError{-32001, "A MASM function range contains an incomplete instruction snapshot."};
+                    if (instruction.bytes.size() > maximum_masm_instruction_bytes_per_file -
+                                                       std::min(maximum_masm_instruction_bytes_per_file,
+                                                                instruction_bytes))
+                        throw RpcError{-32001, "MASM file exceeds its 2 MiB instruction-byte working-set bound."};
+                    masm::Instruction converted;
+                    converted.address = instruction.key.address;
+                    converted.bytes = instruction.bytes.values();
+                    converted.assembly = instruction.assembly;
+                    if (instruction.flow.target && function.body.contains(*instruction.flow.target))
+                        converted.branch_target = instruction.flow.target;
+                    const auto converted_index = masm_function.instructions.size();
+                    instruction_locations[instruction.key.address].emplace_back(function_index, converted_index);
+                    reference_addresses.push_back(instruction.key.address);
+                    instruction_bytes += instruction.bytes.size();
+                    ++instruction_count;
+                    masm_function.instructions.push_back(std::move(converted));
+                }
+                offset += page->records.size();
+                if (offset < page->total_count && page->records.empty())
+                    throw RpcError{-32001, "MASM Listing pagination stopped before the function range ended."};
+            } while (expected_total && offset < *expected_total);
+        }
+        input.functions.push_back(std::move(masm_function));
+    }
+
+    auto global_values = std::vector<GeneratedGlobalSymbol>{};
+    global_values.reserve(global_ids.size());
+    for (const auto& id : global_ids)
+        global_values.push_back(globals_by_id.at(id));
+    std::ranges::sort(global_values, {}, &GeneratedGlobalSymbol::id);
+
+    std::vector<std::string> type_ids;
+    const auto append_type_id = [&type_ids](std::string_view type_id) {
+        if (!type_id.empty())
+            type_ids.emplace_back(type_id);
+    };
+    for (const auto& signature : signatures) {
+        append_type_id(signature.return_type.value());
+        for (const auto& parameter : signature.parameters)
+            append_type_id(parameter.type.value());
+    }
+    for (const auto& global : global_values)
+        append_type_id(global.type_id);
+    std::ranges::sort(type_ids);
+    type_ids.erase(std::unique(type_ids.begin(), type_ids.end()), type_ids.end());
+    std::vector<core::DataTypeDescriptor> types;
+    std::unordered_set<std::string> visited_type_ids(type_ids.begin(), type_ids.end());
+    for (std::size_t cursor{}; cursor < type_ids.size();) {
+        if (type_ids.size() > maximum_masm_types_per_file)
+            throw RpcError{-32001, "MASM type closure exceeds its 16384-descriptor working-set bound."};
+        const auto count = std::min(core::contracts::maximum_project_model_type_descriptor_lookup_count,
+                                    type_ids.size() - cursor);
+        const auto selected_types = query->data_types_by_identity_checked(
+            std::span<const std::string>{type_ids}.subspan(cursor, count));
+        if (!selected_types)
+            throw RpcError{-32001, "Unable to read MASM type descriptors: " + selected_types.error().message};
+        types.insert(types.end(), selected_types->begin(), selected_types->end());
+        for (const auto& type : *selected_types) {
+            if (!type.element_type.empty() && visited_type_ids.emplace(type.element_type).second)
+                type_ids.push_back(type.element_type);
+            if (type.function_signature) {
+                const auto& signature = *type.function_signature;
+                if (!signature.return_type.empty() && visited_type_ids.emplace(signature.return_type).second)
+                    type_ids.push_back(signature.return_type);
+                for (const auto& parameter : signature.parameters)
+                    if (!parameter.type_id.empty() && visited_type_ids.emplace(parameter.type_id).second)
+                        type_ids.push_back(parameter.type_id);
+            }
+        }
+        cursor += count;
+    }
+    std::ranges::sort(types, {}, &core::DataTypeDescriptor::id);
+    types.erase(std::unique(types.begin(), types.end(), [](const auto& left, const auto& right) {
+                    return left.id == right.id;
+                }),
+                types.end());
+
+    const masm::MsvcNameMangler mangler;
+    for (std::size_t index{}; index < functions.size(); ++index) {
+        auto mangled = mangler.function(input.functions[index].display_name, std::addressof(signatures[index]), types);
+        if (!mangled)
+            throw RpcError{-32001, "Unable to decorate MASM function " + input.functions[index].display_name +
+                                       ": " + mangled.error().message};
+        if (!valid_msvc_link_name(*mangled))
+            throw RpcError{-32001, "MSVC mangler returned an invalid function linker name."};
+        input.functions[index].msvc_link_name = *mangled;
+        link_names_by_entity.emplace(input.functions[index].entity_id, *mangled);
+    }
+
+    std::size_t global_bytes{};
+    for (const auto& global : global_values) {
+        const auto type = std::ranges::find(types, global.type_id, &core::DataTypeDescriptor::id);
+        const auto source_declaration = global_definition_declaration(source_file.content, global.id);
+        auto size = type == types.end() || type->size == 0U ? static_cast<std::size_t>(global.size)
+                                                            : static_cast<std::size_t>(type->size);
+        // An opaque imported type can still be represented by a one-byte storage label for linking. The declaration
+        // below supplies the exact MSVC data symbol identity; object extent and runtime value are outside this base.
+        if (size == 0U && source_declaration)
+            size = 1U;
+        if (size == 0U || size > maximum_masm_global_bytes_per_file -
+                                         std::min(maximum_masm_global_bytes_per_file, global_bytes))
+            throw RpcError{-32001, "MASM global storage extent is unknown or exceeds its 16 MiB file bound: " +
+                                       global.id};
+        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+            global.name, global.namespace_name);
+        auto mangled = mangler.global(qualified_name, global.type_id, types,
+                                      source_declaration ? std::string_view{*source_declaration} : std::string_view{});
+        if (!mangled || !valid_msvc_link_name(*mangled))
+            throw RpcError{-32001, "Unable to decorate MASM global " + global.name +
+                                       (mangled ? std::string{} : ": " + mangled.error().message)};
+
+        masm::Global converted;
+        converted.entity_id = global.id;
+        converted.display_name = qualified_name;
+        converted.msvc_link_name = *mangled;
+        converted.address = core::Address{core::AddressSpaceId{global.space}, global.address};
+        converted.storage_size = size;
+        converted.alignment = type != types.end() && type->alignment != 0U ? type->alignment : 1U;
+        const auto region = query->memory_region_at(converted.address);
+        if (!region)
+            throw RpcError{-32001, "Unable to classify MASM global storage: " + region.error().message};
+        const bool uninitialized = region->has_value() && !region->value().initialized &&
+                                   !region->value().file_backed;
+        if (uninitialized) {
+            converted.zero_fill = true;
+        } else {
+            const auto bytes = context_.project_state.facade->read_project_memory(converted.address, size);
+            if (!bytes || bytes->size() != size) {
+                // Retain a syntactically complete definition when initializer bytes are unavailable. Runtime fidelity
+                // is explicitly outside this compileability-first base.
+                converted.zero_fill = true;
+            } else {
+                converted.bytes = bytes->values();
+            }
+        }
+        global_bytes += size;
+        reference_addresses.push_back(converted.address);
+        link_names_by_entity.emplace(converted.entity_id, converted.msvc_link_name);
+        input.globals.push_back(std::move(converted));
+    }
+
+    std::ranges::sort(reference_addresses);
+    reference_addresses.erase(std::unique(reference_addresses.begin(), reference_addresses.end()),
+                              reference_addresses.end());
+    if (reference_addresses.size() > maximum_masm_instructions_per_file + maximum_masm_globals_per_file)
+        throw RpcError{-32001, "MASM reference capture exceeds its per-file source-address bound."};
+    std::vector<std::string> reference_target_ids;
+    std::size_t captured_references{};
+    constexpr std::size_t reference_source_batch_size{64U};
+    for (std::size_t batch_offset{}; batch_offset < reference_addresses.size();
+         batch_offset += reference_source_batch_size) {
+        const auto batch_count = std::min(reference_source_batch_size, reference_addresses.size() - batch_offset);
+        const auto batch = std::span<const core::Address>{reference_addresses}.subspan(batch_offset, batch_count);
+        for (std::size_t page_offset{};; page_offset += 64U) {
+            const auto pages = query->references_from_pages(batch, page_offset, 64U);
+            if (!pages)
+                throw RpcError{-32001, "Unable to resolve MASM references from the indexed project database: " +
+                                           pages.error().message};
+            if (pages->size() != batch_count)
+                throw RpcError{-32001, "MASM reference batch returned an inconsistent page count."};
+            bool has_more{};
+            for (std::size_t index{}; index < batch_count; ++index) {
+                const auto& page = (*pages)[index];
+                if (page.offset != page_offset || page.references.size() > 64U)
+                    throw RpcError{-32001, "MASM reference page violates its bounded query contract."};
+                if (page.total_count > page_offset + page.references.size())
+                    has_more = true;
+                for (const auto& reference : page.references) {
+                    if (reference.source != batch[index] || reference.source_reference)
+                        continue;
+                    if (++captured_references > maximum_masm_references_per_file)
+                        throw RpcError{-32001, "MASM file exceeds its 8192-reference working-set bound."};
+                    references_by_address[reference.source].push_back(reference);
+                    if (reference.target_entity)
+                        reference_target_ids.push_back(reference.target_entity->value());
+                }
+            }
+            if (!has_more)
+                break;
+            if (page_offset + 64U >= maximum_masm_references_per_address)
+                throw RpcError{-32001, "One MASM instruction has more than 256 indexed references."};
+        }
+    }
+
+    std::ranges::sort(reference_target_ids);
+    reference_target_ids.erase(std::unique(reference_target_ids.begin(), reference_target_ids.end()),
+                               reference_target_ids.end());
+    if (reference_target_ids.size() > 4096U)
+        throw RpcError{-32001, "MASM reference target set exceeds the bounded 4096-identity resolver limit."};
+    std::vector<core::FunctionSnapshot> referenced_functions;
+    for (std::size_t offset{}; offset < reference_target_ids.size(); offset += function_batch_size) {
+        const auto count = std::min(function_batch_size, reference_target_ids.size() - offset);
+        const auto selected_functions = query->function_snapshots_by_identity(
+            std::span<const std::string>{reference_target_ids}.subspan(offset, count));
+        if (!selected_functions)
+            throw RpcError{-32001, "Unable to resolve MASM function reference targets: " +
+                                       selected_functions.error().message};
+        referenced_functions.insert(referenced_functions.end(), selected_functions->begin(),
+                                    selected_functions->end());
+    }
+    std::vector<core::Symbol> referenced_symbols;
+    constexpr std::size_t symbol_batch_size{core::contracts::maximum_project_model_symbol_descriptor_lookup_count};
+    for (std::size_t offset{}; offset < reference_target_ids.size(); offset += symbol_batch_size) {
+        const auto count = std::min(symbol_batch_size, reference_target_ids.size() - offset);
+        const auto selected_symbols = query->symbols_by_identity_checked(
+            std::span<const std::string>{reference_target_ids}.subspan(offset, count));
+        if (!selected_symbols)
+            throw RpcError{-32001, "Unable to resolve MASM symbol reference targets: " +
+                                       selected_symbols.error().message};
+        referenced_symbols.insert(referenced_symbols.end(), selected_symbols->begin(), selected_symbols->end());
+    }
+    std::vector<std::string> referenced_type_ids;
+    for (const auto& function : referenced_functions)
+        if (function.signature) {
+            referenced_type_ids.push_back(function.signature->return_type.value());
+            for (const auto& parameter : function.signature->parameters)
+                referenced_type_ids.push_back(parameter.type.value());
+        }
+    for (const auto& symbol : referenced_symbols)
+        if (symbol.data_type)
+            referenced_type_ids.push_back(symbol.data_type->value());
+    std::ranges::sort(referenced_type_ids);
+    referenced_type_ids.erase(std::unique(referenced_type_ids.begin(), referenced_type_ids.end()),
+                              referenced_type_ids.end());
+    std::unordered_set<std::string> known_type_ids;
+    known_type_ids.reserve(types.size() + referenced_type_ids.size());
+    for (const auto& type : types)
+        known_type_ids.emplace(type.id);
+    for (std::size_t cursor{}; cursor < referenced_type_ids.size();) {
+        if (types.size() >= maximum_masm_types_per_file)
+            throw RpcError{-32001, "MASM reference type closure exceeds its 16384-descriptor bound."};
+        const auto remaining = std::min(core::contracts::maximum_project_model_type_descriptor_lookup_count,
+                                        referenced_type_ids.size() - cursor);
+        std::vector<std::string> batch;
+        batch.reserve(remaining);
+        for (const auto& id : std::span<const std::string>{referenced_type_ids}.subspan(cursor, remaining))
+            if (!id.empty() && !known_type_ids.contains(id))
+                batch.push_back(id);
+        cursor += remaining;
+        if (batch.empty())
+            continue;
+        const auto selected_types = query->data_types_by_identity_checked(batch);
+        if (!selected_types)
+            throw RpcError{-32001, "Unable to read MASM reference type descriptors: " +
+                                       selected_types.error().message};
+        for (const auto& type : *selected_types) {
+            if (known_type_ids.emplace(type.id).second)
+                types.push_back(type);
+            if (!type.element_type.empty() && !known_type_ids.contains(type.element_type))
+                referenced_type_ids.push_back(type.element_type);
+            if (type.function_signature) {
+                const auto& signature = *type.function_signature;
+                if (!signature.return_type.empty() && !known_type_ids.contains(signature.return_type))
+                    referenced_type_ids.push_back(signature.return_type);
+                for (const auto& parameter : signature.parameters)
+                    if (!parameter.type_id.empty() && !known_type_ids.contains(parameter.type_id))
+                        referenced_type_ids.push_back(parameter.type_id);
+            }
+        }
+    }
+    std::ranges::sort(types, {}, &core::DataTypeDescriptor::id);
+    types.erase(std::unique(types.begin(), types.end(), [](const auto& left, const auto& right) {
+                    return left.id == right.id;
+                }),
+                types.end());
+
+    for (const auto& function : referenced_functions) {
+        if (link_names_by_entity.contains(function.key.entity.value()) || !function.signature)
+            continue;
+        auto effective_name = function.name;
+        if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
+            rename != context_.source_state.function_renames.end())
+            effective_name = rename->second.second;
+        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+            effective_name, function.namespace_name, source_text_context.source_namespace_name);
+        auto mangled = mangler.function(qualified_name, std::addressof(*function.signature), types);
+        if (mangled && valid_msvc_link_name(*mangled))
+            link_names_by_entity.emplace(function.key.entity.value(), std::move(*mangled));
+    }
+    for (const auto& symbol : referenced_symbols) {
+        if (link_names_by_entity.contains(symbol.id.value()))
+            continue;
+        if (valid_msvc_link_name(symbol.external_identity)) {
+            link_names_by_entity.emplace(symbol.id.value(), symbol.external_identity);
+            continue;
+        }
+        if (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label)
+            continue;
+        const auto type_id = symbol.data_type ? symbol.data_type->value() : std::string{};
+        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+            symbol.name, symbol.namespace_name);
+        auto mangled = mangler.global(qualified_name, type_id, types);
+        if (mangled && valid_msvc_link_name(*mangled))
+            link_names_by_entity.emplace(symbol.id.value(), std::move(*mangled));
+    }
+
+    for (const auto& [address, references] : references_by_address) {
+        const auto instruction = instruction_locations.find(address);
+        for (const auto& reference : references) {
+            const auto target_address = reference.target.value_or(address);
+            const auto target_id = reference.target_entity ? reference.target_entity->value() : std::string{};
+            const auto target_link = link_names_by_entity.find(target_id);
+            const bool local_branch = is_function_reference(reference.kind) && reference.target &&
+                std::ranges::any_of(functions, [&](const auto& function) {
+                    return function.body.contains(*reference.target);
+                });
+            masm::ResolvedReference converted;
+            converted.target = target_address;
+            converted.kind = local_branch ? masm::ReferenceKind::local_label
+                               : (is_function_reference(reference.kind) ? masm::ReferenceKind::function
+                                                                        : masm::ReferenceKind::global);
+            converted.display_name = !reference.location_name.empty() ? reference.location_name : target_id;
+            if (target_link != link_names_by_entity.end())
+                converted.link_name = target_link->second;
+            if (instruction != instruction_locations.end())
+                for (const auto& [function_index, instruction_index] : instruction->second)
+                    input.functions[function_index].instructions[instruction_index].references.push_back(converted);
+            const auto global = std::ranges::find(input.globals, address, &masm::Global::address);
+            if (global != input.globals.end())
+                global->references.push_back(std::move(converted));
+        }
+    }
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    if (!output)
+        throw RpcError{-32001, "Unable to render MASM companion: " + output.error().message};
+    std::error_code write_error;
+    source::GeneratedSourceRepository::write_generated(absolute_companion_path, output->content, write_error);
+    if (write_error)
+        throw RpcError{-32001, "Unable to publish the MASM companion: " + write_error.message()};
+}
+
+} // namespace recode::runtime::rpc::service

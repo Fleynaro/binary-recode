@@ -535,6 +535,11 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
         return std::unexpected(migration_entity_error("A normalized generated-source file has an unknown order mode"));
     file.sort_key = model->value("sort_key", std::string{"name"});
     file.group_by_namespace = model->value("group_by_namespace", false);
+    if (model->contains("generate_masm")) {
+        if (!(*model)["generate_masm"].is_boolean())
+            return std::unexpected(migration_entity_error("A normalized generated-source MASM setting is invalid"));
+        file.generate_masm = (*model)["generate_masm"].get<bool>();
+    }
     file.revision = model->value("revision", std::uint64_t{});
     if (model->contains("namespace_order")) {
         if (!(*model)["namespace_order"].is_array())
@@ -7197,6 +7202,8 @@ public:
                                           current->kind != file.kind || current->order_mode != file.order_mode ||
                                           current->sort_key != file.sort_key ||
                                           current->group_by_namespace != file.group_by_namespace ||
+                                          core::generated_source_file_generates_masm(*current) !=
+                                              core::generated_source_file_generates_masm(file) ||
                                           current->namespace_order != file.namespace_order;
             if (settings_changed)
                 events.push_back(core::events::generated_source_file_state_changed(config_.id, file, correlation,

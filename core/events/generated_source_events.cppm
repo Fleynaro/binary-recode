@@ -28,9 +28,9 @@ inline constexpr std::uint32_t generated_source_file_event_schema_version{
             return std::nullopt;
         return value;
     };
-    static constexpr std::array<std::string_view, 10> fixed_fields{
-        "id", "relative_path", "kind", "order_mode", "sort_key", "group_by_namespace", "revision",
-        "namespace_count", "membership_snapshot", "member_count"};
+    static constexpr std::array<std::string_view, 11> fixed_fields{
+        "id", "relative_path", "kind", "order_mode", "sort_key", "group_by_namespace", "generate_masm",
+        "revision", "namespace_count", "membership_snapshot", "member_count"};
     if (fields.size() < fixed_fields.size() ||
         !std::ranges::all_of(fixed_fields, [&fields](std::string_view name) {
             return fields.contains(std::string{name});
@@ -41,10 +41,11 @@ inline constexpr std::uint32_t generated_source_file_event_schema_version{
     const auto& kind = fields.at("kind");
     const auto& order = fields.at("order_mode");
     const auto& grouping = fields.at("group_by_namespace");
+    const auto& generate_masm = fields.at("generate_masm");
     const auto& membership_snapshot = fields.at("membership_snapshot");
     if (!namespace_count || !member_count || *namespace_count > fields.size() || *member_count > fields.size() ||
         (kind != "header" && kind != "implementation") || (order != "automatic" && order != "manual") ||
-        (grouping != "0" && grouping != "1") ||
+        (grouping != "0" && grouping != "1") || (generate_masm != "0" && generate_masm != "1") ||
         (membership_snapshot != "0" && membership_snapshot != "1") ||
         (membership_snapshot == "0" && *member_count != 0U))
         return false;
@@ -119,6 +120,7 @@ decode_generated_source_file_fields(const std::map<std::string, std::string>& fi
                                                                : GeneratedSourceOrderMode::manual;
     file.sort_key = fields.at("sort_key");
     file.group_by_namespace = fields.at("group_by_namespace") == "1";
+    file.generate_masm = fields.at("generate_masm") == "1";
     file.revision = parse_number("revision");
     for (std::uint64_t index = 0U, count = parse_number("namespace_count"); index < count; ++index)
         file.namespace_order.push_back(fields.at("namespace." + std::to_string(index)));
@@ -148,6 +150,7 @@ decode_generated_source_file_fields(const std::map<std::string, std::string>& fi
         {"order_mode", file.order_mode == GeneratedSourceOrderMode::automatic ? "automatic" : "manual"},
         {"sort_key", file.sort_key},
         {"group_by_namespace", file.group_by_namespace ? "1" : "0"},
+        {"generate_masm", generated_source_file_generates_masm(file) ? "1" : "0"},
         {"revision", std::to_string(file.revision)},
         {"namespace_count", std::to_string(file.namespace_order.size())},
         {"membership_snapshot", include_members ? "1" : "0"},

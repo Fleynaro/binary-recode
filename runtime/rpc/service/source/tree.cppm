@@ -529,7 +529,7 @@ public:
             if (!paths.second.empty())
                 active_function_paths.insert(paths.second);
         }
-        constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
+        constexpr std::array<std::string_view, 3> function_extensions{".cpp", ".h", ".asm"};
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
         const auto function_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "function_files";

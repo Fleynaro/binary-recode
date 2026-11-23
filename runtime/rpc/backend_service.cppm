@@ -2782,6 +2782,7 @@ private:
         source_state_.generation_worker_running = false;
         source_state_.generation_project_id.clear();
         source_state_.generation_errors.clear();
+        source_state_.masm_generation_warning_count.store(0U, std::memory_order_relaxed);
         source_state_.generation_completed_functions = 0U;
         source_state_.generation_total_functions = 0U;
         if (source_generation_worker_.joinable()) {

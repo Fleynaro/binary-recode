@@ -24,6 +24,8 @@ import recode.runtime.rpc.service.source.mapping;
 import recode.runtime.rpc.service.source.mutations;
 import recode.runtime.rpc.service.source.project_metadata;
 import recode.services.source_materialization.generated_source_layout_scanner;
+import recode.source_materialization.masm;
+import recode.source_materialization.msvc_name_mangler;
 import recode.services.source_materialization.type_dependency_closure;
 import recode.services.source_materialization.global_source_map_builder;
 import recode.services.source_materialization.global_symbol_policy;
@@ -240,6 +242,10 @@ private:
     /// @param file Materializer output containing typed owner, exact digest, semantic edges, and direct includes.
     /// @throws RpcError when the owner, path, disk write, pending transition, or SQLite commit is invalid.
     void publish_materialized_source_file(const core::SourceMaterializedFile& file) const;
+
+    /// Regenerates or removes the adjacent MASM fallback for one just-published implementation file.
+    /// Query and working-set bounds are scoped to the indexed members of that `.cpp` file.
+    void publish_masm_companion(const core::SourceMaterializedFile& source_file) const;
 
     /// Removes one stale file generation without deleting a path that still has a current owner.
     /// @param identity Typed owner whose projection row no longer exists.

@@ -290,6 +290,8 @@ private:
         std::vector<source::SourceTreeGenerationError> generation_errors;
         /// Function source/header pairs already published in the current source revision.
         MaterializedFunctionIds materialized_function_ids;
+        /// Bounds warning volume when projects contain many MASM-ineligible source files.
+        std::atomic_uint64_t masm_generation_warning_count{};
     };
 
  } // namespace recode::runtime::rpc::service

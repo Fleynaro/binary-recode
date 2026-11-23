@@ -1176,7 +1176,15 @@ public:
                     const auto relative = std::filesystem::relative(path, generated_root, error).generic_string();
                     if (error)
                         throw RpcError{-32001, "Unable to resolve generated source path: " + path.string()};
-                    if (!active_paths.contains(relative) && remove_generated_file(path))
+                    bool active = active_paths.contains(relative);
+                    if (!active && path.extension() == ".asm") {
+                        auto companion_source = std::filesystem::path{relative};
+                        companion_source.replace_extension(".cpp");
+                        // The per-file layout publisher removes disabled companions. During tree reconciliation, a
+                        // live C++ owner keeps its adjacent MASM path active without a second project-sized path set.
+                        active = active_paths.contains(companion_source.generic_string());
+                    }
+                    if (!active && remove_generated_file(path))
                         removed_paths.push_back(relative);
                 }
             }

@@ -988,6 +988,30 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
     commit_span.result("committed");
     commit_span.end();
 
+    if (file.file_kind == core::GeneratedSourceFileKind::implementation && relative_path.extension() == ".cpp") {
+        try {
+            publish_masm_companion(file);
+        } catch (const std::exception& error) {
+            // MASM is an optional fallback beside the primary C++ artifact. An unsupported ABI or unknown global
+            // extent must leave the .cpp publication usable instead of putting the durable source task into retry.
+            constexpr std::uint64_t maximum_masm_warnings_per_project{32U};
+            const auto warning_index = context_.source_state.masm_generation_warning_count.fetch_add(
+                1U, std::memory_order_relaxed);
+            if (warning_index < maximum_masm_warnings_per_project) {
+                const std::array<telemetry::Field, 2U> fields{
+                    telemetry::Field{"recode.source.file.relative_path", relative_path.generic_string()},
+                    telemetry::Field{"recode.source.masm.error", std::string{error.what()}}};
+                telemetry::log(telemetry::Severity::warning, "source", "MASM companion generation failed", fields);
+            } else if (warning_index == maximum_masm_warnings_per_project) {
+                const std::array<telemetry::Field, 1U> fields{telemetry::Field{
+                    "recode.source.masm.warning_limit", static_cast<std::int64_t>(maximum_masm_warnings_per_project)}};
+                telemetry::log(telemetry::Severity::warning, "source",
+                               "Further MASM companion failures are suppressed for this project",
+                               fields);
+            }
+        }
+    }
+
     telemetry::Span follow_up_span{"source.file.publish_follow_up", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "source"};
     if (previous_relative_path && *previous_relative_path != file.relative_path) {
@@ -1013,6 +1037,13 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
             if (remove_error)
                 throw RpcError{-32001, "Unable to remove the previous generated source file: " +
                                            remove_error.message()};
+            if (old_relative_path.extension() == ".cpp") {
+                auto old_masm_relative_path = old_relative_path;
+                old_masm_relative_path.replace_extension(".asm");
+                static_cast<void>(source::GeneratedSourceRepository::remove_generated_file(
+                    std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                    old_masm_relative_path));
+            }
         }
         const std::vector<core::SourceFileIdentity> moved_file_seed{file.source_identity};
         const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, 20, {}, false, 0U,
