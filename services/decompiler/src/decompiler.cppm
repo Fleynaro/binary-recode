@@ -188,6 +188,9 @@ struct SymbolDescription {
     bool string_data = false;
     /// Marks an exact data symbol explicitly referenced by the current function's analyzed instruction body.
     bool referenced_data_target = false;
+    /// Nonzero byte distance to a distinct selected string inside the declared extent. Only an aligned
+    /// function-pointer array prefix can use this request-local limit; it never changes the declared project type.
+    std::uint32_t array_extent_limit = 0;
 };
 
 /// Describes an inclusive P-code access or an address constant that may lead to a global access.

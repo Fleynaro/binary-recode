@@ -4203,8 +4203,55 @@ public:
                 const auto& types = data_types_ ? *data_types_ : empty_types;
                 auto projected_symbols = project_data_symbol_descriptions(
                     access_symbols, types, query_.get(), exact_data_objects, address_space_);
+
+                // LEA constants need not have persisted reference rows. Query selected roots only at observed
+                // addresses strictly inside a projected global, where two data interpretations can conflict.
+                auto boundary_candidates = referenced_data_targets;
+                for (const Access& access : sorted_accesses)
+                    if (access.address_space_unresolved && access.first == access.last)
+                        boundary_candidates.emplace_back(address_space_, access.first);
+                std::ranges::sort(boundary_candidates);
+                boundary_candidates.erase(std::unique(boundary_candidates.begin(), boundary_candidates.end()),
+                                          boundary_candidates.end());
+                auto preceding_symbol = projected_symbols.begin();
+                std::uint64_t covering_end{};
+                std::size_t boundary_count{};
+                for (const auto& candidate : boundary_candidates) {
+                    // Both inputs are sorted by address, so all candidate offcuts can be selected in one sweep.
+                    while (preceding_symbol != projected_symbols.end() && preceding_symbol->address < candidate.offset) {
+                        if (preceding_symbol->size > 1U && !preceding_symbol->type_name.empty()) {
+                            const auto size = static_cast<std::uint64_t>(preceding_symbol->size - 1U);
+                            covering_end = std::max(covering_end, preceding_symbol->address +
+                                std::min(size, std::numeric_limits<std::uint64_t>::max() - preceding_symbol->address));
+                        }
+                        ++preceding_symbol;
+                    }
+                    if (covering_end != 0U && candidate.offset <= covering_end)
+                        boundary_candidates[boundary_count++] = candidate;
+                }
+                boundary_candidates.resize(boundary_count);
+                std::vector<std::uint64_t> string_starts;
+                for (std::size_t offset{}; offset < boundary_candidates.size(); offset += data_object_page_size) {
+                    const auto count = std::min(data_object_page_size, boundary_candidates.size() - offset);
+                    const auto roots = query_->data_objects_starting_at(
+                        std::span<const core::Address>{boundary_candidates}.subspan(offset, count), true);
+                    if (!roots)
+                        throw_listing_query_error("Unable to query data boundaries inside referenced globals", roots.error());
+                    for (const auto& root : *roots)
+                        if (root.string_value && root.selection == core::CandidateSelectionState::selected)
+                            string_starts.push_back(root.range.start.offset);
+                }
+                std::ranges::sort(string_starts);
+                span.attribute("recode.decompiler.provider.symbols.string_boundary_candidate_count",
+                               static_cast<std::int64_t>(boundary_candidates.size()));
+                span.attribute("recode.decompiler.provider.symbols.selected_string_boundary_count",
+                               static_cast<std::int64_t>(string_starts.size()));
+
                 matching_data_symbols.reserve(projected_symbols.size());
                 for (auto& symbol : projected_symbols) {
+                    const auto boundary = std::ranges::upper_bound(string_starts, symbol.address);
+                    if (boundary != string_starts.end() && *boundary - symbol.address < symbol.size)
+                        symbol.array_extent_limit = static_cast<std::uint32_t>(*boundary - symbol.address);
                     const auto symbol_extent = symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
                     const auto symbol_last = symbol_extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
                                                  ? std::numeric_limits<std::uint64_t>::max()

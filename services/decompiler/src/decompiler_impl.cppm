@@ -5811,6 +5811,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::uint64_t data_symbol_collision_renamed_count{};
     std::uint64_t data_symbol_rejected_count{};
     std::uint64_t data_symbol_type_fallback_count{};
+    std::uint64_t data_symbol_bounded_array_count{};
     std::uint64_t function_symbol_installed_count{};
     std::uint64_t function_symbol_reused_count{};
     std::uint64_t function_symbol_synthesized_external_count{};
@@ -6130,6 +6131,20 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 // declared storage extent and name when its native type is absent or contradicts that extent.
                 type = unknown_storage_type();
                 ++data_symbol_type_fallback_count;
+            } else if (symbol.array_extent_limit != 0U &&
+                       symbol.array_extent_limit < static_cast<std::uint32_t>(type->getSize())) {
+                // A distinct string cannot occupy a vtable slot, but it can legitimately share storage with a
+                // character or byte array. Bound only function-pointer arrays and keep the type of their real slots.
+                if (const auto* array = dynamic_cast<const ghidra::TypeArray*>(type)) {
+                    auto* slot = dynamic_cast<ghidra::TypePointer*>(array->getBase());
+                    if (slot != nullptr && slot->getPtrTo()->getMetatype() == ghidra::TYPE_CODE &&
+                        slot->getAlignSize() > 0 &&
+                        symbol.array_extent_limit % static_cast<std::uint32_t>(slot->getAlignSize()) == 0U) {
+                        type = state_->architecture->types->getTypeArray(
+                            static_cast<ghidra::int4>(symbol.array_extent_limit) / slot->getAlignSize(), slot);
+                        ++data_symbol_bounded_array_count;
+                    }
+                }
             }
         }
         if (type == nullptr || type->getSize() <= 0) {
@@ -6418,6 +6433,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                             static_cast<std::int64_t>(data_symbol_rejected_count));
     metadata_span.attribute("recode.decompiler.metadata.data_symbol_type_fallback_count",
                             static_cast<std::int64_t>(data_symbol_type_fallback_count));
+    metadata_span.attribute("recode.decompiler.metadata.data_symbol_bounded_array_count",
+                            static_cast<std::int64_t>(data_symbol_bounded_array_count));
     metadata_span.attribute("recode.decompiler.metadata.native_function_count",
                             static_cast<std::int64_t>(native_functions.size()));
     metadata_span.attribute("recode.decompiler.metadata.function_symbol_installed_count",

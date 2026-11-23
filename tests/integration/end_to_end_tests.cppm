@@ -1124,6 +1124,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::size_t console_output_string_report_count{};
     bool saw_frame_handler_hidden_return{};
     bool saw_overloaded_float_constants{};
+    bool saw_bad_exception_constructor_report{};
+    bool saw_exception_what_report{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
     std::chrono::nanoseconds maximum_function_report_page_duration{};
@@ -1161,6 +1163,29 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                     << markdown;
                 EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
                 ++console_output_string_report_count;
+            }
+            // Entry addresses bind these checks to fixture functions without pinning recovered locals or cast syntax.
+            if (markdown.find("- **Entry address:** `0x14000819C`") != std::string_view::npos) {
+                const auto decompiled_c = markdown.find("## Decompiled C\n");
+                ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
+                const auto source = markdown.substr(decompiled_c);
+                const bool has_expected_string = source.find("\"bad exception\"") != std::string_view::npos;
+                const bool has_bad_vftable = source.find("std_::bad::exception::vftable") != std::string_view::npos;
+                EXPECT_TRUE(has_expected_string) << markdown;
+                EXPECT_TRUE(has_bad_vftable) << markdown;
+                EXPECT_EQ(source.find("vftable + 2"), std::string_view::npos) << markdown;
+                saw_bad_exception_constructor_report = has_expected_string && has_bad_vftable &&
+                                                       source.find("vftable + 2") == std::string_view::npos;
+            }
+            if (markdown.find("- **Entry address:** `0x1400088B8`") != std::string_view::npos) {
+                const auto decompiled_c = markdown.find("## Decompiled C\n");
+                ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
+                const auto source = markdown.substr(decompiled_c);
+                const bool has_expected_string = source.find("\"Unknown exception\"") != std::string_view::npos;
+                EXPECT_TRUE(has_expected_string) << markdown;
+                EXPECT_EQ(source.find("vftable + 2"), std::string_view::npos) << markdown;
+                saw_exception_what_report = has_expected_string &&
+                                             source.find("vftable + 2") == std::string_view::npos;
             }
             const std::string_view report_name = report.at("name").string();
             if (report_name == "overloaded_sum_float") {
@@ -1218,6 +1243,10 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         << "The imported PDB signature for GetRangeOfTrysToCheck must retain its aggregate return and automatic first ABI parameter";
     EXPECT_TRUE(saw_overloaded_float_constants)
         << "The overloaded_sum_float report should use immutable numeric float constants instead of DAT globals";
+    EXPECT_TRUE(saw_bad_exception_constructor_report)
+        << "The bad-exception constructor report must keep its literal and its own vftable store";
+    EXPECT_TRUE(saw_exception_what_report)
+        << "The std::exception::what report must keep its unknown-exception literal";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},

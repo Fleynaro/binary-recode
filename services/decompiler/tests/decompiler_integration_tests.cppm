@@ -579,6 +579,80 @@ TEST(DecompilerLowPcode, NamesDataSymbolUsedOnlyAsAddressConstant) {
     EXPECT_EQ(run->result.c_source.find("0x2200"), std::string::npos) << run->result.c_source;
 }
 
+/// Keeps a selected string following a vtable literal when the imported array extent includes that string's bytes.
+TEST(DecompilerLowPcode, KeepsStringAfterBoundedFunctionPointerArray) {
+    constexpr std::uint64_t entry = 0x40a3;
+    constexpr std::uint64_t callee_entry = 0x40c3;
+    constexpr std::uint64_t vtable_address = 0x2200;
+    constexpr std::uint64_t string_address = vtable_address + 16U;
+    constexpr std::string_view literal = "bad exception";
+
+    AdvancedLowPcodeProgram program{entry};
+    const auto string_value = advanced_unique(0x184, 8U);
+    program.add(low_pcode::COPY(string_value, advanced_const(string_address, 8U)));
+    program.add(low_pcode::operation(PcodeOpcode::call, std::nullopt,
+                                     {Storage{"program", callee_entry, 8U}, string_value}));
+    program.add(low_pcode::COPY(advanced_reg(0U, 8U), advanced_const(vtable_address, 8U)));
+    program.add(low_pcode::RETURN(advanced_reg(0U, 8U)));
+
+    TypeDescription vtable_slot;
+    vtable_slot.name = "ExceptionVftableSlot";
+    vtable_slot.size = 1U;
+    vtable_slot.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription slot_signature;
+    slot_signature.return_type = "void";
+    slot_signature.calling_convention = "generic_lowpcode_cc";
+    vtable_slot.function_signature = std::move(slot_signature);
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(std::move(vtable_slot));
+    types.push_back(pointer_type("ExceptionVftableSlot *", "ExceptionVftableSlot"));
+    types.push_back(array_type("ExceptionVftableArray", "ExceptionVftableSlot *", 3U, 8U));
+    types.push_back(legacy_type("TerminatedCString", 0U, TypeKind::unknown));
+
+    const auto sink = make_prototype(
+        "generic_lowpcode_cc", "void", std::nullopt,
+        advanced_parameters({{"text", "int8_t *", 0x10U, 8U}}));
+    SymbolDescription vtable;
+    vtable.address = vtable_address;
+    vtable.name = "bad_exception_vftable";
+    vtable.kind = SymbolKind::data;
+    vtable.size = 24U;
+    vtable.type_name = "ExceptionVftableArray";
+    vtable.identity = vtable_address;
+    vtable.referenced_data_target = true;
+    vtable.array_extent_limit = 16U;
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "bad_exception_message";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>(literal.size() + 1U);
+    string_symbol.type_name = "TerminatedCString";
+    string_symbol.read_only = true;
+    string_symbol.identity = string_address;
+    string_symbol.string_data = true;
+    SymbolDescription callee;
+    callee.address = callee_entry;
+    callee.name = "consume_exception_text";
+    callee.kind = SymbolKind::function;
+    callee.identity = callee_entry;
+
+    auto providers = advanced_metadata(
+        entry, "void *", Storage{"registers", 0U, 8U}, {}, std::move(types), {{callee_entry, sink}},
+        {std::move(vtable), std::move(string_symbol), std::move(callee)});
+    std::vector<std::uint8_t> image(0x4000U);
+    std::ranges::copy(literal, image.begin() + static_cast<std::ptrdiff_t>(string_address));
+    providers.memory = std::make_shared<SparseMemory>(0U, std::move(image));
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "bad_exception_constructor",
+                                            std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("\"bad exception\""), std::string::npos) << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("bad_exception_vftable"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("bad_exception_vftable + 2"), std::string::npos) << run->result.c_source;
+}
+
 /// Uses literal syntax for immutable GZF `TerminatedCString` symbols omitted from materialized global headers.
 TEST(DecompilerLowPcode, EmitsReadOnlyUntypedCStringSymbolsAsLiterals) {
     constexpr std::uint64_t entry = 0x40b0;

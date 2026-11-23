@@ -3333,7 +3333,8 @@ TEST(DecompilerServiceSymbolProvider, ResolvesTypedImportedLabelAsGlobalDataSymb
     EXPECT_TRUE(descriptions.front().type_is_authoritative);
 }
 
-/// Resolves a global named by an instruction reference even when P-code uses its address only as a stored value.
+/// Keeps a referenced table's name when P-code only stores its address, but leaves a separately selected string
+/// outside the native table mapping even if the imported type declares one additional element.
 TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyStored) {
     struct TemporaryDirectory final {
         std::filesystem::path path;
@@ -3388,6 +3389,23 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     vtable.kind = core::SymbolKind::data;
     vtable.primary = true;
     vtable.source = core::SymbolSource::import;
+    vtable.data_type = core::DataTypeId{"vtable-array"};
+
+    core::DataTypeDescriptor vtable_type;
+    vtable_type.id = vtable.data_type->value();
+    vtable_type.kind = core::DataTypeKind::array;
+    vtable_type.element_type = "function-pointer";
+    vtable_type.element_count = 3U;
+    vtable_type.size = 24U;
+
+    const core::Address string_address{ram, global_address.offset + 16U};
+    core::DataObject string_object;
+    string_object.id = core::EntityId{"data:exception-message"};
+    string_object.range = core::AddressRange{string_address, core::Address{ram, string_address.offset + 13U}};
+    string_object.value_state = core::FactState::present;
+    string_object.value = "bad exception";
+    string_object.selection = core::CandidateSelectionState::selected;
+    string_object.string_value = true;
 
     core::Reference reference;
     reference.id = core::EntityId{"reference:Ped-vtable"};
@@ -3407,6 +3425,7 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
         core::events::function_state_changed(project_id, root, correlation),
         core::events::listing_state_changed(project_id, instruction, correlation),
         core::events::symbol_state_changed(project_id, vtable, correlation),
+        core::events::data_object_state_changed(project_id, string_object, correlation),
         *reference_event,
     };
     const auto committed = coordinator.commit(project_id, drafts);
@@ -3423,6 +3442,7 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     std::string exception_stage;
     auto data_types = std::make_shared<ProjectTypeSnapshot>();
     data_types->pointer_size = 8U;
+    data_types->by_id.emplace(vtable_type.id, vtable_type);
     QueryImportedTailCallProvider provider{
         query, project_catalog, nullptr, ram, root, exception_stage, {}, data_types, {}};
     const std::array unrelated_memory_access{
@@ -3434,6 +3454,18 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     EXPECT_EQ(resolved_symbols.front().address, global_address.offset);
     EXPECT_EQ(resolved_symbols.front().name, "__7Ped_engine_6B");
     EXPECT_EQ(resolved_symbols.front().kind, recode::decompiler::SymbolKind::data);
+    EXPECT_TRUE(resolved_symbols.front().referenced_data_target);
+    EXPECT_EQ(resolved_symbols.front().array_extent_limit, 0U);
+
+    // LEA need not produce a persisted reference: the observed constant can name the selected untyped string.
+    const std::array observed_string_address{
+        recode::decompiler::DataAccessDescription{"", string_address.offset, string_address.offset, true}};
+    const auto bounded_symbols = provider.symbols_for_data_accesses(observed_string_address);
+    ASSERT_EQ(bounded_symbols.size(), 1U);
+    EXPECT_EQ(bounded_symbols.front().name, resolved_symbols.front().name);
+    EXPECT_TRUE(bounded_symbols.front().referenced_data_target);
+    EXPECT_EQ(bounded_symbols.front().size, 24U);
+    EXPECT_EQ(bounded_symbols.front().array_extent_limit, 16U);
 }
 
 /// Uses the full imported array extent when a typed global symbol describes only its first pointer element.
