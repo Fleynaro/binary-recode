@@ -68,7 +68,8 @@ public:
         // VS Code supplies native Windows paths with backslashes; generated file keys use generic forward slashes.
         auto normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
-        if (std::filesystem::path(path).extension() == ".h" && context.global_entries) {
+        const auto source_extension = std::filesystem::path(path).extension();
+        if ((source_extension == ".h" || source_extension == ".cpp") && context.global_entries) {
             entries = context.global_entries(path);
         }
 

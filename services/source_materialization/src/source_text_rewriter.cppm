@@ -7157,6 +7157,270 @@ public:
         return true;
     }
 
+    /// Adapts a native pointer store whose right-hand side is a generated global array of pointers.
+    /// A pointer to the array's element type determines the lvalue type without forming a pointer to a reference.
+    [[nodiscard]] static bool rewrite_pointer_array_global_assignment_targets(
+        std::string& source, const std::vector<std::pair<std::string, std::string>>& globals,
+        std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes || globals.empty() || globals.size() > 16384U)
+            return false;
+        std::map<std::string_view, std::string_view, std::less<>> by_identifier;
+        for (const auto& [identifier, qualified_name] : globals)
+            if (!identifier.empty() && !qualified_name.empty())
+                by_identifier.try_emplace(identifier, qualified_name);
+        if (by_identifier.empty())
+            return false;
+
+        struct Edit final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        std::size_t output_size = source.size();
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            const auto candidate = by_identifier.find(std::string_view{source}.substr(start, end - start));
+            if (candidate == by_identifier.end())
+                return true;
+            auto after = end;
+            while (after < source.size() && std::isspace(static_cast<unsigned char>(source[after])) != 0)
+                ++after;
+            if (after < source.size() && source[after] != ';' && source[after] != ',' && source[after] != ')')
+                return true; // Only rewrite a direct array-to-pointer assignment RHS.
+            auto rhs_begin = start;
+            while (rhs_begin > 0U && std::isspace(static_cast<unsigned char>(source[rhs_begin - 1U])) != 0)
+                --rhs_begin;
+            const bool address_of_array = rhs_begin > 0U && source[rhs_begin - 1U] == '&' &&
+                                          (rhs_begin < 2U || source[rhs_begin - 2U] != '&');
+            if (address_of_array)
+                --rhs_begin; // C-style `&array` must decay to `array` for a pointer-to-element assignment.
+            auto equals = rhs_begin;
+            while (equals > 0U && std::isspace(static_cast<unsigned char>(source[equals - 1U])) != 0)
+                --equals;
+            if (equals == 0U || source[equals - 1U] != '=')
+                return true;
+            --equals;
+            if (equals > 0U && (source[equals - 1U] == '=' || source[equals - 1U] == '!' ||
+                                source[equals - 1U] == '<' || source[equals - 1U] == '>'))
+                return true;
+            while (equals > 0U && std::isspace(static_cast<unsigned char>(source[equals - 1U])) != 0)
+                --equals;
+
+            // Recognize the simple native form `*(old_pointer_type**)receiver = array_name;`.
+            const auto dereference = source.rfind("*(", equals);
+            if (dereference == std::string::npos)
+                return true;
+            const auto open = dereference + 1U;
+            const auto close = source.find(')', open + 1U);
+            if (close == std::string::npos || close >= equals)
+                return true;
+            const auto cast_type = std::string_view{source}.substr(open + 1U, close - open - 1U);
+            if (std::ranges::count(cast_type, '*') < 2)
+                return true;
+            auto receiver = close + 1U;
+            while (receiver < equals && std::isspace(static_cast<unsigned char>(source[receiver])) != 0)
+                ++receiver;
+            if (receiver >= equals ||
+                !(std::isalpha(static_cast<unsigned char>(source[receiver])) != 0 || source[receiver] == '_'))
+                return true;
+
+            std::string replacement{"decltype(&"};
+            replacement.append(candidate->second);
+            replacement += "[0])*";
+            output_size -= close - open - 1U;
+            if (replacement.size() > maximum_output_bytes - output_size)
+                return false;
+            output_size += replacement.size();
+            edits.push_back({open + 1U, close, std::move(replacement)});
+            if (address_of_array) {
+                --output_size;
+                edits.push_back({rhs_begin, rhs_begin + 1U, {}});
+            }
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });
+        for (const auto& edit : edits)
+            source.replace(edit.begin, edit.end - edit.begin, edit.replacement);
+        return true;
+    }
+
+    /// Rewrites references to materialized C-string globals while preserving their shared address and const storage.
+    [[nodiscard]] static bool rewrite_string_global_references(
+        std::string& source, const std::vector<std::pair<std::string, std::string>>& globals,
+        std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes || globals.empty() || globals.size() > 16384U)
+            return false;
+        std::map<std::string_view, std::string_view, std::less<>> by_identifier;
+        for (const auto& [identifier, qualified_name] : globals)
+            if (!identifier.empty() && !qualified_name.empty())
+                by_identifier.try_emplace(identifier, qualified_name);
+        if (by_identifier.empty())
+            return false;
+
+        struct Edit final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        std::size_t output_size = source.size();
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            const auto candidate = by_identifier.find(std::string_view{source}.substr(start, end - start));
+            if (candidate == by_identifier.end())
+                return true;
+            auto preceding = start;
+            while (preceding > 0U && std::isspace(static_cast<unsigned char>(source[preceding - 1U])) != 0)
+                --preceding;
+            if (preceding > 0U && (source[preceding - 1U] == '.' || source[preceding - 1U] == '>'))
+                return true;
+            if (preceding >= 2U && source.compare(preceding - 2U, 2U, "::") == 0)
+                return true; // Already qualified references do not need source-name adaptation.
+            const bool address_of = preceding > 0U && source[preceding - 1U] == '&' &&
+                                    (preceding < 2U || source[preceding - 2U] != '&');
+            const auto begin = address_of ? preceding - 1U : start;
+            std::string replacement;
+            if (address_of) {
+                replacement = "const_cast<char (*)[sizeof(";
+                replacement.append(candidate->second);
+                replacement += ")]>(&";
+                replacement.append(candidate->second);
+                replacement.push_back(')');
+            } else {
+                replacement = "const_cast<char*>(";
+                replacement.append(candidate->second);
+                replacement.push_back(')');
+            }
+            output_size -= end - begin;
+            if (replacement.size() > maximum_output_bytes - output_size)
+                return false;
+            output_size += replacement.size();
+            edits.push_back({begin, end, std::move(replacement)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });
+        for (const auto& edit : edits)
+            source.replace(edit.begin, edit.end - edit.begin, edit.replacement);
+        return true;
+    }
+
+    /// Selects the sole function-pointer slot when native text assigns through a pointer to a one-slot wrapper struct.
+    [[nodiscard]] static bool rewrite_single_field_pointer_aggregate_assignments(
+        std::string& source, const std::vector<std::pair<std::string, std::string>>& locals,
+        std::size_t maximum_output_bytes) {
+        if (source.empty() || source.size() > maximum_output_bytes || locals.size() > 16384U)
+            return false;
+        std::map<std::string_view, std::string_view, std::less<>> by_local;
+        for (const auto& [local, field] : locals)
+            if (!local.empty() && !field.empty())
+                by_local.try_emplace(local, field);
+
+        // Some imported function-pointer wrappers are represented by the field type `(::fn_type*)[1]`,
+        // which can be absent from the bounded type closure of a native temporary. Native output still exposes
+        // the exact wrapper slot through another use such as `pcVar8->_value[0]`; use that direct evidence to
+        // repair `*pcVar8 = callback` without scanning the project type catalog or guessing a field name.
+        std::map<std::string, std::string, std::less<>> inferred_members;
+        std::set<std::string, std::less<>> ambiguous_members;
+        const auto is_identifier_start = [](char character) {
+            const auto byte = static_cast<unsigned char>(character);
+            return std::isalpha(byte) != 0 || character == '_';
+        };
+        const auto is_identifier_continue = [](char character) {
+            const auto byte = static_cast<unsigned char>(character);
+            return std::isalnum(byte) != 0 || character == '_';
+        };
+        const auto skip_space = [&source](std::size_t position) {
+            while (position < source.size() &&
+                   std::isspace(static_cast<unsigned char>(source[position])) != 0)
+                ++position;
+            return position;
+        };
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            auto arrow = skip_space(end);
+            if (arrow + 1U >= source.size() || source[arrow] != '-' || source[arrow + 1U] != '>')
+                return true;
+            auto member_start = skip_space(arrow + 2U);
+            if (member_start >= source.size() || !is_identifier_start(source[member_start]))
+                return true;
+            auto member_end = member_start + 1U;
+            while (member_end < source.size() && is_identifier_continue(source[member_end]))
+                ++member_end;
+            auto open_bracket = skip_space(member_end);
+            if (open_bracket >= source.size() || source[open_bracket] != '[')
+                return true;
+            auto index = skip_space(open_bracket + 1U);
+            if (index >= source.size() || source[index] != '0')
+                return true;
+            auto close_bracket = skip_space(index + 1U);
+            if (close_bracket >= source.size() || source[close_bracket] != ']')
+                return true;
+            const std::string local{std::string_view{source}.substr(start, end - start)};
+            const std::string member{std::string_view{source}.substr(member_start, member_end - member_start)};
+            if (const auto existing = inferred_members.find(local); existing != inferred_members.end()) {
+                if (existing->second != member)
+                    ambiguous_members.emplace(local);
+            } else {
+                inferred_members.emplace(local, member);
+            }
+            return true;
+        }));
+        for (const auto& [local, field] : inferred_members)
+            if (!ambiguous_members.contains(local) && !by_local.contains(local))
+                by_local.emplace(local, field);
+        if (by_local.empty())
+            return false;
+
+        struct Edit final {
+            std::size_t begin{};
+            std::size_t end{};
+            std::string replacement;
+        };
+        std::vector<Edit> edits;
+        std::size_t output_size = source.size();
+        static_cast<void>(for_each_code_identifier(source, [&](std::size_t start, std::size_t end) {
+            const auto local = std::string_view{source}.substr(start, end - start);
+            const auto candidate = by_local.find(local);
+            if (candidate == by_local.end())
+                return true;
+            auto equals = end;
+            while (equals < source.size() && std::isspace(static_cast<unsigned char>(source[equals])) != 0)
+                ++equals;
+            if (equals >= source.size() || source[equals] != '=' ||
+                (equals + 1U < source.size() && source[equals + 1U] == '='))
+                return true;
+            if (equals > 0U && (source[equals - 1U] == '=' || source[equals - 1U] == '!' ||
+                                source[equals - 1U] == '<' || source[equals - 1U] == '>'))
+                return true;
+            auto dereference = start;
+            while (dereference > 0U && std::isspace(static_cast<unsigned char>(source[dereference - 1U])) != 0)
+                --dereference;
+            if (dereference == 0U || source[dereference - 1U] != '*')
+                return true;
+            const auto begin = dereference - 1U;
+            if (begin > 0U && source[begin - 1U] == '*')
+                return true;
+            std::string replacement{local};
+            replacement += "->";
+            replacement.append(candidate->second);
+            replacement += "[0]";
+            output_size -= end - begin;
+            if (replacement.size() > maximum_output_bytes - output_size)
+                return false;
+            output_size += replacement.size();
+            edits.push_back({begin, end, std::move(replacement)});
+            return true;
+        }));
+        if (edits.empty())
+            return false;
+        std::ranges::sort(edits, [](const Edit& left, const Edit& right) { return left.begin > right.begin; });
+        for (const auto& edit : edits)
+            source.replace(edit.begin, edit.end - edit.begin, edit.replacement);
+        return true;
+    }
+
     /// Wraps direct calls whose argument count differs from a project's recovered prototype.
     /// The call uses a variadic function-pointer view so the compiler preserves the arguments expressed at that site.
     /// @param source Complete generated function translation unit.

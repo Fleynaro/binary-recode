@@ -32,7 +32,8 @@ if(BUILD_TESTING)
         RECODE_INSTRUCTION_CHUNK_SELF_PATH="$<TARGET_FILE:recode_runtime_tests>"
     )
     add_test(NAME recode_runtime_tests COMMAND recode_runtime_tests)
-    # This target contains the full persistence/query regression suite (214 cases); allow its bounded recovery
-    # fixtures to finish even when CTest runs the registered executables serially.
-    set_tests_properties(recode_runtime_tests PROPERTIES TIMEOUT 300)
+    # This target contains the full persistence/query regression suite (214 cases), including a test that launches
+    # two more processes to contend for SQLite task claims. Keep that process-level fixture away from other heavy test
+    # executables so host resource pressure cannot make an otherwise healthy child fail during initialization.
+    set_tests_properties(recode_runtime_tests PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 endif()

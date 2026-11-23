@@ -210,6 +210,102 @@ struct ReadonlyStackInitializerScanStatistics final {
     return normalized;
 }
 
+/// Summarizes direct immutable memory operands consumed by floating-point p-code operations.
+struct ReadonlyFloatOperandScanStatistics final {
+    /// Floating-point p-code operations inspected.
+    std::size_t floating_operation_count{};
+    /// RAM operands considered as possible immutable floating constants.
+    std::size_t memory_operand_count{};
+    /// Operands fully covered by a mapped readonly range.
+    std::size_t immutable_operand_count{};
+};
+
+/// Selects exact immutable RAM operands used directly by floating-point p-code operations.
+/// This lets the native constant propagator fold constants such as PE .rdata floats while keeping
+/// unrelated immutable dispatch tables and pointer cells outside the propagation set.
+/// @param instructions Address-ordered p-code snapshots belonging to one function body.
+/// @param readonly_ranges Immutable mapped ranges with dynamic pointer cells already excluded.
+/// @param data_space The RAM address-space name used by the architecture.
+/// @param statistics Optional counters for bounded request telemetry and focused tests.
+/// @return Deduplicated exact operand ranges proven immutable by the mapped memory provider.
+[[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_float_operand_ranges(
+    std::span<const recode::core::Instruction> instructions,
+    std::span<const recode::decompiler::MemoryRangeDescription> readonly_ranges, std::string_view data_space,
+    ReadonlyFloatOperandScanStatistics* statistics = nullptr) {
+    if (statistics != nullptr)
+        *statistics = {};
+    if (instructions.empty() || readonly_ranges.empty() || data_space.empty())
+        return {};
+
+    const auto is_floating_operation = [](recode::core::PcodeOpcode opcode) {
+        using recode::core::PcodeOpcode;
+        switch (opcode) {
+        case PcodeOpcode::float_equal:
+        case PcodeOpcode::float_not_equal:
+        case PcodeOpcode::float_less:
+        case PcodeOpcode::float_less_equal:
+        case PcodeOpcode::float_nan:
+        case PcodeOpcode::float_add:
+        case PcodeOpcode::float_div:
+        case PcodeOpcode::float_mult:
+        case PcodeOpcode::float_sub:
+        case PcodeOpcode::float_neg:
+        case PcodeOpcode::float_abs:
+        case PcodeOpcode::float_sqrt:
+        case PcodeOpcode::float_int_to_float:
+        case PcodeOpcode::float_float_to_float:
+        case PcodeOpcode::float_trunc:
+        case PcodeOpcode::float_ceil:
+        case PcodeOpcode::float_floor:
+        case PcodeOpcode::float_round:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const auto immutable_read = [&](const recode::core::StorageLocation& input)
+        -> std::optional<recode::decompiler::MemoryRangeDescription> {
+        if (input.space.name() != data_space || input.size == 0U ||
+            input.offset > std::numeric_limits<std::uint64_t>::max() - input.size)
+            return std::nullopt;
+        const recode::decompiler::MemoryRangeDescription read{std::string{data_space}, input.offset, input.size};
+        const auto covered = std::ranges::find_if(readonly_ranges, [&](const auto& range) {
+            return range.space == read.space && range.size != 0U &&
+                   range.first <= std::numeric_limits<std::uint64_t>::max() - range.size &&
+                   read.first >= range.first && read.first + read.size <= range.first + range.size;
+        });
+        return covered == readonly_ranges.end() ? std::nullopt
+                                                 : std::optional<recode::decompiler::MemoryRangeDescription>{read};
+    };
+
+    std::vector<recode::decompiler::MemoryRangeDescription> selected;
+    for (const auto& instruction : instructions) {
+        for (const auto& operation : instruction.pcode.operations) {
+            if (!is_floating_operation(operation.opcode))
+                continue;
+            if (statistics != nullptr)
+                ++statistics->floating_operation_count;
+            for (const auto& input : operation.inputs) {
+                if (input.space.name() == data_space && statistics != nullptr)
+                    ++statistics->memory_operand_count;
+                if (const auto read = immutable_read(input)) {
+                    selected.push_back(*read);
+                    if (statistics != nullptr)
+                        ++statistics->immutable_operand_count;
+                }
+            }
+        }
+    }
+    std::ranges::sort(selected, [](const auto& left, const auto& right) {
+        return std::tie(left.space, left.first, left.size) < std::tie(right.space, right.first, right.size);
+    });
+    selected.erase(std::unique(selected.begin(), selected.end(), [](const auto& left, const auto& right) {
+                       return left.space == right.space && left.first == right.first && left.size == right.size;
+                   }),
+                   selected.end());
+    return selected;
+}
+
 /// Recognizes missing-halt and out-of-bounds markers emitted for truncated short functions.
 /// @param source Native generated source to inspect.
 /// @return Marker classification used by the bounded short-fallthrough recovery path.
@@ -3317,6 +3413,9 @@ struct ProjectSymbolCatalogAccess final {
         if (symbol.kind == core::SymbolKind::data && symbol.address && symbol.address->space == address_space &&
             symbol.data_type)
             referenced_type_ids.push_back(symbol.data_type->value());
+    for (const auto& data_object : data_objects)
+        if (data_object.range.start.space == address_space && data_object.type)
+            referenced_type_ids.push_back(data_object.type.value());
     const auto type_sizes = data_types.type_sizes_by_ids(referenced_type_ids, query);
 
     std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
@@ -3328,9 +3427,15 @@ struct ProjectSymbolCatalogAccess final {
     for (const auto& symbol : symbols) {
         // PE exports can have source `default_name` while still carrying their real export spelling; discard only
         // address-derived DAT labels so those semantic names survive into native global resolution.
-        if (symbol.kind != core::SymbolKind::data || symbol.name.empty() || !symbol.address ||
+        if ((symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label) ||
+            symbol.name.empty() || !symbol.address ||
             symbol.address->space != address_space ||
             (symbol.source == core::SymbolSource::default_name && is_generated_data_label(symbol.name)))
+            continue;
+        const auto data_object = data_objects_by_start.find(*symbol.address);
+        // A GZF LABEL is a project global only when an exact typed data object backs it. Code labels and
+        // untyped labels remain excluded; imported vtable labels commonly carry their layout on the Data row.
+        if (symbol.kind == core::SymbolKind::label && data_object == data_objects_by_start.end())
             continue;
 
         recode::decompiler::SymbolDescription description;
@@ -3342,22 +3447,28 @@ struct ProjectSymbolCatalogAccess final {
         // Imported Ghidra/PDB declarations and explicit user types describe the source-level object, so preserve
         // their full type through native recovery. Analyzer-inferred types remain advisory: native union and
         // volatile-load analysis may legitimately select a different view for those symbols.
-        description.type_is_authoritative = symbol.data_type.has_value() &&
+        const bool has_authoritative_type = symbol.data_type.has_value() ||
+            (symbol.kind == core::SymbolKind::label && data_object != data_objects_by_start.end() &&
+             data_object->second->type_state == core::FactState::present && data_object->second->type);
+        description.type_is_authoritative = has_authoritative_type &&
                                             (symbol.source == core::SymbolSource::import ||
                                              symbol.source == core::SymbolSource::pdb ||
                                              symbol.source == core::SymbolSource::user);
         // A typed symbol gives the native prototype for each reference, but imported GZF symbols can describe only
         // one array element while the matching data object records the complete array. Preserve the larger exact
         // object extent so accesses to interior elements still resolve through the array's canonical name.
-        if (symbol.data_type) {
-            description.type_name = symbol.data_type->value();
-            if (const auto type_size = type_sizes.find(symbol.data_type->value()); type_size != type_sizes.end())
+        const auto type_id = symbol.data_type ? std::string_view{symbol.data_type->value()}
+                              : data_object != data_objects_by_start.end() && data_object->second->type
+                                  ? std::string_view{data_object->second->type.value()}
+                                  : std::string_view{};
+        if (!type_id.empty()) {
+            description.type_name = type_id;
+            if (const auto type_size = type_sizes.find(type_id); type_size != type_sizes.end())
                 description.size = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     type_size->second, std::numeric_limits<std::uint32_t>::max()));
         }
         // A data object can be wider than a symbol's scalar type (notably an imported pointer to an array). Keep
         // its exact byte range for name lookup while retaining the symbol's type identity for the native prototype.
-        const auto data_object = data_objects_by_start.find(*symbol.address);
         if (data_object != data_objects_by_start.end()) {
             const std::uint64_t extent =
                 data_object->second->range.end.offset - data_object->second->range.start.offset;
@@ -3493,6 +3604,16 @@ public:
                 scoped_instructions.push_back(std::addressof(instruction));
             }
             root_instruction_count = scoped_instructions.size();
+            root_instruction_addresses_.reserve(scoped_instructions.size());
+            for (const std::uint64_t instruction_start : root.instruction_starts)
+                root_instruction_addresses_.emplace_back(root.key.entry.space, instruction_start);
+            for (const auto* instruction : scoped_instructions)
+                if (instruction != nullptr && instruction->key.address.space == address_space_)
+                    root_instruction_addresses_.push_back(instruction->key.address);
+            std::ranges::sort(root_instruction_addresses_);
+            root_instruction_addresses_.erase(
+                std::unique(root_instruction_addresses_.begin(), root_instruction_addresses_.end()),
+                root_instruction_addresses_.end());
             const auto short_body_length = small_function_body_length(root);
             const bool instruction_boundaries_missing = root.instruction_starts.empty();
             const bool transient_starts_are_missing = !root.instruction_starts.empty() &&
@@ -3942,6 +4063,111 @@ public:
                     for (const auto& symbol : *root_symbols)
                         if (selected_symbol_ids.emplace(symbol.id.value()).second)
                             access_symbols.push_back(symbol);
+                    const auto root_labels = query_->symbols_of_kind_in_address_ranges(
+                        core::SymbolKind::label, root_ranges);
+                    if (!root_labels)
+                        throw_listing_query_error("Unable to query labels for typed global data objects",
+                                                  root_labels.error());
+                    for (const auto& symbol : *root_labels)
+                        if (selected_symbol_ids.emplace(symbol.id.value()).second)
+                            access_symbols.push_back(symbol);
+                }
+
+                // A pointer constant can flow into a STORE without ever being used as a P-code memory address,
+                // so ordinary data-access selection misses its global. Imported references retain the address
+                // relation at the instruction that formed the pointer; use only references from this root body.
+                std::vector<core::Address> referenced_data_targets;
+                std::vector<std::string> referenced_symbol_ids;
+                constexpr std::size_t reference_batch_size{1024U};
+                constexpr std::size_t reference_page_size{64U};
+                for (std::size_t batch_offset{}; batch_offset < root_instruction_addresses_.size();
+                     batch_offset += reference_batch_size) {
+                    const auto batch_count = std::min(reference_batch_size,
+                                                      root_instruction_addresses_.size() - batch_offset);
+                    const auto source_addresses = std::span<const core::Address>{root_instruction_addresses_}
+                                                      .subspan(batch_offset, batch_count);
+                    std::size_t reference_offset{};
+                    while (true) {
+                        const auto reference_pages =
+                            query_->references_from_pages(source_addresses, reference_offset, reference_page_size);
+                        if (!reference_pages)
+                            throw_listing_query_error("Unable to query references for root data symbols",
+                                                      reference_pages.error());
+                        if (reference_pages->size() != source_addresses.size())
+                            throw std::runtime_error("Reference query returned an unaligned source page");
+                        std::size_t maximum_total{};
+                        for (const auto& page : *reference_pages) {
+                            maximum_total = std::max(maximum_total, page.total_count);
+                            for (const auto& reference : page.references) {
+                                const auto kind = core::effective_reference_kind(reference);
+                                const bool data_reference =
+                                    kind == core::ReferenceKind::data || kind == core::ReferenceKind::read ||
+                                    kind == core::ReferenceKind::write || kind == core::ReferenceKind::read_write ||
+                                    kind == core::ReferenceKind::read_indirect ||
+                                    kind == core::ReferenceKind::write_indirect ||
+                                    kind == core::ReferenceKind::read_write_indirect ||
+                                    kind == core::ReferenceKind::data_indirect;
+                                if (!data_reference)
+                                    continue;
+                                if (reference.target && reference.target->space == address_space_)
+                                    referenced_data_targets.push_back(*reference.target);
+                                else if (reference.target_entity)
+                                    referenced_symbol_ids.push_back(reference.target_entity->value());
+                            }
+                        }
+                        if (reference_offset + reference_page_size >= maximum_total)
+                            break;
+                        reference_offset += reference_page_size;
+                    }
+                }
+                std::ranges::sort(referenced_data_targets);
+                referenced_data_targets.erase(
+                    std::unique(referenced_data_targets.begin(), referenced_data_targets.end()),
+                    referenced_data_targets.end());
+                std::ranges::sort(referenced_symbol_ids);
+                referenced_symbol_ids.erase(
+                    std::unique(referenced_symbol_ids.begin(), referenced_symbol_ids.end()),
+                    referenced_symbol_ids.end());
+                for (std::size_t offset{}; offset < referenced_symbol_ids.size(); offset += reference_batch_size) {
+                    const auto count = std::min(reference_batch_size, referenced_symbol_ids.size() - offset);
+                    const auto referenced_symbols = query_->symbols_by_identity_checked(
+                        std::span<const std::string>{referenced_symbol_ids}.subspan(offset, count));
+                    if (!referenced_symbols)
+                        throw_listing_query_error("Unable to resolve reference-targeted global symbols",
+                                                  referenced_symbols.error());
+                    for (const auto& symbol : *referenced_symbols)
+                        if (symbol.address && symbol.address->space == address_space_)
+                            referenced_data_targets.push_back(*symbol.address);
+                }
+                std::ranges::sort(referenced_data_targets);
+                referenced_data_targets.erase(
+                    std::unique(referenced_data_targets.begin(), referenced_data_targets.end()),
+                    referenced_data_targets.end());
+                span.attribute("recode.decompiler.provider.symbols.reference_target_count",
+                               static_cast<std::int64_t>(referenced_data_targets.size()));
+                for (std::size_t offset{}; offset < referenced_data_targets.size();
+                     offset += symbol_range_page_size) {
+                    const auto count = std::min(symbol_range_page_size, referenced_data_targets.size() - offset);
+                    std::vector<core::AddressRange> target_ranges;
+                    target_ranges.reserve(count);
+                    for (const auto& target : std::span<const core::Address>{referenced_data_targets}.subspan(offset,
+                                                                                                               count))
+                        target_ranges.emplace_back(target, target);
+                    for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+                        const auto target_symbols = query_->symbols_of_kind_in_address_ranges(kind, target_ranges);
+                        if (!target_symbols)
+                            throw_listing_query_error("Unable to query symbols at reference targets",
+                                                      target_symbols.error());
+                        for (const auto& symbol : *target_symbols)
+                            // Address references may point into the middle of a symbol (for example, a
+                            // string literal plus an offset). Do not make that containing symbol a
+                            // pointer-resolution candidate: only an exact symbol start can stand in
+                            // for the referenced address constant.
+                            if (symbol.address &&
+                                std::ranges::binary_search(referenced_data_targets, *symbol.address) &&
+                                selected_symbol_ids.emplace(symbol.id.value()).second)
+                                access_symbols.push_back(symbol);
+                    }
                 }
 
                 std::vector<core::Address> symbol_addresses;
@@ -3949,7 +4175,8 @@ public:
                 for (const auto& symbol : access_symbols)
                     // Typed symbols still need the exact DataObject extent. Imported GZF pointer tables can
                     // carry a scalar pointer type on the symbol while the data object spans the full array.
-                    if (symbol.kind == core::SymbolKind::data && symbol.address)
+                    if ((symbol.kind == core::SymbolKind::data || symbol.kind == core::SymbolKind::label) &&
+                        symbol.address)
                         symbol_addresses.push_back(*symbol.address);
                 std::ranges::sort(symbol_addresses);
                 symbol_addresses.erase(std::unique(symbol_addresses.begin(), symbol_addresses.end()),
@@ -3986,7 +4213,12 @@ public:
                         const bool same_space = access.address_space_unresolved || access.space == symbol.space;
                         return same_space && symbol.address <= access.last && symbol_last >= access.first;
                     });
-                    if (overlaps)
+                    const bool referenced_by_root = std::binary_search(
+                        referenced_data_targets.begin(), referenced_data_targets.end(),
+                        core::Address{address_space_, symbol.address});
+                    if (referenced_by_root)
+                        symbol.referenced_data_target = true;
+                    if (overlaps || referenced_by_root)
                         matching_data_symbols.push_back(std::move(symbol));
                 }
             }
@@ -4258,6 +4490,8 @@ private:
     std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
     /// Data symbols selected for this function's observed accesses and retained for exact later lookups.
     mutable std::vector<recode::decompiler::SymbolDescription> scoped_data_symbols_;
+    /// Addressed instruction records in the root body used to resolve reference-only global pointer constants.
+    std::vector<core::Address> root_instruction_addresses_;
     /// One-request exact positive/negative symbol lookups for native providers not covered by the access batch.
     mutable std::unordered_map<std::uint64_t, std::optional<recode::decompiler::SymbolDescription>> exact_symbol_cache_;
     /// Pins the shared global symbol index for the same SQLite revision used by the rest of this request.
@@ -8331,14 +8565,32 @@ public:
             detail::ReadonlyStackInitializerScanStatistics readonly_initializer_scan_statistics;
             const auto stack_initializer_ranges = detail::readonly_stack_initializer_ranges(
                 scoped_instructions, initializer_scan_ranges, architecture, &readonly_initializer_scan_statistics);
+            detail::ReadonlyFloatOperandScanStatistics readonly_float_operand_scan_statistics;
+            const auto float_operand_ranges = detail::readonly_float_operand_ranges(
+                scoped_instructions, initializer_scan_ranges, architecture.data_space,
+                &readonly_float_operand_scan_statistics);
             // Broad readonly propagation creates false writes for immutable dispatch tables. Fold only constants
-            // whose p-code dataflow proves that they initialize a stack-relative destination.
-            const bool readonly_propagate = !stack_initializer_ranges.empty();
+            // that either initialize stack-relative storage or feed a floating-point operation directly.
+            auto readonly_propagation_ranges = stack_initializer_ranges;
+            readonly_propagation_ranges.insert(readonly_propagation_ranges.end(), float_operand_ranges.begin(),
+                                               float_operand_ranges.end());
+            std::ranges::sort(readonly_propagation_ranges, [](const auto& left, const auto& right) {
+                return std::tie(left.space, left.first, left.size) < std::tie(right.space, right.first, right.size);
+            });
+            readonly_propagation_ranges.erase(std::unique(readonly_propagation_ranges.begin(),
+                                                          readonly_propagation_ranges.end(), [](const auto& left,
+                                                                                                const auto& right) {
+                                                              return left.space == right.space &&
+                                                                     left.first == right.first &&
+                                                                     left.size == right.size;
+                                                          }),
+                                              readonly_propagation_ranges.end());
+            const bool readonly_propagate = !readonly_propagation_ranges.empty();
             const std::size_t readonly_range_count = readonly_ranges.size();
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
                 exception_stage, instruction_snapshot_cache, project_types, readonly_ranges);
-            legacy_memory->set_readonly_propagation_ranges_override(stack_initializer_ranges);
+            legacy_memory->set_readonly_propagation_ranges_override(std::move(readonly_propagation_ranges));
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
@@ -8405,6 +8657,14 @@ public:
                            static_cast<std::int64_t>(readonly_initializer_scan_statistics.stack_store_count));
             span.attribute("recode.decompiler.readonly_initializer_stack_store_hit_count",
                            static_cast<std::int64_t>(readonly_initializer_scan_statistics.initialized_stack_store_count));
+            span.attribute("recode.decompiler.readonly_float_operation_count",
+                           static_cast<std::int64_t>(readonly_float_operand_scan_statistics.floating_operation_count));
+            span.attribute("recode.decompiler.readonly_float_memory_operand_count",
+                           static_cast<std::int64_t>(readonly_float_operand_scan_statistics.memory_operand_count));
+            span.attribute("recode.decompiler.readonly_float_immutable_operand_count",
+                           static_cast<std::int64_t>(readonly_float_operand_scan_statistics.immutable_operand_count));
+            span.attribute("recode.decompiler.readonly_float_operand_range_count",
+                           static_cast<std::int64_t>(float_operand_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", readonly_propagate);
             native_context.symbols = imported_tail_calls;
                 native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project,

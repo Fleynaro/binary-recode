@@ -77,6 +77,7 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingUnknownSpan;
 using recode::runtime::rpc::service::ListingRpcContext;
 using recode::runtime::rpc::service::ListingRpcService;
+using recode::runtime::rpc::service::ListingReferenceDestination;
 using recode::runtime::rpc::service::ProjectRpcContext;
 using recode::runtime::rpc::service::ProjectRpcService;
 using recode::runtime::rpc::service::ProjectStatusSnapshot;
@@ -4665,6 +4666,11 @@ private:
                         std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                           "Project mixed Listing query is unavailable"))};
                 return project_query->listing_view_resolve_position(std::move(address), expand_unknown_bytes);
+            },
+            project_state_.descriptor.architecture.find("64") != std::string::npos ? 8U : 4U,
+            [this, project_query](std::span<const core::Address> addresses)
+                -> core::Result<std::vector<std::optional<ListingReferenceDestination>>> {
+                return resolve_listing_reference_destinations(project_query, addresses);
             }}};
     }
 
@@ -4976,7 +4982,14 @@ private:
         if (type->kind != core::DataTypeKind::array || type->element_type.empty() || type->element_count == 0U)
             return fields;
         const auto element = type_query->data_type(type->element_type);
-        if (!element || element->size == 0U)
+        if (!element)
+            return fields;
+        const auto pointer_size =
+            project_state_.descriptor.architecture.find("64") != std::string::npos ? 8U : 4U;
+        const auto element_size = element->size != 0U
+                                      ? element->size
+                                      : element->kind == core::DataTypeKind::pointer ? pointer_size : 0U;
+        if (element_size == 0U)
             return fields;
         const auto count = std::min<std::size_t>({type->element_count, remaining_nodes, 128U});
         fields.reserve(count);
@@ -4991,7 +5004,7 @@ private:
                                      {"typeId", type->element_type},
                                      {"typeName", listing_data_type_display_name(type->element_type, type_query,
                                                                                   display_names)},
-                                     {"offset", static_cast<std::int64_t>(index * element->size)},
+                                     {"offset", static_cast<std::int64_t>(index * element_size)},
                                      {"bytes", ""},
                                      {"value", ""},
                                      {"childrenTruncated", children_truncated},
@@ -5163,9 +5176,30 @@ private:
             const auto type_id = child.at("typeId").string();
             const auto type = type_query ? type_query->data_type(type_id)
                                             : std::optional<core::DataTypeDescriptor>{};
-            if (!type || type->size == 0U)
+            if (!type)
                 continue;
-            const auto field_size = std::min<std::size_t>(type->size, parent_bytes.size() - offset);
+            const auto pointer_size =
+                project_state_.descriptor.architecture.find("64") != std::string::npos ? 8U : 4U;
+            auto declared_field_size = type->size;
+            if (declared_field_size == 0U && type->kind == core::DataTypeKind::pointer)
+                declared_field_size = pointer_size;
+            if (declared_field_size == 0U && type->kind == core::DataTypeKind::array &&
+                !type->element_type.empty() && type->element_count > 0U) {
+                const auto element = type_query->data_type(type->element_type);
+                if (element) {
+                    const auto element_size = element->size != 0U
+                                                  ? element->size
+                                                  : element->kind == core::DataTypeKind::pointer ? pointer_size : 0U;
+                    if (element_size != 0U && type->element_count <=
+                                                   std::numeric_limits<std::size_t>::max() / element_size)
+                        declared_field_size = static_cast<std::size_t>(type->element_count) * element_size;
+                }
+            }
+            const auto field_size = declared_field_size == 0U
+                                        ? 0U
+                                        : std::min<std::size_t>(declared_field_size, parent_bytes.size() - offset);
+            if (field_size == 0U)
+                continue;
             const auto field_bytes = parent_bytes.subspan(offset, field_size);
             const auto display_size = std::min<std::size_t>(field_bytes.size(), 16U);
             auto& fields = child.object();
@@ -5179,6 +5213,212 @@ private:
                                                   field_bytes, false, type_query);
             if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
                 update_listing_data_fields(nested->array(), field_bytes, type_query);
+        }
+    }
+
+    /// Resolves bounded destination addresses to exact functions, symbols, or owning function names.
+    /// Exact function prototypes handle entry points. Function containment is a fallback because some migrated or
+    /// analyzer-created functions are indexed by body range but omitted from the compact prototype lookup.
+    /// @param project_query Pinned query over the current project's function and symbol indexes.
+    /// @param addresses Distinct or repeated destination addresses from one bounded listing request.
+    /// @return One optional named destination per input address, preserving input order and target address.
+    [[nodiscard]] core::Result<std::vector<std::optional<ListingReferenceDestination>>>
+    resolve_listing_reference_destinations(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
+        std::span<const core::Address> addresses) const {
+        if (!project_query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                      "Project reference destination query is unavailable"));
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                      "Reference destination lookup exceeds the listing page limit"));
+        std::vector<std::optional<ListingReferenceDestination>> result(addresses.size());
+        if (addresses.empty())
+            return result;
+
+        std::map<core::Address, ListingReferenceDestination> resolved;
+        std::map<std::string, std::vector<core::Address>, std::less<>> address_groups;
+        for (const auto& address : addresses)
+            address_groups[std::string{address.space.name()}].push_back(address);
+        for (const auto& [space, group] : address_groups) {
+            static_cast<void>(space);
+            for (std::size_t offset{}; offset < group.size(); offset += 64U) {
+                const auto count = std::min<std::size_t>(64U, group.size() - offset);
+                const auto functions = project_query->function_prototypes_at(
+                    std::span<const core::Address>{group}.subspan(offset, count));
+                if (!functions)
+                    return std::unexpected(functions.error());
+                for (const auto& function : *functions) {
+                    const auto name = function.namespace_name.empty()
+                                          ? function.name
+                                          : function.namespace_name + "::" + function.name;
+                    resolved.insert_or_assign(function.entry,
+                        ListingReferenceDestination{function.entry, "function", name});
+                }
+            }
+        }
+
+        std::vector<core::AddressRange> ranges;
+        ranges.reserve(addresses.size());
+        for (const auto& address : addresses)
+            ranges.push_back(core::AddressRange{address, address});
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto symbols = project_query->symbols_of_kind_in_address_ranges(kind, ranges);
+            if (!symbols)
+                return std::unexpected(symbols.error());
+            for (const auto& symbol : *symbols)
+                if (symbol.address && !resolved.contains(*symbol.address))
+                    resolved.insert_or_assign(*symbol.address,
+                        ListingReferenceDestination{*symbol.address, "global", symbol.name});
+        }
+
+        std::vector<core::Address> unresolved_addresses;
+        unresolved_addresses.reserve(addresses.size());
+        for (const auto& address : addresses)
+            if (!resolved.contains(address))
+                unresolved_addresses.push_back(address);
+        if (!unresolved_addresses.empty()) {
+            const auto owners = project_query->function_candidates_containing_batch(unresolved_addresses);
+            if (!owners)
+                return std::unexpected(owners.error());
+            for (const auto& owner : *owners) {
+                if (owner.address_index >= unresolved_addresses.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function ownership lookup returned an invalid destination ordinal"));
+                const auto& function = owner.function;
+                const auto name = function.namespace_name.empty()
+                                      ? function.name
+                                      : function.namespace_name + "::" + function.name;
+                resolved.insert_or_assign(unresolved_addresses[owner.address_index],
+                    ListingReferenceDestination{unresolved_addresses[owner.address_index], "function", name});
+            }
+        }
+
+        for (std::size_t index{}; index < addresses.size(); ++index)
+            if (const auto found = resolved.find(addresses[index]); found != resolved.end())
+                result[index] = found->second;
+        return result;
+    }
+
+    /// Replaces typed root and child pointer address literals with destination names while retaining navigation.
+    /// All pointer nodes in the current Listing page are resolved together, within its existing field-node budget.
+    void decorate_listing_pointer_fields(
+        JsonValue::Array& entries,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) const {
+        struct Candidate final {
+            JsonValue* field{};
+            core::Address source;
+            std::optional<core::Address> target;
+        };
+        std::vector<Candidate> candidates;
+        const auto collect_field = [&](const auto& self, JsonValue& field, bool root,
+                                       core::Address parent_address) -> void {
+            const auto* type_id = field.find(root ? "dataTypeId" : "typeId");
+            const auto* value = field.find("value");
+            const auto* existing_target = field.find("dataReferenceTarget");
+            auto source_address = parent_address;
+            if (!root) {
+                const auto* offset = field.find("offset");
+                if (offset == nullptr || !offset->is_integer() || offset->integer() < 0 ||
+                    static_cast<std::uint64_t>(offset->integer()) >
+                        std::numeric_limits<std::uint64_t>::max() - source_address.offset)
+                    return;
+                source_address.offset += static_cast<std::uint64_t>(offset->integer());
+            }
+            std::optional<core::Address> literal_target;
+            if (type_id != nullptr && type_id->is_string() && value != nullptr && value->is_string() &&
+                existing_target == nullptr) {
+                const auto type = type_query->data_type(type_id->string());
+                if (type && type->kind == core::DataTypeKind::pointer) {
+                    if (!value->string().empty()) {
+                        try {
+                            literal_target = parse_address(value->string());
+                        } catch (const std::exception&) {
+                            // Keep opaque and non-address pointer spellings as-is (for example unresolved imports).
+                        }
+                    }
+                    // Prefer a concrete pointer literal, but retain its storage address as a fallback: imported
+                    // analysis references can identify function-pointer fields even when the archived bytes are
+                    // zero-filled or the nested field decoder cannot render a literal value.
+                    candidates.push_back(Candidate{std::addressof(field), source_address, literal_target});
+                }
+            }
+            if (auto* nested = field.find("children"); nested != nullptr && nested->is_array())
+                for (auto& child : nested->array())
+                    self(self, child, false, source_address);
+        };
+        for (auto& entry : entries) {
+            const auto* kind = entry.find("kind");
+            const auto* address = entry.find("address");
+            if (kind != nullptr && kind->is_string() && kind->string() == "data" &&
+                address != nullptr && address->is_string())
+                collect_field(collect_field, entry, true, parse_address(address->string()));
+        }
+        if (candidates.empty())
+            return;
+
+        // Resolve pointer slots from exact source-address references as well as from their displayed byte value.
+        // Nested function-pointer members may have zero/stale bytes in a migrated archive while the reference
+        // projection still records the true destination. Query all selected slots in bounded indexed batches.
+        std::vector<core::Address> source_addresses;
+        source_addresses.reserve(candidates.size());
+        for (const auto& candidate : candidates)
+            source_addresses.push_back(candidate.source);
+        constexpr std::size_t reference_source_batch_size{64U};
+        for (std::size_t offset{}; offset < source_addresses.size(); offset += reference_source_batch_size) {
+            const auto count = std::min(reference_source_batch_size, source_addresses.size() - offset);
+            const auto pages = type_query->references_from_pages(
+                std::span<const core::Address>{source_addresses}.subspan(offset, count), 0U, 8U);
+            if (!pages || pages->size() != count)
+                continue;
+            for (std::size_t page_index{}; page_index < count; ++page_index) {
+                auto& candidate = candidates[offset + page_index];
+                if (candidate.target)
+                    continue;
+                for (const auto& reference : (*pages)[page_index].references) {
+                    const bool addressable_memory =
+                        reference.location_kind == core::ReferenceLocationKind::memory ||
+                        reference.location_kind == core::ReferenceLocationKind::offset_memory ||
+                        reference.location_kind == core::ReferenceLocationKind::shifted_memory;
+                    if (reference.source != candidate.source || !reference.target || reference.external ||
+                        !addressable_memory || reference.source_reference ||
+                        (reference.kind != core::ReferenceKind::data &&
+                         reference.kind != core::ReferenceKind::data_indirect &&
+                         reference.kind != core::ReferenceKind::read &&
+                         reference.kind != core::ReferenceKind::read_indirect))
+                        continue;
+                    candidate.target = *reference.target;
+                    break;
+                }
+            }
+        }
+
+        std::vector<core::Address> addresses;
+        addresses.reserve(candidates.size());
+        for (const auto& candidate : candidates)
+            if (candidate.target)
+                addresses.push_back(*candidate.target);
+        if (addresses.empty())
+            return;
+        auto destinations = resolve_listing_reference_destinations(type_query, addresses);
+        if (!destinations)
+            return;
+        std::size_t destination_index{};
+        for (auto& candidate : candidates) {
+            if (!candidate.target)
+                continue;
+            if (destination_index >= destinations->size())
+                break;
+            const auto& destination = (*destinations)[destination_index++];
+            if (!destination)
+                continue;
+            const auto& resolved_destination = *destination;
+            auto& fields = candidate.field->object();
+            fields["value"] = resolved_destination.name;
+            fields["dataReferenceTarget"] = object({{"address", address_string(resolved_destination.address)},
+                                                      {"kind", resolved_destination.kind},
+                                                      {"name", resolved_destination.name}});
         }
     }
 
@@ -5358,6 +5598,8 @@ private:
                 address_value == nullptr || !address_value->is_string())
                 continue;
             const auto address = parse_address(address_value->string());
+            const auto* pointer_target = entry.find("dataReferenceTarget");
+            const bool pointer_reference_row = pointer_target != nullptr && pointer_target->is_object();
             const auto persisted = objects_by_start.find(address);
             const core::DataObject* data_object = persisted == objects_by_start.end() ? nullptr : &persisted->second;
             const auto* listing_type_id = entry.find("dataTypeId");
@@ -5375,11 +5617,17 @@ private:
             std::string declaration_global_id;
             const core::GeneratedGlobalSymbol* generated_global{};
             // The raw Listing row carries the symbol's display name in value; preserve it before typed-data
-            // decoding replaces value with the concrete static value (for example, "false").
-            if (kind_value->string() == "data")
+            // decoding replaces value with the concrete static value (for example, "false"). An inferred
+            // pointer row uses value for its destination label, so only its explicit symbolName is a source symbol.
+            if (pointer_reference_row) {
+                if (const auto* existing_symbol_name = entry.find("symbolName");
+                    existing_symbol_name != nullptr && existing_symbol_name->is_string())
+                    symbol_name = existing_symbol_name->string();
+            } else if (kind_value->string() == "data") {
                 if (const auto* initial_value = entry.find("value");
                     initial_value != nullptr && initial_value->is_string())
                     symbol_name = initial_value->string();
+            }
             const auto global_id = global_symbol_id(address.space.name(), address.offset);
             if (generated_globals) {
                 auto generated = generated_globals->symbols.find(global_id);
@@ -5397,13 +5645,32 @@ private:
                 if (generated != generated_globals->symbols.end())
                     generated_global = std::addressof(generated->second);
             }
-            if (data_object != nullptr && data_object->type_state == core::FactState::present) {
+            if (data_object != nullptr && data_object->type_state == core::FactState::present)
                 type_id = data_object->type.value();
-            } else {
-                if (const auto override = source_state_.global_type_overrides.find(global_id);
-                    override != source_state_.global_type_overrides.end())
-                    type_id = override->second;
-            }
+            // An explicit source type assignment is authoritative over the migrated DataObject type. GZF may retain
+            // a one-pointer object at the first vtable slot even after the user retypes its owning global as an
+            // array; preferring the old DataObject here makes the Listing disagree with generated source.
+            const auto apply_global_type_override = [&](std::string_view identity) {
+                if (identity.empty())
+                    return false;
+                const auto override = source_state_.global_type_overrides.find(std::string{identity});
+                if (override == source_state_.global_type_overrides.end())
+                    return false;
+                type_id = override->second;
+                return true;
+            };
+            bool has_global_type_override = apply_global_type_override(global_id);
+            // The Listing's canonical data row normally retains the migrated global symbol ID (for example
+            // `data.Symbols:1390`), while `global_id` above is an address-derived alias. Check that exact identity
+            // as well, with bounded work on this one row.
+            if (!has_global_type_override)
+                if (const auto* listing_id = entry.find("id"); listing_id != nullptr && listing_id->is_string()) {
+                    std::string_view identity = listing_id->string();
+                    constexpr std::string_view data_prefix{"data."};
+                    if (identity.starts_with(data_prefix))
+                        identity.remove_prefix(data_prefix.size());
+                    has_global_type_override = apply_global_type_override(identity);
+                }
 
             const auto consider_symbol = [&](const core::Symbol& candidate) {
                 if (!candidate.address || *candidate.address != address ||
@@ -5455,6 +5722,29 @@ private:
                     if (global_id.starts_with("Symbols:"))
                         declaration_global_id = global_id;
                 }
+            }
+            const auto override_type = has_global_type_override ? type_query->data_type(type_id)
+                                                                 : std::optional<core::DataTypeDescriptor>{};
+            const bool explicitly_assigned_array =
+                has_global_type_override && override_type && override_type->kind == core::DataTypeKind::array;
+            if (pointer_reference_row && !explicitly_assigned_array) {
+                // The Listing service has already rendered this address as an inferred pointer and resolved its
+                // destination. Reapplying a one-byte symbol/generated-global type here destroys that visual extent
+                // and replaces the destination label with a scalar value. Preserve pointer fields while still
+                // attaching source identity for a real global at this exact address.
+                auto& fields = entry.object();
+                if (!symbol_name.empty())
+                    fields["symbolName"] = symbol_name;
+                if (!declaration_global_id.empty())
+                    fields["globalId"] = declaration_global_id;
+                continue;
+            }
+            if (explicitly_assigned_array) {
+                // The row's destination label and compact-reference styling describe the old scalar interpretation.
+                // The assigned aggregate is rendered normally; its individual pointer elements get their own
+                // destination labels and navigation through the regular nested-field decorator below.
+                entry.object().erase("dataReferenceTarget");
+                entry.object().erase("value");
             }
             // Some imported LABEL-backed DataObject records intentionally have no type, while Listing derives a
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
@@ -5730,6 +6020,8 @@ private:
             data_object_ranges.push_back(
                 DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
         }
+
+        decorate_listing_pointer_fields(entries, type_query);
 
         for (auto& entry : entries) {
             const auto* kind_value = entry.find("kind");

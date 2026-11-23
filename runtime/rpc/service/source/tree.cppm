@@ -38,6 +38,8 @@ struct SourceTreeFile final {
     core::GeneratedSourceFile file;
     /// Exact renderer output when this pass needed to rebuild the physical file.
     std::optional<core::SourceMaterializedFile> materialized;
+    /// Exactly-once global definitions rendered from the same bounded header snapshot.
+    std::vector<core::SourceMaterializedFile> companion_materialized;
 };
 
 /// Reports one function whose source artifact could not be materialized in the current background pass.
@@ -100,7 +102,9 @@ struct SourceTreeContext final {
     /// Progress snapshot returned with the generated file inventory.
     SourceTreeGenerationStatus function_generation;
     /// Renders one generic header using all of its indexed members.
-    std::function<core::SourceMaterializedFile(const core::GeneratedSourceFile&)> render_header_file;
+    std::function<std::vector<core::SourceMaterializedFile>(const core::GeneratedSourceFile&)> render_header_file;
+    /// Renders one generic implementation file using all of its indexed members.
+    std::function<void(const core::GeneratedSourceFile&)> render_implementation_file;
     /// Writes one materialized file and commits its dependency snapshot around the exact output bytes.
     std::function<void(const core::SourceMaterializedFile&)> publish_source_file;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
@@ -153,7 +157,8 @@ public:
                 }
             }
         } outcome_guard{span, failure_stage};
-        if (!context.render_header_file || !context.publish_source_file || !context.function_artifact_available ||
+        if (!context.render_header_file || !context.render_implementation_file || !context.publish_source_file ||
+            !context.function_artifact_available ||
             !context.function_files_materialized || !context.prepare_global_sources)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
@@ -216,6 +221,12 @@ public:
                 }
             }
         };
+        std::unordered_set<std::string> owned_global_definition_ids;
+        for (const auto& source_file : context.source_files)
+            for (const auto& member : source_file.file.members)
+                if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                    member.role == core::GeneratedSourceEntityRole::definition)
+                    owned_global_definition_ids.emplace(member.entity_id);
         std::set<std::string> active_source_paths;
         std::size_t type_count{};
         bool source_output_paths_unique{true};
@@ -233,6 +244,15 @@ public:
             }));
             if (!file.members.empty() && !active_source_paths.insert(file.relative_path).second)
                 source_output_paths_unique = false;
+            if (std::ranges::any_of(file.members, [](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration;
+                })) {
+                const auto definition_path =
+                    core::generated_global_definition_relative_path(file.relative_path).generic_string();
+                if (!definition_path.empty() && !active_source_paths.insert(definition_path).second)
+                    source_output_paths_unique = false;
+            }
         }
         std::size_t source_file_render_worker_count{};
         std::int64_t source_file_render_wall_elapsed_us{};
@@ -291,7 +311,19 @@ public:
                         continue;
                     try {
                         const auto render_started_at = std::chrono::steady_clock::now();
-                        auto materialized = context.render_header_file(file);
+                        if (file.kind == core::GeneratedSourceFileKind::implementation) {
+                            context.render_implementation_file(file);
+                            metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                                             std::chrono::steady_clock::now() - render_started_at)
+                                                             .count();
+                            metrics.completed_file_count += 1;
+                            continue;
+                        }
+                        auto materialized_files = context.render_header_file(file);
+                        if (materialized_files.empty())
+                            throw RpcError{-32001, "Generated-source renderer returned no file for " +
+                                                       file.relative_path};
+                        auto& materialized = materialized_files.front();
                         const auto& source_text = materialized.content;
                         metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                          std::chrono::steady_clock::now() - render_started_at)
@@ -299,10 +331,14 @@ public:
                         metrics.content_bytes += static_cast<std::int64_t>(source_text.size());
                         const auto write_started_at = std::chrono::steady_clock::now();
                         context.publish_source_file(materialized);
+                        for (std::size_t file_index = 1U; file_index < materialized_files.size(); ++file_index) {
+                            metrics.content_bytes += static_cast<std::int64_t>(materialized_files[file_index].content.size());
+                            context.publish_source_file(materialized_files[file_index]);
+                        }
                         metrics.write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                         std::chrono::steady_clock::now() - write_started_at)
                                                         .count();
-                        ++metrics.completed_file_count;
+                        metrics.completed_file_count += static_cast<std::int64_t>(materialized_files.size());
                     } catch (...) {
                         if (!metrics.error)
                             metrics.error = std::current_exception();
@@ -424,6 +460,18 @@ public:
                     throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
                                                record.relative_path};
                 context.publish_source_file(*file.materialized);
+                const auto global_members = std::ranges::count_if(record.members, [](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration;
+                });
+                const auto owned_global_members = std::ranges::count_if(record.members, [&](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration &&
+                           owned_global_definition_ids.contains(member.entity_id);
+                });
+                if (global_members == 0U || owned_global_members != global_members)
+                    for (const auto& companion : file.companion_materialized)
+                        context.publish_source_file(companion);
             }
             append_file(object({{"relativePath", record.relative_path},
                                 {"absolutePath", global_path.generic_string()},
@@ -432,6 +480,33 @@ public:
                                 {"fileId", record.id},
                                 {"members", serialize_members(record.members)},
                                 {"language", "cpp"}}));
+            const bool has_global_declarations = std::ranges::any_of(record.members, [](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                       member.role == core::GeneratedSourceEntityRole::declaration;
+            });
+            if (has_global_declarations) {
+                auto definition_members = record.members;
+                for (auto& member : definition_members)
+                    if (member.entity_kind == core::GeneratedSourceEntityKind::global)
+                        member.role = core::GeneratedSourceEntityRole::definition;
+                std::erase_if(definition_members, [&](const auto& member) {
+                    return member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                           owned_global_definition_ids.contains(member.entity_id);
+                });
+                const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
+                if (!definition_path.empty() && !definition_members.empty()) {
+                    const auto definition_identity =
+                        core::generated_source_file_identity(definition_path.generic_string());
+                    const auto absolute_definition_path = root / definition_path;
+                    append_file(object({{"relativePath", definition_path.generic_string()},
+                                        {"absolutePath", absolute_definition_path.generic_string()},
+                                        {"kind", "implementation"},
+                                        {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
+                                        {"fileId", definition_identity.id},
+                                        {"members", serialize_members(definition_members)},
+                                        {"language", "cpp"}}));
+                }
+            }
         }
         span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);
         const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(

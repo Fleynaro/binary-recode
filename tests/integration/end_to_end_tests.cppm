@@ -1123,6 +1123,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     std::set<std::string, std::less<>> enumerated_function_ids;
     std::size_t console_output_string_report_count{};
     bool saw_frame_handler_hidden_return{};
+    bool saw_overloaded_float_constants{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
     std::chrono::nanoseconds maximum_function_report_page_duration{};
@@ -1162,6 +1163,19 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 ++console_output_string_report_count;
             }
             const std::string_view report_name = report.at("name").string();
+            if (report_name == "overloaded_sum_float") {
+                const auto decompiled_c = markdown.find("## Decompiled C\n");
+                ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
+                const auto source = markdown.substr(decompiled_c);
+                EXPECT_NE(source.find("param_1 * 1.5"), std::string_view::npos) << markdown;
+                EXPECT_NE(source.find("param_2 * 0.5"), std::string_view::npos) << markdown;
+                EXPECT_EQ(source.find("DAT_14000c398"), std::string_view::npos) << markdown;
+                EXPECT_EQ(source.find("DAT_14000c394"), std::string_view::npos) << markdown;
+                saw_overloaded_float_constants = source.find("param_1 * 1.5") != std::string_view::npos &&
+                                                 source.find("param_2 * 0.5") != std::string_view::npos &&
+                                                 source.find("DAT_14000c398") == std::string_view::npos &&
+                                                 source.find("DAT_14000c394") == std::string_view::npos;
+            }
             if (report_name == "GetRangeOfTrysToCheck" ||
                 report_name.ends_with("::GetRangeOfTrysToCheck")) {
                 const std::string_view markdown = report.at("markdown").string();
@@ -1202,6 +1216,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         << "Both console-output paths should render their read-only address as L\"CONOUT$\"";
     EXPECT_TRUE(saw_frame_handler_hidden_return)
         << "The imported PDB signature for GetRangeOfTrysToCheck must retain its aggregate return and automatic first ABI parameter";
+    EXPECT_TRUE(saw_overloaded_float_constants)
+        << "The overloaded_sum_float report should use immutable numeric float constants instead of DAT globals";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},

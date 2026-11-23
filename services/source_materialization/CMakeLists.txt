@@ -19,6 +19,7 @@ target_sources(recode_source_materialization PUBLIC
         src/global_shard_ownership.cppm
         src/global_shard_planner.cppm
         src/global_source_map_builder.cppm
+        src/global_initializer_planner.cppm
         src/high_pcode_projector.cppm
         src/materialization_service.cppm
         src/source_materialization.cppm
@@ -48,6 +49,7 @@ if(BUILD_TESTING)
               tests/global_symbol_policy_tests.cppm
               tests/global_shard_ownership_tests.cppm
               tests/global_shard_planner_tests.cppm
+              tests/global_initializer_planner_tests.cppm
               tests/materialization_service_tests.cppm
     )
     target_link_libraries(source_materialization_tests PRIVATE

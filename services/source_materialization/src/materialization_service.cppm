@@ -9,6 +9,7 @@ import recode.services.source_materialization.function_signature_recovery;
 import recode.services.source_materialization.global_symbol_merger;
 import recode.services.source_materialization.global_symbol_resolver;
 import recode.services.source_materialization.global_symbol_policy;
+import recode.services.source_materialization.global_initializer_planner;
 import recode.services.source_materialization.global_shard_ownership;
 import recode.services.source_materialization.global_shard_planner;
 import recode.services.source_materialization.high_pcode_projector;
@@ -1414,6 +1415,19 @@ public:
             std::ranges::none_of(generated_source_files, [&](const auto& file) { return file.id == input.file.id; })) {
             generated_source_files.push_back(input.file);
         }
+        for (const auto& dependency : input.dependency_files) {
+            if (dependency.kind != core::GeneratedSourceFileKind::header)
+                continue;
+            const auto same_identity = std::ranges::find(generated_source_files, dependency.id,
+                                                          &core::GeneratedSourceFile::id);
+            if (same_identity != generated_source_files.end())
+                continue;
+            if (std::ranges::any_of(generated_source_files, [&](const auto& existing) {
+                    return existing.relative_path == dependency.relative_path;
+                }))
+                return invalid("Materialization dependencies assign multiple identities to one source path");
+            generated_source_files.push_back(dependency);
+        }
         std::unordered_set<std::string> source_file_ids;
         std::unordered_set<std::string> validated_source_paths;
         for (const auto& file : generated_source_files) {
@@ -1682,6 +1696,8 @@ public:
         output_file.generation = input.file_generation;
         output_file.project_revision = input.project_revision;
         core::SourceMaterializationOutput output;
+        std::string global_definition_content;
+        std::vector<core::SourceMapEntry> global_definition_map;
 
         if (input.file.kind == core::GeneratedSourceFileKind::header) {
             const auto rendered = render_generated_source_header(input, render_context, stop);
@@ -1695,7 +1711,12 @@ public:
             }
             output_file.content = rendered->content;
             output_file.source_map = rendered->map;
+            global_definition_content = rendered->global_definition_content;
+            global_definition_map = rendered->global_definition_map;
             output.diagnostics = rendered->diagnostics;
+            output.global_initializers = rendered->global_initializers;
+            if (std::ranges::any_of(output.global_initializers, [](const auto& plan) { return !plan.complete; }))
+                output.readiness = core::SourceMaterializationReadiness::partial;
         } else {
             const auto rendered = render_function_implementation(input, render_context, stop);
             if (!rendered)
@@ -1717,7 +1738,7 @@ public:
             return invalid("Generated source map exceeds its configured entry budget");
         output_file.content_digest = content_digest(output_file.content);
         auto dependencies = source_entity_dependencies(input);
-        output_file.dependencies = std::move(dependencies.dependencies);
+        output_file.dependencies = dependencies.dependencies;
         output_file.dependency_coverage = dependencies.coverage;
         bool include_coverage_complete{true};
         output_file.included_source_files = included_source_files(output_file.content, input, generated_source_files,
@@ -1725,6 +1746,37 @@ public:
         if (!include_coverage_complete && output_file.dependency_coverage == core::SourceDependencyCoverage::complete)
             output_file.dependency_coverage = core::SourceDependencyCoverage::partial;
         output.files.push_back(std::move(output_file));
+        const auto definition_path = core::generated_global_definition_relative_path(input.file.relative_path);
+        if (!global_definition_content.empty() && !definition_path.empty()) {
+            if (global_definition_content.size() > input.maximum_output_bytes)
+                return invalid("Generated global-definition source exceeds its configured byte budget");
+            if (global_definition_map.size() > input.maximum_map_entries)
+                return invalid("Generated global-definition source map exceeds its configured entry budget");
+            core::SourceMaterializedFile definition_file;
+            definition_file.source_identity = core::generated_source_file_identity(definition_path.generic_string());
+            definition_file.file_id = definition_file.source_identity.id;
+            definition_file.relative_path = definition_path.generic_string();
+            definition_file.file_kind = core::GeneratedSourceFileKind::implementation;
+            definition_file.generation = input.file_generation;
+            definition_file.project_revision = input.project_revision;
+            definition_file.content = std::move(global_definition_content);
+            definition_file.content_digest = content_digest(definition_file.content);
+            definition_file.readiness = output.readiness;
+            definition_file.dependency_coverage = dependencies.coverage;
+            definition_file.dependencies = std::move(dependencies.dependencies);
+            definition_file.source_map = std::move(global_definition_map);
+            bool definition_includes_complete{true};
+            definition_file.included_source_files = included_source_files(
+                definition_file.content, input, generated_source_files, definition_includes_complete);
+            const core::SourceFileIdentity declaration_identity{input.file.id};
+            if (std::ranges::find(definition_file.included_source_files, declaration_identity) ==
+                definition_file.included_source_files.end())
+                definition_file.included_source_files.push_back(declaration_identity);
+            if (!definition_includes_complete &&
+                definition_file.dependency_coverage == core::SourceDependencyCoverage::complete)
+                definition_file.dependency_coverage = core::SourceDependencyCoverage::partial;
+            output.files.push_back(std::move(definition_file));
+        }
         return output;
     }
 
@@ -1747,9 +1799,12 @@ private:
 
     struct FunctionRenderResult final {
         std::string content;
+        std::string global_definition_content;
         std::vector<core::SourceMapEntry> map;
+        std::vector<core::SourceMapEntry> global_definition_map;
         std::vector<std::string> native_refresh_entities;
         std::vector<std::string> diagnostics;
+        std::vector<core::SourceMaterializationGlobalInitializerPlan> global_initializers;
     };
 
     struct NativeTypeSpellings final {
@@ -1980,6 +2035,22 @@ private:
             add(global.space.size());
             add(global.namespace_name.size());
         }
+        for (const auto& initializer : input.global_initializers) {
+            if ((item_index++ & 0xffU) == 0U && stop.stop_requested())
+                return std::nullopt;
+            add(sizeof(initializer));
+            add(initializer.global_id.size());
+            add(initializer.bytes.size());
+            add(initializer.pointer_targets.size() * sizeof(core::SourceMaterializationPointerTarget));
+            for (const auto& target : initializer.pointer_targets) {
+                add(target.target_id.size());
+                add(target.target_expression.size());
+                add(target.declaration_header_path.size());
+                add(target.target_space.size());
+            }
+            for (const auto& diagnostic : initializer.diagnostics)
+                add(diagnostic.size());
+        }
         for (const auto& function : input.functions) {
             if ((item_index++ & 0xffU) == 0U && stop.stop_requested())
                 return std::nullopt;
@@ -2200,11 +2271,87 @@ private:
                 ? std::string{}
                 : GeneratedSourceTextBuilder::render_type_declarations(selected_types, input.file.relative_path, context,
                                                                std::addressof(type_layout));
+        std::vector<core::SourceMaterializationGlobalInitializerPlan> initializer_plans;
+        std::string global_definition_source;
         const auto global_source =
-            selected_globals.empty()
-                ? std::string{}
-                : GeneratedSourceTextBuilder::render_global_file(selected_globals, context, {}, {}, {},
-                                                                  std::addressof(input.file));
+            [&]() {
+                if (selected_globals.empty())
+                    return std::string{};
+                std::unordered_map<std::string_view,
+                                   const core::SourceMaterializationGlobalInitializer*> snapshots_by_global;
+                snapshots_by_global.reserve(input.global_initializers.size());
+                for (const auto& snapshot : input.global_initializers)
+                    snapshots_by_global.try_emplace(snapshot.global_id, std::addressof(snapshot));
+                std::map<std::string, std::string> initializer_expressions;
+                std::map<std::string, std::vector<std::string>> initializer_comments;
+                std::set<std::string, std::less<>> initializer_headers;
+                initializer_plans.clear();
+                const auto is_string_global = [&types_by_id](const core::GeneratedGlobalSymbol& global) {
+                    auto type = types_by_id.find(global.type_id);
+                    std::unordered_set<std::string_view> visited;
+                    while (type != types_by_id.end() && type->second->kind == core::DataTypeKind::typedef_type &&
+                           !type->second->element_type.empty() && visited.emplace(type->first).second)
+                        type = types_by_id.find(type->second->element_type);
+                    return type != types_by_id.end() && TypeRendering::is_string_type_name(type->second->name);
+                };
+                for (const auto& [id, global] : selected_globals) {
+                    const auto snapshot = snapshots_by_global.find(id);
+                    if (snapshot == snapshots_by_global.end()) {
+                        if (!input.require_global_initializers)
+                            continue;
+                        core::SourceMaterializationGlobalInitializerPlan missing;
+                        missing.global_id = id;
+                        missing.expression = "{}";
+                        missing.complete = false;
+                        missing.diagnostics.push_back("No initializer snapshot was supplied for global " + id);
+                        initializer_plans.push_back(std::move(missing));
+                        continue;
+                    }
+                    if (is_string_global(global)) {
+                        core::SourceMaterializationGlobalInitializerPlan string_plan;
+                        string_plan.global_id = id;
+                        if (!snapshot->second->zero_fill && snapshot->second->bytes_complete) {
+                            const auto literal = GlobalInitializerPlanner::render_terminated_c_string_literal(
+                                snapshot->second->bytes);
+                            if (literal) {
+                                string_plan.expression = *literal;
+                                string_plan.complete = true;
+                                initializer_expressions.insert_or_assign(id, string_plan.expression);
+                            } else {
+                                string_plan.diagnostics.push_back(
+                                    "String global bytes are not a complete NUL-terminated sequence");
+                            }
+                        } else {
+                            string_plan.diagnostics.push_back(
+                                snapshot->second->zero_fill ? "String global is unexpectedly zero-fill storage"
+                                                            : "String global bytes are incomplete");
+                        }
+                        initializer_plans.push_back(std::move(string_plan));
+                        continue;
+                    }
+                    auto planned = GlobalInitializerPlanner::plan(global, *snapshot->second, input.types,
+                                                                  context.source_type_spelling);
+                    for (const auto& path : planned.declaration_header_paths)
+                        initializer_headers.emplace(path);
+                    if (!planned.comments.empty())
+                        initializer_comments.emplace(id, planned.comments);
+                    // Keep the established `{}` spelling for globals whose mapped bytes are unavailable or
+                    // loader-created zero-fill. Only render an explicit expression when this snapshot contains
+                    // the actual initialized representation; the plan still carries diagnostics for incomplete
+                    // data so strict executable validation can reject it.
+                    if (!snapshot->second->zero_fill && snapshot->second->bytes_complete)
+                        initializer_expressions.insert_or_assign(id, planned.expression);
+                    initializer_plans.push_back(std::move(planned));
+                }
+                std::vector<std::string> sorted_initializer_headers(initializer_headers.begin(),
+                                                                    initializer_headers.end());
+                global_definition_source = GeneratedSourceTextBuilder::render_global_file(
+                    selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
+                    sorted_initializer_headers, false, input.file.relative_path, false, initializer_comments);
+                return GeneratedSourceTextBuilder::render_global_file(
+                    selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
+                    {}, true);
+            }();
         struct ExtractedBlock final {
             std::string id;
             std::string body;
@@ -2479,6 +2626,12 @@ private:
         const auto native_spellings = native_type_spellings(input.types, context, preferred_namespace);
         if (native_spellings.truncated)
             result.diagnostics.push_back("Native C type spelling adaptation reached the 8,192-name per-file budget");
+        result.global_definition_content = std::move(global_definition_source);
+        result.global_initializers = std::move(initializer_plans);
+        for (const auto& plan : result.global_initializers)
+            for (const auto& diagnostic : plan.diagnostics)
+                if (result.diagnostics.size() < 256U)
+                    result.diagnostics.push_back(diagnostic);
         std::vector<RenderedMember> rendered_members;
         rendered_members.reserve(input.file.members.size());
         for (std::size_t ordinal{}; ordinal < input.file.members.size(); ++ordinal) {
@@ -2715,6 +2868,20 @@ private:
                 const auto mappings = SourceMapBuilder::map_global_file(result.content, map_globals, map_build_context);
                 if (const auto error = append_mappings(mappings))
                     return std::unexpected(*error);
+                if (!result.global_definition_content.empty() &&
+                    !core::generated_global_definition_relative_path(input.file.relative_path).empty()) {
+                    auto definition_map_context = map_context(input, context.source_namespace_name);
+                    definition_map_context.file_id = core::generated_source_file_identity(
+                        core::generated_global_definition_relative_path(input.file.relative_path).generic_string()).id;
+                    definition_map_context.relative_path =
+                        core::generated_global_definition_relative_path(input.file.relative_path).generic_string();
+                    definition_map_context.maximum_entries = static_cast<std::size_t>(input.maximum_map_entries);
+                    const auto definition_mappings = SourceMapBuilder::map_global_file(
+                        result.global_definition_content, map_globals, definition_map_context);
+                    if (!definition_mappings)
+                        return std::unexpected(definition_mappings.error());
+                    result.global_definition_map = std::move(*definition_mappings);
+                }
             }
             if (!map_functions.empty()) {
                 map_build_context.maximum_entries =
@@ -2813,6 +2980,15 @@ private:
                 add_source_dependency(dependencies, core::SourceDependencyEntityKind::memory_region, address_alias);
             }
         }
+        for (const auto& initializer : input.global_initializers)
+            for (const auto& target : initializer.pointer_targets) {
+                if (target.target_kind == core::GeneratedSourceEntityKind::function)
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::function,
+                                          target.target_id);
+                else if (target.target_kind == core::GeneratedSourceEntityKind::global)
+                    add_source_dependency(dependencies, core::SourceDependencyEntityKind::global_symbol,
+                                          target.target_id);
+            }
         for (const auto& function : input.functions) {
             add_namespace_dependencies(dependencies, function.namespace_id);
             add_source_dependency(dependencies, core::SourceDependencyEntityKind::function,
@@ -3553,6 +3729,52 @@ private:
             for (const auto& global : input.globals)
                 expression_types.add(TypeRendering::source_global_qualified_name(
                     global.name, global.namespace_name, global.id, render_context.source_namespace_name), global.type_id);
+            const auto resolve_alias = [&find_type_by_identity_or_source_name](
+                                           const core::DataTypeDescriptor* type) {
+                for (std::size_t depth{}; type && type->kind == core::DataTypeKind::typedef_type && depth < 32U;
+                     ++depth)
+                    type = find_type_by_identity_or_source_name(type->element_type);
+                return type;
+            };
+            std::vector<std::pair<std::string, std::string>> single_function_pointer_wrappers;
+            single_function_pointer_wrappers.reserve(native_locals.size());
+            for (const auto& local : native_locals) {
+                auto type_spelling = std::string_view{local.type_spelling};
+                while (!type_spelling.empty() && std::isspace(static_cast<unsigned char>(type_spelling.back())) != 0)
+                    type_spelling.remove_suffix(1U);
+                std::size_t pointer_depth{};
+                while (!type_spelling.empty() && type_spelling.back() == '*') {
+                    type_spelling.remove_suffix(1U);
+                    ++pointer_depth;
+                    while (!type_spelling.empty() &&
+                           std::isspace(static_cast<unsigned char>(type_spelling.back())) != 0)
+                        type_spelling.remove_suffix(1U);
+                }
+                if (pointer_depth != 1U)
+                    continue;
+                while (type_spelling.starts_with("const "))
+                    type_spelling.remove_prefix(6U);
+                while (type_spelling.starts_with("volatile "))
+                    type_spelling.remove_prefix(9U);
+                const auto* wrapper = resolve_alias(find_type_by_identity_or_source_name(type_spelling));
+                if (wrapper == nullptr || wrapper->kind != core::DataTypeKind::structure || wrapper->fields.size() != 1U)
+                    continue;
+                const auto& slot_field = wrapper->fields.front();
+                if (slot_field.name.empty() || slot_field.offset != 0U || slot_field.bit_size != 0U)
+                    continue;
+                const auto* slots = resolve_alias(find_type_by_identity_or_source_name(slot_field.type_id));
+                if (slots == nullptr || slots->kind != core::DataTypeKind::array || slots->element_count != 1U ||
+                    slots->element_type.empty())
+                    continue;
+                const auto* slot = resolve_alias(find_type_by_identity_or_source_name(slots->element_type));
+                if (slot == nullptr || slot->kind != core::DataTypeKind::pointer || slot->element_type.empty())
+                    continue;
+                const auto* pointee = resolve_alias(find_type_by_identity_or_source_name(slot->element_type));
+                if (pointee == nullptr || pointee->kind != core::DataTypeKind::function_definition)
+                    continue;
+                single_function_pointer_wrappers.emplace_back(
+                    local.name, TypeRendering::source_identifier(slot_field.name));
+            }
             const auto resolve_member = [&expression_types](auto receiver, auto member, bool pointer) {
                 return expression_types.member_of(receiver, member, pointer);
             };
@@ -3683,6 +3905,48 @@ private:
             }
             static_cast<void>(SourceTextRewriter::rewrite_native_type_spellings(
                 definition, native_spellings.values, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_single_field_pointer_aggregate_assignments(
+                definition, single_function_pointer_wrappers, maximum_definition_bytes));
+            const auto collect_global_spellings = [&](bool string_globals) {
+                std::map<std::string, std::string, std::less<>> unique_spellings;
+                std::set<std::string, std::less<>> ambiguous_spellings;
+                for (const auto& global : input.globals) {
+                    const auto* type = resolve_alias(find_type_by_identity_or_source_name(global.type_id));
+                    if (type == nullptr)
+                        continue;
+                    const bool is_string = TypeRendering::is_string_type_name(type->name);
+                    bool matches = string_globals ? is_string : false;
+                    if (!string_globals && type->kind == core::DataTypeKind::array && !type->element_type.empty()) {
+                        const auto* element = resolve_alias(find_type_by_identity_or_source_name(type->element_type));
+                        matches = element != nullptr && element->kind == core::DataTypeKind::pointer;
+                    }
+                    if (!matches)
+                        continue;
+                    auto qualified = TypeRendering::source_global_qualified_name(
+                        global.name, global.namespace_name, global.id, render_context.source_namespace_name);
+                    const auto separator = qualified.rfind("::");
+                    const auto identifier = separator == std::string::npos ? qualified
+                                                                           : qualified.substr(separator + 2U);
+                    if (identifier.empty() || ambiguous_spellings.contains(identifier))
+                        continue;
+                    const auto [found, inserted] = unique_spellings.emplace(identifier, qualified);
+                    if (!inserted && found->second != qualified) {
+                        unique_spellings.erase(found);
+                        ambiguous_spellings.emplace(identifier);
+                    }
+                }
+                std::vector<std::pair<std::string, std::string>> result;
+                result.reserve(unique_spellings.size());
+                for (auto& [identifier, qualified] : unique_spellings)
+                    result.emplace_back(identifier, std::move(qualified));
+                return result;
+            };
+            const auto pointer_array_globals = collect_global_spellings(false);
+            const auto string_globals = collect_global_spellings(true);
+            static_cast<void>(SourceTextRewriter::rewrite_pointer_array_global_assignment_targets(
+                definition, pointer_array_globals, maximum_definition_bytes));
+            static_cast<void>(SourceTextRewriter::rewrite_string_global_references(
+                definition, string_globals, maximum_definition_bytes));
             if (signature && render_context.find_type && render_context.source_type_spelling) {
                 const auto resolve_alias = [&render_context](std::string_view id) {
                     std::set<std::string_view> visited;

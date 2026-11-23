@@ -1069,6 +1069,7 @@ class AddrSpaceManager {
     AddrSpace* stackspace;                                ///< Stack space associated with processor
     AddrSpace* uniqspace;                                 ///< Temporary space associated with processor
     RangeList nohighptr;                                  ///< Ranges for which high-level pointers are not possible
+    RangeList explicit_highptr;                           ///< Request-scoped ranges with direct pointer-target evidence
     mutable uintb joinallocate;                           ///< Next offset to be allocated in join space
     mutable set<JoinRecord*, JoinRecordCompare> splitset; ///< Different splits that have been defined in join space
     mutable vector<JoinRecord*> splitlist;                ///< JoinRecords indexed by join address
@@ -1106,6 +1107,9 @@ public:
     AddrSpace* getConstantSpace(void) const;                   ///< Get the constant space
     Address getConstant(uintb val) const;                      ///< Get a constant encoded as an Address
     bool highPtrPossible(const Address& loc, int4 size) const; ///< Are pointers possible to the given location?
+    /// Adds a bounded range for which request-scoped reference evidence proves that pointers are possible.
+    /// @param rng Exact or bounded target range from analyzed symbol references.
+    void addExplicitHighPtr(const Range& rng);
     Address createConstFromSpace(AddrSpace* spc) const;        ///< Create a constant address encoding an address space
     Address resolveConstant(AddrSpace* spc, uintb val, int4 sz, const Address& point, uintb& fullEncoding) const;
     int4 numSpaces(void) const;                           ///< Get the number of address spaces for this processor
@@ -1395,6 +1399,8 @@ inline Address AddrSpaceManager::getConstant(uintb val) const {
 /// \param size is the size of the range in bytes
 /// \return \b true if pointers are possible
 inline bool AddrSpaceManager::highPtrPossible(const Address& loc, int4 size) const {
+    if (explicit_highptr.inRange(loc, size))
+        return true;
     uint4 fl = loc.getSpace()->flags & (AddrSpace::addressable_all | AddrSpace::addressable_none);
     if (fl != 0)
         return (fl == AddrSpace::addressable_all);
@@ -4220,6 +4226,17 @@ void AddrSpaceManager::addNoHighPtr(const Range& rng) {
     if (nohighptr.inRange(whole)) {
         spc->flags |= AddrSpace::addressable_none;
     }
+}
+
+/// Records request-scoped evidence that a bounded address is explicitly used as a pointer target.
+/// @param rng Range associated with a provider symbol referenced by the current function.
+void AddrSpaceManager::addExplicitHighPtr(const Range& rng) {
+    AddrSpace* spc = rng.getSpace();
+    if (spc->manage != this) {
+        spc->manage->addExplicitHighPtr(rng);
+        return;
+    }
+    explicit_highptr.insertRange(spc, rng.getFirst(), rng.getLast());
 }
 
 /// Provide a new specialized resolver for a specific AddrSpace.  The manager takes ownership of resolver.

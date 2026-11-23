@@ -588,10 +588,12 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     }
     for (const auto& [index, file] : files_by_shard) {
         std::optional<core::SourceMaterializedFile> materialized;
+        std::vector<core::SourceMaterializedFile> companions;
         if (materialize_outputs) {
             core::SourceMaterializedFile output;
             static_cast<void>(materialize_generated_source_header_file(file, std::nullopt, {}, false,
-                                                                       std::addressof(output)));
+                                                                       std::addressof(output), true, metadata.get(),
+                                                                       nullptr, std::addressof(companions)));
             if (index == 0U && shard_paths.size() > 1U) {
                 std::vector<std::string> later_shards(shard_paths.begin() + 1, shard_paths.end());
                 output.content += "\n" + source::GeneratedSourceTextBuilder::render_global_index_file(later_shards);
@@ -606,7 +608,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
             }
             materialized = std::move(output);
         }
-        result.push_back({file, std::move(materialized)});
+        result.push_back({file, std::move(materialized), std::move(companions)});
     }
     return result;
 }
@@ -616,7 +618,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(
     const core::GeneratedSourceFile& file, std::optional<core::GeneratedSourceFileMember> replacement_member,
     std::string_view replacement_text, bool write_file, core::SourceMaterializedFile* materialized_output,
     bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata,
-    const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies) const {
+    const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies,
+    std::vector<core::SourceMaterializedFile>* companion_outputs) const {
         telemetry::Span prepare_span{"source.header_file.prepare", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
         prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
@@ -924,6 +927,971 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             source_files->push_back(std::move(**primitive));
         input.generated_source_files = std::move(*source_files);
 
+        // Capture initial bytes only for this bounded global file. Never attach them to the cached project-wide
+        // global-symbol snapshot: the byte and pointer working set dies with this one materialization request.
+        struct PointerSlotBinding final {
+            std::size_t initializer_index{};
+            std::string pointer_type_id;
+            std::uint32_t storage_width{};
+            core::Address address;
+        };
+        constexpr std::size_t maximum_initializer_bytes_per_global{4U * 1024U * 1024U};
+        constexpr std::size_t maximum_initializer_bytes_per_file{16U * 1024U * 1024U};
+        constexpr std::size_t maximum_pointer_slots_per_file{16384U};
+        input.require_global_initializers = !input.globals.empty();
+        input.global_initializers.reserve(input.globals.size());
+        std::vector<PointerSlotBinding> pointer_slot_bindings;
+        pointer_slot_bindings.reserve(std::min(maximum_pointer_slots_per_file, input.globals.size() * 4U));
+        telemetry::Span initializer_resolution_span{"source.global_initializer.capture_and_resolve",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "source"};
+        std::size_t initializer_bytes_read{};
+        std::size_t inferred_initializer_extent_count{};
+        std::size_t resolved_pointer_target_count{};
+        std::size_t unresolved_pointer_target_count{};
+        bool big_endian{};
+        const auto& architecture = context_.project_state.descriptor.architecture;
+        big_endian = architecture.find(":BE:") != std::string::npos || architecture.find("_BE") != std::string::npos;
+        for (auto& global : input.globals) {
+            core::SourceMaterializationGlobalInitializer snapshot;
+            snapshot.global_id = global.id;
+            snapshot.pointer_size = input.target_pointer_size;
+            snapshot.byte_order = big_endian ? core::SourceMaterializationByteOrder::big
+                                             : core::SourceMaterializationByteOrder::little;
+            auto global_type = std::ranges::find(input.types, global.type_id, &core::DataTypeDescriptor::id);
+            auto string_type = global_type;
+            std::unordered_set<std::string_view> string_type_path;
+            while (string_type != input.types.end() && string_type->kind == core::DataTypeKind::typedef_type &&
+                   !string_type->element_type.empty() && string_type_path.emplace(string_type->id).second)
+                string_type = std::ranges::find(input.types, string_type->element_type,
+                                                &core::DataTypeDescriptor::id);
+            const bool terminated_c_string = string_type != input.types.end() &&
+                                             TypeRendering::is_string_type_name(string_type->name);
+            if (global.size == 0U) {
+                if (global_type != input.types.end())
+                    global.size = global_type->size;
+                if (global.size == 0U) {
+                    const auto inferred = GlobalInitializerPlanner::infer_storage_extent(
+                        global.type_id, input.types, input.target_pointer_size, maximum_initializer_bytes_per_global);
+                    if (inferred && *inferred <= std::numeric_limits<std::uint32_t>::max()) {
+                        global.size = static_cast<std::uint32_t>(*inferred);
+                        ++inferred_initializer_extent_count;
+                    }
+                }
+            }
+            if (global.size == 0U && !terminated_c_string) {
+                snapshot.diagnostics.push_back(
+                    "Global has no declared storage extent and its current type layout does not provide a bounded extent");
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            if (global.space.empty()) {
+                snapshot.diagnostics.push_back("Global has no address-space identity");
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            if (global.size > maximum_initializer_bytes_per_global ||
+                global.size > maximum_initializer_bytes_per_file -
+                                  std::min(maximum_initializer_bytes_per_file, initializer_bytes_read)) {
+                snapshot.diagnostics.push_back("Global initializer snapshot exceeds the bounded per-file byte budget");
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            const core::Address address{core::AddressSpaceId{global.space}, global.address};
+            const auto region_result = query->memory_region_at(address);
+            if (!region_result) {
+                snapshot.diagnostics.push_back("Unable to classify the global's mapped memory: " +
+                                               region_result.error().message);
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            if (!region_result->has_value()) {
+                snapshot.diagnostics.push_back("Global address is outside every mapped memory region");
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            const auto& region = **region_result;
+            if (terminated_c_string) {
+                if (address.offset < region.range.start.offset || address.offset > region.range.end.offset ||
+                    region.range.start.space != address.space || region.range.end.space != address.space) {
+                    snapshot.diagnostics.push_back("String global address is outside its mapped memory region");
+                    input.global_initializers.push_back(std::move(snapshot));
+                    continue;
+                }
+                const auto remaining_file_budget = maximum_initializer_bytes_per_file -
+                                                   std::min(maximum_initializer_bytes_per_file,
+                                                            initializer_bytes_read);
+                const auto available_region_bytes = region.range.end.offset - address.offset + 1U;
+                const auto read_limit = static_cast<std::size_t>(std::min<std::uint64_t>(
+                    std::min<std::size_t>(maximum_initializer_bytes_per_global, remaining_file_budget),
+                    available_region_bytes));
+                if (read_limit == 0U) {
+                    snapshot.diagnostics.push_back("String global initializer snapshot reached its bounded byte budget");
+                    input.global_initializers.push_back(std::move(snapshot));
+                    continue;
+                }
+                if (!region.initialized && !region.file_backed) {
+                    snapshot.bytes = {0U};
+                    snapshot.bytes_complete = true;
+                    global.size = 1U;
+                    ++initializer_bytes_read;
+                    input.global_initializers.push_back(std::move(snapshot));
+                    continue;
+                }
+                constexpr std::size_t string_read_chunk_bytes{4096U};
+                bool terminated{};
+                for (std::size_t offset{}; offset < read_limit;) {
+                    const auto count = std::min(string_read_chunk_bytes, read_limit - offset);
+                    const core::Address chunk_address{address.space, address.offset + offset};
+                    const auto bytes = context_.project_state.facade->read_project_memory(chunk_address, count);
+                    if (!bytes) {
+                        snapshot.diagnostics.push_back("Unable to read initialized string bytes: " +
+                                                       bytes.error().message);
+                        break;
+                    }
+                    const auto values = bytes->values();
+                    const auto terminator = std::ranges::find(values, std::uint8_t{0U});
+                    const auto consumed = static_cast<std::size_t>(terminator - values.begin());
+                    const auto append_count = terminator == values.end() ? values.size() : consumed + 1U;
+                    snapshot.bytes.insert(snapshot.bytes.end(), values.begin(), values.begin() + append_count);
+                    offset += append_count;
+                    if (terminator != values.end()) {
+                        terminated = true;
+                        break;
+                    }
+                    if (values.size() != count) {
+                        snapshot.diagnostics.push_back("Project memory returned fewer bytes while reading a string");
+                        break;
+                    }
+                }
+                snapshot.bytes_complete = terminated;
+                global.size = snapshot.bytes.size();
+                initializer_bytes_read += snapshot.bytes.size();
+                if (!terminated)
+                    snapshot.diagnostics.push_back("String global has no NUL terminator within the bounded mapped range");
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            const bool range_fits = region.range.start.space == address.space &&
+                                    region.range.end.space == address.space &&
+                                    address.offset >= region.range.start.offset &&
+                                    address.offset <= region.range.end.offset &&
+                                    static_cast<std::uint64_t>(global.size - 1U) <=
+                                        region.range.end.offset - address.offset;
+            if (!range_fits) {
+                snapshot.diagnostics.push_back("Global storage extends beyond its mapped memory region");
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            if (!region.initialized && !region.file_backed) {
+                snapshot.zero_fill = true;
+                snapshot.bytes_complete = true;
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            const auto bytes = context_.project_state.facade->read_project_memory(address, global.size);
+            if (!bytes) {
+                snapshot.diagnostics.push_back("Unable to read initialized global bytes: " + bytes.error().message);
+                input.global_initializers.push_back(std::move(snapshot));
+                continue;
+            }
+            snapshot.bytes.assign(bytes->values().begin(), bytes->values().end());
+            snapshot.bytes_complete = snapshot.bytes.size() == global.size;
+            initializer_bytes_read += snapshot.bytes.size();
+            if (!snapshot.bytes_complete)
+                snapshot.diagnostics.push_back("Project memory returned fewer bytes than the declared global extent");
+            const auto pointer_slots = GlobalInitializerPlanner::collect_pointer_slots(
+                global.type_id, global.size, input.types, input.target_pointer_size,
+                maximum_pointer_slots_per_file - pointer_slot_bindings.size());
+            for (const auto& slot : pointer_slots) {
+                const auto pointer_width = slot.storage_width;
+                if (slot.offset > global.size || pointer_width > global.size - slot.offset)
+                    continue;
+                pointer_slot_bindings.push_back(
+                    {input.global_initializers.size(), slot.pointer_type_id, pointer_width,
+                     core::Address{address.space, address.offset + slot.offset}});
+            }
+            if (pointer_slot_bindings.size() >= maximum_pointer_slots_per_file)
+                snapshot.diagnostics.push_back("Pointer-slot collection reached the 16384-slot per-file bound");
+            input.global_initializers.push_back(std::move(snapshot));
+        }
+
+        // Prefer an exact, typed, non-control-flow reference beginning at the pointer slot. Bound each source page
+        // to 64 rows and retain only its strongest candidate for later address/identity resolution.
+        std::vector<std::optional<core::Reference>> selected_pointer_references(pointer_slot_bindings.size());
+        std::vector<std::int32_t> selected_reference_scores(pointer_slot_bindings.size(), -1);
+        std::vector<bool> conflicted_pointer_references(pointer_slot_bindings.size());
+        std::vector<core::Address> pointer_slot_addresses;
+        pointer_slot_addresses.reserve(pointer_slot_bindings.size());
+        for (const auto& binding : pointer_slot_bindings)
+            pointer_slot_addresses.push_back(binding.address);
+        const auto reference_target_key = [](const core::Reference& reference) {
+            if (reference.target_entity)
+                return "entity:" + reference.target_entity->value();
+            return reference.target ? "address:" + core::format_address(*reference.target) :
+                                      "location:" + reference.location_name;
+        };
+        const auto reference_score = [](const core::Reference& reference) {
+            std::int32_t score{};
+            if (reference.origin == core::ReferenceOrigin::user_defined ||
+                reference.origin == core::ReferenceOrigin::imported)
+                score += 8;
+            else if (reference.origin == core::ReferenceOrigin::analysis)
+                score += 4;
+            else if (reference.origin == core::ReferenceOrigin::ai)
+                score += 2;
+            if (reference.primary)
+                score += 2;
+            return score;
+        };
+        constexpr std::size_t reference_source_batch_size{64U};
+        constexpr std::size_t maximum_pointer_reference_pages{4U};
+        for (std::size_t batch_offset{}; batch_offset < pointer_slot_bindings.size();
+             batch_offset += reference_source_batch_size) {
+            const auto batch_count = std::min(reference_source_batch_size, pointer_slot_bindings.size() - batch_offset);
+            const auto addresses = std::span<const core::Address>{pointer_slot_addresses}.subspan(batch_offset,
+                                                                                                  batch_count);
+            for (std::size_t page_offset{}; page_offset < maximum_pointer_reference_pages * 64U; page_offset += 64U) {
+                const auto pages = query->references_from_pages(addresses, page_offset, 64U);
+                if (!pages) {
+                    for (std::size_t local{}; local < batch_count; ++local)
+                        input.global_initializers[pointer_slot_bindings[batch_offset + local].initializer_index]
+                            .diagnostics.push_back("Unable to query pointer-slot references: " +
+                                                   pages.error().message);
+                    break;
+                }
+                bool has_more{};
+                for (std::size_t local{}; local < std::min(batch_count, pages->size()); ++local) {
+                    const auto slot_index = batch_offset + local;
+                    const auto& page = (*pages)[local];
+                    const auto initializer_index = pointer_slot_bindings[slot_index].initializer_index;
+                    if (page.total_count > page_offset + page.references.size())
+                        has_more = true;
+                    for (const auto& reference : page.references) {
+                        if (reference.source != pointer_slot_bindings[slot_index].address ||
+                            reference.source_reference ||
+                            (reference.location_kind != core::ReferenceLocationKind::memory &&
+                             reference.location_kind != core::ReferenceLocationKind::external))
+                            continue;
+                        const auto kind = core::effective_reference_kind(reference);
+                        if (kind != core::ReferenceKind::data && kind != core::ReferenceKind::scalar &&
+                            kind != core::ReferenceKind::external && kind != core::ReferenceKind::read &&
+                            kind != core::ReferenceKind::write && kind != core::ReferenceKind::read_write)
+                            continue;
+                        const auto score = reference_score(reference);
+                        if (score > selected_reference_scores[slot_index]) {
+                            selected_reference_scores[slot_index] = score;
+                            selected_pointer_references[slot_index] = reference;
+                            conflicted_pointer_references[slot_index] = false;
+                        } else if (score == selected_reference_scores[slot_index] &&
+                                   selected_pointer_references[slot_index] &&
+                                   reference_target_key(*selected_pointer_references[slot_index]) !=
+                                       reference_target_key(reference)) {
+                            conflicted_pointer_references[slot_index] = true;
+                        }
+                    }
+                    if (!page.total_count_is_exact && page.references.size() == 64U)
+                        has_more = true;
+                }
+                if (!has_more)
+                    break;
+                if (page_offset + 64U >= maximum_pointer_reference_pages * 64U)
+                    for (std::size_t local{}; local < batch_count; ++local)
+                        input.global_initializers[pointer_slot_bindings[batch_offset + local].initializer_index]
+                            .diagnostics.push_back("Pointer slot has more than 256 outgoing references; target is ambiguous");
+            }
+        }
+
+        const auto pointer_value = [&](const PointerSlotBinding& binding) -> std::optional<std::uint64_t> {
+            const auto& snapshot = input.global_initializers[binding.initializer_index];
+            const auto offset = static_cast<std::size_t>(binding.address.offset -
+                                                         input.globals[binding.initializer_index].address);
+            const auto width = static_cast<std::size_t>(binding.storage_width);
+            if (width == 0U || width > sizeof(std::uint64_t) || offset > snapshot.bytes.size() ||
+                width > snapshot.bytes.size() - offset)
+                return std::nullopt;
+            std::uint64_t value{};
+            for (std::size_t byte{}; byte < width; ++byte) {
+                const auto index = snapshot.byte_order == core::SourceMaterializationByteOrder::little
+                                       ? width - byte - 1U
+                                       : byte;
+                value = (value << 8U) | snapshot.bytes[offset + index];
+            }
+            return value;
+        };
+        const auto address_key = [](const core::Address& address) {
+            return address.space.name() + ":" + std::to_string(address.offset);
+        };
+        std::vector<std::string> referenced_entity_ids;
+        std::vector<core::Address> referenced_addresses;
+        std::unordered_map<std::string, std::string> imported_function_ids_by_slot_address;
+        std::unordered_set<std::string> ambiguous_import_function_slot_addresses;
+        referenced_entity_ids.reserve(selected_pointer_references.size());
+        referenced_addresses.reserve(selected_pointer_references.size());
+        for (std::size_t index{}; index < pointer_slot_bindings.size(); ++index) {
+            const auto& binding = pointer_slot_bindings[index];
+            if (conflicted_pointer_references[index]) {
+                input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                    "Conflicting equally-ranked references identify different pointer targets at " +
+                    std::to_string(binding.address.offset));
+                continue;
+            }
+            if (selected_pointer_references[index]) {
+                const auto& reference = *selected_pointer_references[index];
+                if (reference.target_entity)
+                    referenced_entity_ids.push_back(reference.target_entity->value());
+                if (reference.target)
+                    referenced_addresses.push_back(*reference.target);
+            } else if (const auto value = pointer_value(binding); value && *value != 0U) {
+                referenced_addresses.emplace_back(binding.address.space, *value);
+            }
+        }
+
+        // IMPORT FunctionSnapshots are indexed at their IAT entry address, which is also the address of the
+        // corresponding pointer global. Resolve these candidates by address, never by parsing a `__imp_*` name.
+        std::map<std::string, std::vector<core::Address>, std::less<>> import_slot_addresses_by_space;
+        for (const auto& binding : pointer_slot_bindings)
+            import_slot_addresses_by_space[binding.address.space.name()].push_back(binding.address);
+        constexpr std::size_t import_function_address_batch_size{64U};
+        for (auto& [unused_space, addresses] : import_slot_addresses_by_space) {
+            static_cast<void>(unused_space);
+            std::ranges::sort(addresses);
+            addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+            for (std::size_t offset{}; offset < addresses.size(); offset += import_function_address_batch_size) {
+                const auto count = std::min(import_function_address_batch_size, addresses.size() - offset);
+                const auto prototypes = query->function_prototypes_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
+                if (!prototypes)
+                    continue;
+                for (const auto& prototype : *prototypes) {
+                    if (!prototype.external || prototype.namespace_name.empty())
+                        continue;
+                    const auto key = address_key(prototype.entry);
+                    const auto [existing, inserted] = imported_function_ids_by_slot_address.emplace(
+                        key, prototype.identity.value());
+                    if (!inserted && existing->second != prototype.identity.value()) {
+                        imported_function_ids_by_slot_address.erase(existing);
+                        ambiguous_import_function_slot_addresses.emplace(key);
+                    }
+                    if (!ambiguous_import_function_slot_addresses.contains(key))
+                        referenced_entity_ids.push_back(prototype.identity.value());
+                }
+            }
+        }
+        std::ranges::sort(referenced_entity_ids);
+        referenced_entity_ids.erase(std::unique(referenced_entity_ids.begin(), referenced_entity_ids.end()),
+                                    referenced_entity_ids.end());
+        std::ranges::sort(referenced_addresses);
+        referenced_addresses.erase(std::unique(referenced_addresses.begin(), referenced_addresses.end()),
+                                   referenced_addresses.end());
+
+        std::unordered_map<std::string, core::FunctionSnapshot> functions_by_id;
+        std::unordered_map<std::string, core::Symbol> symbols_by_id;
+        constexpr auto function_identity_batch_size =
+            core::contracts::maximum_function_snapshot_identity_batch_size;
+        for (std::size_t offset{}; offset < referenced_entity_ids.size(); offset += function_identity_batch_size) {
+            const auto count = std::min(function_identity_batch_size, referenced_entity_ids.size() - offset);
+            const auto functions = query->function_snapshots_by_identity(
+                std::span<const std::string>{referenced_entity_ids}.subspan(offset, count));
+            if (!functions)
+                continue;
+            for (const auto& function : *functions)
+                functions_by_id.insert_or_assign(function.key.entity.value(), function);
+        }
+        constexpr auto symbol_identity_batch_size =
+            core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+        for (std::size_t offset{}; offset < referenced_entity_ids.size(); offset += symbol_identity_batch_size) {
+            const auto count = std::min(symbol_identity_batch_size, referenced_entity_ids.size() - offset);
+            const auto symbols_by_identity = query->symbols_by_identity_checked(
+                std::span<const std::string>{referenced_entity_ids}.subspan(offset, count));
+            if (!symbols_by_identity)
+                continue;
+            for (const auto& symbol : *symbols_by_identity)
+                symbols_by_id.insert_or_assign(symbol.id.value(), symbol);
+        }
+
+        // A reference without a stable entity identity may still be resolved by an exact indexed address. Function
+        // prototype and data-symbol lookups are set-oriented and chunked; no pointer slot causes its own SQL query.
+        std::unordered_map<std::string, core::FunctionSnapshot> functions_by_address;
+        std::unordered_map<std::string, std::vector<core::Symbol>> data_symbols_by_address;
+        std::map<std::string, std::vector<core::Address>, std::less<>> addresses_by_space;
+        for (const auto& address : referenced_addresses)
+            addresses_by_space[address.space.name()].push_back(address);
+        std::vector<std::string> address_function_ids;
+        constexpr auto function_address_batch_size = core::contracts::maximum_function_prototype_lookup_batch_size;
+        for (auto& [space, addresses] : addresses_by_space) {
+            static_cast<void>(space);
+            for (std::size_t offset{}; offset < addresses.size(); offset += function_address_batch_size) {
+                const auto count = std::min(function_address_batch_size, addresses.size() - offset);
+                const auto prototypes = query->function_prototypes_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
+                if (!prototypes)
+                    continue;
+                for (const auto& prototype : *prototypes)
+                    address_function_ids.push_back(prototype.identity.value());
+            }
+            constexpr std::size_t data_address_batch_size{core::contracts::maximum_project_model_symbol_address_ranges};
+            for (std::size_t offset{}; offset < addresses.size(); offset += data_address_batch_size) {
+                const auto count = std::min(data_address_batch_size, addresses.size() - offset);
+                std::vector<core::AddressRange> ranges;
+                ranges.reserve(count);
+                for (const auto& address : std::span<const core::Address>{addresses}.subspan(offset, count))
+                    ranges.push_back({address, address});
+                const auto symbols_in_ranges = query->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
+                if (!symbols_in_ranges)
+                    continue;
+                for (const auto& symbol : *symbols_in_ranges) {
+                    if (!symbol.address)
+                        continue;
+                    auto& candidates = data_symbols_by_address[address_key(*symbol.address)];
+                    if (std::ranges::none_of(candidates, [&](const auto& candidate) {
+                            return candidate.id == symbol.id;
+                        }))
+                        candidates.push_back(symbol);
+                }
+            }
+        }
+        std::ranges::sort(address_function_ids);
+        address_function_ids.erase(std::unique(address_function_ids.begin(), address_function_ids.end()),
+                                   address_function_ids.end());
+        for (std::size_t offset{}; offset < address_function_ids.size(); offset += function_identity_batch_size) {
+            const auto count = std::min(function_identity_batch_size, address_function_ids.size() - offset);
+            const auto functions = query->function_snapshots_by_identity(
+                std::span<const std::string>{address_function_ids}.subspan(offset, count));
+            if (!functions)
+                continue;
+            for (const auto& function : *functions)
+                functions_by_address.insert_or_assign(address_key(function.key.entry), function);
+        }
+        std::vector<std::string> data_symbol_ids;
+        data_symbol_ids.reserve(symbols_by_id.size() + data_symbols_by_address.size());
+        for (const auto& [id, symbol] : symbols_by_id)
+            if (symbol.kind == core::SymbolKind::data)
+                data_symbol_ids.push_back(id);
+        for (const auto& [unused, symbols] : data_symbols_by_address) {
+            static_cast<void>(unused);
+            for (const auto& symbol : symbols)
+                data_symbol_ids.push_back(symbol.id.value());
+        }
+        std::ranges::sort(data_symbol_ids);
+        data_symbol_ids.erase(std::unique(data_symbol_ids.begin(), data_symbol_ids.end()), data_symbol_ids.end());
+        std::map<std::string, GeneratedGlobalSymbol> target_globals;
+        constexpr auto global_identity_batch_size =
+            core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+        for (std::size_t offset{}; offset < data_symbol_ids.size(); offset += global_identity_batch_size) {
+            const auto count = std::min(global_identity_batch_size, data_symbol_ids.size() - offset);
+            const auto resolved = project_global_symbols_by_identity(
+                query, std::span<const std::string>{data_symbol_ids}.subspan(offset, count));
+            target_globals.insert(resolved.begin(), resolved.end());
+        }
+
+        // Pointer targets can be arrays owned by a different global shard than the file being rendered. Load their
+        // bounded type closure too, so emission can distinguish an address to the array object from array decay to
+        // its first element. This is batched by the distinct targets discovered above.
+        std::vector<std::string> pointer_target_type_ids;
+        pointer_target_type_ids.reserve(target_globals.size());
+        for (const auto& [unused, global] : target_globals) {
+            static_cast<void>(unused);
+            if (!global.type_id.empty())
+                pointer_target_type_ids.push_back(global.type_id);
+        }
+        std::ranges::sort(pointer_target_type_ids);
+        pointer_target_type_ids.erase(std::unique(pointer_target_type_ids.begin(), pointer_target_type_ids.end()),
+                                      pointer_target_type_ids.end());
+        if (!pointer_target_type_ids.empty()) {
+            telemetry::Span target_type_span{"source.header_file.pointer_target_type_prefetch",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                             "source"};
+            std::unordered_set<std::string> no_owner_type_ids;
+            std::size_t target_type_batch_count{};
+            std::size_t target_type_requested_count{};
+            std::size_t target_type_result_count{};
+            std::size_t target_type_fallback_count{};
+            prefetch_type_descriptor_closure(query, no_owner_type_ids, std::move(pointer_target_type_ids),
+                                             type_cache, target_type_span, target_type_batch_count,
+                                             target_type_requested_count, target_type_result_count,
+                                             target_type_fallback_count, metadata);
+            target_type_span.attribute("recode.source.pointer_target_type.requested_count",
+                                       static_cast<std::int64_t>(target_type_requested_count));
+            target_type_span.attribute("recode.source.pointer_target_type.result_count",
+                                       static_cast<std::int64_t>(target_type_result_count));
+            target_type_span.attribute("recode.source.pointer_target_type.batch_count",
+                                       static_cast<std::int64_t>(target_type_batch_count));
+            target_type_span.end();
+        }
+
+        std::vector<core::FunctionSnapshot> target_functions;
+        target_functions.reserve(functions_by_id.size() + functions_by_address.size());
+        const auto has_generated_declaration = [](const core::FunctionSnapshot& function) {
+            return !function.external ||
+                   !source::GeneratedSourceRepository::imported_library_header_relative_path(function).empty();
+        };
+        for (const auto& [unused, function] : functions_by_id) {
+            static_cast<void>(unused);
+            if (has_generated_declaration(function))
+                target_functions.push_back(function);
+        }
+        for (const auto& [unused, function] : functions_by_address) {
+            static_cast<void>(unused);
+            if (has_generated_declaration(function) &&
+                std::ranges::none_of(target_functions, [&](const auto& existing) {
+                    return existing.key.entity == function.key.entity;
+                }))
+                target_functions.push_back(function);
+        }
+        std::ranges::sort(target_functions, {}, [](const auto& function) { return function.key.entity.value(); });
+        std::unordered_map<std::string, std::string> function_headers_by_id;
+        std::vector<core::GeneratedSourceFileMember> target_function_declarations;
+        target_function_declarations.reserve(target_functions.size());
+        for (const auto& function : target_functions)
+            target_function_declarations.push_back({core::GeneratedSourceEntityKind::function,
+                                                    function.key.entity.value(),
+                                                    core::GeneratedSourceEntityRole::declaration});
+        constexpr auto function_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < target_function_declarations.size(); offset += function_owner_batch_size) {
+            const auto count = std::min(function_owner_batch_size, target_function_declarations.size() - offset);
+            const auto owners = query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{target_function_declarations}.subspan(offset,
+                                                                                                         count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve generated function declarations for global initializers: " +
+                                           owners.error().message};
+            for (const auto& owner : *owners)
+                if (!owner.relative_path.empty())
+                    function_headers_by_id.emplace(owner.member.entity_id, owner.relative_path);
+        }
+
+        std::vector<core::GeneratedSourceFileMember> target_global_members;
+        target_global_members.reserve(target_globals.size());
+        for (const auto& [id, unused] : target_globals) {
+            static_cast<void>(unused);
+            target_global_members.push_back({core::GeneratedSourceEntityKind::global, id,
+                                             core::GeneratedSourceEntityRole::declaration});
+        }
+        std::unordered_map<std::string, std::string> global_headers_by_id;
+        constexpr auto global_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < target_global_members.size(); offset += global_owner_batch_size) {
+            const auto count = std::min(global_owner_batch_size, target_global_members.size() - offset);
+            const auto owners = query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{target_global_members}.subspan(offset, count));
+            if (!owners)
+                continue;
+            for (const auto& owner : *owners)
+                if (!owner.relative_path.empty())
+                    global_headers_by_id.emplace(owner.member.entity_id, owner.relative_path);
+        }
+
+        const auto namespace_mapping_result = namespace_path_mapping_index(query);
+        const auto namespace_mapping = namespace_mapping_result ? *namespace_mapping_result : nullptr;
+        const auto render_namespace = [namespace_mapping](std::string_view name_space) {
+            const auto current = namespace_mapping ? core::current_namespace_path(*namespace_mapping, name_space)
+                                                   : std::string{name_space};
+            return TypeRendering::source_namespace_name(current);
+        };
+        const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            const auto type = std::ranges::find(input.types, id, &core::DataTypeDescriptor::id);
+            if (type != input.types.end())
+                return std::addressof(*type);
+            const auto cached = type_cache.find(std::string{id});
+            return cached != type_cache.end() && cached->second ? std::addressof(*cached->second) : nullptr;
+        };
+        const auto canonical_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            std::unordered_set<std::string_view> visited;
+            auto* descriptor = find_type(id);
+            while (descriptor != nullptr && descriptor->kind == core::DataTypeKind::typedef_type &&
+                   visited.emplace(descriptor->id).second)
+                descriptor = find_type(descriptor->element_type);
+            return descriptor;
+        };
+        const auto compatible_function_pointer = [&](const core::SourceMaterializationPointerSlot& slot,
+                                                     const core::FunctionSnapshot& function) {
+            const auto* pointer_type = find_type(slot.pointer_type_id);
+            const auto* pointee = pointer_type == nullptr ? nullptr : find_type(pointer_type->element_type);
+            if (pointee == nullptr)
+                return false;
+            if (pointee->kind == core::DataTypeKind::void_type)
+                return pointer_type->size == 0U || pointer_type->size == input.target_pointer_size;
+            if (pointee->kind != core::DataTypeKind::function_definition || !pointee->function_signature ||
+                !function.signature)
+                return false;
+            const auto& expected = *pointee->function_signature;
+            const auto& actual = *function.signature;
+            if (expected.return_type != actual.return_type.value() || expected.variadic != actual.variadic ||
+                expected.this_call != actual.this_call || expected.parameters.size() != actual.parameters.size())
+                return false;
+            auto expected_parameters = expected.parameters;
+            std::ranges::stable_sort(expected_parameters, {}, &core::DataTypeParameter::ordinal);
+            auto actual_parameters = actual.parameters;
+            std::ranges::stable_sort(actual_parameters, {}, &core::FunctionParameter::ordinal);
+            for (std::size_t index{}; index < expected_parameters.size(); ++index)
+                if (expected_parameters[index].type_id != actual_parameters[index].type.value())
+                    return false;
+            if (!expected.calling_convention.empty() && !actual.calling_convention.name.empty()) {
+                auto normalize_calling_convention = [](std::string value) {
+                    std::ranges::transform(value, value.begin(), [](unsigned char character) {
+                        return static_cast<char>(std::tolower(character));
+                    });
+                    while (value.starts_with('_'))
+                        value.erase(value.begin());
+                    return value;
+                };
+                if (normalize_calling_convention(expected.calling_convention) !=
+                    normalize_calling_convention(actual.calling_convention.name))
+                    return false;
+            }
+            return true;
+        };
+        const auto render_function_signature_pointer = [this, query](const core::FunctionSignature& signature) {
+            auto parameters = signature.parameters;
+            std::ranges::stable_sort(parameters, {}, &core::FunctionParameter::ordinal);
+            std::string parameter_list;
+            for (std::size_t index{}; index < parameters.size(); ++index) {
+                if (index != 0U)
+                    parameter_list += ", ";
+                parameter_list += source_type_declaration_for_id(
+                    parameters[index].type.value(), "recode_parameter_" + std::to_string(index), query);
+            }
+            if (parameters.empty() && !signature.variadic)
+                parameter_list = "void";
+            else if (signature.variadic) {
+                if (!parameter_list.empty())
+                    parameter_list += ", ";
+                parameter_list += "...";
+            }
+            auto convention = signature.calling_convention.name;
+            if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
+                convention == "thiscall" || convention == "vectorcall")
+                convention = "__" + convention;
+            if (convention != "__cdecl" && convention != "__stdcall" && convention != "__fastcall" &&
+                convention != "__thiscall" && convention != "__vectorcall")
+                convention.clear();
+            if (convention.empty() && signature.this_call)
+                convention = "__thiscall";
+            const auto declarator = "(" + (convention.empty() ? std::string{} : convention + " ") + "*) (" +
+                                    parameter_list + ")";
+            return source_type_declaration_for_id(signature.return_type.value(), declarator, query);
+        };
+        const auto add_unresolved_pointer_comment = [&](const PointerSlotBinding& binding, std::string target_kind,
+                                                        std::string target_name, std::uint64_t target_address,
+                                                        std::string reason) {
+            const auto slot_offset = static_cast<std::uint32_t>(
+                binding.address.offset - input.globals[binding.initializer_index].address);
+            std::string comment{"Pointer at byte offset " + std::to_string(slot_offset) + " references " +
+                                std::move(target_kind)};
+            if (!target_name.empty())
+                comment += " " + std::move(target_name);
+            comment += " at " + core::format_address(core::Address{binding.address.space, target_address}) +
+                       ", but " + std::move(reason) + "; the original address is retained.";
+            input.global_initializers[binding.initializer_index].unresolved_pointer_targets.push_back(
+                {.slot_offset = slot_offset, .comment = std::move(comment)});
+            ++unresolved_pointer_target_count;
+        };
+        for (std::size_t index{}; index < pointer_slot_bindings.size(); ++index) {
+            const auto& binding = pointer_slot_bindings[index];
+            if (conflicted_pointer_references[index] || !input.global_initializers[binding.initializer_index].bytes_complete)
+                continue;
+            const auto& reference = selected_pointer_references[index];
+            const auto raw_pointer_value = pointer_value(binding);
+            if ((!reference || !reference->target) && raw_pointer_value && *raw_pointer_value == 0U)
+                continue;
+            std::optional<core::FunctionSnapshot> function;
+            std::optional<GeneratedGlobalSymbol> global_target;
+            if (reference && reference->target_entity) {
+                const auto id = reference->target_entity->value();
+                if (const auto found = functions_by_id.find(id); found != functions_by_id.end())
+                    function = found->second;
+                if (const auto found = target_globals.find(id); found != target_globals.end())
+                    global_target = found->second;
+            }
+            std::optional<core::Address> target_address;
+            if (reference && reference->target)
+                target_address = reference->target;
+            else if (raw_pointer_value && *raw_pointer_value != 0U)
+                target_address = core::Address{binding.address.space, *raw_pointer_value};
+            if (target_address) {
+                if (!function) {
+                    const auto found = functions_by_address.find(address_key(*target_address));
+                    if (found != functions_by_address.end())
+                        function = found->second;
+                }
+                const auto found = data_symbols_by_address.find(address_key(*target_address));
+                if (found != data_symbols_by_address.end()) {
+                    const bool current_target_is_emitted =
+                        global_target && global_headers_by_id.contains(global_target->id);
+                    if (!current_target_is_emitted) {
+                        const core::Symbol* selected_symbol{};
+                        std::optional<GeneratedGlobalSymbol> selected_global;
+                        for (const auto& candidate : found->second) {
+                            const auto global = target_globals.find(candidate.id.value());
+                            if (global == target_globals.end() || !global_headers_by_id.contains(global->first))
+                                continue;
+                            const auto better = [&] {
+                                if (selected_symbol == nullptr)
+                                    return true;
+                                const auto candidate_rank = std::tuple{candidate.data_type.has_value(),
+                                                                      candidate.primary,
+                                                                      candidate.source_priority};
+                                const auto selected_rank = std::tuple{selected_symbol->data_type.has_value(),
+                                                                     selected_symbol->primary,
+                                                                     selected_symbol->source_priority};
+                                return candidate_rank > selected_rank ||
+                                       (candidate_rank == selected_rank &&
+                                        candidate.id.value() < selected_symbol->id.value());
+                            }();
+                            if (better) {
+                                selected_symbol = std::addressof(candidate);
+                                selected_global = global->second;
+                            }
+                        }
+                        if (selected_global)
+                            global_target = std::move(selected_global);
+                    }
+                }
+            }
+            if (!function && !global_target) {
+                const auto slot_key = address_key(binding.address);
+                if (ambiguous_import_function_slot_addresses.contains(slot_key)) {
+                    input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                        "Multiple IMPORT functions occupy pointer-slot address " +
+                        std::to_string(binding.address.offset));
+                    continue;
+                }
+                if (const auto imported = imported_function_ids_by_slot_address.find(slot_key);
+                    imported != imported_function_ids_by_slot_address.end()) {
+                    if (const auto found = functions_by_id.find(imported->second); found != functions_by_id.end())
+                        function = found->second;
+                }
+            }
+            const auto* pointer_type = find_type(binding.pointer_type_id);
+            const auto* pointee = pointer_type == nullptr ? nullptr : find_type(pointer_type->element_type);
+            const bool expects_function = pointee != nullptr &&
+                                          pointee->kind == core::DataTypeKind::function_definition;
+            const bool expects_data = pointee != nullptr && pointee->kind != core::DataTypeKind::void_type &&
+                                      pointee->kind != core::DataTypeKind::function_definition;
+            if ((expects_function && !function) || (expects_data && !global_target) ||
+                (!expects_function && !expects_data && function.has_value() == global_target.has_value())) {
+                input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                    "Pointer destination could not be resolved unambiguously at " + std::to_string(binding.address.offset));
+                if (target_address && expects_function) {
+                    std::string target_name;
+                    if (reference && reference->target_entity) {
+                        const auto symbol = symbols_by_id.find(reference->target_entity->value());
+                        if (symbol != symbols_by_id.end())
+                            target_name = symbol->second.name;
+                    }
+                    add_unresolved_pointer_comment(binding, "function", std::move(target_name),
+                                                   target_address->offset,
+                                                   "no materialized function declaration is available");
+                }
+                continue;
+            }
+            if (function) {
+                auto expression = TypeRendering::source_qualified_function_name(function->name,
+                                                                                 function->namespace_name,
+                                                                                 render_namespace);
+                const auto header = function_headers_by_id.find(function->key.entity.value());
+                if (header == function_headers_by_id.end()) {
+                    input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                        "Function pointer target is not materialized with a generated declaration: " +
+                        function->key.entity.value());
+                    add_unresolved_pointer_comment(binding, "function", function->name,
+                                                   function->key.entry.offset,
+                                                   "no generated declaration is available");
+                    continue;
+                }
+                std::string imported_library_name;
+                if (function->external) {
+                    const auto library_end = function->namespace_name.find("::");
+                    imported_library_name = function->namespace_name.substr(0U, library_end);
+                    const auto has_suffix = [&](std::string_view suffix) {
+                        if (imported_library_name.size() < suffix.size())
+                            return false;
+                        return std::ranges::equal(
+                            std::string_view{imported_library_name}.substr(imported_library_name.size() - suffix.size()),
+                            suffix, [](unsigned char left, unsigned char right) {
+                                return std::tolower(left) == std::tolower(right);
+                            });
+                    };
+                    if (imported_library_name.empty()) {
+                        input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                            "External function target has no imported-library identity");
+                        add_unresolved_pointer_comment(binding, "function", function->name,
+                                                       function->key.entry.offset,
+                                                       "the imported library identity is unavailable");
+                        continue;
+                    }
+                    if (has_suffix("_DLL"))
+                        imported_library_name.replace(imported_library_name.size() - 4U, 4U, ".DLL");
+                    else if (!has_suffix(".DLL"))
+                        imported_library_name += ".DLL";
+                }
+                const auto compatible = compatible_function_pointer(
+                    {static_cast<std::uint32_t>(binding.address.offset -
+                                                input.globals[binding.initializer_index].address),
+                     binding.pointer_type_id},
+                    *function);
+                std::optional<std::uint64_t> image_relative_base;
+                if (!function->external) {
+                    const auto preferred_image_base = context_.query_state.preferred_image_base;
+                    if (raw_pointer_value && target_address &&
+                        target_address->space.name() == function->key.entry.space.name() &&
+                        preferred_image_base != 0U && target_address->offset >= preferred_image_base &&
+                        *raw_pointer_value == target_address->offset - preferred_image_base)
+                        image_relative_base = preferred_image_base;
+                }
+                input.global_initializers[binding.initializer_index].pointer_targets.push_back(
+                    {.slot_offset = static_cast<std::uint32_t>(binding.address.offset -
+                                                               input.globals[binding.initializer_index].address),
+                     .target_id = function->key.entity.value(),
+                     .target_function_signature_type =
+                         !function->external && !compatible && function->signature
+                             ? render_function_signature_pointer(*function->signature)
+                             : std::string{},
+                     .target_kind = core::GeneratedSourceEntityKind::function,
+                     .target_expression = std::move(expression),
+                     .declaration_header_path = header->second,
+                     .target_space = function->key.entry.space.name(),
+                     .target_address = function->key.entry.offset,
+                     .image_relative_base = image_relative_base,
+                     .target_is_imported_function = function->external,
+                     .imported_library_name = std::move(imported_library_name),
+                     .imported_function_name = function->external ? function->name : std::string{},
+                     .type_compatible = compatible});
+                ++resolved_pointer_target_count;
+                continue;
+            }
+            if (global_target) {
+                const auto target_id = global_target->id;
+                std::map<std::string, GeneratedGlobalSymbol> overlay{{target_id, *global_target}};
+                apply_global_symbol_overlays(overlay);
+                const auto& emitted_global = overlay.begin()->second;
+                const auto expression = TypeRendering::source_global_qualified_name(
+                    emitted_global.name, emitted_global.namespace_name, emitted_global.id, render_namespace);
+                auto header = global_headers_by_id.find(target_id);
+                std::string header_path;
+                if (header != global_headers_by_id.end())
+                    header_path = header->second;
+                if (header_path.empty()) {
+                    input.global_initializers[binding.initializer_index].diagnostics.push_back(
+                        "Data pointer target is not materialized with a generated declaration: " + target_id);
+                    add_unresolved_pointer_comment(binding, "global", emitted_global.name, emitted_global.address,
+                                                   "no generated declaration is available");
+                    continue;
+                }
+                const auto target_address_value = target_address ? target_address->offset : emitted_global.address;
+                std::optional<std::uint64_t> image_relative_base;
+                const auto preferred_image_base = context_.query_state.preferred_image_base;
+                if (raw_pointer_value && target_address && target_address->space.name() == emitted_global.space &&
+                    preferred_image_base != 0U && target_address_value >= preferred_image_base &&
+                    *raw_pointer_value == target_address_value - preferred_image_base)
+                    image_relative_base = preferred_image_base;
+                const auto interior_offset = target_address && target_address->space.name() == emitted_global.space &&
+                                                     target_address_value >= emitted_global.address
+                                                 ? static_cast<std::int64_t>(target_address_value - emitted_global.address)
+                                                 : 0;
+                const auto* canonical_pointee = pointee == nullptr ? nullptr : canonical_type(pointee->id);
+                const auto* canonical_global_type = canonical_type(emitted_global.type_id);
+                const bool global_type_overridden =
+                    context_.source_state.global_type_overrides.contains(target_id);
+                const bool target_is_string_storage =
+                    (!global_type_overridden && metadata != nullptr &&
+                     metadata->string_global_addresses.contains(
+                         std::pair{emitted_global.space, emitted_global.address})) ||
+                    (canonical_global_type != nullptr &&
+                     TypeRendering::is_string_type_name(canonical_global_type->name));
+                bool compatible = canonical_pointee != nullptr &&
+                                  (canonical_pointee->kind == core::DataTypeKind::void_type ||
+                                   (canonical_global_type != nullptr &&
+                                    canonical_pointee->id == canonical_global_type->id));
+                if (!compatible && canonical_global_type != nullptr &&
+                    canonical_global_type->kind == core::DataTypeKind::array) {
+                    const auto* canonical_element = canonical_type(canonical_global_type->element_type);
+                    compatible = canonical_element != nullptr && canonical_pointee != nullptr &&
+                                 (canonical_pointee->id == canonical_element->id ||
+                                  (canonical_pointee->kind == core::DataTypeKind::array &&
+                                   canonical_pointee->id == canonical_global_type->id));
+                }
+                input.global_initializers[binding.initializer_index].pointer_targets.push_back(
+                    {.slot_offset = static_cast<std::uint32_t>(binding.address.offset -
+                                                               input.globals[binding.initializer_index].address),
+                     .target_id = target_id,
+                     .target_kind = core::GeneratedSourceEntityKind::global,
+                     .target_expression = expression,
+                     .declaration_header_path = std::move(header_path),
+                     .target_space = emitted_global.space,
+                     .target_address = emitted_global.address,
+                     .image_relative_base = image_relative_base,
+                     .interior_offset = interior_offset,
+                     .target_is_array = target_is_string_storage ||
+                                        (canonical_global_type != nullptr &&
+                                         canonical_global_type->kind == core::DataTypeKind::array),
+                     .target_pointer_to_array = canonical_global_type != nullptr &&
+                                                canonical_global_type->kind == core::DataTypeKind::array &&
+                                                canonical_pointee != nullptr &&
+                                                canonical_pointee->kind == core::DataTypeKind::array,
+                     .target_is_string_storage = target_is_string_storage,
+                     .type_compatible = compatible});
+                ++resolved_pointer_target_count;
+            }
+        }
+
+        std::set<std::string, std::less<>> pointer_declaration_paths;
+        for (const auto& initializer : input.global_initializers)
+            for (const auto& target : initializer.pointer_targets)
+                if (!target.declaration_header_path.empty())
+                    pointer_declaration_paths.emplace(target.declaration_header_path);
+        std::vector<std::string> pointer_declaration_path_batch(pointer_declaration_paths.begin(),
+                                                                 pointer_declaration_paths.end());
+        constexpr auto declaration_path_batch_size = core::contracts::maximum_generated_source_file_path_lookup_count;
+        for (std::size_t offset{}; offset < pointer_declaration_path_batch.size();
+             offset += declaration_path_batch_size) {
+            const auto count = std::min(declaration_path_batch_size, pointer_declaration_path_batch.size() - offset);
+            const auto summaries = query->generated_source_file_summaries_by_path(
+                std::span<const std::string>{pointer_declaration_path_batch}.subspan(offset, count));
+            if (!summaries) {
+                for (auto& initializer : input.global_initializers)
+                    initializer.diagnostics.push_back("Unable to resolve generated pointer declarations: " +
+                                                      summaries.error().message);
+                continue;
+            }
+            std::vector<std::string> file_ids;
+            file_ids.reserve(summaries->size());
+            for (const auto& summary : *summaries)
+                file_ids.push_back(summary.id);
+            const auto files = generated_source_files_by_identity(query, file_ids);
+            if (!files) {
+                for (auto& initializer : input.global_initializers)
+                    initializer.diagnostics.push_back("Unable to load generated pointer declaration owners: " +
+                                                      files.error().message);
+                continue;
+            }
+            for (const auto& dependency : *files)
+                if (std::ranges::none_of(input.dependency_files, [&](const auto& existing) {
+                        return existing.id == dependency.id;
+                    }))
+                    input.dependency_files.push_back(dependency);
+        }
+
+        initializer_resolution_span.attribute("recode.source.global_initializer.global_count",
+                                               static_cast<std::int64_t>(input.global_initializers.size()));
+        initializer_resolution_span.attribute("recode.source.global_initializer.inferred_extent_count",
+                                               static_cast<std::int64_t>(inferred_initializer_extent_count));
+        initializer_resolution_span.attribute("recode.source.global_initializer.bytes_read",
+                                               static_cast<std::int64_t>(initializer_bytes_read));
+        initializer_resolution_span.attribute("recode.source.global_initializer.pointer_slot_count",
+                                               static_cast<std::int64_t>(pointer_slot_bindings.size()));
+        initializer_resolution_span.attribute("recode.source.global_initializer.reference_count",
+                                               static_cast<std::int64_t>(std::ranges::count_if(
+                                                   selected_reference_scores,
+                                                   [](const auto score) { return score >= 0; })));
+        initializer_resolution_span.attribute("recode.source.global_initializer.resolved_target_count",
+                                               static_cast<std::int64_t>(resolved_pointer_target_count));
+        initializer_resolution_span.attribute("recode.source.global_initializer.unresolved_target_count",
+                                               static_cast<std::int64_t>(unresolved_pointer_target_count));
+        initializer_resolution_span.attribute("recode.source.global_initializer.declaration_header_count",
+                                               static_cast<std::int64_t>(pointer_declaration_paths.size()));
+        initializer_resolution_span.end();
+
         const auto cached_metadata = metadata != nullptr ? nullptr : cached_source_project_metadata(query);
         const auto* string_metadata = metadata != nullptr ? metadata : cached_metadata.get();
         if (string_metadata != nullptr) {
@@ -994,9 +1962,17 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             }
             throw RpcError{-32001, std::move(message)};
         }
-        if (output->files.size() != 1U)
-            throw RpcError{-32001, "Source materialization did not return exactly one generated header."};
-        const auto& materialized = output->files.front();
+        const auto materialized_file = std::ranges::find(output->files, file.relative_path,
+                                                          &core::SourceMaterializedFile::relative_path);
+        if (materialized_file == output->files.end() || output->files.size() > 2U)
+            throw RpcError{-32001, "Source materialization did not return its header and at most one definition file."};
+        const auto& materialized = *materialized_file;
+        if (companion_outputs != nullptr) {
+            companion_outputs->clear();
+            for (const auto& candidate : output->files)
+                if (std::addressof(candidate) != std::addressof(materialized))
+                    companion_outputs->push_back(candidate);
+        }
         if (materialized_output != nullptr)
             *materialized_output = materialized;
         if (!write_file)
@@ -1005,6 +1981,12 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         ArtifactChangeSet changes;
         changes.changed_files.push_back(materialized.relative_path);
         changes.invalidated_files.push_back(materialized.relative_path);
+        for (const auto& candidate : output->files)
+            if (std::addressof(candidate) != std::addressof(materialized)) {
+                publish_materialized_source_file(candidate);
+                changes.changed_files.push_back(candidate.relative_path);
+                changes.invalidated_files.push_back(candidate.relative_path);
+            }
         changes.source_version = source_version();
         changes.revision = changes.source_version;
         return changes;
@@ -1632,9 +2614,11 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     const auto cached_metadata = metadata != nullptr ? nullptr : cached_source_project_metadata(query);
     const auto* effective_metadata = metadata != nullptr ? metadata : cached_metadata.get();
     core::SourceMaterializedFile materialized;
+    std::vector<core::SourceMaterializedFile> companion_outputs;
     static_cast<void>(materialize_generated_source_header_file(file, replacement_member, replacement_text, false,
                                                                std::addressof(materialized),
-                                                               queue_missing_function_artifacts, effective_metadata));
+                                                               queue_missing_function_artifacts, effective_metadata,
+                                                               nullptr, std::addressof(companion_outputs)));
     if (file.relative_path == source::GeneratedSourceRepository::global_header_relative_path().generic_string()) {
         std::vector<std::string> later_shards;
         std::vector<core::SourceFileIdentity> included_files;
@@ -1667,10 +2651,334 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     ArtifactChangeSet changes;
     changes.changed_files.push_back(file.relative_path);
     changes.invalidated_files.push_back(file.relative_path);
+    std::vector<core::GeneratedSourceFileMember> definition_members;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::declaration)
+            definition_members.push_back(
+                {core::GeneratedSourceEntityKind::global, member.entity_id,
+                 core::GeneratedSourceEntityRole::definition});
+    if (!definition_members.empty()) {
+        auto current_query = context_.project_state.facade->query();
+        std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
+        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
+            const auto count = std::min(owner_batch_size, definition_members.size() - offset);
+            const auto owners = current_query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to resolve global definition ownership: " + owners.error().message};
+            for (const auto& owner : *owners)
+                owners_by_member.insert_or_assign(owner.member, owner.file_id);
+        }
+        std::vector<core::GeneratedSourceFileMember> unowned;
+        for (const auto& member : definition_members)
+            if (!owners_by_member.contains(member))
+                unowned.push_back(member);
+        if (!unowned.empty()) {
+            auto default_path = core::generated_global_definition_relative_path(file.relative_path).generic_string();
+            if (default_path.empty())
+                default_path = "globals/default.cpp";
+            const auto existing = current_query->generated_source_file_by_path(default_path);
+            if (!existing)
+                throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
+                                           existing.error().message};
+            core::GeneratedSourceFile layout;
+            if (existing->has_value()) {
+                layout = existing->value();
+            } else {
+                layout.id = core::generated_source_file_identity(default_path).id;
+                layout.relative_path = default_path;
+                layout.kind = core::GeneratedSourceFileKind::implementation;
+            }
+            for (const auto& member : unowned)
+                if (std::ranges::find(layout.members, member) == layout.members.end())
+                    layout.members.push_back(member);
+            const auto committed = context_.project_state.facade->mutate_generated_source_files(
+                {layout}, {}, current_query->current_revision());
+            if (!committed)
+                throw RpcError{-32001, "Unable to persist the default global definition layout: " +
+                                           committed.error().message};
+            current_query = context_.project_state.facade->query();
+        }
+        std::set<std::string, std::less<>> definition_file_ids;
+        for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
+            const auto count = std::min(owner_batch_size, definition_members.size() - offset);
+            const auto owners = current_query->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
+            if (!owners)
+                throw RpcError{-32001, "Unable to reload global definition owners: " + owners.error().message};
+            for (const auto& owner : *owners)
+                definition_file_ids.emplace(owner.file_id);
+        }
+        const std::vector<std::string> ids{definition_file_ids.begin(), definition_file_ids.end()};
+        const auto layouts = current_query->generated_source_files_by_identity(ids);
+        if (!layouts)
+            throw RpcError{-32001, "Unable to read current global definition layouts: " + layouts.error().message};
+        for (const auto& definition_layout : *layouts) {
+            publish_function_file_layout(definition_layout);
+            changes.changed_files.push_back(definition_layout.relative_path);
+            changes.invalidated_files.push_back(definition_layout.relative_path);
+        }
+    } else {
+        for (auto& companion : companion_outputs) {
+            publish_materialized_source_file(companion);
+            changes.changed_files.push_back(companion.relative_path);
+            changes.invalidated_files.push_back(companion.relative_path);
+        }
+    }
     changes.source_version = source_version();
     changes.revision = changes.source_version;
     return changes;
 }
+/// Rebuilds global definition blocks into the generic `.cpp` layout that owns their definition roles.
+core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definition_file_layout(
+    const core::GeneratedSourceFile& file) const {
+    if (file.kind != core::GeneratedSourceFileKind::implementation)
+        throw RpcError{-32602, "Global definitions require a generated .cpp file."};
+    if (!context_.project_state.facade)
+        throw RpcError{-32001, "A project must be open before publishing global definitions."};
+    const auto live_query = context_.project_state.facade->query();
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        throw RpcError{-32001, "Unable to pin the global definition layout snapshot."};
+
+    std::vector<core::GeneratedSourceFileMember> declaration_members;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            declaration_members.push_back(
+                {core::GeneratedSourceEntityKind::global, member.entity_id,
+                 core::GeneratedSourceEntityRole::declaration});
+    if (declaration_members.empty())
+        return {};
+
+    std::map<std::string, std::string, std::less<>> declaration_paths_by_id;
+    constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+    for (std::size_t offset{}; offset < declaration_members.size(); offset += owner_batch_size) {
+        const auto count = std::min(owner_batch_size, declaration_members.size() - offset);
+        const auto owners = query->generated_source_member_owners(
+            std::span<const core::GeneratedSourceFileMember>{declaration_members}.subspan(offset, count));
+        if (!owners)
+            throw RpcError{-32001, "Unable to resolve global declaration owners: " + owners.error().message};
+        for (const auto& owner : *owners)
+            declaration_paths_by_id.insert_or_assign(owner.file_id, owner.relative_path);
+    }
+    std::vector<std::string> declaration_file_ids;
+    declaration_file_ids.reserve(declaration_paths_by_id.size());
+    for (const auto& [id, unused_path] : declaration_paths_by_id) {
+        static_cast<void>(unused_path);
+        declaration_file_ids.push_back(id);
+    }
+    const auto declaration_files = query->generated_source_files_by_identity(declaration_file_ids);
+    if (!declaration_files)
+        throw RpcError{-32001, "Unable to read global declaration layouts: " + declaration_files.error().message};
+
+    std::vector<std::string> definition_global_ids;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            definition_global_ids.push_back(member.entity_id);
+    std::map<std::string, GeneratedGlobalSymbol, std::less<>> resolved_definition_globals;
+    constexpr auto global_identity_batch_size = core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+    for (std::size_t offset{}; offset < definition_global_ids.size(); offset += global_identity_batch_size) {
+        const auto count = std::min(global_identity_batch_size, definition_global_ids.size() - offset);
+        const auto batch = project_global_symbols_by_identity(
+            query, std::span<const std::string>{definition_global_ids}.subspan(offset, count));
+        resolved_definition_globals.insert(batch.begin(), batch.end());
+    }
+
+    struct Block final {
+        std::string bytes;
+        std::string namespace_name;
+        std::uint32_t original_line{};
+        std::vector<core::SourceMapEntry> mappings;
+    };
+    std::map<std::string, Block, std::less<>> blocks_by_global;
+    std::set<std::string, std::less<>> includes;
+    core::SourceMaterializedFile output;
+    output.file_id = file.id;
+    output.source_identity = {file.id};
+    output.relative_path = file.relative_path;
+    output.file_kind = core::GeneratedSourceFileKind::implementation;
+    output.generation = std::max<std::uint64_t>(1U, source_version());
+    output.project_revision = source_version();
+    output.readiness = core::SourceMaterializationReadiness::current;
+    output.dependency_coverage = core::SourceDependencyCoverage::complete;
+
+    // The block markers enclose only each declaration, not its surrounding namespace. Preserve the exact emitted
+    // scope when available, with the indexed symbol namespace as a fallback for source files whose declaration
+    // renderer did not leave namespace wrappers in the companion text.
+    std::map<std::string, std::string, std::less<>> namespace_by_global;
+
+    for (const auto& declaration : *declaration_files) {
+        if (declaration.kind != core::GeneratedSourceFileKind::header)
+            throw RpcError{-32001, "A global declaration owner is not a generated header."};
+        std::vector<core::SourceMaterializedFile> companions;
+        static_cast<void>(materialize_generated_source_header_file(
+            declaration, std::nullopt, {}, false, nullptr, true, nullptr, nullptr, std::addressof(companions)));
+        const auto definition_path = core::generated_global_definition_relative_path(declaration.relative_path);
+        const auto companion = std::ranges::find(companions,
+                                                  core::generated_source_file_identity(
+                                                      definition_path.generic_string()).id,
+                                                  &core::SourceMaterializedFile::file_id);
+        if (companion == companions.end())
+            throw RpcError{-32001, "Unable to materialize definitions for global declaration file " +
+                                       declaration.relative_path};
+        std::vector<std::string> namespace_components;
+        std::size_t namespace_scan{};
+        while (namespace_scan < companion->content.size()) {
+            const auto line_end = companion->content.find('\n', namespace_scan);
+            const auto line_size = line_end == std::string::npos ? companion->content.size() - namespace_scan
+                                                                 : line_end - namespace_scan;
+            auto line = std::string_view{companion->content}.substr(namespace_scan, line_size);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                line.remove_prefix(1U);
+            constexpr std::string_view marker_prefix{"// <recode-global id=\""};
+            if (line.starts_with(marker_prefix)) {
+                const auto id_end = line.find("\">");
+                if (id_end != std::string_view::npos && id_end > marker_prefix.size()) {
+                    std::string namespace_name;
+                    for (const auto& component : namespace_components) {
+                        if (!namespace_name.empty())
+                            namespace_name += "::";
+                        namespace_name += component;
+                    }
+                    namespace_by_global.insert_or_assign(
+                        std::string{line.substr(marker_prefix.size(), id_end - marker_prefix.size())},
+                        std::move(namespace_name));
+                }
+            } else if (line.starts_with("namespace ") && line.ends_with(" {")) {
+                namespace_components.emplace_back(line.substr(10U, line.size() - 12U));
+            } else if (line.starts_with("} // namespace ")) {
+                const auto component = line.substr(std::string_view{"} // namespace "}.size());
+                if (const auto open = std::ranges::find(namespace_components, component);
+                    open != namespace_components.end())
+                    namespace_components.erase(open, namespace_components.end());
+            }
+            namespace_scan = line_end == std::string::npos ? companion->content.size() : line_end + 1U;
+        }
+        std::size_t cursor{};
+        while (cursor < companion->content.size()) {
+            const auto line_end = companion->content.find('\n', cursor);
+            const auto end = line_end == std::string::npos ? companion->content.size() : line_end;
+            auto line = std::string_view{companion->content}.substr(cursor, end - cursor);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                line.remove_prefix(1U);
+            if (line.starts_with("#include "))
+                includes.emplace(line);
+            cursor = line_end == std::string::npos ? companion->content.size() : line_end + 1U;
+        }
+        for (const auto& member : file.members) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                member.role != core::GeneratedSourceEntityRole::definition)
+                continue;
+            const std::string marker = "// <recode-global id=\"" + member.entity_id + "\">";
+            const auto marker_position = companion->content.find(marker);
+            if (marker_position == std::string::npos)
+                continue;
+            const auto previous_newline = companion->content.rfind('\n', marker_position);
+            const auto start = previous_newline == std::string::npos ? 0U : previous_newline + 1U;
+            constexpr std::string_view end_marker{"// </recode-global>"};
+            const auto close = companion->content.find(end_marker, marker_position + marker.size());
+            if (close == std::string::npos)
+                throw RpcError{-32001, "A generated global definition has an unclosed marker: " + member.entity_id};
+            const auto close_line_end = companion->content.find('\n', close);
+            const auto block_end = close_line_end == std::string::npos ? companion->content.size() : close_line_end + 1U;
+            Block block;
+            block.bytes = companion->content.substr(start, block_end - start);
+            if (const auto name_space = namespace_by_global.find(member.entity_id);
+                name_space != namespace_by_global.end())
+                block.namespace_name = name_space->second;
+            if (block.namespace_name.empty())
+                if (const auto global = resolved_definition_globals.find(member.entity_id);
+                    global != resolved_definition_globals.end() && !global->second.namespace_name.empty())
+                    block.namespace_name = TypeRendering::source_namespace_name(global->second.namespace_name);
+            block.original_line = static_cast<std::uint32_t>(
+                std::ranges::count(std::string_view{companion->content}.substr(0U, start), '\n'));
+            for (const auto& mapping : companion->source_map)
+                if (mapping.entity_kind == core::SourceMaterializationEntityKind::global &&
+                    mapping.entity_id == member.entity_id)
+                    block.mappings.push_back(mapping);
+            blocks_by_global.insert_or_assign(member.entity_id, std::move(block));
+        }
+        if (companion->readiness != core::SourceMaterializationReadiness::current)
+            output.readiness = core::SourceMaterializationReadiness::partial;
+        if (companion->dependency_coverage != core::SourceDependencyCoverage::complete)
+            output.dependency_coverage = core::SourceDependencyCoverage::partial;
+        for (const auto& dependency : companion->dependencies)
+            if (std::ranges::find(output.dependencies, dependency) == output.dependencies.end())
+                output.dependencies.push_back(dependency);
+        for (auto included : companion->included_source_files)
+            if (std::ranges::find(output.included_source_files, included) == output.included_source_files.end())
+                output.included_source_files.push_back(std::move(included));
+        const core::SourceFileIdentity declaration_identity{declaration.id};
+        if (std::ranges::find(output.included_source_files, declaration_identity) ==
+            output.included_source_files.end())
+            output.included_source_files.push_back(declaration_identity);
+    }
+
+    std::vector<core::GeneratedSourceFileMember> ordered_members;
+    for (const auto& member : file.members)
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            ordered_members.push_back(member);
+    if (file.order_mode == core::GeneratedSourceOrderMode::automatic && ordered_members.size() > 1U) {
+        std::vector<std::string> ids;
+        ids.reserve(ordered_members.size());
+        for (const auto& member : ordered_members)
+            ids.push_back(member.entity_id);
+        std::map<std::string, std::string, std::less<>> names;
+        constexpr auto name_batch_size = core::contracts::maximum_project_model_symbol_name_lookup_count;
+        for (std::size_t offset{}; offset < ids.size(); offset += name_batch_size) {
+            const auto count = std::min(name_batch_size, ids.size() - offset);
+            const auto page = query->symbol_names_checked(std::span<const std::string>{ids}.subspan(offset, count));
+            if (!page)
+                throw RpcError{-32001, "Unable to sort generated global definitions: " + page.error().message};
+            for (const auto& item : *page)
+                names.emplace(item.symbol_id, item.name);
+        }
+        std::ranges::stable_sort(ordered_members, [&](const auto& left, const auto& right) {
+            const auto left_name = names.find(left.entity_id);
+            const auto right_name = names.find(right.entity_id);
+            const auto left_key = left_name == names.end() ? std::string_view{left.entity_id}
+                                                            : std::string_view{left_name->second};
+            const auto right_key = right_name == names.end() ? std::string_view{right.entity_id}
+                                                              : std::string_view{right_name->second};
+            return std::tie(left_key, left.entity_id) < std::tie(right_key, right.entity_id);
+        });
+    }
+    output.content = "// Generated by ReCode C++23 source projection.\n";
+    for (const auto& include : includes)
+        output.content += include + "\n";
+    if (!includes.empty())
+        output.content.push_back('\n');
+    for (const auto& member : ordered_members) {
+        const auto block = blocks_by_global.find(member.entity_id);
+        if (block == blocks_by_global.end())
+            throw RpcError{-32001, "Generated global definition file is missing member " + member.entity_id};
+        output.content += TypeRendering::open_source_namespace(block->second.namespace_name);
+        const auto block_start_line = static_cast<std::uint32_t>(std::ranges::count(output.content, '\n'));
+        output.content += block->second.bytes;
+        output.content += TypeRendering::close_source_namespace(block->second.namespace_name);
+        const auto line_delta = static_cast<std::int64_t>(block_start_line) - block->second.original_line;
+        for (auto mapping : block->second.mappings) {
+            mapping.file_id = file.id;
+            mapping.relative_path = file.relative_path;
+            mapping.file_generation = output.generation;
+            const auto shift = [line_delta](std::uint32_t line) {
+                return static_cast<std::uint32_t>(std::max<std::int64_t>(
+                    0, static_cast<std::int64_t>(line) + line_delta));
+            };
+            mapping.start_line = shift(mapping.start_line);
+            mapping.end_line = shift(mapping.end_line);
+            output.source_map.push_back(std::move(mapping));
+        }
+    }
+    output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
+    return output;
+}
+
 [[nodiscard]] JsonValue BackendSourceRpcService::queue_global_source_file(std::string_view symbol_id) const {
     telemetry::Span span{"source.global_source_file.queue", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
@@ -1781,10 +3089,26 @@ JsonValue::Array BackendSourceRpcService::generated_global_source_entries(
         throw RpcError{-32001, "A current generated source-file record is required for global source mapping."};
     std::string composed_source;
     if (source_override.empty()) {
-        core::SourceMaterializedFile composed;
-        static_cast<void>(materialize_generated_source_header_file(*file_layout, std::nullopt, {}, false,
-                                                                   std::addressof(composed)));
-        composed_source = std::move(composed.content);
+        if (file_layout->kind == core::GeneratedSourceFileKind::header) {
+            core::SourceMaterializedFile composed;
+            static_cast<void>(materialize_generated_source_header_file(*file_layout, std::nullopt, {}, false,
+                                                                       std::addressof(composed)));
+            composed_source = std::move(composed.content);
+        } else {
+            constexpr std::uintmax_t maximum_global_map_source_bytes{64U * 1024U * 1024U};
+            const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                                std::filesystem::path{file_layout->relative_path};
+            std::error_code error;
+            const auto size = std::filesystem::file_size(target, error);
+            if (error || size > maximum_global_map_source_bytes)
+                throw RpcError{-32001, "Unable to read the bounded generated global-definition source."};
+            std::ifstream input{target, std::ios::binary};
+            if (!input)
+                throw RpcError{-32001, "Unable to open the generated global-definition source for mapping."};
+            composed_source.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+            if (composed_source.size() != size)
+                throw RpcError{-32001, "Generated global-definition source changed while being mapped."};
+        }
     }
     const auto source = source_override.empty() ? std::string_view{composed_source} : source_override;
     span.attribute("recode.source.global_header.entry_map.source_bytes", static_cast<std::int64_t>(source.size()));

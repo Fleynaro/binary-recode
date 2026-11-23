@@ -346,8 +346,7 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     }
     EXPECT_FALSE(all_type_summaries.empty());
     const auto expected_timestamp_batches =
-        (all_type_summaries.size() + core::contracts::maximum_entity_last_modified_batch_size - 1U) /
-        core::contracts::maximum_entity_last_modified_batch_size;
+        (all_type_summaries.size() + type_page_size - 1U) / type_page_size;
     EXPECT_EQ(type_timestamp_batch_count, expected_timestamp_batches);
     EXPECT_EQ(type_snapshot_count, type_page_count);
     EXPECT_EQ(individual_type_event_read_count, 0U);

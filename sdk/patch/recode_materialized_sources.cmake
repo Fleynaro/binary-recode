@@ -175,6 +175,9 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_TYPE_HEADER_CANDIDATES CONFIGURE_DEPENDS L
 file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/globals/*.h"
 )
+file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_DEFINITION_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/globals/*.cpp"
+)
 
 set(RECODE_MATERIALIZED_FUNCTION_SOURCES)
 foreach(function_source IN LISTS RECODE_MATERIALIZED_FUNCTION_CANDIDATES)
@@ -185,6 +188,18 @@ foreach(function_source IN LISTS RECODE_MATERIALIZED_FUNCTION_CANDIDATES)
         recode_materialized_is_selected("${function_relative_path}" FALSE source_selected)
         if(source_selected)
             list(APPEND RECODE_MATERIALIZED_FUNCTION_SOURCES "${function_source}")
+        endif()
+    endif()
+endforeach()
+
+set(RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES)
+foreach(global_definition_source IN LISTS RECODE_MATERIALIZED_GLOBAL_DEFINITION_CANDIDATES)
+    file(RELATIVE_PATH global_definition_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_definition_source}")
+    file(TO_CMAKE_PATH "${global_definition_relative_path}" global_definition_relative_path)
+    if(NOT global_definition_relative_path MATCHES "(^|/)build/")
+        recode_materialized_is_selected("${global_definition_relative_path}" FALSE source_selected)
+        if(source_selected)
+            list(APPEND RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES "${global_definition_source}")
         endif()
     endif()
 endforeach()
@@ -266,9 +281,10 @@ target_compile_options(ReCodeMaterializedHeaders PRIVATE /bigobj)
 target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
-# Global headers contain their C++17 inline definitions and are compiled directly as standalone translation units.
+# Global headers contain declarations; their generated definition translation units are compiled and linked once.
 add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
+    ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
 )
@@ -295,6 +311,7 @@ if(RECODE_RUNNABLE_ENTRY_SOURCE)
     endif()
     add_executable(ReCodeRunnableSources EXCLUDE_FROM_ALL
         ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
+        ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
         ${RECODE_MATERIALIZED_HEADER_SOURCES}
         "${RECODE_RUNNABLE_ENTRY_SOURCE}")
     target_compile_features(ReCodeRunnableSources PRIVATE cxx_std_23)
@@ -332,7 +349,9 @@ foreach(common_header "types/builtins.h" "types/ghidra/_root/typedefs.h")
     endif()
 endforeach()
 target_precompile_headers(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_FUNCTION_PCH}")
-set_source_files_properties(${RECODE_MATERIALIZED_HEADER_SOURCES} ${RECODE_MATERIALIZED_GLOBAL_SOURCES}
+set_source_files_properties(${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_target_properties(ReCodeMaterializedSources PROPERTIES
     OUTPUT_NAME ReCodeMaterializedSources

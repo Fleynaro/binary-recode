@@ -308,10 +308,19 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
         std::error_code error;
         if (!std::filesystem::is_directory(globals_root, error) || error)
             return std::nullopt;
-        std::vector<std::tuple<std::string, std::uintmax_t, std::int64_t>> headers;
+        std::vector<std::tuple<std::string, std::uintmax_t, std::int64_t>> generated_global_files;
         for (std::filesystem::recursive_directory_iterator iterator{globals_root, error}, end;
              !error && iterator != end; iterator.increment(error)) {
-            if (!iterator->is_regular_file(error) || error || iterator->path().extension() != ".h")
+            if (!iterator->is_regular_file(error) || error)
+                continue;
+            const auto relative_path =
+                std::filesystem::relative(iterator->path(), globals_root, error).generic_string();
+            if (error)
+                return std::nullopt;
+            const auto is_header = iterator->path().extension() == ".h";
+            const auto is_definition = iterator->path().extension() == ".cpp" &&
+                                       relative_path.starts_with("definitions/");
+            if (!is_header && !is_definition)
                 continue;
             const auto status = iterator->symlink_status(error);
             if (error || std::filesystem::is_symlink(status))
@@ -322,14 +331,15 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
             const auto modified = iterator->last_write_time(error);
             if (error)
                 return std::nullopt;
-            headers.emplace_back(std::filesystem::relative(iterator->path(), generated_root, error).generic_string(),
-                                 size, modified.time_since_epoch().count());
+            generated_global_files.emplace_back(
+                std::filesystem::relative(iterator->path(), generated_root, error).generic_string(), size,
+                modified.time_since_epoch().count());
             if (error)
                 return std::nullopt;
         }
-        if (error || headers.empty())
+        if (error || generated_global_files.empty())
             return std::nullopt;
-        std::ranges::sort(headers);
+        std::ranges::sort(generated_global_files);
         std::uint64_t fingerprint{14695981039346656037ULL};
         const auto append = [&](std::string_view value) {
             for (const auto byte : value) {
@@ -339,12 +349,12 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
             fingerprint ^= 0xffU;
             fingerprint *= 1099511628211ULL;
         };
-        for (const auto& [path, size, modified] : headers) {
+        for (const auto& [path, size, modified] : generated_global_files) {
             append(path);
             append(std::to_string(size));
             append(std::to_string(modified));
         }
-        return std::pair{fingerprint, headers.size()};
+        return std::pair{fingerprint, generated_global_files.size()};
     }
 
     /// Reuses the global header shards only when their project revision and on-disk identity match the manifest.
@@ -566,7 +576,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
     }
 
     /// Versioned identity for the generated global-header cache manifest.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version{12};
+    static constexpr std::int64_t generated_global_header_manifest_schema_version{13};
 };
 
 } // namespace recode::runtime::rpc::service::source

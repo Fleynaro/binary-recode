@@ -1134,8 +1134,11 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     })) << global_dependents.stringify();
     const auto global_before = service().handle("global/get", object({{"globalId", global_id}}));
     const auto original_path = global_before.at("relativePath").string();
+    const auto original_definition_path = global_before.at("definitionPath").string();
     ASSERT_FALSE(original_path.empty());
+    ASSERT_FALSE(original_definition_path.empty());
     const std::string moved_path{"globals/custom/engine_state.h"};
+    const std::string moved_definition_path{"globals/custom/engine_state.cpp"};
     const auto location_params = [&](std::string_view path) {
         return object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "declaration"},
                        {"relativePath", std::string{path}}});
@@ -1147,6 +1150,10 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         }
     } restore_global_location{[&] {
         try {
+            static_cast<void>(service().handle(
+                "source/entity/location/set",
+                object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                        {"relativePath", original_definition_path}})));
             static_cast<void>(service().handle("source/entity/location/set", location_params(original_path)));
         } catch (...) {
         }
@@ -1202,6 +1209,28 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         return file.is_string() && file.string() == function_file->at("relativePath").string();
     })) << moved.stringify();
 
+    const auto moved_definition = service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                {"relativePath", moved_definition_path}}));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
+                  .at("definitionPath").string(),
+              moved_definition_path) << moved_definition.stringify();
+    const auto new_definition_file = project_root_ / "recode" / moved_definition_path;
+    std::ifstream new_definition_input{new_definition_file, std::ios::binary};
+    ASSERT_TRUE(new_definition_input) << new_definition_file.string();
+    const std::string new_definition_text{std::istreambuf_iterator<char>{new_definition_input},
+                                          std::istreambuf_iterator<char>{}};
+    EXPECT_NE(new_definition_text.find(global_marker), std::string::npos) << new_definition_text;
+    new_definition_input.close();
+
+    const auto restored_definition = service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
+                {"relativePath", original_definition_path}}));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
+                  .at("definitionPath").string(),
+              original_definition_path) << restored_definition.stringify();
     const auto restored = service().handle("source/entity/location/set", location_params(original_path));
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               original_path);
@@ -1632,7 +1661,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(typed_global_header);
     const std::string typed_global_contents((std::istreambuf_iterator<char>(typed_global_header)),
                                             std::istreambuf_iterator<char>());
-    EXPECT_NE(typed_global_contents.find("inline uint8 " + original_name + "{};"), std::string::npos)
+    EXPECT_NE(typed_global_contents.find("extern uint8 " + original_name + ";"), std::string::npos)
         << typed_global_contents;
     typed_global_header.close();
 
@@ -1703,7 +1732,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(renamed_global_header);
     const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),
                                               std::istreambuf_iterator<char>());
-    EXPECT_NE(renamed_global_contents.find("inline uint8 " + cleaned_renamed_global_name + "{};"), std::string::npos)
+    EXPECT_NE(renamed_global_contents.find("extern uint8 " + cleaned_renamed_global_name + ";"), std::string::npos)
         << renamed_global_contents;
     const auto renamed_global_marker = "// <recode-global id=\"" + global_id + "\">";
     const auto renamed_global_begin = renamed_global_contents.find(renamed_global_marker);
@@ -2805,8 +2834,8 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "function");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), function_id);
 
-    // A structure with no indexed methods still groups successfully as a header-only file. It must not leave an
-    // empty implementation layout that the source materializer cannot publish.
+    // A structure with no indexed methods still groups successfully as a header-only file. Grouping itself must not
+    // emit an empty implementation file; explicitly opening its adjacent .cpp may create an ordinary empty layout.
     constexpr std::string_view empty_structure_id{"type.rpc.empty_group_structure"};
     constexpr std::string_view empty_structure_header{"types/rpc-empty-group-structure.h"};
     static_cast<void>(service().handle(
@@ -2829,11 +2858,15 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         service().handle("source/file/get", object({{"relativePath", empty_group_path}}));
     EXPECT_TRUE(has_member(empty_group_header_layout, "type", empty_structure_id, "declaration"));
     const auto empty_implementation_path = "classes/RpcEmptyGroupStructure/RpcEmptyGroupStructure.cpp";
-    expect_rpc_error(
-        [&] { return service().handle("source/file/get", object({{"relativePath", empty_implementation_path}})); },
-        -32602, "Unknown generated source file");
-    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path{header_layout.at("absolutePath").string()}
-                                             .replace_filename("RpcEmptyGroupStructure.cpp")));
+    const auto empty_implementation_absolute_path =
+        std::filesystem::path{empty_group_header_layout.at("absolutePath").string()}
+            .replace_filename("RpcEmptyGroupStructure.cpp");
+    EXPECT_FALSE(std::filesystem::exists(empty_implementation_absolute_path));
+    const auto empty_implementation_layout =
+        service().handle("source/file/get", object({{"relativePath", empty_implementation_path}}));
+    EXPECT_EQ(empty_implementation_layout.at("relativePath").string(), empty_implementation_path);
+    EXPECT_TRUE(empty_implementation_layout.at("members").array().empty());
+    EXPECT_FALSE(std::filesystem::exists(empty_implementation_absolute_path));
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

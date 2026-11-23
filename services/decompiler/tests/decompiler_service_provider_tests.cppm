@@ -1386,6 +1386,36 @@ TEST(DecompilerServiceMemoryProvider, SelectsReadonlyVectorCopiedIntoStackStorag
     EXPECT_EQ(statistics.initialized_stack_store_count, 1U);
 }
 
+/// Selects only immutable RAM operands that feed floating-point operations for numeric constant propagation.
+TEST(DecompilerServiceMemoryProvider, SelectsReadonlyFloatOperandsWithoutEnablingBroadPropagation) {
+    std::vector<core::Instruction> instructions(2U);
+    instructions[0].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::float_mult, core::StorageLocation{"unique", 0x10U, 4U},
+        {core::StorageLocation{"register", 0x1200U, 4U}, core::StorageLocation{"ram", 0x4000U, 4U}}});
+    instructions[1].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::float_add, core::StorageLocation{"unique", 0x20U, 4U},
+        {core::StorageLocation{"ram", 0x4004U, 4U}, core::StorageLocation{"register", 0x1240U, 4U}}});
+    instructions[1].pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_mult, core::StorageLocation{"unique", 0x30U, 4U},
+        {core::StorageLocation{"ram", 0x4008U, 4U}, core::StorageLocation{"register", 0x08U, 4U}}});
+    const std::array readonly_ranges{recode::decompiler::MemoryRangeDescription{"ram", 0x4000U, 12U}};
+    recode::services::decompiler::detail::ReadonlyFloatOperandScanStatistics statistics;
+
+    const auto selected = recode::services::decompiler::detail::readonly_float_operand_ranges(
+        instructions, readonly_ranges, "ram", &statistics);
+
+    ASSERT_EQ(selected.size(), 2U);
+    EXPECT_EQ(selected[0].space, "ram");
+    EXPECT_EQ(selected[0].first, 0x4000U);
+    EXPECT_EQ(selected[0].size, 4U);
+    EXPECT_EQ(selected[1].space, "ram");
+    EXPECT_EQ(selected[1].first, 0x4004U);
+    EXPECT_EQ(selected[1].size, 4U);
+    EXPECT_EQ(statistics.floating_operation_count, 2U);
+    EXPECT_EQ(statistics.memory_operand_count, 2U);
+    EXPECT_EQ(statistics.immutable_operand_count, 2U);
+}
+
 /// Detects either native warning form when a small body may have truncated sequential flow.
 TEST(DecompilerServiceProvider, ShortFallthroughRecoveryRecognizesOutOfBoundsWithoutHalt) {
     for (const auto source : {std::string_view{"/* WARNING: Function flows out of bounds */"},
@@ -3255,6 +3285,155 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     EXPECT_EQ(descriptions[1].name, "secondary_fallback_global");
     EXPECT_EQ(descriptions[2].address, named_export.address->offset);
     EXPECT_EQ(descriptions[2].name, "engine_state_export");
+}
+
+/// Treats an imported GZF LABEL as a native global only when an exact typed data object backs the address.
+TEST(DecompilerServiceSymbolProvider, ResolvesTypedImportedLabelAsGlobalDataSymbol) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address address{ram, 0x14000c348U};
+    core::Symbol vtable_label;
+    vtable_label.id = core::EntityId{"Symbols:2896"};
+    vtable_label.address = address;
+    vtable_label.name = "__7Ped_engine_6B";
+    vtable_label.kind = core::SymbolKind::label;
+    vtable_label.primary = true;
+    vtable_label.source = core::SymbolSource::import;
+    core::Symbol code_label = vtable_label;
+    code_label.id = core::EntityId{"Symbols:2897"};
+    code_label.address = core::Address{ram, address.offset + 16U};
+    code_label.name = "Ped::update";
+
+    core::DataTypeDescriptor vtable_type;
+    vtable_type.id = "Ped-vtable-type";
+    vtable_type.kind = core::DataTypeKind::array;
+    vtable_type.element_type = "function-pointer";
+    vtable_type.element_count = 2U;
+    vtable_type.size = 16U;
+    ProjectTypeSnapshot data_types;
+    data_types.pointer_size = 8U;
+    data_types.by_id.emplace(vtable_type.id, vtable_type);
+
+    core::DataObject vtable_data;
+    vtable_data.id = core::EntityId{"data:Ped-vtable"};
+    vtable_data.range = core::AddressRange{address, core::Address{ram, address.offset + 15U}};
+    vtable_data.type_state = core::FactState::present;
+    vtable_data.type = core::DataTypeId{vtable_type.id};
+    vtable_data.selection = core::CandidateSelectionState::selected;
+    const std::array symbols{vtable_label, code_label};
+    const std::array data_objects{vtable_data};
+
+    const auto descriptions = project_data_symbol_descriptions(symbols, data_types, nullptr, data_objects, ram);
+
+    ASSERT_EQ(descriptions.size(), 1U);
+    EXPECT_EQ(descriptions.front().address, address.offset);
+    EXPECT_EQ(descriptions.front().name, "__7Ped_engine_6B");
+    EXPECT_EQ(descriptions.front().kind, recode::decompiler::SymbolKind::data);
+    EXPECT_EQ(descriptions.front().type_name, vtable_type.id);
+    EXPECT_EQ(descriptions.front().size, vtable_type.size);
+    EXPECT_TRUE(descriptions.front().type_is_authoritative);
+}
+
+/// Resolves a global named by an instruction reference even when P-code uses its address only as a stored value.
+TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyStored) {
+    struct TemporaryDirectory final {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    TemporaryDirectory temporary_directory{
+        std::filesystem::temp_directory_path() /
+        ("recode-decompiler-reference-global-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    std::filesystem::create_directories(temporary_directory.path);
+
+    const core::ProjectId project_id{"decompiler-reference-global"};
+    auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
+    ASSERT_TRUE(event_log);
+    storage::SqliteConnectionOptions connection_options;
+    connection_options.memory_database = true;
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        "decompiler-reference-global", connection_options, nullptr, *event_log);
+    ASSERT_TRUE(projection_store->open(project_id));
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(project_id, projection_store);
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    auto coordinator = recode::runtime::projections::ProjectionCoordinator{
+        *event_log, query, projection_store, bus};
+
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address instruction_address{ram, 0x140001ee5U};
+    const core::Address global_address{ram, 0x14000c348U};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"reference-global-root"},
+                                 core::Address{ram, 0x140001ed0U}};
+    root.name = "Ped_constructor";
+    root.source = "test";
+    root.analysis_status = "ready";
+    root.body.add(core::AddressRange{root.key.entry, core::Address{ram, 0x140001ef0U}});
+    root.instruction_starts = {instruction_address.offset};
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"reference-global-lea"}, instruction_address};
+    instruction.length = 7U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x8dU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U}};
+    instruction.mnemonic = "LEA";
+    instruction.assembly = "LEA RAX,[vftable]";
+    instruction.architecture = "x86-64";
+
+    core::Symbol vtable;
+    vtable.id = core::EntityId{"Symbols:2896"};
+    vtable.address = global_address;
+    vtable.name = "__7Ped_engine_6B";
+    vtable.kind = core::SymbolKind::data;
+    vtable.primary = true;
+    vtable.source = core::SymbolSource::import;
+
+    core::Reference reference;
+    reference.id = core::EntityId{"reference:Ped-vtable"};
+    reference.source = instruction_address;
+    reference.target = global_address;
+    reference.kind = core::ReferenceKind::data;
+    reference.origin = core::ReferenceOrigin::analysis;
+    reference.provenance = core::events::analyzer_reference_provenance("reference-global-root", "test-reference");
+    reference.id = core::events::analyzer_reference_row_id("reference-global-root", "test-reference", reference);
+
+    const core::CorrelationId correlation{"reference-global-publication"};
+    const std::array references{reference};
+    const auto reference_event = core::events::analyzer_reference_set_state_changed(
+        project_id, "reference-global-root", "test-reference", "1", "fixture", references, correlation);
+    ASSERT_TRUE(reference_event) << (reference_event ? "" : reference_event.error().message);
+    std::vector<core::events::EventDraft> drafts{
+        core::events::function_state_changed(project_id, root, correlation),
+        core::events::listing_state_changed(project_id, instruction, correlation),
+        core::events::symbol_state_changed(project_id, vtable, correlation),
+        *reference_event,
+    };
+    const auto committed = coordinator.commit(project_id, drafts);
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
+    const std::array reference_sources{instruction_address};
+    const auto published_references = query->references_from_pages(reference_sources, 0U, 64U);
+    ASSERT_TRUE(published_references) << (published_references ? "" : published_references.error().message);
+    ASSERT_EQ(published_references->size(), 1U);
+    ASSERT_EQ(published_references->front().references.size(), 1U);
+
+    auto project_catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
+    project_catalog->address_space = ram.name();
+    std::string exception_stage;
+    auto data_types = std::make_shared<ProjectTypeSnapshot>();
+    data_types->pointer_size = 8U;
+    QueryImportedTailCallProvider provider{
+        query, project_catalog, nullptr, ram, root, exception_stage, {}, data_types, {}};
+    const std::array unrelated_memory_access{
+        recode::decompiler::DataAccessDescription{"ram", 0x1000U, 0x1000U}};
+
+    const auto resolved_symbols = provider.symbols_for_data_accesses(unrelated_memory_access);
+
+    ASSERT_EQ(resolved_symbols.size(), 1U);
+    EXPECT_EQ(resolved_symbols.front().address, global_address.offset);
+    EXPECT_EQ(resolved_symbols.front().name, "__7Ped_engine_6B");
+    EXPECT_EQ(resolved_symbols.front().kind, recode::decompiler::SymbolKind::data);
 }
 
 /// Uses the full imported array extent when a typed global symbol describes only its first pointer element.

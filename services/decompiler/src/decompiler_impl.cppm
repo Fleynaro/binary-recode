@@ -6196,6 +6196,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     for (const SymbolDescription& symbol : enumerated_symbols) {
         try {
             SymbolDescription materialized = symbol;
+            if (materialized.referenced_data_target) {
+                auto* pointer_space = materialized.space.empty()
+                                          ? state_->architecture->getDefaultDataSpace()
+                                          : state_->architecture->getSpaceByName(materialized.space);
+                if (pointer_space != nullptr)
+                    state_->architecture->addExplicitHighPtr(
+                        ghidra::Range(pointer_space, materialized.address, materialized.address));
+            }
             if (materialized.kind == SymbolKind::data && materialized.size == 0U) {
                 const ghidra::AddrSpace* default_data_space = state_->architecture->getDefaultDataSpace();
                 const std::string symbol_space =

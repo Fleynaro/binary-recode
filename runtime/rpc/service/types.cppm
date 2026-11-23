@@ -602,9 +602,12 @@ public:
         if (!source->is_object())
             throw RpcError{-32602, "type must be an object"};
         core::DataTypeDescriptor type = base.value_or(core::DataTypeDescriptor{});
-        if (const auto* id = source->find("id"); id != nullptr) {
+        const auto* id = source->find("id");
+        if (id == nullptr)
+            id = source->find("typeId");
+        if (id != nullptr) {
             if (!id->is_string())
-                throw RpcError{-32602, "type.id must be a string"};
+                throw RpcError{-32602, "type.id/typeId must be a string"};
             type.id = id->string();
         }
         const auto name = descriptor_string(*source, "name", type.name);

@@ -1720,12 +1720,20 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         throw RpcError{-32602, "Grouped function definitions require a generated .cpp file."};
     std::vector<std::string> function_ids;
     function_ids.reserve(file.members.size());
-    for (const auto& member : file.members) {
-        if (member.entity_kind != core::GeneratedSourceEntityKind::function ||
-            member.role != core::GeneratedSourceEntityRole::definition)
-            throw RpcError{-32602, "Implementation files may contain function definitions only."};
-        function_ids.push_back(member.entity_id);
-    }
+    core::GeneratedSourceFile function_file = file;
+    std::erase_if(function_file.members, [&](const auto& member) {
+        if (member.entity_kind == core::GeneratedSourceEntityKind::function &&
+            member.role == core::GeneratedSourceEntityRole::definition) {
+            function_ids.push_back(member.entity_id);
+            return false;
+        }
+        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+            member.role == core::GeneratedSourceEntityRole::definition)
+            return true;
+        throw RpcError{-32602, "Implementation files support function and global definition members."};
+    });
+    if (function_ids.empty())
+        throw RpcError{-32602, "Grouped implementation publication requires at least one function member."};
     if (!context_.project_state.facade)
         throw RpcError{-32001, "A project must be open before publishing a generated implementation."};
     const auto live_query = context_.project_state.facade->query();
@@ -1741,7 +1749,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     input.builtin_user_operation_names = context_.project_state.facade->user_operation_names();
     input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
     input.overlay_revision = input.project_revision;
-    input.file = file;
+    input.file = function_file;
     input.source_identity = {file.id};
     input.include_paired_header = false; // Prepared artifacts already contain the exact per-function headers.
     input.include_source_map =
@@ -1774,6 +1782,30 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     function_dependency_span.end();
     if (input.functions.size() != function_ids.size())
         throw RpcError{-32001, "A function assigned to the generated implementation no longer exists."};
+    constexpr std::size_t maximum_implementation_global_roots{16384U};
+    std::vector<std::string> global_dependency_ids;
+    std::unordered_set<std::string> global_dependency_ids_seen;
+    for (const auto& snapshot : input.function_dependencies)
+        for (const auto& dependency : snapshot.dependencies) {
+            if (dependency.entity_kind != core::SourceDependencyEntityKind::global_symbol ||
+                dependency.entity_id.empty() || !global_dependency_ids_seen.emplace(dependency.entity_id).second)
+                continue;
+            if (global_dependency_ids.size() >= maximum_implementation_global_roots)
+                throw RpcError{-32001, "Implementation global dependencies exceed the 16,384-symbol source budget."};
+            global_dependency_ids.push_back(dependency.entity_id);
+        }
+    constexpr auto global_lookup_batch_size =
+        core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+    for (std::size_t offset{}; offset < global_dependency_ids.size(); offset += global_lookup_batch_size) {
+        const auto count = std::min(global_lookup_batch_size, global_dependency_ids.size() - offset);
+        auto resolved = project_global_symbols_by_identity(
+            query, std::span<const std::string>{global_dependency_ids}.subspan(offset, count));
+        apply_global_symbol_overlays(resolved);
+        for (auto& [id, global] : resolved) {
+            static_cast<void>(id);
+            input.globals.push_back(std::move(global));
+        }
+    }
     const auto function_source_text_context = generated_source_text_context(query, {}, false);
     const auto resolved_function_namespace = [&function_source_text_context](
                                                  const core::FunctionSnapshot& function) {
@@ -1976,7 +2008,10 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         collect_implementation_globals(artifact);
         input.function_artifacts.push_back(std::move(selected));
     };
-    for (const auto& member : file.members) {
+    // Global definitions share an implementation file with functions, but only function members are
+    // backed by FunctionSnapshot records. Iterate the filtered function-only view here; the original
+    // file membership is still needed later when the materializer emits global definitions.
+    for (const auto& member : function_file.members) {
         const auto function = functions_by_id.find(member.entity_id);
         if (function == functions_by_id.end())
             throw RpcError{-32001, "A function assigned to the generated implementation could not be loaded."};
@@ -2289,8 +2324,85 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         throw RpcError{-32001, "A function assigned to the generated implementation needs native refresh."};
     if (output->files.size() != 1U)
         throw RpcError{-32001, "Source materialization did not return exactly one implementation file."};
-
-    publish_materialized_source_file(output->files.front());
+    auto materialized = output->files.front();
+    const bool has_global_definitions = std::ranges::any_of(file.members, [](const auto& member) {
+        return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+               member.role == core::GeneratedSourceEntityRole::definition;
+    });
+    if (has_global_definitions) {
+        auto global_output = materialize_global_definition_file_layout(file);
+        const auto find_body_start = [](std::string_view content) {
+            std::size_t cursor{};
+            while (cursor < content.size()) {
+                const auto line_end = content.find('\n', cursor);
+                const auto end = line_end == std::string_view::npos ? content.size() : line_end;
+                auto line = content.substr(cursor, end - cursor);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r'))
+                    line.remove_prefix(1U);
+                if (!line.empty() && !line.starts_with("#include ") &&
+                    !line.starts_with("// Generated by ReCode"))
+                    return cursor;
+                cursor = line_end == std::string_view::npos ? content.size() : line_end + 1U;
+            }
+            return content.size();
+        };
+        const auto collect_includes = [](std::string_view content, std::size_t body_start,
+                                         std::set<std::string, std::less<>>& includes) {
+            std::size_t cursor{};
+            while (cursor < body_start) {
+                const auto line_end = content.find('\n', cursor);
+                const auto end = line_end == std::string_view::npos ? body_start : std::min(line_end, body_start);
+                auto line = content.substr(cursor, end - cursor);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                    line.remove_prefix(1U);
+                if (line.starts_with("#include "))
+                    includes.emplace(line);
+                cursor = line_end == std::string_view::npos ? body_start : line_end + 1U;
+            }
+        };
+        const auto function_body_start = find_body_start(materialized.content);
+        const auto global_body_start = find_body_start(global_output.content);
+        std::set<std::string, std::less<>> includes;
+        collect_includes(materialized.content, function_body_start, includes);
+        collect_includes(global_output.content, global_body_start, includes);
+        std::string combined{"// Generated by ReCode C++23 source projection.\n"};
+        for (const auto& include : includes)
+            combined += include + "\n";
+        if (!includes.empty())
+            combined.push_back('\n');
+        combined.append(materialized.content.substr(function_body_start));
+        if (!combined.empty() && !combined.ends_with('\n'))
+            combined.push_back('\n');
+        const auto global_destination_line = static_cast<std::uint32_t>(std::ranges::count(combined, '\n'));
+        combined.append(global_output.content.substr(global_body_start));
+        const auto original_global_line = static_cast<std::uint32_t>(
+            std::ranges::count(std::string_view{global_output.content}.substr(0U, global_body_start), '\n'));
+        const auto line_delta = static_cast<std::int64_t>(global_destination_line) - original_global_line;
+        for (auto& mapping : global_output.source_map) {
+            const auto shift = [line_delta](std::uint32_t line) {
+                return static_cast<std::uint32_t>(std::max<std::int64_t>(
+                    0, static_cast<std::int64_t>(line) + line_delta));
+            };
+            mapping.start_line = shift(mapping.start_line);
+            mapping.end_line = shift(mapping.end_line);
+        }
+        materialized.content = std::move(combined);
+        materialized.source_map.insert(materialized.source_map.end(), global_output.source_map.begin(),
+                                       global_output.source_map.end());
+        for (const auto& dependency : global_output.dependencies)
+            if (std::ranges::find(materialized.dependencies, dependency) == materialized.dependencies.end())
+                materialized.dependencies.push_back(dependency);
+        for (const auto& included : global_output.included_source_files)
+            if (std::ranges::find(materialized.included_source_files, included) ==
+                materialized.included_source_files.end())
+                materialized.included_source_files.push_back(included);
+        if (global_output.readiness != core::SourceMaterializationReadiness::current)
+            materialized.readiness = core::SourceMaterializationReadiness::partial;
+        if (global_output.dependency_coverage != core::SourceDependencyCoverage::complete)
+            materialized.dependency_coverage = core::SourceDependencyCoverage::partial;
+        materialized.content_digest = "sha256:" + core::sha256_digest_hex(materialized.content);
+    }
+    publish_materialized_source_file(materialized);
 }
 
 void BackendSourceRpcService::publish_function_file_layout(const core::GeneratedSourceFile& file, std::optional<core::GeneratedSourceFileMember> replacement_member, std::string_view replacement_text, const std::map<std::string, source::GeneratedArtifactHandle, std::less<>>*
@@ -2314,6 +2426,23 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
         file.kind == core::GeneratedSourceFileKind::implementation && !file.group_by_namespace &&
         file.members.size() == 1U && replacement_member && *replacement_member == file.members.front() &&
         !replacement_text.empty() && replacement_sources == nullptr;
+    const bool has_function_members = std::ranges::any_of(file.members, [](const auto& member) {
+        return member.entity_kind == core::GeneratedSourceEntityKind::function &&
+               member.role == core::GeneratedSourceEntityRole::definition;
+    });
+    const bool has_global_definition_members = std::ranges::any_of(file.members, [](const auto& member) {
+        return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+               member.role == core::GeneratedSourceEntityRole::definition;
+    });
+    if (file.kind == core::GeneratedSourceFileKind::implementation && !has_function_members &&
+        has_global_definition_members) {
+        const auto materialized = materialize_global_definition_file_layout(file);
+        if (materialized.content.empty())
+            throw RpcError{-32001, "Generated global definition layout produced no source."};
+        publish_materialized_source_file(materialized);
+        mark_function_file_members_materialized(file);
+        return;
+    }
     if (file.kind == core::GeneratedSourceFileKind::implementation && !single_function_replacement) {
         publish_grouped_function_implementation_file(file, replacement_member, replacement_text,
                                                      replacement_sources, queue_missing_function_artifacts,

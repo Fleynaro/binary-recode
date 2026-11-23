@@ -19,6 +19,87 @@ import std;
 
 export namespace recode::core {
 
+/// Byte order used to decode the initialized bytes of one materialized global.
+enum class SourceMaterializationByteOrder : std::uint8_t { little, big };
+
+/// Describes one already-resolved address found in a typed pointer slot.
+struct SourceMaterializationPointerTarget final {
+    /// Byte offset of the pointer slot from the beginning of its owning global.
+    std::uint32_t slot_offset{};
+    /// Stable project identity of the referenced function or data global.
+    std::string target_id;
+    /// Exact generated C++ signature used to select an overloaded project function by address.
+    std::string target_function_signature_type;
+    /// `function` selects a function declaration; `global` selects an addressable data object.
+    GeneratedSourceEntityKind target_kind{GeneratedSourceEntityKind::global};
+    /// Fully-qualified C++ spelling, rooted at global scope, after source-name collision handling.
+    std::string target_expression;
+    /// Generated declaration header which makes `target_expression` visible in a definition file.
+    std::string declaration_header_path;
+    /// Address-space name and offset used to check the reference against the initialized bytes.
+    std::string target_space;
+    std::uint64_t target_address{};
+    /// When present, the stored pointer value is an RVA relative to this preferred image base instead of a VA.
+    std::optional<std::uint64_t> image_relative_base;
+    /// Offset within the referenced object when the pointer addresses an interior element or field.
+    std::int64_t interior_offset{};
+    /// True when the referenced global is emitted as an array object and the address can use array decay.
+    bool target_is_array{};
+    /// True when the stored pointer is to the whole array object rather than its first element.
+    bool target_pointer_to_array{};
+    /// True when the target is rendered as a const character array backed by a recovered string snapshot.
+    bool target_is_string_storage{};
+    /// The target is a generated imported API declaration whose address must be resolved at runtime.
+    bool target_is_imported_function{};
+    /// DLL export name passed to `re::imported_api` for imported function pointer initializers.
+    std::string imported_library_name;
+    /// Exact API export name passed to `re::imported_api` for imported function pointer initializers.
+    std::string imported_function_name;
+    /// True only when runtime verified that the declaration and pointer type are ABI-compatible.
+    bool type_compatible{};
+};
+
+/// One initialized pointer whose project target is known but cannot be named by an available generated declaration.
+struct SourceMaterializationUnresolvedPointer final {
+    /// Byte offset of the pointer slot from the beginning of its owning global.
+    std::uint32_t slot_offset{};
+    /// A concise explanation, rendered as a source comment next to the owning definition.
+    std::string comment;
+};
+
+/// Bounded, revision-pinned bytes and pointer-resolution evidence for one generated global.
+struct SourceMaterializationGlobalInitializer final {
+    /// Stable identity of the global described by this snapshot.
+    std::string global_id;
+    /// Exact bytes read from the project's mapped address space.
+    std::vector<std::uint8_t> bytes;
+    /// Target byte order used for integer and floating-point decoding.
+    SourceMaterializationByteOrder byte_order{SourceMaterializationByteOrder::little};
+    /// Pointer width in bytes, captured from the target architecture.
+    std::uint32_t pointer_size{};
+    /// True when every byte in the declared storage extent was read.
+    bool bytes_complete{};
+    /// True when the loader proves this object is zero-fill storage with no file-backed bytes.
+    bool zero_fill{};
+    /// Resolved pointer-slot destinations found from references or indexed address lookup.
+    std::vector<SourceMaterializationPointerTarget> pointer_targets;
+    /// Known pointer references that cannot currently use generated declarations.
+    std::vector<SourceMaterializationUnresolvedPointer> unresolved_pointer_targets;
+    /// Runtime findings which must remain visible even when a compileable fallback is emitted.
+    std::vector<std::string> diagnostics;
+};
+
+/// Identifies one typed pointer field/array element within a bounded global layout.
+struct SourceMaterializationPointerSlot final {
+    /// Byte offset from the beginning of the global.
+    std::uint32_t offset{};
+    /// Stable type identity of this pointer descriptor.
+    std::string pointer_type_id;
+    /// Storage width declared by the pointer descriptor, which can be narrower than the target ABI pointer size
+    /// for image-relative encodings such as PE ImageBaseOffset32.
+    std::uint32_t storage_width{};
+};
+
 /// Binds one decompiler IAT spelling to a verified imported function and its per-library generated adapter header.
 struct SourceMaterializationImportedFunctionCall final {
     /// Exact source identifier after `__imp_`, retained so text rewriting cannot guess by prefix alone.
@@ -547,6 +628,10 @@ struct SourceMaterializationInput final {
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
     /// Globals assigned to this physical file or shard.
     std::vector<GeneratedGlobalSymbol> globals;
+    /// Current mapped bytes and resolved pointer targets for the bounded globals selected by this file.
+    std::vector<SourceMaterializationGlobalInitializer> global_initializers;
+    /// When true, every selected global must have a current snapshot or receive an explicit missing-input diagnostic.
+    bool require_global_initializers{};
     /// Function snapshots assigned to this physical file.
     std::vector<FunctionSnapshot> functions;
     /// Durable native dependency snapshots for function members, loaded in bounded identity batches by runtime.

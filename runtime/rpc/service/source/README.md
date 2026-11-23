@@ -18,9 +18,12 @@ grouped function implementation composition to that service. Function markup map
 and RPC wire adaptation. Function prototype, signature-type, parameter-name,
 and comment ranges are built by the service from a bounded batch of signature
 types; runtime only converts those typed entries to the established JSON shape.
-Address-backed globals are defined inline in their assigned generated header;
-function implementations include that header and do not synthesize separate
-global declarations in `.cpp` files.
+Address-backed globals are declared `extern` in their assigned generated
+header. The owning global-definition companion `.cpp` reads the bounded mapped
+bytes captured by runtime, uses the current type graph to form initializers,
+and includes generated declarations for resolved pointer targets. This gives
+each global one definition while allowing function implementations to include
+the declaration header.
 Local declaration lookup, local type-token range discovery, balanced array
 declarator handling, local type replacement, identifier rewriting, namespace
 call qualification, and MSVC scoped-name cleanup are also service-owned;

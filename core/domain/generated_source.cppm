@@ -2,6 +2,7 @@
 export module recode.core.generated_source;
 
 import std;
+import recode.core.source_materialization;
 
 export namespace recode::core {
 
@@ -50,6 +51,48 @@ struct GeneratedSourceFile final {
     /// Monotonic revision used to fence concurrent file-layout and membership changes.
     std::uint64_t revision{};
 };
+
+/// Creates the stable identity used by every entity sharing one generated physical source file.
+/// @param relative_path Normalized project-relative `.h` or `.cpp` path.
+/// @return The generic path-based identity used by generated-source layouts.
+[[nodiscard]] inline SourceFileIdentity generated_source_file_identity(std::string_view relative_path) {
+    return {"generated-source:" + std::string{relative_path}};
+}
+
+/// Maps one global declaration header to its default implementation path.
+/// @param declaration_relative_path Project-relative generated `.h` path with normalized components.
+/// @return The `.cpp` path beside the declaration header.
+[[nodiscard]] inline std::filesystem::path generated_global_definition_relative_path(
+    std::string_view declaration_relative_path) {
+    auto declaration_path = std::filesystem::path{declaration_relative_path};
+    if (declaration_path.extension() != ".h")
+        return {};
+    if (declaration_path.is_absolute() || declaration_path.has_root_name())
+        return {};
+    const auto raw_path = declaration_path.generic_string();
+    if (declaration_relative_path.find('\\') != std::string_view::npos)
+        return {};
+    std::size_t component_start{};
+    while (component_start <= raw_path.size()) {
+        const auto component_end = raw_path.find('/', component_start);
+        const auto component = std::string_view{raw_path}.substr(
+            component_start, component_end == std::string::npos ? std::string::npos : component_end - component_start);
+        if (component.empty() || component == "." || component == "..")
+            return {};
+        if (component_end == std::string::npos)
+            break;
+        component_start = component_end + 1U;
+    }
+    const auto normalized = declaration_path.lexically_normal();
+    const auto normalized_text = normalized.generic_string();
+    if (normalized_text != raw_path)
+        return {};
+    if (normalized.empty() || normalized.is_absolute() || normalized.has_root_name())
+        return {};
+    auto result = normalized;
+    result.replace_extension(".cpp");
+    return result.lexically_normal();
+}
 
 /// Identifies a function-signature type and the declaration type that uses it.
 /// These edges are captured from recovered aggregate fields before generated headers are published.

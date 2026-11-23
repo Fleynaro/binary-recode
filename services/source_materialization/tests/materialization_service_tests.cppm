@@ -2404,9 +2404,12 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
 
     const auto result = renderer.materialize(input, {});
 
-    ASSERT_TRUE(result.has_value());
-    ASSERT_EQ(result->files.size(), 1U);
-    const auto& file = result->files.front();
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 2U);
+    const auto declaration_file = std::ranges::find(result->files, input.file.relative_path,
+                                                    &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(declaration_file, result->files.end());
+    const auto& file = *declaration_file;
     const auto type_marker = file.content.find("// <recode-type id=\"type.player\">");
     const auto global_marker = file.content.find("// <recode-global id=\"global.counter\">");
     const auto function_marker = file.content.find("// <recode-function id=\"function.main\">");
@@ -2456,6 +2459,337 @@ TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesInclud
         return dependency.entity_kind == core::SourceDependencyEntityKind::namespace_id &&
                dependency.entity_id == "namespace.game";
     })) << "A generated file must index namespaces used by its declarations";
+}
+
+TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionCompanion) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.members = {core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.sum_coefficient",
+        core::GeneratedSourceEntityRole::declaration}};
+
+    core::DataTypeDescriptor float_type;
+    float_type.id = "type.float";
+    float_type.name = "float";
+    float_type.kind = core::DataTypeKind::floating_point;
+    float_type.size = sizeof(float);
+    input.types = {float_type};
+    input.globals = {core::GeneratedGlobalSymbol{
+        "global.sum_coefficient", "sum_coefficient", float_type.id, "ram", 0x14000c350U, sizeof(float),
+        "std_::exception::RTTI"}};
+    core::SourceMaterializationGlobalInitializer initializer;
+    initializer.global_id = "global.sum_coefficient";
+    initializer.bytes = {0x00U, 0x00U, 0xc0U, 0x3fU};
+    initializer.bytes_complete = true;
+    initializer.pointer_size = 8U;
+    input.require_global_initializers = true;
+    input.global_initializers = {initializer};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 2U);
+    const auto declaration = std::ranges::find(result->files, "globals/default.h", &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(declaration, result->files.end());
+    EXPECT_NE(declaration->content.find("namespace std_ {\nnamespace exception {\nnamespace RTTI {"),
+              std::string::npos)
+        << declaration->content;
+    EXPECT_NE(declaration->content.find("extern float sum_coefficient;"), std::string::npos)
+        << declaration->content;
+    EXPECT_EQ(declaration->content.find("inline float sum_coefficient"), std::string::npos)
+        << declaration->content;
+
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"globals/default.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("namespace std_ {\nnamespace exception {\nnamespace RTTI {"),
+              std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("float sum_coefficient = 1.5f;"), std::string::npos)
+        << definition->content;
+    EXPECT_EQ(definition->file_kind, core::GeneratedSourceFileKind::implementation);
+    EXPECT_EQ(definition->source_identity,
+              core::generated_source_file_identity("globals/default.cpp"));
+}
+
+TEST(SourceMaterializationService, GlobalPointerInitializersIncludeMaterializedTargetsAndCommentMissingOnes) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.void_pointer";
+    pointer.name = "void *";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = void_type.id;
+    input.types = {void_type, pointer};
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.members = {
+        {core::GeneratedSourceEntityKind::global, "global.resolved", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global.unmaterialized", core::GeneratedSourceEntityRole::declaration}};
+    input.globals = {
+        {"global.resolved", "check_icall_fptr", pointer.id, "ram", 0x1000U, 0U},
+        {"global.unmaterialized", "future_icall_fptr", pointer.id, "ram", 0x1008U, 0U}};
+    input.require_global_initializers = true;
+    core::SourceMaterializationGlobalInitializer resolved;
+    resolved.global_id = "global.resolved";
+    resolved.bytes = {0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    resolved.bytes_complete = true;
+    resolved.pointer_size = 8U;
+    resolved.pointer_targets = {{.slot_offset = 0U,
+                                 .target_id = "function.check_icall_nop",
+                                 .target_kind = core::GeneratedSourceEntityKind::function,
+                                 .target_expression = "engine::check_icall_nop",
+                                 .declaration_header_path = "functions/FUN_140005040/FUN_140005040.h",
+                                 .target_space = "ram",
+                                 .target_address = 0x2000U,
+                                 .type_compatible = true}};
+    core::SourceMaterializationGlobalInitializer unresolved;
+    unresolved.global_id = "global.unmaterialized";
+    unresolved.bytes = {0x00U, 0x30U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    unresolved.bytes_complete = true;
+    unresolved.pointer_size = 8U;
+    unresolved.unresolved_pointer_targets = {{.slot_offset = 0U,
+                                               .comment = "References engine::future_handler at 0x3000; "
+                                                          "no generated declaration is available"}};
+    input.global_initializers = {resolved, unresolved};
+
+    core::GeneratedSourceFile function_header;
+    function_header.id = "functions.check_icall_nop.header";
+    function_header.relative_path = "functions/FUN_140005040/FUN_140005040.h";
+    function_header.kind = core::GeneratedSourceFileKind::header;
+    function_header.members = {{core::GeneratedSourceEntityKind::function, "function.check_icall_nop",
+                                core::GeneratedSourceEntityRole::declaration}};
+    input.dependency_files.push_back(function_header);
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"functions/FUN_140005040/FUN_140005040.h\""),
+              std::string::npos) << definition->content;
+    EXPECT_NE(definition->content.find("&::engine::check_icall_nop"), std::string::npos) << definition->content;
+    EXPECT_NE(definition->content.find("References engine::future_handler at 0x3000"), std::string::npos)
+        << definition->content;
+    EXPECT_TRUE(std::ranges::contains(definition->included_source_files,
+                                      core::SourceFileIdentity{"functions.check_icall_nop.header"}));
+    EXPECT_TRUE(std::ranges::contains(definition->dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::function,
+                                                                   "function.check_icall_nop", {}}));
+    EXPECT_EQ(definition->content.find("#include \"functions/FUN_140005080/FUN_140005080.h\""),
+              std::string::npos);
+}
+
+TEST(SourceMaterializationService, GlobalPointerInitializersIncludeMaterializedGlobalTargets) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    core::DataTypeDescriptor integer;
+    integer.id = "type.u32";
+    integer.name = "uint32_t";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.u32_pointer";
+    pointer.name = "uint32_t *";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = integer.id;
+    pointer.size = 8U;
+    input.types = {integer, pointer};
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.members = {{core::GeneratedSourceEntityKind::global, "global.counter_pointer",
+                           core::GeneratedSourceEntityRole::declaration}};
+    input.globals = {{"global.counter_pointer", "counter_pointer", pointer.id, "ram", 0x1000U, 0U},
+                     {"global.counter", "counter", integer.id, "ram", 0x2000U, 4U, "game"}};
+    input.require_global_initializers = true;
+
+    core::SourceMaterializationGlobalInitializer initializer;
+    initializer.global_id = "global.counter_pointer";
+    initializer.bytes = {0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    initializer.bytes_complete = true;
+    initializer.pointer_size = 8U;
+    initializer.pointer_targets = {{.slot_offset = 0U,
+                                    .target_id = "global.counter",
+                                    .target_kind = core::GeneratedSourceEntityKind::global,
+                                    .target_expression = "::game::counter",
+                                    .declaration_header_path = "globals/game.h",
+                                    .target_space = "ram",
+                                    .target_address = 0x2000U,
+                                    .type_compatible = true}};
+    input.global_initializers = {initializer};
+
+    core::GeneratedSourceFile target_header;
+    target_header.id = "globals.game.header";
+    target_header.relative_path = "globals/game.h";
+    target_header.kind = core::GeneratedSourceFileKind::header;
+    target_header.members = {{core::GeneratedSourceEntityKind::global, "global.counter",
+                              core::GeneratedSourceEntityRole::declaration}};
+    input.dependency_files.push_back(target_header);
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"globals/game.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("static_cast<uint32_t*>(&::game::counter)"), std::string::npos)
+        << definition->content;
+    EXPECT_TRUE(std::ranges::contains(definition->included_source_files,
+                                      core::SourceFileIdentity{"globals.game.header"}));
+    EXPECT_TRUE(std::ranges::contains(definition->dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::global_symbol,
+                                                                   "global.counter", {}}));
+}
+
+TEST(SourceMaterializationService, ImageRelativeGlobalPointerUsesTheResolvedGeneratedGlobal) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    core::DataTypeDescriptor integer;
+    integer.id = "type.u32";
+    integer.name = "uint32_t";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.u32_pointer";
+    pointer.name = "uint32_t *";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = integer.id;
+    // The target is x64, but this RTTI pointer slot stores a 32-bit image-relative RVA.
+    pointer.size = 4U;
+    input.types = {integer, pointer};
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.members = {{core::GeneratedSourceEntityKind::global, "global.counter_pointer",
+                           core::GeneratedSourceEntityRole::declaration}};
+    input.globals = { {"global.counter_pointer", "counter_pointer", pointer.id, "ram", 0x140001000U, 0U},
+                      {"global.counter", "counter", integer.id, "ram", 0x140002000U, 4U, "game"}};
+    input.require_global_initializers = true;
+
+    core::SourceMaterializationGlobalInitializer initializer;
+    initializer.global_id = "global.counter_pointer";
+    initializer.bytes = {0x00U, 0x20U, 0x00U, 0x00U};
+    initializer.bytes_complete = true;
+    initializer.pointer_size = 8U;
+    initializer.pointer_targets = {{.slot_offset = 0U,
+                                    .target_id = "global.counter",
+                                    .target_kind = core::GeneratedSourceEntityKind::global,
+                                    .target_expression = "::game::counter",
+                                    .declaration_header_path = "globals/game.h",
+                                    .target_space = "ram",
+                                    .target_address = 0x140002000U,
+                                    .image_relative_base = 0x140000000U,
+                                    .type_compatible = true}};
+    input.global_initializers = {initializer};
+
+    core::GeneratedSourceFile target_header;
+    target_header.id = "globals.game.header";
+    target_header.relative_path = "globals/game.h";
+    target_header.kind = core::GeneratedSourceFileKind::header;
+    target_header.members = {{core::GeneratedSourceEntityKind::global, "global.counter",
+                              core::GeneratedSourceEntityRole::declaration}};
+    input.dependency_files.push_back(target_header);
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"globals/game.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find("static_cast<uint32_t*>(&::game::counter)"), std::string::npos)
+        << definition->content;
+    EXPECT_EQ(definition->content.find("Pointer bytes and reference destination disagree"), std::string::npos)
+        << definition->content;
+    EXPECT_TRUE(std::ranges::contains(definition->included_source_files,
+                                      core::SourceFileIdentity{"globals.game.header"}));
+    EXPECT_TRUE(std::ranges::contains(definition->dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::global_symbol,
+                                                                   "global.counter", {}}));
+}
+
+TEST(SourceMaterializationService, ImportedFunctionPointerInitializerUsesAddressResolverAndDependencies) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_materialization_input();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.void_pointer";
+    pointer.name = "void_t *";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = void_type.id;
+    pointer.size = 8U;
+    input.types = {void_type, pointer};
+    input.file.id = "globals.default";
+    input.file.relative_path = "globals/default.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.members = {{core::GeneratedSourceEntityKind::global, "global.import_slot",
+                           core::GeneratedSourceEntityRole::declaration}};
+    input.globals = {{"global.import_slot", "arbitrary_slot_name", pointer.id, "ram", 0x14000c0c8U, 8U}};
+    input.require_global_initializers = true;
+
+    core::SourceMaterializationGlobalInitializer initializer;
+    initializer.global_id = "global.import_slot";
+    initializer.bytes = {0x40U, 0x61U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    initializer.bytes_complete = true;
+    initializer.pointer_size = 8U;
+    initializer.pointer_targets = {{.slot_offset = 0U,
+                                    .target_id = "function.kernel32.leavecriticalsection",
+                                    .target_kind = core::GeneratedSourceEntityKind::function,
+                                    .target_expression = "::KERNEL32_DLL::LeaveCriticalSection",
+                                    .declaration_header_path = "types/libs/kernel32.h",
+                                    .target_space = "external",
+                                    .target_address = 0x14000c0c8U,
+                                    .target_is_imported_function = true,
+                                    .imported_library_name = "KERNEL32.DLL",
+                                    .imported_function_name = "LeaveCriticalSection",
+                                    .type_compatible = true}};
+    input.global_initializers = {initializer};
+
+    core::GeneratedSourceFile import_header;
+    import_header.id = "generated-source:types/libs/kernel32.h";
+    import_header.relative_path = "types/libs/kernel32.h";
+    import_header.kind = core::GeneratedSourceFileKind::header;
+    import_header.members = {{core::GeneratedSourceEntityKind::function,
+                              "function.kernel32.leavecriticalsection",
+                              core::GeneratedSourceEntityRole::declaration}};
+    input.dependency_files.push_back(import_header);
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    const auto definition = std::ranges::find(result->files, "globals/default.cpp",
+                                               &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(definition, result->files.end());
+    EXPECT_NE(definition->content.find("#include \"types/libs/kernel32.h\""), std::string::npos)
+        << definition->content;
+    EXPECT_NE(definition->content.find(
+                  "::re::imported_api<decltype(&::KERNEL32_DLL::LeaveCriticalSection), "
+                  "\"KERNEL32.DLL\", \"LeaveCriticalSection\">{}.address()"),
+              std::string::npos)
+        << definition->content;
+    EXPECT_EQ(definition->content.find("0x6140"), std::string::npos) << definition->content;
+    EXPECT_TRUE(std::ranges::contains(definition->included_source_files,
+                                      core::SourceFileIdentity{"generated-source:types/libs/kernel32.h"}));
+    EXPECT_TRUE(std::ranges::contains(definition->dependencies,
+                                      core::SourceEntityDependency{core::SourceDependencyEntityKind::function,
+                                                                   "function.kernel32.leavecriticalsection", {}}));
 }
 
 TEST(SourceMaterializationService, HeaderIndexesDeclarationNamespacesButNotFunctionBodyDependencies) {
@@ -2691,12 +3025,15 @@ TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStabl
 
     const auto result = renderer.materialize(input, {});
 
-    ASSERT_TRUE(result.has_value());
-    ASSERT_EQ(result->files.size(), 1U);
-    EXPECT_NE(result->files.front().content.find("#include \"globals/default_0001.h\""), std::string::npos);
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 2U);
+    const auto declaration_file = std::ranges::find(result->files, input.file.relative_path,
+                                                    &core::SourceMaterializedFile::relative_path);
+    ASSERT_NE(declaration_file, result->files.end());
+    EXPECT_NE(declaration_file->content.find("#include \"globals/default_0001.h\""), std::string::npos);
     const std::vector<core::SourceFileIdentity> expected_included_files{
         core::SourceFileIdentity{"globals.shard.1"}, core::SourceFileIdentity{"types.primitives"}};
-    EXPECT_EQ(result->files.front().included_source_files, expected_included_files);
+    EXPECT_EQ(declaration_file->included_source_files, expected_included_files);
 }
 
 TEST(SourceMaterializationService, CarriesTypedOwnerChangesEvenWhenTheRenderedBytesDoNotChange) {

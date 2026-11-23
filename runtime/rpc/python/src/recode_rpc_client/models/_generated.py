@@ -816,6 +816,7 @@ class GlobalGetResult(WireModel):
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_name: str = Field(alias='namespaceName', description='Current namespace path; empty means the global namespace.')
     relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
+    definition_path: str = Field(alias='definitionPath', description='Generated definition implementation path owned by this global.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
 class HighPcodeGetParams(WireModel):

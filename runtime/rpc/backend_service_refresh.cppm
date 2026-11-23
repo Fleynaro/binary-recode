@@ -24,35 +24,53 @@ void BackendService::refresh_model() {
         return;
     }
 
-    const auto live_query = project_state_.facade->query();
-    if (!live_query) {
-        span.result("query_unavailable");
-        return;
-    }
-    const auto query = live_query->pinned_snapshot();
-    if (!query) {
-        span.result("snapshot_unavailable");
-        return;
-    }
-    query_state_.project_query = live_query;
-
     // Keep only a fixed-size function working set. Listing rows, instructions, and symbols are fetched from their
     // SQLite/chunk indexes by the request that needs them; opening a project never hydrates those catalogs.
     // A small bounded cache covers the common integration and medium-project cases without scaling with project size.
     using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
-    const auto function_page = query->project_model_enumeration_page(
-        core::contracts::ProjectModelEnumeration{EnumerationKind::functions}, 0U, function_working_set_page_size_);
-    if (!function_page)
-        throw std::runtime_error("Unable to load the bounded function working set: " + function_page.error().message);
-    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-            *function_page, EnumerationKind::functions, 0U, function_working_set_page_size_);
-        !valid)
-        throw std::runtime_error("Function working-set page is invalid: " + valid.error().message);
-    auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&function_page->rows);
-    if (functions == nullptr)
-        throw std::runtime_error("Function working-set query returned the wrong row family");
-    query_state_.project_function_count = function_page->total_count;
-    query_state_.functions = std::move(*functions);
+    constexpr auto revision_retry_delay{std::chrono::milliseconds{5}};
+    constexpr auto revision_retry_limit{std::chrono::milliseconds{1000}};
+    const auto revision_retry_deadline = std::chrono::steady_clock::now() + revision_retry_limit;
+    std::size_t revision_retry_count{};
+    while (true) {
+        const auto live_query = project_state_.facade->query();
+        if (!live_query) {
+            span.result("query_unavailable");
+            return;
+        }
+        const auto query = live_query->pinned_snapshot();
+        if (!query) {
+            span.result("snapshot_unavailable");
+            return;
+        }
+        const auto function_page = query->project_model_enumeration_page(
+            core::contracts::ProjectModelEnumeration{EnumerationKind::functions}, 0U, function_working_set_page_size_);
+        if (!function_page) {
+            // SQLite persists a committed event before its matching in-memory model revision is published. A pinned
+            // working-set read can therefore observe the short handoff window; recapture the facade snapshot and
+            // retry only this documented revision mismatch, with a bounded delay and without widening the query.
+            const bool revision_mismatch = function_page.error().message.find("different revisions") !=
+                                           std::string::npos;
+            if (revision_mismatch && std::chrono::steady_clock::now() < revision_retry_deadline) {
+                ++revision_retry_count;
+                std::this_thread::sleep_for(revision_retry_delay);
+                continue;
+            }
+            throw std::runtime_error("Unable to load the bounded function working set: " + function_page.error().message);
+        }
+        if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                *function_page, EnumerationKind::functions, 0U, function_working_set_page_size_);
+            !valid)
+            throw std::runtime_error("Function working-set page is invalid: " + valid.error().message);
+        auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&function_page->rows);
+        if (functions == nullptr)
+            throw std::runtime_error("Function working-set query returned the wrong row family");
+        query_state_.project_query = live_query;
+        query_state_.project_function_count = function_page->total_count;
+        query_state_.functions = std::move(*functions);
+        break;
+    }
+    span.attribute("recode.project.revision_mismatch_retry_count", static_cast<std::int64_t>(revision_retry_count));
     for (auto& function : query_state_.functions)
         apply_function_source_overlays(function);
 
@@ -65,7 +83,7 @@ void BackendService::refresh_model() {
     source_state_.materialized_function_ids.clear();
     source_state_.repository.clear_generated_global_symbols();
     query_state_.image_id = "image." + project_state_.descriptor.id;
-    listing_state_.listing_version = query->current_revision().value;
+    listing_state_.listing_version = query_state_.project_query->current_revision().value;
     span.attribute("recode.project.function_count", static_cast<std::int64_t>(query_state_.project_function_count));
     span.attribute("recode.project.function_working_set_count",
                    static_cast<std::int64_t>(query_state_.functions.size()));

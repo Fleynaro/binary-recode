@@ -1048,14 +1048,45 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 return generated_source_header_content(relative_path, query, generic_layout);
             },
         .global_entries =
-            [this, query, include_global_entries,
+            [this, query, include_global_entries, selected_generated_file_path,
              selected_layout = selected_generated_layout ? std::addressof(*selected_generated_layout) : nullptr](
                 std::string_view path) {
-                if (!include_global_entries || selected_layout == nullptr || selected_layout->relative_path.empty())
+                if (!include_global_entries)
                     return JsonValue::Array{};
-                const auto& layout = *selected_layout;
+                std::optional<core::GeneratedSourceFile> synthetic_definition_layout;
+                const core::GeneratedSourceFile* layout_pointer = selected_layout;
                 auto normalized_path = std::string{path};
                 std::ranges::replace(normalized_path, '\\', '/');
+                if (layout_pointer == nullptr && query != nullptr && selected_generated_file_path &&
+                    std::filesystem::path{*selected_generated_file_path}.extension() == ".cpp") {
+                    auto declaration_path = std::filesystem::path{*selected_generated_file_path};
+                    declaration_path.replace_extension(".h");
+                    if (core::generated_global_definition_relative_path(declaration_path.generic_string()).generic_string() ==
+                        *selected_generated_file_path) {
+                        const auto declaration = query->generated_source_file_by_path(declaration_path.generic_string());
+                        if (!declaration)
+                            throw RpcError{-32001, "Unable to resolve a global definition's declaration layout: " +
+                                                       declaration.error().message};
+                        if (declaration->has_value() &&
+                            declaration->value().kind == core::GeneratedSourceFileKind::header) {
+                            synthetic_definition_layout.emplace();
+                            synthetic_definition_layout->id = core::generated_source_file_identity(
+                                *selected_generated_file_path).id;
+                            synthetic_definition_layout->relative_path = *selected_generated_file_path;
+                            synthetic_definition_layout->kind = core::GeneratedSourceFileKind::implementation;
+                            for (const auto& member : declaration->value().members)
+                                if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                                    member.role == core::GeneratedSourceEntityRole::declaration)
+                                    synthetic_definition_layout->members.push_back(
+                                        {member.entity_kind, member.entity_id,
+                                         core::GeneratedSourceEntityRole::definition});
+                            layout_pointer = std::addressof(*synthetic_definition_layout);
+                        }
+                    }
+                }
+                if (layout_pointer == nullptr || layout_pointer->relative_path.empty())
+                    return JsonValue::Array{};
+                const auto& layout = *layout_pointer;
                 const auto expected_path = layout.relative_path;
                 if (normalized_path != expected_path && !normalized_path.ends_with("/" + expected_path))
                     return JsonValue::Array{};
@@ -1064,7 +1095,9 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 std::vector<std::string> file_global_ids;
                 for (const auto& member : layout.members) {
                     if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
-                        member.role != core::GeneratedSourceEntityRole::declaration)
+                        member.role != (layout.kind == core::GeneratedSourceFileKind::header
+                                            ? core::GeneratedSourceEntityRole::declaration
+                                            : core::GeneratedSourceEntityRole::definition))
                         continue;
                     file_global_ids.push_back(member.entity_id);
                 }
@@ -1106,7 +1139,8 @@ BackendSourceRpcService::source_map(const JsonValue& params, std::shared_ptr<con
                 const auto snapshot = query ? query->pinned_snapshot() : nullptr;
                 const auto metadata = snapshot ? cached_source_project_metadata(snapshot) : nullptr;
                 std::string source_override;
-                if (std::ranges::any_of(layout.members, [](const auto& member) {
+                if (layout.kind == core::GeneratedSourceFileKind::implementation ||
+                    std::ranges::any_of(layout.members, [](const auto& member) {
                         return member.entity_kind != core::GeneratedSourceEntityKind::global;
                     })) {
                     const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} /

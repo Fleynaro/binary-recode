@@ -4119,7 +4119,8 @@ TEST(DecompilerDatatests, OffcutReferencesResolveThroughDataSymbols) {
     expect_function_body_contains(result, "offcut", "read_sub((substruct *)0x10009c)");
     expect_function_body_contains(result, "offcut", "read_int((int32 *)0x10009c)");
     expect_function_body_contains(result, "offcut", "read_string(globstring)");
-    expect_function_body_contains(result, "offcut", "read_string((char *)0x1000aa)");
+    // Preserve the interior pointer's exact value while naming its containing global string.
+    expect_function_body_contains(result, "offcut", "read_string(globstring + 6)");
 }
 
 /// Exercises a constant string argument whose recovered pointee is a signed one-byte integer type.

@@ -3435,6 +3435,10 @@
         "relativePath": {
           "type": "string"
         },
+        "definitionPath": {
+          "description": "Generated definition implementation path owned by this global.",
+          "type": "string"
+        },
         "typeId": {
           "type": "string"
         }
@@ -3444,7 +3448,8 @@
         "name",
         "namespaceName",
         "typeId",
-        "relativePath"
+        "relativePath",
+        "definitionPath"
       ],
       "type": "object"
     },
