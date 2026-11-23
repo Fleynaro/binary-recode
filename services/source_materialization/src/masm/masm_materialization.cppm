@@ -19,7 +19,8 @@ struct ResolvedReference final {
     std::string link_name;
 };
 
-/// One captured instruction boundary. Bytes are retained as the fallback for syntax not safely rewritten to MASM.
+/// One captured instruction boundary. Assembly text is the source for MASM instruction emission; bytes validate
+/// the captured boundary and remain available for diagnostics, but are never emitted as instruction DB data.
 struct Instruction final {
     core::Address address;
     std::vector<std::uint8_t> bytes;
@@ -34,6 +35,8 @@ struct Function final {
     std::string display_name;
     std::string msvc_link_name;
     std::vector<Instruction> instructions;
+    /// Public source definitions participate in the MSVC link-name ABI; synthetic stubs remain local to this object.
+    bool public_definition{true};
 };
 
 /// Initialized global definition owned by one generated implementation file.
@@ -47,6 +50,8 @@ struct Global final {
     std::size_t storage_size{};
     bool zero_fill{};
     std::vector<ResolvedReference> references;
+    /// False for bounded local placeholders used only to keep unresolved referenced storage linkable.
+    bool public_definition{true};
 };
 
 /// All bounded source facts needed to materialize one `.cpp` file's `.asm` companion.
@@ -88,6 +93,9 @@ public:
         std::set<std::string, std::less<>> public_names;
         std::map<std::string, ReferenceKind, std::less<>> external_names;
         std::map<std::string, std::string, std::less<>> long_name_aliases;
+        const auto valid_definition_name = [](std::string_view name, bool public_definition) {
+            return public_definition ? valid_symbol(name) : valid_assembler_identifier(name);
+        };
         const auto register_assembler_name = [&long_name_aliases](std::string_view link_name) {
             auto name = assembler_name(link_name);
             if (name != link_name)
@@ -96,10 +104,10 @@ public:
         };
         std::ostringstream code;
         std::ostringstream data;
-        code << "; Generated MASM companion. Unresolved instruction encodings remain verbatim; runtime equivalence is not asserted.\n";
+        code << "; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         code << ".code\n";
         for (const auto& function : input.functions) {
-            if (!valid_symbol(function.msvc_link_name))
+            if (!valid_definition_name(function.msvc_link_name, function.public_definition))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
                     "A function definition has no valid MSVC decorated linker name: " + function.entity_id));
@@ -109,8 +117,13 @@ public:
                     core::DiagnosticCode::conflict,
                     "Multiple definitions resolve to the same MSVC decorated name: " + function.msvc_link_name));
 
-            code << "ALIGN 16\nPUBLIC " << assembler_link_name << '\n'
-                 << assembler_link_name << " PROC\n";
+            code << "ALIGN 16\n";
+            if (function.public_definition)
+                code << "PUBLIC " << assembler_link_name << '\n';
+            code << assembler_link_name << " PROC";
+            if (!function.public_definition)
+                code << " PRIVATE";
+            code << '\n';
             if (function.instructions.empty()) {
                 // The initial fallback prioritizes object-file compileability. Empty capture still gets a valid,
                 // intentionally non-equivalent body so one unavailable listing range cannot suppress the file.
@@ -132,12 +145,17 @@ public:
                 code << label_for(instruction.address) << ":\n";
                 const bool local_branch_target = instruction.branch_target &&
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
-                const auto symbolic = symbolic_instruction(instruction, local_branch_target);
-                if (symbolic.empty())
-                    write_bytes(code, instruction.bytes);
-                else
-                    code << symbolic << '\n';
-                code << "; " << safe_comment(instruction.assembly) << '\n';
+                const auto rendered = render_instruction(instruction, local_branch_target);
+                if (!rendered) {
+                    // Listing records can retain instruction boundaries without decoded text. Keep the companion
+                    // assemblable and make the loss explicit rather than falling back to instruction DB bytes.
+                    code << "NOP ; missing listing text at " << address_text(instruction.address) << '\n';
+                    output.diagnostics.push_back("Missing decoded instruction text at " +
+                                                 address_text(instruction.address) + " in " + function.entity_id +
+                                                 "; emitted NOP for compileability.");
+                } else {
+                    code << *rendered << '\n';
+                }
                 if (instruction.branch_target)
                     code << "; branch target " << label_for(*instruction.branch_target) << '\n';
                 for (const auto& reference : instruction.references) {
@@ -152,7 +170,7 @@ public:
         if (!input.globals.empty()) {
             data << ".data\n";
             for (const auto& global : input.globals) {
-                if (!valid_symbol(global.msvc_link_name))
+                if (!valid_definition_name(global.msvc_link_name, global.public_definition))
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::unsupported,
                         "A global definition has no valid MSVC decorated linker name: " + global.entity_id));
@@ -168,8 +186,10 @@ public:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::unsupported,
                         "A global initializer is incomplete or has an unknown storage extent: " + global.entity_id));
-                data << "ALIGN " << global.alignment << "\nPUBLIC " << assembler_link_name << '\n'
-                     << assembler_link_name << " LABEL BYTE\n";
+                data << "ALIGN " << global.alignment << '\n';
+                if (global.public_definition)
+                    data << "PUBLIC " << assembler_link_name << '\n';
+                data << assembler_link_name << " LABEL BYTE\n";
                 if (global.zero_fill)
                     write_zero_fill(data, global.storage_size);
                 else
@@ -185,7 +205,7 @@ public:
 
         std::ostringstream assembly;
         assembly << "; Generated companion for " << safe_comment(input.implementation_relative_path) << ".\n";
-        assembly << "; Known direct references use MSVC symbols; other analyzed bytes are preserved with DB directives.\n";
+        assembly << "; Function bodies use decoded MASM instructions; global initializer storage uses DB directives.\n";
         // MSVC decorated names are case-sensitive; MASM otherwise folds identifiers to uppercase.
         assembly << "OPTION CASEMAP:NONE\n";
         if (!long_name_aliases.empty()) {
@@ -209,8 +229,9 @@ public:
         if (output.content.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));
-        // Diagnostics describe unresolved symbolization; those sites retain their original DB bytes, so they do
-        // not introduce unresolved assembler/linker symbols and do not make the generated source unassemblable.
+        // Diagnostics report references whose database facts did not provide a decorated identity. Their listing
+        // operands remain as decoded numeric values; callers can inspect these diagnostics without hiding bytes in
+        // an instruction DB fallback.
         output.compile_ready = true;
         return output;
     }
@@ -267,47 +288,149 @@ private:
         return std::ranges::find(branches, value) != branches.end();
     }
 
-    [[nodiscard]] static std::string symbolic_instruction(const Instruction& instruction,
-                                                          bool local_branch_target) {
-        auto operation = mnemonic(instruction.assembly);
+    [[nodiscard]] static std::optional<std::string> render_instruction(const Instruction& instruction,
+                                                                       bool local_branch_target) {
+        const auto first = instruction.assembly.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos)
+            return std::nullopt;
+        auto result = instruction.assembly.substr(first);
+        const auto comment = result.find_first_of(";#");
+        if (comment != std::string::npos)
+            result.resize(comment);
+        while (!result.empty() && std::isspace(static_cast<unsigned char>(result.back())) != 0)
+            result.pop_back();
+        if (result.empty())
+            return std::nullopt;
+
+        auto operation = mnemonic(result);
         std::string normalized_mnemonic{operation};
         std::ranges::transform(normalized_mnemonic, normalized_mnemonic.begin(), [](unsigned char character) {
             return static_cast<char>(std::toupper(character));
         });
+        if (const auto suffix = normalized_mnemonic.find('.'); suffix != std::string::npos) {
+            const auto prefix = normalized_mnemonic.substr(suffix + 1U);
+            if (prefix == "LOCK" || prefix == "REP" || prefix == "REPE" || prefix == "REPNE") {
+                const auto base = normalized_mnemonic.substr(0U, suffix);
+                const bool string_instruction = prefix != "LOCK" &&
+                    (base == "MOVSB" || base == "MOVSW" || base == "MOVSD" || base == "MOVSQ" ||
+                     base == "STOSB" || base == "STOSW" || base == "STOSD" || base == "STOSQ" ||
+                     base == "LODSB" || base == "LODSW" || base == "LODSD" || base == "LODSQ" ||
+                     base == "SCASB" || base == "SCASW" || base == "SCASD" || base == "SCASQ" ||
+                     base == "CMPSB" || base == "CMPSW" || base == "CMPSD" || base == "CMPSQ" ||
+                     base == "INSB" || base == "INSW" || base == "INSD" || base == "OUTSB" ||
+                     base == "OUTSW" || base == "OUTSD");
+                const auto normalized_line = prefix + " " + base;
+                result.replace(0U, string_instruction ? result.size() : operation.size(), normalized_line);
+                operation = mnemonic(result);
+                normalized_mnemonic = std::string{operation};
+            }
+        }
+        const auto mnemonic_end = static_cast<std::size_t>(operation.data() - std::string_view{result}.data()) +
+                                  operation.size();
+        const auto operand_start = result.find_first_not_of(" \t", mnemonic_end);
+        const auto has_operands = operand_start != std::string::npos;
+
         if (local_branch_target && instruction.branch_target &&
             (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
              is_conditional_branch(normalized_mnemonic)))
             return normalized_mnemonic + " " + label_for(*instruction.branch_target);
 
-        const auto function = std::ranges::find_if(instruction.references, [](const auto& reference) {
-            return reference.kind == ReferenceKind::function && valid_symbol(reference.link_name);
-        });
-        if ((normalized_mnemonic == "CALL" || normalized_mnemonic == "CALLQ") &&
-            function != instruction.references.end())
-            return "CALL " + assembler_name(function->link_name);
+        if ((normalized_mnemonic == "CALL" || normalized_mnemonic == "CALLQ") && has_operands) {
+            const auto function = std::ranges::find_if(instruction.references, [](const auto& reference) {
+                return reference.kind == ReferenceKind::function && valid_symbol(reference.link_name);
+            });
+            if (function != instruction.references.end())
+                result.replace(operand_start, std::string::npos, assembler_name(function->link_name));
+        }
 
-        const auto global = std::ranges::find_if(instruction.references, [](const auto& reference) {
-            return reference.kind == ReferenceKind::global && valid_symbol(reference.link_name);
-        });
-        if (global != instruction.references.end()) {
-            const auto open = instruction.assembly.find('[');
-            const auto close = open == std::string::npos ? std::string::npos : instruction.assembly.find(']', open + 1U);
-            if (open != std::string::npos && close != std::string::npos) {
-                const auto expression = std::string_view{instruction.assembly}.substr(open + 1U, close - open - 1U);
-                if (expression.find_first_of("+-*,") == std::string_view::npos) {
-                    std::string result{instruction.assembly};
-                    result.replace(open + 1U, close - open - 1U, assembler_name(global->link_name));
-                    return result;
+        for (const auto& reference : instruction.references) {
+            if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
+                replace_address_literal(result, reference.target.offset, label_for(reference.target));
+            else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global) &&
+                     valid_symbol(reference.link_name))
+                replace_address_literal(result, reference.target.offset, assembler_name(reference.link_name));
+        }
+        if (local_branch_target && instruction.branch_target &&
+            (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
+             is_conditional_branch(normalized_mnemonic)))
+            replace_address_literal(result, instruction.branch_target->offset, label_for(*instruction.branch_target));
+
+        // Ghidra listing uses C-style 0xNN literals. MASM requires H-suffix literals and a leading zero when
+        // the first hexadecimal digit is A-F. Convert only complete numeric tokens, preserving other text.
+        for (std::size_t cursor{}; (cursor = result.find("0x", cursor)) != std::string::npos;) {
+            const auto begin = cursor + 2U;
+            auto end = begin;
+            while (end < result.size() && std::isxdigit(static_cast<unsigned char>(result[end])) != 0)
+                ++end;
+            if (end == begin) {
+                cursor = begin;
+                continue;
+            }
+            const bool token_end = end == result.size() ||
+                !(std::isalnum(static_cast<unsigned char>(result[end])) != 0 || result[end] == '_');
+            if (!token_end) {
+                cursor = end;
+                continue;
+            }
+            std::string literal = result.substr(begin, end - begin);
+            std::ranges::transform(literal, literal.begin(), [](unsigned char character) {
+                return static_cast<char>(std::toupper(character));
+            });
+            if (literal.front() >= 'A' && literal.front() <= 'F')
+                literal.insert(literal.begin(), '0');
+            literal.push_back('h');
+            result.replace(cursor, end - cursor, literal);
+            cursor += literal.size();
+        }
+
+        if (mnemonic(result).empty())
+            return std::nullopt;
+        return result;
+    }
+
+    static void replace_address_literal(std::string& text, std::uint64_t address, std::string_view symbol) {
+        const auto digits = hex(address);
+        auto hex_value = digits;
+        if (!hex_value.empty() && hex_value.front() >= 'A' && hex_value.front() <= 'F')
+            hex_value.insert(hex_value.begin(), '0');
+        const std::array spellings{std::string{"0x"} + digits, std::string{"0X"} + digits, hex_value + "h",
+                                   hex_value + "H"};
+        for (const auto& spelling : spellings) {
+            for (std::size_t position{}; (position = text.find(spelling, position)) != std::string::npos;) {
+                const auto end = position + spelling.size();
+                const bool left_boundary = position == 0U ||
+                    !(std::isalnum(static_cast<unsigned char>(text[position - 1U])) != 0 || text[position - 1U] == '_');
+                const bool right_boundary = end == text.size() ||
+                    !(std::isalnum(static_cast<unsigned char>(text[end])) != 0 || text[end] == '_');
+                if (left_boundary && right_boundary) {
+                    text.replace(position, spelling.size(), symbol);
+                    position += symbol.size();
+                } else {
+                    position = end;
                 }
             }
         }
-        return {};
     }
 
     [[nodiscard]] static bool valid_symbol(std::string_view name) noexcept {
         if (name.empty() || name.size() > 4096U)
             return false;
         return std::ranges::all_of(name, [](unsigned char character) {
+            return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                   (character >= '0' && character <= '9') || character == '_' || character == '@' ||
+                   character == '?' || character == '$';
+        });
+    }
+
+    [[nodiscard]] static bool valid_assembler_identifier(std::string_view name) noexcept {
+        if (name.empty() || name.size() > 4096U)
+            return false;
+        const auto first = static_cast<unsigned char>(name.front());
+        const bool valid_first = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+                                 first == '_' || first == '@' || first == '?' || first == '$';
+        if (!valid_first)
+            return false;
+        return std::ranges::all_of(name.substr(1U), [](unsigned char character) {
             return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
                    (character >= '0' && character <= '9') || character == '_' || character == '@' ||
                    character == '?' || character == '$';
@@ -395,7 +518,7 @@ private:
             return;
         if (!valid_symbol(reference.link_name)) {
             diagnostics.push_back("Reference at " + address_text(reference.target) +
-                                  " has no valid MSVC decorated name; its analyzed bytes remain unchanged.");
+                                  " has no valid MSVC decorated name; its decoded listing operand remains numeric.");
             return;
         }
         const auto assembler_link_name = assembler_name(reference.link_name);

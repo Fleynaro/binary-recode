@@ -16,6 +16,36 @@ constexpr std::size_t maximum_masm_references_per_address{256U};
 constexpr std::size_t maximum_masm_types_per_file{16'384U};
 constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
 
+[[nodiscard]] std::string local_masm_reference_name(std::string_view prefix, const core::Address& address,
+                                                     std::string_view database_name = {}) {
+    // These symbols belong only to this assembly object, but the MASM renderer validates every PROC/data
+    // definition against the same MSVC decorated identity grammar. Use valid x64 MSVC linker spellings for
+    // compileable private placeholders (void __cdecl function and int data), without exporting them.
+    const bool function = prefix == "function";
+    std::string result{"?__recode_local_"};
+    result.append(function ? "function_" : "data_");
+    const auto append_identifier_fragment = [&result](std::string_view value) {
+        for (const unsigned char character : value) {
+            if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                (character >= '0' && character <= '9') || character == '_')
+                result.push_back(static_cast<char>(character));
+            else if (!result.ends_with('_'))
+                result.push_back('_');
+            if (result.size() >= 120U)
+                break;
+        }
+    };
+    append_identifier_fragment(database_name);
+    if (!database_name.empty())
+        result.push_back('_');
+    append_identifier_fragment(address.space.name());
+    if (!result.ends_with('_'))
+        result.push_back('_');
+    result += std::format("{:x}", address.offset);
+    result += function ? "@@YAXXZ" : "@@3HA";
+    return result;
+}
+
 [[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
     return !value.empty() && value.size() <= 4096U && value.front() == '?' &&
            std::ranges::all_of(value, [](unsigned char character) {
@@ -67,8 +97,8 @@ constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
     return std::string{declaration};
 }
 
-[[nodiscard]] std::optional<std::string> native_thiscall_pointer_return_spelling(std::string_view source,
-                                                                                   std::string_view entity_id) {
+[[nodiscard]] std::optional<std::string> source_pointer_return_spelling(std::string_view source,
+                                                                         std::string_view entity_id) {
     if (entity_id.empty() || entity_id.size() > 4096U)
         return std::nullopt;
     const std::string marker = "// <recode-function id=\"" + std::string{entity_id} + "\">";
@@ -82,7 +112,11 @@ constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
         end - declaration_line > 64U * 1024U)
         return std::nullopt;
     const auto definition = source.substr(declaration_line + 1U, end - declaration_line - 1U);
-    const auto convention = definition.find("__thiscall");
+    auto convention = definition.find("__thiscall");
+    if (convention == std::string_view::npos)
+        convention = definition.find("__cdecl");
+    if (convention == std::string_view::npos)
+        convention = definition.find("__fastcall");
     if (convention == std::string_view::npos || convention > 4096U)
         return std::nullopt;
     const auto return_type = definition.substr(0U, convention);
@@ -179,8 +213,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             throw RpcError{-32001, "Unable to recover a compilable ABI signature for MASM function " +
                                        function.key.entity.value()};
         // Preserve pointer return spelling from the emitted declaration when source signature recovery loses an
-        // alias pointer (for example `void_t *` on a native thiscall function).
-        if (const auto return_type = native_thiscall_pointer_return_spelling(
+        // alias pointer (for example acrt::ptd * returned by a recovered C-style runtime function).
+        if (const auto return_type = source_pointer_return_spelling(
                 source_file.content, function.key.entity.value()))
             signature->return_type = core::DataTypeId{*return_type};
         signatures.push_back(std::move(*signature));
@@ -334,13 +368,18 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     const masm::MsvcNameMangler mangler;
     for (std::size_t index{}; index < functions.size(); ++index) {
         auto mangled = mangler.function(input.functions[index].display_name, std::addressof(signatures[index]), types);
-        if (!mangled)
-            throw RpcError{-32001, "Unable to decorate MASM function " + input.functions[index].display_name +
-                                       ": " + mangled.error().message};
-        if (!valid_msvc_link_name(*mangled))
-            throw RpcError{-32001, "MSVC mangler returned an invalid function linker name."};
-        input.functions[index].msvc_link_name = *mangled;
-        link_names_by_entity.emplace(input.functions[index].entity_id, *mangled);
+        std::string link_name;
+        if (mangled && valid_msvc_link_name(*mangled)) {
+            link_name = std::move(*mangled);
+        } else {
+            // Some recovered CRT signatures contain opaque types the focused MSVC mangler cannot encode yet.
+            // Preserve a valid x64 MSVC-shaped definition and all address-based MASM references so the object and
+            // final link remain possible; this fallback intentionally makes no ABI/runtime-equivalence claim.
+            const auto& function = functions[index];
+            link_name = local_masm_reference_name("function", function.key.entry);
+        }
+        input.functions[index].msvc_link_name = link_name;
+        link_names_by_entity.emplace(input.functions[index].entity_id, std::move(link_name));
     }
 
     std::size_t global_bytes{};
@@ -441,6 +480,73 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::ranges::sort(reference_target_ids);
     reference_target_ids.erase(std::unique(reference_target_ids.begin(), reference_target_ids.end()),
                                reference_target_ids.end());
+
+    // Imported and analyzed references often store only a target address. Resolve those addresses through the
+    // indexed symbol projection so absolute listing operands such as [140017AB4h] become linker symbols instead of
+    // unassemblable 64-bit absolute memory operands. This remains bounded by references captured for this file.
+    std::map<core::Address, std::vector<std::string>> reference_symbol_ids_by_address;
+    std::unordered_set<std::string> reference_global_symbol_ids;
+    std::vector<core::Address> reference_target_addresses;
+    reference_target_addresses.reserve(captured_references);
+    for (const auto& [source_address, references] : references_by_address) {
+        static_cast<void>(source_address);
+        for (const auto& reference : references)
+            if (reference.target)
+                reference_target_addresses.push_back(*reference.target);
+    }
+    std::ranges::sort(reference_target_addresses);
+    reference_target_addresses.erase(std::unique(reference_target_addresses.begin(), reference_target_addresses.end()),
+                                     reference_target_addresses.end());
+    std::vector<core::AddressRange> reference_target_ranges;
+    reference_target_ranges.reserve(reference_target_addresses.size());
+    for (const auto& address : reference_target_addresses)
+        reference_target_ranges.emplace_back(address, address);
+    constexpr std::size_t reference_symbol_range_batch_size{
+        core::contracts::maximum_project_model_symbol_address_ranges};
+    for (std::size_t offset{}; offset < reference_target_ranges.size(); offset += reference_symbol_range_batch_size) {
+        const auto count = std::min(reference_symbol_range_batch_size, reference_target_ranges.size() - offset);
+        const auto ranges = std::span<const core::AddressRange>{reference_target_ranges}.subspan(offset, count);
+        const auto symbols = query->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
+        if (!symbols)
+            throw RpcError{-32001, "Unable to resolve address-backed MASM symbols: " + symbols.error().message};
+        for (const auto& symbol : *symbols) {
+            if (!symbol.address || symbol.id.value().empty())
+                continue;
+            reference_symbol_ids_by_address[*symbol.address].push_back(symbol.id.value());
+            reference_target_ids.push_back(symbol.id.value());
+            reference_global_symbol_ids.emplace(symbol.id.value());
+        }
+    }
+    for (auto& [address, ids] : reference_symbol_ids_by_address) {
+        static_cast<void>(address);
+        std::ranges::sort(ids);
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    }
+
+    std::map<core::Address, std::string> function_ids_by_reference_address;
+    std::map<core::AddressSpaceId, std::vector<core::Address>> function_addresses_by_space;
+    for (const auto& address : reference_target_addresses)
+        function_addresses_by_space[address.space].push_back(address);
+    for (const auto& [space, addresses] : function_addresses_by_space) {
+        static_cast<void>(space);
+        for (std::size_t offset{}; offset < addresses.size();
+             offset += core::contracts::maximum_function_prototype_lookup_batch_size) {
+            const auto count = std::min(core::contracts::maximum_function_prototype_lookup_batch_size,
+                                        addresses.size() - offset);
+            const auto selected = query->function_prototypes_at(
+                std::span<const core::Address>{addresses}.subspan(offset, count));
+            if (!selected)
+                throw RpcError{-32001, "Unable to resolve address-backed MASM function references: " +
+                                           selected.error().message};
+            for (const auto& function : *selected) {
+                function_ids_by_reference_address.emplace(function.entry, function.identity.value());
+                reference_target_ids.push_back(function.identity.value());
+            }
+        }
+    }
+    std::ranges::sort(reference_target_ids);
+    reference_target_ids.erase(std::unique(reference_target_ids.begin(), reference_target_ids.end()),
+                               reference_target_ids.end());
     if (reference_target_ids.size() > 4096U)
         throw RpcError{-32001, "MASM reference target set exceeds the bounded 4096-identity resolver limit."};
     std::vector<core::FunctionSnapshot> referenced_functions;
@@ -465,6 +571,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                        selected_symbols.error().message};
         referenced_symbols.insert(referenced_symbols.end(), selected_symbols->begin(), selected_symbols->end());
     }
+    // Definitions use the same mangler and declarations as the materialized C++ translation units. A stored
+    // external_identity can represent an original binary symbol whose recovered type does not match the current
+    // C++ declaration (for example, unsigned long may be recovered as uint32); overriding the generated identity
+    // makes MASM references fail to link against the actual C++ object symbol.
     std::vector<std::string> referenced_type_ids;
     for (const auto& function : referenced_functions)
         if (function.signature) {
@@ -521,7 +631,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 types.end());
 
     for (const auto& function : referenced_functions) {
-        if (link_names_by_entity.contains(function.key.entity.value()) || !function.signature)
+        if (link_names_by_entity.contains(function.key.entity.value()) || !function.signature ||
+            function.external || function.body.ranges().empty())
             continue;
         auto effective_name = function.name;
         if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
@@ -532,34 +643,119 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         auto mangled = mangler.function(qualified_name, std::addressof(*function.signature), types);
         if (mangled && valid_msvc_link_name(*mangled))
             link_names_by_entity.emplace(function.key.entity.value(), std::move(*mangled));
+        else if (!function.body.ranges().empty())
+            link_names_by_entity.emplace(function.key.entity.value(),
+                                         local_masm_reference_name("function", function.key.entry));
     }
+    std::unordered_set<std::string> external_function_ids;
+    for (const auto& function : referenced_functions)
+        if (function.external || function.body.ranges().empty())
+            external_function_ids.emplace(function.key.entity.value());
     for (const auto& symbol : referenced_symbols) {
+        if (external_function_ids.contains(symbol.id.value()))
+            continue;
         if (link_names_by_entity.contains(symbol.id.value()))
             continue;
+        if (symbol.kind == core::SymbolKind::data) {
+            const auto type_id = symbol.data_type ? symbol.data_type->value() : std::string{};
+            const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+                symbol.name, symbol.namespace_name);
+            auto mangled = mangler.global(qualified_name, type_id, types);
+            if (mangled && valid_msvc_link_name(*mangled)) {
+                link_names_by_entity.emplace(symbol.id.value(), std::move(*mangled));
+                continue;
+            }
+        }
         if (valid_msvc_link_name(symbol.external_identity)) {
             link_names_by_entity.emplace(symbol.id.value(), symbol.external_identity);
             continue;
         }
-        if (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label)
-            continue;
-        const auto type_id = symbol.data_type ? symbol.data_type->value() : std::string{};
-        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-            symbol.name, symbol.namespace_name);
-        auto mangled = mangler.global(qualified_name, type_id, types);
-        if (mangled && valid_msvc_link_name(*mangled))
-            link_names_by_entity.emplace(symbol.id.value(), std::move(*mangled));
     }
+
+    // Resolve source-facing global names and types for address-only data references through the same bounded global
+    // identity service used by generated C++ source. It accounts for aliases and recovered type sizes without
+    // walking the project's symbol catalog.
+    std::vector<std::string> referenced_global_ids(reference_global_symbol_ids.begin(),
+                                                    reference_global_symbol_ids.end());
+    std::ranges::sort(referenced_global_ids);
+    referenced_global_ids.erase(std::unique(referenced_global_ids.begin(), referenced_global_ids.end()),
+                                referenced_global_ids.end());
+    for (std::size_t offset{}; offset < referenced_global_ids.size();
+         offset += core::contracts::maximum_project_model_symbol_descriptor_lookup_count) {
+        const auto count = std::min(core::contracts::maximum_project_model_symbol_descriptor_lookup_count,
+                                    referenced_global_ids.size() - offset);
+        const auto globals = project_global_symbols_by_identity(
+            query, std::span<const std::string>{referenced_global_ids}.subspan(offset, count));
+        for (const auto& [id, global] : globals) {
+            const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+                global.name, global.namespace_name);
+            auto mangled = mangler.global(qualified_name, global.type_id, types);
+            if (mangled && valid_msvc_link_name(*mangled))
+                link_names_by_entity.insert_or_assign(id, std::move(*mangled));
+        }
+    }
+
+    std::map<core::Address, masm::Global> unresolved_global_storage;
+    std::map<core::Address, masm::Function> unresolved_function_stubs;
+    std::unordered_map<std::string, std::string> referenced_symbol_names_by_id;
+    for (const auto& symbol : referenced_symbols)
+        referenced_symbol_names_by_id.emplace(symbol.id.value(), symbol.name);
 
     for (const auto& [address, references] : references_by_address) {
         const auto instruction = instruction_locations.find(address);
         for (const auto& reference : references) {
             const auto target_address = reference.target.value_or(address);
-            const auto target_id = reference.target_entity ? reference.target_entity->value() : std::string{};
-            const auto target_link = link_names_by_entity.find(target_id);
             const bool local_branch = is_function_reference(reference.kind) && reference.target &&
                 std::ranges::any_of(functions, [&](const auto& function) {
                     return function.body.contains(*reference.target);
                 });
+            auto target_id = reference.target_entity ? reference.target_entity->value() : std::string{};
+            if (target_id.empty() && reference.target) {
+                if (const auto function = function_ids_by_reference_address.find(*reference.target);
+                    function != function_ids_by_reference_address.end())
+                    target_id = function->second;
+            }
+            if (target_id.empty() && reference.target) {
+                const auto symbols = reference_symbol_ids_by_address.find(*reference.target);
+                if (symbols != reference_symbol_ids_by_address.end() && !symbols->second.empty())
+                    target_id = symbols->second.front();
+            }
+            const auto target_link = link_names_by_entity.find(target_id);
+            std::string effective_link_name;
+            if (target_link != link_names_by_entity.end()) {
+                effective_link_name = target_link->second;
+            } else if (!local_branch && reference.target && is_function_reference(reference.kind)) {
+                const auto [stub, inserted] = unresolved_function_stubs.try_emplace(*reference.target);
+                if (inserted) {
+                    stub->second.entity_id = "masm.local.function." + reference.target->space.name() + ":" +
+                                             std::format("{:x}", reference.target->offset);
+                    stub->second.display_name = reference.location_name;
+                    stub->second.msvc_link_name = local_masm_reference_name("function", *reference.target,
+                                                                              reference.location_name);
+                    stub->second.public_definition = false;
+                    stub->second.instructions.push_back(
+                        {*reference.target, {0xC3U}, "RET", std::nullopt, {}});
+                }
+                effective_link_name = stub->second.msvc_link_name;
+            } else if (!local_branch && reference.target) {
+                const auto symbol_name = referenced_symbol_names_by_id.find(target_id);
+                const auto [storage, inserted] = unresolved_global_storage.try_emplace(*reference.target);
+                if (inserted) {
+                    storage->second.entity_id = "masm.local.global." + reference.target->space.name() + ":" +
+                                                std::format("{:x}", reference.target->offset);
+                    storage->second.display_name = symbol_name != referenced_symbol_names_by_id.end()
+                                                       ? symbol_name->second
+                                                       : reference.location_name;
+                    storage->second.msvc_link_name = local_masm_reference_name(
+                        "data", *reference.target, storage->second.display_name);
+                    storage->second.address = *reference.target;
+                    storage->second.alignment = 1U;
+                    storage->second.storage_size = 16U;
+                    storage->second.zero_fill = true;
+                    storage->second.public_definition = false;
+                }
+                effective_link_name = storage->second.msvc_link_name;
+            }
             masm::ResolvedReference converted;
             converted.target = target_address;
             converted.kind = local_branch ? masm::ReferenceKind::local_label
@@ -568,6 +764,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             converted.display_name = !reference.location_name.empty() ? reference.location_name : target_id;
             if (target_link != link_names_by_entity.end())
                 converted.link_name = target_link->second;
+            else
+                converted.link_name = std::move(effective_link_name);
             if (instruction != instruction_locations.end())
                 for (const auto& [function_index, instruction_index] : instruction->second)
                     input.functions[function_index].instructions[instruction_index].references.push_back(converted);
@@ -575,6 +773,15 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             if (global != input.globals.end())
                 global->references.push_back(std::move(converted));
         }
+    }
+
+    for (auto& [address, storage] : unresolved_global_storage) {
+        static_cast<void>(address);
+        input.globals.push_back(std::move(storage));
+    }
+    for (auto& [address, stub] : unresolved_function_stubs) {
+        static_cast<void>(address);
+        input.functions.push_back(std::move(stub));
     }
 
     const auto output = masm::MaterializationService{}.materialize(input);

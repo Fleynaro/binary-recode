@@ -4,8 +4,8 @@ This directory contains the database-free MSVC MASM companion renderer. Runtime 
 
 ## Files and navigation
 
-- [`masm_materialization.cppm`](masm_materialization.cppm) validates bounded function/global inputs, emits `PUBLIC` and `EXTERN` declarations using supplied MSVC decorated names, writes captured instruction/global bytes as MASM `DB` directives, creates deterministic instruction labels, and returns diagnostics and readiness.
-- [`msvc_name_mangler.cppm`](msvc_name_mangler.cppm) derives ordinary MSVC x64 free-function, public non-static method, and external global names from the exact emitted C++ spelling and supported canonical type descriptors. Unknown types and ABI forms fail closed.
+- [`masm_materialization.cppm`](masm_materialization.cppm) validates bounded function/global inputs, translates decoded listing mnemonics and operands into real MASM instructions, replaces resolved address operands with decorated symbols or local labels, emits `PUBLIC`/`EXTERN` declarations, and writes initialized global bytes as MASM data directives.
+- [`msvc_name_mangler.cppm`](msvc_name_mangler.cppm) derives ordinary MSVC x64 free-function, public non-static method, and external global names from the exact emitted C++ spelling and supported canonical type descriptors. Runtime uses a valid synthetic MSVC-shaped name only when an opaque recovered function ABI cannot be encoded, and marks local reference stubs private.
 - Parent C++ renderer: [`../cpp/README.md`](../cpp/README.md).
 - Parent implementation tree: [`../README.md`](../README.md).
 - Service target: [`../../CMakeLists.txt`](../../CMakeLists.txt).
@@ -14,7 +14,7 @@ This directory contains the database-free MSVC MASM companion renderer. Runtime 
 
 ## Current compileability scope
 
-The renderer preserves captured bytes as `DB` directives by default. It rewrites only supported direct calls, bracketed global references, and branches whose target is inside the captured function; other instructions keep their original bytes. This keeps uncertain forms assemblable without guessing operands. Successful assembly/linking is compileability evidence only and makes no runtime-equivalence claim. Missing MSVC decorated identities and incomplete instruction/global snapshots produce explicit errors or readiness diagnostics rather than invented identities or bytes.
+Function bodies are rendered from decoded listing text, never from instruction-byte `DB` fallbacks. Resolved direct calls, global address operands, and in-body branches use decorated symbols or labels. `0x` constants are converted to MASM hexadecimal literals. If one listing mnemonic is unavailable, the renderer emits a diagnostic `NOP` at that boundary so the file remains assemblable; this is explicitly non-equivalent. `DB` remains available for global initializer data and linker directives. Successful assembly/linking is compileability evidence only and makes no runtime-equivalence claim.
 
 ## Dependencies and build
 

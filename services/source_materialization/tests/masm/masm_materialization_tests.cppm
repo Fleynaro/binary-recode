@@ -66,11 +66,17 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 0B8h,2Ah,00h,00h,00h"), std::string::npos);
-    EXPECT_NE(output->content.find("0C3h"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
+    EXPECT_NE(output->content.find("RET\n"), std::string::npos);
     EXPECT_NE(output->content.find("PUBLIC ?g_health@@3HA"), std::string::npos);
     EXPECT_NE(output->content.find("DB 78h,56h,34h,12h"), std::string::npos);
     EXPECT_NE(output->content.find("beta => ?beta@@YAXXZ"), std::string::npos);
+    const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
+    const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
+    ASSERT_NE(function_begin, std::string::npos);
+    ASSERT_NE(function_end, std::string::npos);
+    EXPECT_EQ(output->content.substr(function_begin, function_end - function_begin).find("DB "),
+              std::string::npos);
     EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
 }
 
@@ -135,16 +141,92 @@ TEST(MasmMaterialization, EmitsKnownZeroFillWithoutInventingInitializedBytes) {
     EXPECT_NE(output->content.find("DB 904 DUP (0)"), std::string::npos);
 }
 
-TEST(MasmMaterialization, KeepsBranchesOutsideTheCapturedFunctionAsRawBytes) {
+TEST(MasmMaterialization, KeepsBranchesOutsideTheCapturedFunctionAsNumericOperands) {
     auto input = mixed_input();
     const core::Address external_target{core::AddressSpaceId{"ram"}, 0x140002000U};
     input.functions.front().instructions[1U].branch_target = external_target;
+    input.functions.front().instructions[1U].assembly = "JZ 140002000h";
 
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_EQ(output->content.find("JZ L_ram_140002000"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 74h,0F9h"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ 140002000h"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) {
+    auto input = mixed_input();
+    input.functions.front().instructions[0U].assembly = "MOV qword ptr [RSP + 0x8], RBX";
+    input.functions.front().instructions[0U].bytes = {0x48U, 0x89U, 0x5CU, 0x24U, 0x08U};
+    input.functions.front().instructions[1U].assembly = "JZ 0x140001000";
+    input.functions.front().instructions[2U].assembly = "CALL 0x140001100";
+    input.functions.front().instructions[3U].assembly = "MOV ECX, DWORD PTR [0x140003000]";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("MOV qword ptr [RSP + 8h], RBX"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
+    EXPECT_EQ(output->content.find("; MOV qword ptr"), std::string::npos);
+}
+
+TEST(MasmMaterialization, KeepsSyntheticReferencePlaceholdersLocalToTheAssemblyUnit) {
+    auto input = mixed_input();
+    auto& function = input.functions.front();
+    function.public_definition = false;
+    function.msvc_link_name = "?__recode_local_function_ram_140002000@@YAXXZ";
+    function.instructions = {{core::Address{core::AddressSpaceId{"ram"}, 0x140002000U}, {0xC3U}, "RET",
+                              std::nullopt, {}}};
+    auto& global = input.globals.front();
+    global.public_definition = false;
+    global.msvc_link_name = "?__recode_local_data_ram_140003000@@3HA";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("?__recode_local_data_ram_140003000@@3HA LABEL BYTE\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("?__recode_local_data_ram_140003000@@3HA\n?__recode_local_data_ram_140003000@@3HA LABEL"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC ?__recode_local_data_ram_140003000@@3HA"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN ?__recode_local_data_ram_140003000@@3HA"), std::string::npos);
+}
+
+TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefixes) {
+    auto input = mixed_input();
+    input.functions.front().instructions = {
+        {core::Address{core::AddressSpaceId{"ram"}, 0x140001000U}, {0xF0U, 0xFFU, 0x00U},
+         "INC.LOCK DWORD PTR [RAX]", std::nullopt, {}},
+        {core::Address{core::AddressSpaceId{"ram"}, 0x140001003U}, {0xF3U, 0xA4U}, "MOVSB.REP", std::nullopt, {}},
+        {core::Address{core::AddressSpaceId{"ram"}, 0x140001005U}, {0xF3U, 0xAAU}, "STOSB.REP RDI", std::nullopt,
+         {}}};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("LOCK INC DWORD PTR [RAX]"), std::string::npos);
+    EXPECT_NE(output->content.find("REP MOVSB"), std::string::npos);
+    EXPECT_NE(output->content.find("REP STOSB\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("REP STOSB RDI"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsAnExplicitNopForAnInstructionWithoutDecodedListingText) {
+    auto input = mixed_input();
+    input.functions.front().instructions[0U].assembly.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("NOP ; missing listing text at ram:0x140001000"), std::string::npos);
+    EXPECT_FALSE(output->diagnostics.empty());
+    const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
+    const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
+    ASSERT_NE(function_begin, std::string::npos);
+    ASSERT_NE(function_end, std::string::npos);
+    EXPECT_EQ(output->content.substr(function_begin, function_end - function_begin).find("DB "),
+              std::string::npos);
 }
 
 TEST(MasmMaterialization, EmitsCompileabilityStubForAnEmptyCapturedBody) {
@@ -242,6 +324,43 @@ TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellin
     ASSERT_TRUE(global) << global.error().message;
     EXPECT_EQ(*global, "?g@n@@3HA");
     EXPECT_FALSE(masm::MsvcNameMangler{}.function("n::unknown", nullptr, types));
+}
+
+TEST(MsvcNameMangler, PreservesGhidraWindowsUnsignedLongForCxxGlobalLinkage) {
+    core::DataTypeDescriptor type;
+    type.id = "ghidra:uint4:ulong";
+    type.name = "uint4";
+    type.source_name = "ulong";
+    type.kind = core::DataTypeKind::unsigned_integer;
+    type.size = 4U;
+    type.source_archive = "ghidra.gzf";
+
+    const std::array types{type};
+    const auto name = masm::MsvcNameMangler{}.global("MoveSmallXmm", type.id, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?MoveSmallXmm@@3KA");
+}
+
+TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) {
+    core::DataTypeDescriptor wchar_type;
+    wchar_type.id = "ghidra:wchar_t";
+    wchar_type.name = "wchar_t_";
+    wchar_type.source_name = "wchar_t_";
+    wchar_type.kind = core::DataTypeKind::unsigned_integer;
+    wchar_type.size = 2U;
+    wchar_type.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor array_type;
+    array_type.id = "ghidra:wchar_t[1]";
+    array_type.name = "wchar_t_[1]";
+    array_type.kind = core::DataTypeKind::array;
+    array_type.size = 2U;
+    array_type.element_type = wchar_type.id;
+
+    const std::array types{wchar_type, array_type};
+    const auto name = masm::MsvcNameMangler{}.global("acrt::wide_c_locale_string", array_type.id, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?wide_c_locale_string@acrt@@3PA_WA");
 }
 
 TEST(MsvcNameMangler, ReusesFunctionScopesForNamespacedAggregateParameters) {

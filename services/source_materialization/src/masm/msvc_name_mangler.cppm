@@ -299,11 +299,17 @@ private:
                 if (type->size == 8U) return use_or_record_back_reference("_J", context);
                 return std::nullopt;
             case core::DataTypeKind::unsigned_integer:
-                if (type->name == "wchar_t" || type->name == "wchar")
+                if (type->name == "wchar_t" || type->name == "wchar" || type->name == "wchar_t_" ||
+                    type->source_name == "wchar_t" || type->source_name == "wchar_t_" ||
+                    type->source_name == "wchar")
                     return use_or_record_back_reference("_W", context);
                 if (type->size == 1U) return "E";
                 if (type->size == 2U) return "G";
-                if (type->size == 4U) return type->name == "unsigned long" ? "K" : "I";
+                if (type->size == 4U)
+                    // Ghidra archives preserve Windows' distinct unsigned-long type under the spelling `ulong`.
+                    // The C++ source renderer intentionally emits that type as `unsigned long` on Windows, whose
+                    // MSVC code is K; encoding it as uint4/I makes MASM references miss the compiled C++ symbol.
+                    return type->name == "unsigned long" || type->source_name == "ulong" ? "K" : "I";
                 if (type->size == 8U) return use_or_record_back_reference("_K", context);
                 return std::nullopt;
             case core::DataTypeKind::floating_point:
