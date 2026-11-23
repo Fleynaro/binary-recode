@@ -97,7 +97,6 @@ public:
         };
         std::ostringstream code;
         std::ostringstream data;
-        code << "; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         code << ".code\n";
         for (const auto& function : input.functions) {
             if (!valid_definition_name(function.msvc_link_name, function.public_definition))
@@ -140,26 +139,34 @@ public:
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
                 std::vector<std::string_view> operand_symbols;
                 const auto rendered = render_instruction(instruction, local_branch_target, operand_symbols);
+                std::set<std::string, std::less<>> annotations;
+                for (const auto& reference : instruction.references) {
+                    if (reference.kind == ReferenceKind::local_label || reference.display_name.empty() ||
+                        reference.display_name.find('?') != std::string::npos ||
+                        reference.display_name.starts_with("Symbols:"))
+                        continue;
+                    annotations.emplace(safe_comment(reference.display_name));
+                }
+                for (const auto& annotation : annotations)
+                    code << "; " << annotation << '\n';
                 if (!rendered) {
                     // Listing records can retain instruction boundaries without decoded text. Keep the companion
                     // assemblable and make the loss explicit rather than falling back to instruction DB bytes.
-                    code << "NOP ; missing listing text at " << address_text(instruction.address) << '\n';
+                    code << "NOP\n";
                     output.diagnostics.push_back("Missing decoded instruction text at " +
                                                  address_text(instruction.address) + " in " + function.entity_id +
                                                  "; emitted NOP for compileability.");
                 } else {
                     code << *rendered << '\n';
                 }
-                if (instruction.branch_target)
-                    code << "; branch target " << label_for(*instruction.branch_target) << '\n';
                 for (const auto& reference : instruction.references) {
-                    code << "; " << safe_comment(reference_annotation(reference)) << '\n';
                     // ml64 records even an unused EXTERN in COFF. Analysis-only edges (e.g. a switch table
                     // described by an indexed image-relative displacement) do not create linker dependencies.
                     if (!valid_symbol(reference.link_name) ||
                         std::ranges::contains(operand_symbols, std::string_view{reference.link_name}))
                         add_external(reference, external_names, output.diagnostics);
                 }
+                code << '\n';
                 ++output.instruction_count;
             }
             code << assembler_link_name << " ENDP\n\n";
@@ -192,9 +199,7 @@ public:
                     write_zero_fill(data, global.storage_size);
                 else
                     write_bytes(data, global.bytes);
-                data << "; " << safe_comment(global.display_name) << " at " << address_text(global.address) << '\n';
                 for (const auto& reference : global.references) {
-                    data << "; " << safe_comment(reference_annotation(reference)) << '\n';
                     if (!valid_symbol(reference.link_name))
                         add_external(reference, external_names, output.diagnostics);
                 }
@@ -212,6 +217,7 @@ public:
                 continue;
             assembly << "EXTERN " << name << (kind == ReferenceKind::function ? ":PROC\n" : ":BYTE\n");
         }
+        assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
         if (!input.globals.empty())
             assembly << data.str();
@@ -483,14 +489,6 @@ private:
             output << "DB " << count << " DUP (0)\n";
             size -= count;
         }
-    }
-
-    [[nodiscard]] static std::string reference_annotation(const ResolvedReference& reference) {
-        if (!reference.link_name.empty())
-            return std::string{reference.display_name.empty() ? reference.link_name : reference.display_name} +
-                   " => " + reference.link_name;
-        return std::string{reference.display_name.empty() ? "unresolved reference" : reference.display_name} +
-               " => " + address_text(reference.target);
     }
 
     static void add_external(const ResolvedReference& reference,

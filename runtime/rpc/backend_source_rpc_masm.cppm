@@ -875,6 +875,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::unordered_map<std::string, std::string> referenced_symbol_names_by_id;
     for (const auto& symbol : referenced_symbols)
         referenced_symbol_names_by_id.emplace(symbol.id.value(), symbol.name);
+    std::unordered_map<std::string, std::string> readable_reference_names_by_id;
+    for (const auto& function : referenced_functions)
+        readable_reference_names_by_id.emplace(function.key.entity.value(), function_name(function));
+    const auto add_readable_global_name = [&](const GeneratedGlobalSymbol& global) {
+        readable_reference_names_by_id.insert_or_assign(
+            global.id, source::TypeRendering::source_qualified_function_name(global.name, global.namespace_name));
+    };
+    for (const auto& global : global_values)
+        add_readable_global_name(global);
+    for (const auto& [id, global] : referenced_globals_by_id) {
+        static_cast<void>(id);
+        add_readable_global_name(global);
+    }
 
     for (const auto& [address, references] : references_by_address) {
         const auto instruction = instruction_locations.find(address);
@@ -946,7 +959,12 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             converted.kind = local_branch ? masm::ReferenceKind::local_label
                                : (is_function_reference(reference.kind) ? masm::ReferenceKind::function
                                                                         : masm::ReferenceKind::global);
-            converted.display_name = !reference.location_name.empty() ? reference.location_name : target_id;
+            if (const auto readable = readable_reference_names_by_id.find(target_id);
+                readable != readable_reference_names_by_id.end())
+                converted.display_name = readable->second;
+            else if (!reference.location_name.empty() && reference.location_name.find('?') == std::string::npos &&
+                     !reference.location_name.starts_with("Symbols:"))
+                converted.display_name = reference.location_name;
             if (target_link != link_names_by_entity.end())
                 converted.link_name = target_link->second;
             else

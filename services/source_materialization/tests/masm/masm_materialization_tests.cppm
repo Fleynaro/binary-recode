@@ -30,11 +30,11 @@ namespace {
     function.instructions.push_back(
         {core::Address{entry.space, 0x140001007U}, {0xE8U, 0x00U, 0x00U, 0x00U, 0x00U}, "CALL 140001100h",
          std::nullopt,
-         {{core::Address{entry.space, 0x140001100U}, masm::ReferenceKind::function, "beta", "?beta@@YAXXZ"}}});
+         {{core::Address{entry.space, 0x140001100U}, masm::ReferenceKind::function, "ns::beta", "?beta@@YAXXZ"}}});
     function.instructions.push_back(
         {core::Address{entry.space, 0x14000100CU}, {0x8BU, 0x0DU, 0x00U, 0x00U, 0x00U, 0x00U},
          "MOV ECX, DWORD PTR [140003000h]", std::nullopt,
-         {{core::Address{entry.space, 0x140003000U}, masm::ReferenceKind::global, "g_health", "?g_health@@3HA"}}});
+         {{core::Address{entry.space, 0x140003000U}, masm::ReferenceKind::global, "ns::g_health", "?g_health@@3HA"}}});
     function.instructions.push_back(
         {core::Address{entry.space, 0x140001012U}, {0xC3U}, "RET", std::nullopt, {}});
     input.functions.push_back(std::move(function));
@@ -62,7 +62,8 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_NE(output->content.find("PUBLIC ?alpha@@YAHXZ"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
     EXPECT_NE(output->content.find("L_ram_140001000:"), std::string::npos);
-    EXPECT_NE(output->content.find("branch target L_ram_140001000"), std::string::npos);
+    EXPECT_EQ(output->content.find("branch target"), std::string::npos);
+    EXPECT_EQ(output->content.find("unresolved reference"), std::string::npos);
     EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
@@ -70,7 +71,11 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_NE(output->content.find("RET\n"), std::string::npos);
     EXPECT_NE(output->content.find("PUBLIC ?g_health@@3HA"), std::string::npos);
     EXPECT_NE(output->content.find("DB 78h,56h,34h,12h"), std::string::npos);
-    EXPECT_NE(output->content.find("beta => ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; ns::g_health\nMOV ECX, DWORD PTR [?g_health@@3HA]\n\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("=> ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(output->content.find("=> ?g_health@@3HA"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC\n\n\n\n; Generated MASM companion"), std::string::npos);
     const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
     const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
     ASSERT_NE(function_begin, std::string::npos);
@@ -124,7 +129,7 @@ TEST(MasmMaterialization, WritesEachReferenceAnnotationOnItsOwnBoundedLine) {
         begin = end + 1U;
     }
     EXPECT_LE(maximum_line_length, 512U);
-    EXPECT_NE(output->content.find("; external_target => ?external_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; external_target\n; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
 }
 
 /// A computed call may have both a static analysis flow edge and a real memory operand. Only the pointer
@@ -141,7 +146,7 @@ TEST(MasmMaterialization, DeclaresOnlyReferencesUsedByActualOperands) {
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("CALL QWORD PTR [?callback@@3P6AXXZEA]"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?callback@@3P6AXXZEA:BYTE"), std::string::npos);
-    EXPECT_NE(output->content.find("; beta => ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("; ns::beta\nCALL QWORD PTR [?callback@@3P6AXXZEA]\n\n"), std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ"), std::string::npos);
 }
 
@@ -237,7 +242,7 @@ TEST(MasmMaterialization, EmitsAnExplicitNopForAnInstructionWithoutDecodedListin
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("NOP ; missing listing text at ram:0x140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("L_ram_140001000:\nNOP\n\n"), std::string::npos);
     EXPECT_FALSE(output->diagnostics.empty());
     const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
     const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
