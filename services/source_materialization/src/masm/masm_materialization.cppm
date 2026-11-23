@@ -92,15 +92,8 @@ public:
         output.relative_path = relative_path.generic_string();
         std::set<std::string, std::less<>> public_names;
         std::map<std::string, ReferenceKind, std::less<>> external_names;
-        std::map<std::string, std::string, std::less<>> long_name_aliases;
         const auto valid_definition_name = [](std::string_view name, bool public_definition) {
             return public_definition ? valid_symbol(name) : valid_assembler_identifier(name);
-        };
-        const auto register_assembler_name = [&long_name_aliases](std::string_view link_name) {
-            auto name = assembler_name(link_name);
-            if (name != link_name)
-                long_name_aliases.try_emplace(std::string{link_name}, name);
-            return name;
         };
         std::ostringstream code;
         std::ostringstream data;
@@ -111,7 +104,7 @@ public:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
                     "A function definition has no valid MSVC decorated linker name: " + function.entity_id));
-            const auto assembler_link_name = register_assembler_name(function.msvc_link_name);
+            const auto assembler_link_name = assembler_name(function.msvc_link_name);
             if (!public_names.emplace(assembler_link_name).second)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict,
@@ -160,7 +153,7 @@ public:
                     code << "; branch target " << label_for(*instruction.branch_target) << '\n';
                 for (const auto& reference : instruction.references) {
                     code << "; " << safe_comment(reference_annotation(reference)) << '\n';
-                    add_external(reference, external_names, long_name_aliases, output.diagnostics);
+                    add_external(reference, external_names, output.diagnostics);
                 }
                 ++output.instruction_count;
             }
@@ -174,7 +167,7 @@ public:
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::unsupported,
                         "A global definition has no valid MSVC decorated linker name: " + global.entity_id));
-                const auto assembler_link_name = register_assembler_name(global.msvc_link_name);
+                const auto assembler_link_name = assembler_name(global.msvc_link_name);
                 if (!public_names.emplace(assembler_link_name).second)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::conflict,
@@ -197,7 +190,7 @@ public:
                 data << "; " << safe_comment(global.display_name) << " at " << address_text(global.address) << '\n';
                 for (const auto& reference : global.references) {
                     data << "; " << safe_comment(reference_annotation(reference)) << '\n';
-                    add_external(reference, external_names, long_name_aliases, output.diagnostics);
+                    add_external(reference, external_names, output.diagnostics);
                 }
                 ++output.global_count;
             }
@@ -208,14 +201,6 @@ public:
         assembly << "; Function bodies use decoded MASM instructions; global initializer storage uses DB directives.\n";
         // MSVC decorated names are case-sensitive; MASM otherwise folds identifiers to uppercase.
         assembly << "OPTION CASEMAP:NONE\n";
-        if (!long_name_aliases.empty()) {
-            assembly << "OPTION DOTNAME\n.drectve SEGMENT INFO\n";
-            for (const auto& [long_name, short_name] : long_name_aliases) {
-                write_linker_alias(assembly, long_name, short_name);
-                write_linker_alias(assembly, short_name, long_name);
-            }
-            assembly << ".drectve ENDS\n";
-        }
         for (const auto& [name, kind] : external_names) {
             if (public_names.contains(name))
                 continue;
@@ -252,18 +237,6 @@ private:
         std::ostringstream result;
         result << "recode_masm_" << std::uppercase << std::hex << std::setfill('0') << std::setw(16) << hash;
         return result.str();
-    }
-
-    static void write_linker_alias(std::ostringstream& output, std::string_view alias, std::string_view actual) {
-        constexpr std::size_t bytes_per_string{96U};
-        std::string directive{" /alternatename:"};
-        directive.append(alias);
-        directive.push_back('=');
-        directive.append(actual);
-        for (std::size_t offset{}; offset < directive.size(); offset += bytes_per_string) {
-            const auto count = std::min(bytes_per_string, directive.size() - offset);
-            output << "DB \"" << directive.substr(offset, count) << "\"\n";
-        }
     }
 
     [[nodiscard]] static std::string_view mnemonic(std::string_view assembly) noexcept {
@@ -512,7 +485,6 @@ private:
 
     static void add_external(const ResolvedReference& reference,
                              std::map<std::string, ReferenceKind, std::less<>>& external_names,
-                             std::map<std::string, std::string, std::less<>>& long_name_aliases,
                              std::vector<std::string>& diagnostics) {
         if (reference.kind == ReferenceKind::local_label)
             return;
@@ -522,8 +494,6 @@ private:
             return;
         }
         const auto assembler_link_name = assembler_name(reference.link_name);
-        if (assembler_link_name != reference.link_name)
-            long_name_aliases.try_emplace(reference.link_name, assembler_link_name);
         const auto existing = external_names.find(assembler_link_name);
         if (existing != external_names.end() && existing->second != reference.kind) {
             diagnostics.push_back("Reference " + reference.link_name +

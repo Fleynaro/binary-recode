@@ -80,7 +80,7 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
 }
 
-TEST(MasmMaterialization, UsesLinkerAliasesForLongMsvcNames) {
+TEST(MasmMaterialization, HashesLongMsvcNamesWithoutLinkerAliases) {
     auto input = mixed_input();
     auto long_definition = std::string{"?"} + std::string(300U, 'd') + "@@YAXXZ";
     auto long_reference = std::string{"?"} + std::string(300U, 'r') + "@@YAXXZ";
@@ -98,8 +98,8 @@ TEST(MasmMaterialization, UsesLinkerAliasesForLongMsvcNames) {
     EXPECT_EQ(output->content.find("PUBLIC " + long_definition), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN recode_masm_"), std::string::npos);
     EXPECT_NE(output->content.find("CALL recode_masm_"), std::string::npos);
-    EXPECT_NE(output->content.find("OPTION DOTNAME\n.drectve SEGMENT INFO"), std::string::npos);
-    EXPECT_NE(output->content.find("=recode_masm_"), std::string::npos);
+    EXPECT_EQ(output->content.find(".drectve SEGMENT INFO"), std::string::npos);
+    EXPECT_EQ(output->content.find("alternatename"), std::string::npos);
 }
 
 TEST(MasmMaterialization, WritesEachReferenceAnnotationOnItsOwnBoundedLine) {
@@ -309,6 +309,13 @@ TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellin
     ASSERT_TRUE(transient_pointer) << transient_pointer.error().message;
     EXPECT_EQ(*transient_pointer, "?pointer@n@@YAXPEA_K@Z");
 
+    core::FunctionSignature recovered_unsigned_long_pointer;
+    recovered_unsigned_long_pointer.return_type = core::DataTypeId{"ulong*"};
+    const auto doserrno = masm::MsvcNameMangler{}.function(
+        "__doserrno", &recovered_unsigned_long_pointer, types);
+    ASSERT_TRUE(doserrno) << doserrno.error().message;
+    EXPECT_EQ(*doserrno, "?__doserrno@@YAPEAKXZ");
+
     signature.parameters.front().type = core::DataTypeId{"type.int4.pointer"};
     const auto pointer_function = masm::MsvcNameMangler{}.function("n::ptr", &signature, types);
     ASSERT_TRUE(pointer_function) << pointer_function.error().message;
@@ -341,6 +348,63 @@ TEST(MsvcNameMangler, PreservesGhidraWindowsUnsignedLongForCxxGlobalLinkage) {
     EXPECT_EQ(*name, "?MoveSmallXmm@@3KA");
 }
 
+TEST(MsvcNameMangler, EncodesPointerToTypedefFunctionAsMSVCFunctionPointer) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+    core::DataTypeDescriptor integer_type;
+    integer_type.id = "type.int4";
+    integer_type.name = "int";
+    integer_type.kind = core::DataTypeKind::signed_integer;
+    integer_type.size = 4U;
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "type.void.pointer";
+    void_pointer.name = "void*";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = void_type.id;
+
+    core::DataTypeFunctionSignature comparator_signature;
+    comparator_signature.return_type = integer_type.id;
+    core::DataTypeParameter left_parameter;
+    left_parameter.name = "left";
+    left_parameter.type_id = void_pointer.id;
+    comparator_signature.parameters.push_back(std::move(left_parameter));
+    core::DataTypeParameter right_parameter;
+    right_parameter.name = "right";
+    right_parameter.type_id = void_pointer.id;
+    comparator_signature.parameters.push_back(std::move(right_parameter));
+    core::DataTypeDescriptor comparator_function;
+    comparator_function.id = "type.comparator.function";
+    comparator_function.name = "__cdecl_int_void_ptr_void_ptr";
+    // Some imported descriptors retain the callable payload even when their generic kind is unavailable.
+    comparator_function.kind = core::DataTypeKind::unknown;
+    comparator_function.function_signature = std::move(comparator_signature);
+    core::DataTypeDescriptor comparator_alias;
+    comparator_alias.id = "type.comparator.alias";
+    comparator_alias.name = "comparator";
+    comparator_alias.kind = core::DataTypeKind::typedef_type;
+    comparator_alias.element_type = comparator_function.id;
+    core::DataTypeDescriptor comparator_pointer;
+    comparator_pointer.id = "type.comparator.pointer";
+    comparator_pointer.name = "comparator*";
+    comparator_pointer.kind = core::DataTypeKind::pointer;
+    comparator_pointer.element_type = comparator_function.id;
+
+    const std::array types{void_type, integer_type, void_pointer, comparator_function, comparator_alias,
+                           comparator_pointer};
+    core::FunctionSignature qsort_signature;
+    qsort_signature.return_type = core::DataTypeId{void_type.id};
+    qsort_signature.parameters.push_back({"base", core::DataTypeId{void_pointer.id}});
+    qsort_signature.parameters.push_back({"count", core::DataTypeId{"uint8"}});
+    qsort_signature.parameters.push_back({"width", core::DataTypeId{"uint8"}});
+    qsort_signature.parameters.push_back({"compare", core::DataTypeId{comparator_pointer.id}});
+
+    const auto name = masm::MsvcNameMangler{}.function("qsort", &qsort_signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?qsort@@YAXPEAX_K1P6AH00@Z@Z");
+}
+
 TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) {
     core::DataTypeDescriptor wchar_type;
     wchar_type.id = "ghidra:wchar_t";
@@ -361,6 +425,45 @@ TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) 
     const auto name = masm::MsvcNameMangler{}.global("acrt::wide_c_locale_string", array_type.id, types);
     ASSERT_TRUE(name) << name.error().message;
     EXPECT_EQ(*name, "?wide_c_locale_string@acrt@@3PA_WA");
+    const auto declaration_name = masm::MsvcNameMangler{}.global(
+        "acrt::wide_c_locale_string", "missing-type", types,
+        "extern wchar_t wide_c_locale_string[1];\n");
+    ASSERT_TRUE(declaration_name) << declaration_name.error().message;
+    EXPECT_EQ(*declaration_name, "?wide_c_locale_string@acrt@@3PA_WA");
+
+    const auto declaration_overrides_recovered_width = masm::MsvcNameMangler{}.global(
+        "wide_c_locale_string", array_type.id, types, "extern wchar_t wide_c_locale_string[1];\n");
+    ASSERT_TRUE(declaration_overrides_recovered_width) << declaration_overrides_recovered_width.error().message;
+    EXPECT_EQ(*declaration_overrides_recovered_width, "?wide_c_locale_string@@3PA_WA");
+
+    auto incorrectly_recovered_wchar = wchar_type;
+    incorrectly_recovered_wchar.id = "ghidra:unknown-unsigned-16";
+    incorrectly_recovered_wchar.name = "uint2";
+    incorrectly_recovered_wchar.source_name = "uint2";
+    auto incorrectly_recovered_array = array_type;
+    incorrectly_recovered_array.id = "ghidra:unknown-unsigned-16[1]";
+    incorrectly_recovered_array.element_type = incorrectly_recovered_wchar.id;
+    const std::array inaccurate_types{incorrectly_recovered_wchar, incorrectly_recovered_array};
+    const auto declaration_overrides_inaccurate_type = masm::MsvcNameMangler{}.global(
+        "wide_c_locale_string", incorrectly_recovered_array.id, inaccurate_types,
+        "extern wchar_t wide_c_locale_string[1];\n");
+    ASSERT_TRUE(declaration_overrides_inaccurate_type) << declaration_overrides_inaccurate_type.error().message;
+    EXPECT_EQ(*declaration_overrides_inaccurate_type, "?wide_c_locale_string@@3PA_WA");
+}
+
+TEST(MsvcNameMangler, ParsesNamespacedEnumGlobalWhenTypeAndVariableNamesMatch) {
+    core::DataTypeDescriptor enum_type;
+    enum_type.id = "crt.app_type";
+    enum_type.name = "app_type";
+    enum_type.namespace_name = "crt";
+    enum_type.kind = core::DataTypeKind::enumeration;
+    enum_type.size = 4U;
+
+    const std::array types{enum_type};
+    const auto name = masm::MsvcNameMangler{}.global(
+        "acrt::app_type", enum_type.id, types, "extern ::crt::app_type app_type;\n");
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?app_type@acrt@@3W40crt@@A");
 }
 
 TEST(MsvcNameMangler, ReusesFunctionScopesForNamespacedAggregateParameters) {

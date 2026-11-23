@@ -65,17 +65,36 @@ public:
             return unsupported("Global name is empty or not a canonical qualified C++ identifier");
 
         TypeEncodingContext context;
-        auto code = global_type_code(type_id, types, context);
+        for (auto component = parts.rbegin(); component != parts.rend(); ++component)
+            context.name_back_references.emplace_back(*component);
+        const auto parsed_declaration = cpp_declaration.empty()
+                                            ? std::optional<SourceGlobalType>{}
+                                            : source_global_type(parts.back(), cpp_declaration);
+        const auto declaration_base_code = parsed_declaration
+                                               ? transient_type_code(parsed_declaration->base_name, false)
+                                               : std::optional<std::string>{};
+        const bool declaration_has_intrinsic_type = declaration_base_code &&
+                                                    declaration_base_code->front() != 'U' &&
+                                                    declaration_base_code->front() != 'T' &&
+                                                    declaration_base_code->front() != 'W';
+        std::optional<std::string> code;
         bool pointer_object = is_pointer_object(type_id, types);
         bool top_level_const{};
-        if (!code && !cpp_declaration.empty()) {
-            const auto parsed = source_global_type(parts.back(), cpp_declaration);
-            if (parsed) {
-                code = source_global_type_code(*parsed);
-                pointer_object = parsed->array_extents.empty() && parsed->pointer_depth != 0U;
-                top_level_const = parsed->top_level_const ||
-                                  (!parsed->array_extents.empty() && parsed->base_const);
-            }
+        if (parsed_declaration && declaration_has_intrinsic_type) {
+            code = source_global_type_code(*parsed_declaration);
+            pointer_object = parsed_declaration->array_extents.empty() &&
+                             parsed_declaration->pointer_depth != 0U;
+            top_level_const = parsed_declaration->top_level_const ||
+                              (!parsed_declaration->array_extents.empty() && parsed_declaration->base_const);
+        }
+        if (!code)
+            code = global_type_code(type_id, types, context);
+        if (!code && parsed_declaration) {
+            code = source_global_type_code(*parsed_declaration);
+            pointer_object = parsed_declaration->array_extents.empty() &&
+                             parsed_declaration->pointer_depth != 0U;
+            top_level_const = parsed_declaration->top_level_const ||
+                              (!parsed_declaration->array_extents.empty() && parsed_declaration->base_const);
         }
         if (!code)
             return unsupported("The global type has no supported MSVC x64 type encoding");
@@ -186,10 +205,28 @@ private:
         if (parts.empty())
             return std::nullopt;
         std::string code(1U, tag);
-        code.append(parts.back());
+        const auto terminal = parts.back();
+        const auto terminal_reference = context == nullptr
+                                            ? std::vector<std::string>::const_iterator{}
+                                            : std::ranges::find(context->name_back_references, terminal);
+        const bool terminal_is_back_reference = context != nullptr &&
+                                                terminal_reference != context->name_back_references.end() &&
+                                                std::distance(context->name_back_references.begin(),
+                                                              terminal_reference) < 10;
+        if (terminal_is_back_reference) {
+            const auto reference_index = static_cast<std::size_t>(
+                std::distance(context->name_back_references.begin(), terminal_reference));
+            code.push_back(static_cast<char>('0' + reference_index));
+        } else {
+            code.append(terminal);
+        }
         bool previous_component_was_back_reference{};
         for (std::size_t index = parts.size() - 1U; index-- > 0U;) {
             const auto component = parts[index];
+            if (terminal_is_back_reference && index + 1U == parts.size() - 1U) {
+                code.append(component);
+                continue;
+            }
             const auto found = context == nullptr
                                    ? std::vector<std::string>::const_iterator{}
                                    : std::ranges::find(context->name_back_references, component);
@@ -319,8 +356,11 @@ private:
             case core::DataTypeKind::pointer: {
                 if (type->element_type.empty()) return std::nullopt;
                 const auto* element_type = find_type(type->element_type, types);
-                if (element_type != nullptr && element_type->kind == core::DataTypeKind::function_definition) {
-                    if (!element_type->function_signature) return std::nullopt;
+                std::unordered_set<std::string_view> visited_aliases;
+                while (element_type != nullptr && element_type->kind == core::DataTypeKind::typedef_type &&
+                       !element_type->element_type.empty() && visited_aliases.emplace(element_type->id).second)
+                    element_type = find_type(element_type->element_type, types);
+                if (element_type != nullptr && element_type->function_signature) {
                     return function_type_code(*element_type->function_signature, types, context);
                 }
                 const auto element = type_code(type->element_type, types, false, context, path);
@@ -396,9 +436,13 @@ private:
         std::string_view variable_name, std::string_view declaration) {
         if (!valid_identifier(variable_name))
             return std::nullopt;
+        auto declarator_end = declaration.find_first_of("={");
+        if (declarator_end == std::string_view::npos)
+            declarator_end = declaration.size();
         std::size_t name_position{};
-        bool found_name{};
-        while ((name_position = declaration.find(variable_name, name_position)) != std::string_view::npos) {
+        std::optional<std::size_t> declarator_position;
+        while ((name_position = declaration.find(variable_name, name_position)) != std::string_view::npos &&
+               name_position < declarator_end) {
             const auto before_ok = name_position == 0U ||
                 !((declaration[name_position - 1U] >= 'a' && declaration[name_position - 1U] <= 'z') ||
                   (declaration[name_position - 1U] >= 'A' && declaration[name_position - 1U] <= 'Z') ||
@@ -410,13 +454,13 @@ private:
                   (declaration[end] >= 'A' && declaration[end] <= 'Z') ||
                   (declaration[end] >= '0' && declaration[end] <= '9') || declaration[end] == '_');
             if (before_ok && after_ok) {
-                found_name = true;
-                break;
+                declarator_position = name_position;
             }
             name_position += variable_name.size();
         }
-        if (!found_name)
+        if (!declarator_position)
             return std::nullopt;
+        name_position = *declarator_position;
 
         auto before = trim(declaration.substr(0U, name_position));
         const auto last_line = before.find_last_of("\n;");
@@ -472,7 +516,7 @@ private:
                 } else if (token == "volatile" || token == "static" || token == "extern" ||
                            token == "inline" || token == "constexpr" || token == "constinit") {
                     // These declaration modifiers do not contribute an ABI type component.
-                } else if (token == "struct" || token == "class") {
+                } else if ((token == "struct" || token == "class") && parsed.aggregate_tag != 'W') {
                     parsed.aggregate_tag = 'U';
                 } else if (token == "union") {
                     parsed.aggregate_tag = 'T';
@@ -575,6 +619,8 @@ private:
             base_code = "X";
         } else if (identity == "bool") {
             base_code = "_N";
+        } else if (identity == "wchar_t" || identity == "wchar_t_" || identity == "wchar") {
+            base_code = "_W";
         } else if (identity == "char") {
             base_code = "D";
         } else if (identity == "signed char" || identity == "int1" || identity == "int8_t" ||
@@ -597,7 +643,7 @@ private:
             base_code = "I";
         } else if (identity == "long") {
             base_code = "J";
-        } else if (identity == "unsigned long") {
+        } else if (identity == "unsigned long" || identity == "ulong") {
             base_code = "K";
         } else if (identity == "long long" || identity == "int8" || identity == "int64_t" ||
                    identity == "std::int64_t" ||

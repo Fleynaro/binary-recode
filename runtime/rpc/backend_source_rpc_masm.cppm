@@ -15,6 +15,8 @@ constexpr std::size_t maximum_masm_references_per_file{8'192U};
 constexpr std::size_t maximum_masm_references_per_address{256U};
 constexpr std::size_t maximum_masm_types_per_file{16'384U};
 constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
+constexpr std::size_t maximum_masm_global_declaration_file_bytes{16U * 1024U * 1024U};
+constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
 
 [[nodiscard]] std::string local_masm_reference_name(std::string_view prefix, const core::Address& address,
                                                      std::string_view database_name = {}) {
@@ -95,6 +97,91 @@ constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
     if (declaration.empty() || declaration.size() > 64U * 1024U)
         return std::nullopt;
     return std::string{declaration};
+}
+
+[[nodiscard]] std::map<std::string, std::string, std::less<>> generated_global_declarations(
+    const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view project_root,
+    std::span<const std::string> global_ids) {
+    std::map<std::string, std::string, std::less<>> declarations;
+    if (!query || global_ids.empty())
+        return declarations;
+
+    std::map<std::string, std::vector<std::string>, std::less<>> ids_by_path;
+    constexpr std::size_t batch_size{core::contracts::maximum_generated_source_member_owner_batch_size};
+    for (std::size_t offset{}; offset < global_ids.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, global_ids.size() - offset);
+        const auto ids = global_ids.subspan(offset, count);
+        std::vector<core::GeneratedSourceFileMember> members;
+        members.reserve(ids.size());
+        for (const auto& id : ids)
+            members.push_back({core::GeneratedSourceEntityKind::global, id,
+                                core::GeneratedSourceEntityRole::declaration});
+        const auto owners = query->generated_source_member_owners(members);
+        if (!owners)
+            continue;
+        for (const auto& owner : *owners) {
+            const auto relative = std::filesystem::path{owner.relative_path};
+            if (relative.empty() || relative.is_absolute() ||
+                std::ranges::any_of(relative, [](const auto& component) { return component == ".."; }))
+                continue;
+            ids_by_path[relative.generic_string()].push_back(owner.member.entity_id);
+        }
+    }
+
+    std::size_t total_file_bytes{};
+    for (const auto& [relative_path, ids] : ids_by_path) {
+        const auto path = (std::filesystem::path{project_root} / "recode" / relative_path).lexically_normal();
+        std::error_code file_size_error;
+        const auto file_size = std::filesystem::file_size(path, file_size_error);
+        if (file_size_error || file_size > maximum_masm_global_declaration_file_bytes ||
+            file_size > maximum_masm_global_declaration_file_bytes -
+                            std::min(maximum_masm_global_declaration_file_bytes, total_file_bytes))
+            continue;
+        total_file_bytes += static_cast<std::size_t>(file_size);
+
+        std::unordered_set<std::string> pending_ids(ids.begin(), ids.end());
+        std::ifstream source{path, std::ios::binary};
+        if (!source)
+            continue;
+        std::string current_id;
+        std::string declaration;
+        std::string line;
+        std::size_t scanned_bytes{};
+        while (!pending_ids.empty() && std::getline(source, line)) {
+            scanned_bytes += line.size() + 1U;
+            if (scanned_bytes > maximum_masm_global_declaration_file_bytes)
+                break;
+            constexpr std::string_view marker_prefix{"// <recode-global id=\""};
+            constexpr std::string_view end_marker{"// </recode-global>"};
+            if (line.starts_with(marker_prefix)) {
+                const auto end = line.find("\">", marker_prefix.size());
+                current_id = end == std::string::npos ? std::string{} :
+                    line.substr(marker_prefix.size(), end - marker_prefix.size());
+                if (!pending_ids.contains(current_id))
+                    current_id.clear();
+                declaration.clear();
+                continue;
+            }
+            if (current_id.empty())
+                continue;
+            if (line == end_marker) {
+                if (!declaration.empty())
+                    declarations.insert_or_assign(current_id, declaration);
+                pending_ids.erase(current_id);
+                current_id.clear();
+                declaration.clear();
+                continue;
+            }
+            if (declaration.size() + line.size() + 1U > maximum_masm_global_declaration_bytes) {
+                current_id.clear();
+                declaration.clear();
+                continue;
+            }
+            declaration.append(line);
+            declaration.push_back('\n');
+        }
+    }
+    return declarations;
 }
 
 [[nodiscard]] std::optional<std::string> source_pointer_return_spelling(std::string_view source,
@@ -217,6 +304,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         if (const auto return_type = source_pointer_return_spelling(
                 source_file.content, function.key.entity.value()))
             signature->return_type = core::DataTypeId{*return_type};
+        // Keep canonical parameter type identities when the source declaration parser only recovered their
+        // transient C++ spelling. This matters for function-type aliases: the source spelling `callback*` is not
+        // enough to encode the MSVC P6A function-pointer component without following its canonical type graph.
+        if (function.signature && signature->parameters.size() == function.signature->parameters.size())
+            for (std::size_t parameter_index{}; parameter_index < signature->parameters.size(); ++parameter_index)
+                signature->parameters[parameter_index].type =
+                    function.signature->parameters[parameter_index].type;
         signatures.push_back(std::move(*signature));
     }
 
@@ -630,6 +724,28 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 }),
                 types.end());
 
+    std::vector<std::string> referenced_global_ids(reference_global_symbol_ids.begin(),
+                                                    reference_global_symbol_ids.end());
+    for (const auto& symbol : referenced_symbols)
+        if (symbol.kind == core::SymbolKind::data || symbol.kind == core::SymbolKind::label)
+            referenced_global_ids.push_back(symbol.id.value());
+    std::ranges::sort(referenced_global_ids);
+    referenced_global_ids.erase(std::unique(referenced_global_ids.begin(), referenced_global_ids.end()),
+                                referenced_global_ids.end());
+    std::map<std::string, GeneratedGlobalSymbol, std::less<>> referenced_globals_by_id;
+    for (std::size_t offset{}; offset < referenced_global_ids.size();
+         offset += core::contracts::maximum_project_model_symbol_descriptor_lookup_count) {
+        const auto count = std::min(core::contracts::maximum_project_model_symbol_descriptor_lookup_count,
+                                    referenced_global_ids.size() - offset);
+        auto globals = project_global_symbols_by_identity(
+            query, std::span<const std::string>{referenced_global_ids}.subspan(offset, count));
+        apply_global_symbol_overlays(globals);
+        referenced_globals_by_id.insert(std::make_move_iterator(globals.begin()),
+                                        std::make_move_iterator(globals.end()));
+    }
+    const auto global_declarations = generated_global_declarations(
+        query, context_.project_state.descriptor.rootPath, referenced_global_ids);
+
     for (const auto& function : referenced_functions) {
         if (link_names_by_entity.contains(function.key.entity.value()) || !function.signature ||
             function.external || function.body.ranges().empty())
@@ -656,14 +772,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             continue;
         if (link_names_by_entity.contains(symbol.id.value()))
             continue;
-        if (symbol.kind == core::SymbolKind::data) {
-            const auto type_id = symbol.data_type ? symbol.data_type->value() : std::string{};
-            const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-                symbol.name, symbol.namespace_name);
-            auto mangled = mangler.global(qualified_name, type_id, types);
-            if (mangled && valid_msvc_link_name(*mangled)) {
-                link_names_by_entity.emplace(symbol.id.value(), std::move(*mangled));
-                continue;
+        if (symbol.kind == core::SymbolKind::data || symbol.kind == core::SymbolKind::label) {
+            if (const auto global = referenced_globals_by_id.find(symbol.id.value());
+                global != referenced_globals_by_id.end()) {
+                const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+                    global->second.name, global->second.namespace_name);
+                const auto declaration = global_declarations.find(symbol.id.value());
+                auto mangled = mangler.global(qualified_name, global->second.type_id, types,
+                    declaration == global_declarations.end() ? std::string_view{} :
+                                                                std::string_view{declaration->second});
+                if (mangled && valid_msvc_link_name(*mangled)) {
+                    link_names_by_entity.emplace(symbol.id.value(), std::move(*mangled));
+                    continue;
+                }
             }
         }
         if (valid_msvc_link_name(symbol.external_identity)) {
@@ -672,27 +793,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         }
     }
 
-    // Resolve source-facing global names and types for address-only data references through the same bounded global
-    // identity service used by generated C++ source. It accounts for aliases and recovered type sizes without
-    // walking the project's symbol catalog.
-    std::vector<std::string> referenced_global_ids(reference_global_symbol_ids.begin(),
-                                                    reference_global_symbol_ids.end());
-    std::ranges::sort(referenced_global_ids);
-    referenced_global_ids.erase(std::unique(referenced_global_ids.begin(), referenced_global_ids.end()),
-                                referenced_global_ids.end());
-    for (std::size_t offset{}; offset < referenced_global_ids.size();
-         offset += core::contracts::maximum_project_model_symbol_descriptor_lookup_count) {
-        const auto count = std::min(core::contracts::maximum_project_model_symbol_descriptor_lookup_count,
-                                    referenced_global_ids.size() - offset);
-        const auto globals = project_global_symbols_by_identity(
-            query, std::span<const std::string>{referenced_global_ids}.subspan(offset, count));
-        for (const auto& [id, global] : globals) {
-            const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-                global.name, global.namespace_name);
-            auto mangled = mangler.global(qualified_name, global.type_id, types);
-            if (mangled && valid_msvc_link_name(*mangled))
-                link_names_by_entity.insert_or_assign(id, std::move(*mangled));
-        }
+    // Resolve source-facing global names from the same managed declaration that C++ materialization emits.
+    for (const auto& id : referenced_global_ids) {
+        const auto global = referenced_globals_by_id.find(id);
+        if (global == referenced_globals_by_id.end())
+            continue;
+        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+            global->second.name, global->second.namespace_name);
+        const auto declaration = global_declarations.find(id);
+        auto mangled = mangler.global(qualified_name, global->second.type_id, types,
+            declaration == global_declarations.end() ? std::string_view{} :
+                                                        std::string_view{declaration->second});
+        if (mangled && valid_msvc_link_name(*mangled))
+            link_names_by_entity.insert_or_assign(id, std::move(*mangled));
     }
 
     std::map<core::Address, masm::Global> unresolved_global_storage;

@@ -14,7 +14,7 @@ This directory contains the database-free MSVC MASM companion renderer. Runtime 
 
 ## Current compileability scope
 
-Function bodies are rendered from decoded listing text, never from instruction-byte `DB` fallbacks. Resolved direct calls, global address operands, and in-body branches use decorated symbols or labels. `0x` constants are converted to MASM hexadecimal literals. If one listing mnemonic is unavailable, the renderer emits a diagnostic `NOP` at that boundary so the file remains assemblable; this is explicitly non-equivalent. `DB` remains available for global initializer data and linker directives. Successful assembly/linking is compileability evidence only and makes no runtime-equivalence claim.
+Function bodies are rendered from decoded listing text, never from instruction-byte `DB` fallbacks. Resolved direct calls, global address operands, and in-body branches use decorated symbols or labels. Long MSVC names are mapped to stable short identifiers without linker alias directives. `0x` constants are converted to MASM hexadecimal literals. If one listing mnemonic is unavailable, the renderer emits a diagnostic `NOP` at that boundary so the file remains assemblable; this is explicitly non-equivalent. `DB` is used only for global initializer data. Successful assembly/linking is compileability evidence only and makes no runtime-equivalence claim.
 
 ## Dependencies and build
 
