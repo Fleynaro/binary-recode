@@ -1,3 +1,4 @@
+// Captures bounded, revision-pinned Listing and generated-source facts for MASM companion publication.
 module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
@@ -99,23 +100,32 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     return std::string{declaration};
 }
 
-[[nodiscard]] std::map<std::string, std::string, std::less<>> generated_global_declarations(
+/// Looks up only the selected generated member blocks, grouping indexed owner lookups and disk reads by file.
+/// @param query Pinned project query used to resolve current member ownership.
+/// @param project_root Root containing the managed `recode` directory.
+/// @param ids Stable identities of the members referenced by one companion.
+/// @param kind Selects the marker grammar and physical definition/declaration needed for the ABI.
+/// @return Bounded source spelling by stable identity; missing or not-yet-published blocks are omitted.
+[[nodiscard]] std::map<std::string, std::string, std::less<>> generated_masm_declarations(
     const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view project_root,
-    std::span<const std::string> global_ids) {
+    std::span<const std::string> ids, core::GeneratedSourceEntityKind kind) {
     std::map<std::string, std::string, std::less<>> declarations;
-    if (!query || global_ids.empty())
+    if (!query || ids.empty())
         return declarations;
 
+    const bool is_function = kind == core::GeneratedSourceEntityKind::function;
+    const auto marker_prefix = is_function ? std::string_view{"// <recode-function id=\""}
+                                           : std::string_view{"// <recode-global id=\""};
+    const auto end_marker = is_function ? std::string_view{"// </recode-function>"}
+                                        : std::string_view{"// </recode-global>"};
     std::map<std::string, std::vector<std::string>, std::less<>> ids_by_path;
     constexpr std::size_t batch_size{core::contracts::maximum_generated_source_member_owner_batch_size};
-    for (std::size_t offset{}; offset < global_ids.size(); offset += batch_size) {
-        const auto count = std::min(batch_size, global_ids.size() - offset);
-        const auto ids = global_ids.subspan(offset, count);
+    for (std::size_t offset{}; offset < ids.size(); offset += batch_size) {
+        const auto count = std::min(batch_size, ids.size() - offset);
         std::vector<core::GeneratedSourceFileMember> members;
-        members.reserve(ids.size());
-        for (const auto& id : ids)
-            members.push_back({core::GeneratedSourceEntityKind::global, id,
-                                core::GeneratedSourceEntityRole::declaration});
+        members.reserve(count);
+        for (const auto& id : ids.subspan(offset, count))
+            members.push_back({kind, id, core::GeneratedSourceEntityRole::definition});
         const auto owners = query->generated_source_member_owners(members);
         if (!owners)
             continue;
@@ -151,8 +161,6 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
             scanned_bytes += line.size() + 1U;
             if (scanned_bytes > maximum_masm_global_declaration_file_bytes)
                 break;
-            constexpr std::string_view marker_prefix{"// <recode-global id=\""};
-            constexpr std::string_view end_marker{"// </recode-global>"};
             if (line.starts_with(marker_prefix)) {
                 const auto end = line.find("\">", marker_prefix.size());
                 current_id = end == std::string::npos ? std::string{} :
@@ -164,6 +172,20 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
             }
             if (current_id.empty())
                 continue;
+            // The signature parser needs the opening brace, not the function body. Keeping the body out of
+            // the map bounds retained source even for a file with large decompiled definitions.
+            if (is_function) {
+                if (const auto brace = line.find('{'); brace != std::string::npos) {
+                    if (declaration.size() + brace + 1U <= maximum_masm_global_declaration_bytes) {
+                        declaration.append(line, 0U, brace + 1U);
+                        declarations.insert_or_assign(current_id, std::move(declaration));
+                        pending_ids.erase(current_id);
+                    }
+                    current_id.clear();
+                    declaration.clear();
+                    continue;
+                }
+            }
             if (line == end_marker) {
                 if (!declaration.empty())
                     declarations.insert_or_assign(current_id, declaration);
@@ -184,21 +206,30 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     return declarations;
 }
 
-[[nodiscard]] std::optional<std::string> source_pointer_return_spelling(std::string_view source,
-                                                                         std::string_view entity_id) {
+/// Returns the ABI-relevant prefix of the managed definition for a single function.
+/// @param source Exact bytes of the companion C++ translation unit.
+/// @param entity_id Stable identity used in the member marker.
+/// @return The declaration through its opening brace, or an empty view when unavailable.
+[[nodiscard]] std::string_view masm_function_declaration(std::string_view source, std::string_view entity_id) {
     if (entity_id.empty() || entity_id.size() > 4096U)
-        return std::nullopt;
+        return {};
     const std::string marker = "// <recode-function id=\"" + std::string{entity_id} + "\">";
     const auto begin = source.find(marker);
     if (begin == std::string_view::npos)
-        return std::nullopt;
-    constexpr std::string_view end_marker{"// </recode-function>"};
-    const auto end = source.find(end_marker, begin + marker.size());
+        return {};
     const auto declaration_line = source.find('\n', begin + marker.size());
-    if (end == std::string_view::npos || declaration_line == std::string_view::npos || declaration_line >= end ||
-        end - declaration_line > 64U * 1024U)
-        return std::nullopt;
-    const auto definition = source.substr(declaration_line + 1U, end - declaration_line - 1U);
+    if (declaration_line == std::string_view::npos)
+        return {};
+    const auto definition = source.substr(declaration_line + 1U, maximum_masm_global_declaration_bytes);
+    const auto brace = definition.find_first_of("{;");
+    return brace == std::string_view::npos || definition[brace] != '{' ? std::string_view{}
+                                                                     : definition.substr(0U, brace + 1U);
+}
+
+/// Extracts an explicit pointer return when the recovered signature lost the emitted alias spelling.
+/// @param definition A single managed C++ function declarator, not its body.
+/// @return The trimmed C++ return-type spelling when it is a pointer or reference.
+[[nodiscard]] std::optional<std::string> source_pointer_return_spelling(std::string_view definition) {
     auto convention = definition.find("__thiscall");
     if (convention == std::string_view::npos)
         convention = definition.find("__cdecl");
@@ -206,7 +237,9 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
         convention = definition.find("__fastcall");
     if (convention == std::string_view::npos || convention > 4096U)
         return std::nullopt;
-    const auto return_type = definition.substr(0U, convention);
+    auto return_type = definition.substr(0U, convention);
+    if (return_type.starts_with("extern \"C\" "))
+        return_type.remove_prefix(std::string_view{"extern \"C\" "}.size());
     if (return_type.find_first_of("*&") == std::string_view::npos ||
         return_type.find_first_of("\r\n{};") != std::string_view::npos)
         return std::nullopt;
@@ -288,21 +321,17 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     if (functions.size() != function_ids.size())
         throw RpcError{-32001, "A function definition in the MASM file layout no longer exists."};
 
-    std::vector<core::FunctionSignature> signatures;
-    signatures.reserve(functions.size());
-    for (const auto& function : functions) {
-        // The MASM identity must agree with the declaration in the companion C++ translation unit. Persisted native
-        // signatures may omit an explicit thiscall receiver that the C++ materializer has already reconstructed.
-        auto signature = function_signature_for_source(function, source_file.content, query, nullptr, true);
+    telemetry::Span masm_span{"source.file.masm", telemetry::current_operation_id(),
+                              telemetry::SpanKind::internal, "source"};
+    // Both sides of an assembly reference must go through the same recovery. Using the raw archive signature
+    // for the caller and the emitted declaration for the callee drops reconstructed ABI parameters such as this.
+    const auto signature_for_declaration = [&](const core::FunctionSnapshot& function, std::string_view declaration) {
+        auto signature = function_signature_for_source(function, declaration, query, nullptr, true);
         if (!signature)
-            signature = function.signature;
-        if (!signature)
-            throw RpcError{-32001, "Unable to recover a compilable ABI signature for MASM function " +
-                                       function.key.entity.value()};
+            return signature;
         // Preserve pointer return spelling from the emitted declaration when source signature recovery loses an
         // alias pointer (for example acrt::ptd * returned by a recovered C-style runtime function).
-        if (const auto return_type = source_pointer_return_spelling(
-                source_file.content, function.key.entity.value()))
+        if (const auto return_type = source_pointer_return_spelling(declaration))
             signature->return_type = core::DataTypeId{*return_type};
         // Keep canonical parameter type identities when the source declaration parser only recovered their
         // transient C++ spelling. This matters for function-type aliases: the source spelling `callback*` is not
@@ -311,7 +340,20 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             for (std::size_t parameter_index{}; parameter_index < signature->parameters.size(); ++parameter_index)
                 signature->parameters[parameter_index].type =
                     function.signature->parameters[parameter_index].type;
+        return signature;
+    };
+    std::vector<core::FunctionSignature> signatures;
+    std::vector<std::string_view> function_declarations;
+    signatures.reserve(functions.size());
+    function_declarations.reserve(functions.size());
+    for (const auto& function : functions) {
+        const auto declaration = masm_function_declaration(source_file.content, function.key.entity.value());
+        auto signature = signature_for_declaration(function, declaration);
+        if (!signature)
+            throw RpcError{-32001, "Unable to recover a compilable ABI signature for MASM function " +
+                                       function.key.entity.value()};
         signatures.push_back(std::move(*signature));
+        function_declarations.push_back(declaration);
     }
 
     std::map<std::string, GeneratedGlobalSymbol, std::less<>> globals_by_id;
@@ -336,19 +378,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::size_t instruction_count{};
     std::size_t instruction_bytes{};
     const auto source_text_context = generated_source_text_context(query, {}, false, false);
-    for (std::size_t function_index{}; function_index < functions.size(); ++function_index) {
-        const auto& function = functions[function_index];
-        const auto& signature = signatures[function_index];
+    const auto function_name = [&](const core::FunctionSnapshot& function) {
         auto effective_name = function.name;
         if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
             rename != context_.source_state.function_renames.end())
             effective_name = rename->second.second;
-        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
+        return source::TypeRendering::source_qualified_function_name(
             effective_name, function.namespace_name, source_text_context.source_namespace_name);
-
+    };
+    for (std::size_t function_index{}; function_index < functions.size(); ++function_index) {
+        const auto& function = functions[function_index];
         masm::Function masm_function;
         masm_function.entity_id = function.key.entity.value();
-        masm_function.display_name = qualified_name;
+        masm_function.display_name = function_name(function);
 
         for (const auto& body_range : function.body.ranges()) {
             std::size_t offset{};
@@ -390,6 +432,19 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     converted.address = instruction.key.address;
                     converted.bytes = instruction.bytes.values();
                     converted.assembly = instruction.assembly;
+                    // Native providers can store the mnemonic separately and put only operands in assembly.
+                    // GZF rows may already include it; prefix only when the first token is different.
+                    if (!instruction.mnemonic.empty()) {
+                        const auto text = std::string_view{instruction.assembly};
+                        const auto first = text.substr(0U, text.find_first_of(" \t"));
+                        if (!std::ranges::equal(first, instruction.mnemonic, [](unsigned char left, unsigned char right) {
+                                return std::toupper(left) == std::toupper(right);
+                            })) {
+                            converted.assembly = instruction.mnemonic;
+                            if (!text.empty())
+                                converted.assembly += ' ' + instruction.assembly;
+                        }
+                    }
                     if (instruction.flow.target && function.body.contains(*instruction.flow.target))
                         converted.branch_target = instruction.flow.target;
                     const auto converted_index = masm_function.instructions.size();
@@ -460,18 +515,32 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 types.end());
 
     const masm::MsvcNameMangler mangler;
-    for (std::size_t index{}; index < functions.size(); ++index) {
-        auto mangled = mangler.function(input.functions[index].display_name, std::addressof(signatures[index]), types);
-        std::string link_name;
-        if (mangled && valid_msvc_link_name(*mangled)) {
-            link_name = std::move(*mangled);
-        } else {
-            // Some recovered CRT signatures contain opaque types the focused MSVC mangler cannot encode yet.
-            // Preserve a valid x64 MSVC-shaped definition and all address-based MASM references so the object and
-            // final link remain possible; this fallback intentionally makes no ABI/runtime-equivalence claim.
-            const auto& function = functions[index];
-            link_name = local_masm_reference_name("function", function.key.entry);
+    const auto global_link_name = [&](const GeneratedGlobalSymbol& global, std::string_view declaration) {
+        const auto name = source::TypeRendering::source_qualified_function_name(global.name, global.namespace_name);
+        // MSVC treats the reserved global security cookie as a compiler ABI symbol, even when the generated
+        // C++ definition uses ordinary linkage syntax. Assembly must name the same COFF identity as cl.exe.
+        if (name == "__security_cookie" && !declaration.empty())
+            return core::Result<std::string>{name};
+        return mangler.global(name, global.type_id, types, declaration);
+    };
+    const auto function_link_name = [&](const core::FunctionSnapshot& function, std::string_view name,
+                                        const core::FunctionSignature* signature, std::string_view declaration) {
+        // Honor real C-linkage declarations already emitted for CRT members. This is the existing public
+        // ABI, not a generated bridge or an alternate name for a C++ function.
+        if (declaration.starts_with("extern \"C\" ") || name == "main") {
+            const auto ns = name.rfind("::");
+            return std::string{name.substr(ns == std::string_view::npos ? 0U : ns + 2U)};
         }
+        auto mangled = mangler.function(name, signature, types);
+        if (mangled && valid_msvc_link_name(*mangled))
+            return std::move(*mangled);
+        // Keep the existing compile-only identity for unsupported signatures. Address-based references must
+        // use this same decision rather than independently inventing a symbol from the archive's prototype.
+        return local_masm_reference_name("function", function.key.entry);
+    };
+    for (std::size_t index{}; index < functions.size(); ++index) {
+        auto link_name = function_link_name(functions[index], input.functions[index].display_name,
+                                            std::addressof(signatures[index]), function_declarations[index]);
         input.functions[index].msvc_link_name = link_name;
         link_names_by_entity.emplace(input.functions[index].entity_id, std::move(link_name));
     }
@@ -492,9 +561,9 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                        global.id};
         const auto qualified_name = source::TypeRendering::source_qualified_function_name(
             global.name, global.namespace_name);
-        auto mangled = mangler.global(qualified_name, global.type_id, types,
-                                      source_declaration ? std::string_view{*source_declaration} : std::string_view{});
-        if (!mangled || !valid_msvc_link_name(*mangled))
+        auto mangled = global_link_name(global, source_declaration ? std::string_view{*source_declaration}
+                                                                 : std::string_view{});
+        if (!mangled)
             throw RpcError{-32001, "Unable to decorate MASM global " + global.name +
                                        (mangled ? std::string{} : ": " + mangled.error().message)};
 
@@ -600,15 +669,17 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     for (std::size_t offset{}; offset < reference_target_ranges.size(); offset += reference_symbol_range_batch_size) {
         const auto count = std::min(reference_symbol_range_batch_size, reference_target_ranges.size() - offset);
         const auto ranges = std::span<const core::AddressRange>{reference_target_ranges}.subspan(offset, count);
-        const auto symbols = query->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
-        if (!symbols)
-            throw RpcError{-32001, "Unable to resolve address-backed MASM symbols: " + symbols.error().message};
-        for (const auto& symbol : *symbols) {
-            if (!symbol.address || symbol.id.value().empty())
-                continue;
-            reference_symbol_ids_by_address[*symbol.address].push_back(symbol.id.value());
-            reference_target_ids.push_back(symbol.id.value());
-            reference_global_symbol_ids.emplace(symbol.id.value());
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto symbols = query->symbols_of_kind_in_address_ranges(kind, ranges);
+            if (!symbols)
+                throw RpcError{-32001, "Unable to resolve address-backed MASM symbols: " + symbols.error().message};
+            for (const auto& symbol : *symbols) {
+                if (!symbol.address || symbol.id.value().empty())
+                    continue;
+                reference_symbol_ids_by_address[*symbol.address].push_back(symbol.id.value());
+                reference_target_ids.push_back(symbol.id.value());
+                reference_global_symbol_ids.emplace(symbol.id.value());
+            }
         }
     }
     for (auto& [address, ids] : reference_symbol_ids_by_address) {
@@ -669,13 +740,29 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     // external_identity can represent an original binary symbol whose recovered type does not match the current
     // C++ declaration (for example, unsigned long may be recovered as uint32); overriding the generated identity
     // makes MASM references fail to link against the actual C++ object symbol.
-    std::vector<std::string> referenced_type_ids;
+    std::vector<std::string> referenced_function_ids;
     for (const auto& function : referenced_functions)
-        if (function.signature) {
-            referenced_type_ids.push_back(function.signature->return_type.value());
-            for (const auto& parameter : function.signature->parameters)
+        if (!link_names_by_entity.contains(function.key.entity.value()) && !function.external &&
+            !function.body.ranges().empty())
+            referenced_function_ids.push_back(function.key.entity.value());
+    const auto referenced_function_declarations = generated_masm_declarations(
+        query, context_.project_state.descriptor.rootPath, referenced_function_ids,
+        core::GeneratedSourceEntityKind::function);
+    std::map<std::string, core::FunctionSignature, std::less<>> referenced_signatures;
+    std::vector<std::string> referenced_type_ids;
+    for (const auto& function : referenced_functions) {
+        const auto& id = function.key.entity.value();
+        if (link_names_by_entity.contains(id) || function.external || function.body.ranges().empty())
+            continue;
+        const auto source = referenced_function_declarations.find(id);
+        const auto declaration = source == referenced_function_declarations.end() ? std::string_view{} : source->second;
+        if (auto signature = signature_for_declaration(function, declaration)) {
+            referenced_type_ids.push_back(signature->return_type.value());
+            for (const auto& parameter : signature->parameters)
                 referenced_type_ids.push_back(parameter.type.value());
+            referenced_signatures.emplace(id, std::move(*signature));
         }
+    }
     for (const auto& symbol : referenced_symbols)
         if (symbol.data_type)
             referenced_type_ids.push_back(symbol.data_type->value());
@@ -743,69 +830,44 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         referenced_globals_by_id.insert(std::make_move_iterator(globals.begin()),
                                         std::make_move_iterator(globals.end()));
     }
-    const auto global_declarations = generated_global_declarations(
-        query, context_.project_state.descriptor.rootPath, referenced_global_ids);
+    const auto global_declarations = generated_masm_declarations(
+        query, context_.project_state.descriptor.rootPath, referenced_global_ids, core::GeneratedSourceEntityKind::global);
 
     for (const auto& function : referenced_functions) {
-        if (link_names_by_entity.contains(function.key.entity.value()) || !function.signature ||
-            function.external || function.body.ranges().empty())
+        const auto& id = function.key.entity.value();
+        if (link_names_by_entity.contains(id) || function.external || function.body.ranges().empty())
             continue;
-        auto effective_name = function.name;
-        if (const auto rename = context_.source_state.function_renames.find(function.key.entity.value());
-            rename != context_.source_state.function_renames.end())
-            effective_name = rename->second.second;
-        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-            effective_name, function.namespace_name, source_text_context.source_namespace_name);
-        auto mangled = mangler.function(qualified_name, std::addressof(*function.signature), types);
-        if (mangled && valid_msvc_link_name(*mangled))
-            link_names_by_entity.emplace(function.key.entity.value(), std::move(*mangled));
-        else if (!function.body.ranges().empty())
-            link_names_by_entity.emplace(function.key.entity.value(),
-                                         local_masm_reference_name("function", function.key.entry));
+        const auto source = referenced_function_declarations.find(id);
+        const auto declaration = source == referenced_function_declarations.end() ? std::string_view{} : source->second;
+        const auto signature = referenced_signatures.find(id);
+        link_names_by_entity.emplace(id, function_link_name(
+            function, function_name(function),
+            signature == referenced_signatures.end() ? nullptr : std::addressof(signature->second), declaration));
     }
     std::unordered_set<std::string> external_function_ids;
     for (const auto& function : referenced_functions)
         if (function.external || function.body.ranges().empty())
             external_function_ids.emplace(function.key.entity.value());
-    for (const auto& symbol : referenced_symbols) {
-        if (external_function_ids.contains(symbol.id.value()))
-            continue;
-        if (link_names_by_entity.contains(symbol.id.value()))
-            continue;
-        if (symbol.kind == core::SymbolKind::data || symbol.kind == core::SymbolKind::label) {
-            if (const auto global = referenced_globals_by_id.find(symbol.id.value());
-                global != referenced_globals_by_id.end()) {
-                const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-                    global->second.name, global->second.namespace_name);
-                const auto declaration = global_declarations.find(symbol.id.value());
-                auto mangled = mangler.global(qualified_name, global->second.type_id, types,
-                    declaration == global_declarations.end() ? std::string_view{} :
-                                                                std::string_view{declaration->second});
-                if (mangled && valid_msvc_link_name(*mangled)) {
-                    link_names_by_entity.emplace(symbol.id.value(), std::move(*mangled));
-                    continue;
-                }
-            }
-        }
-        if (valid_msvc_link_name(symbol.external_identity)) {
-            link_names_by_entity.emplace(symbol.id.value(), symbol.external_identity);
-            continue;
-        }
-    }
+    for (const auto& symbol : referenced_symbols)
+        if (!external_function_ids.contains(symbol.id.value()) && symbol.kind != core::SymbolKind::label &&
+            symbol.kind != core::SymbolKind::data && valid_msvc_link_name(symbol.external_identity))
+            link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
 
-    // Resolve source-facing global names from the same managed declaration that C++ materialization emits.
-    for (const auto& id : referenced_global_ids) {
+    std::map<core::Address, std::string> owned_global_ids_by_address;
+    for (const auto& global : input.globals)
+        owned_global_ids_by_address.try_emplace(global.address, global.entity_id);
+    // A section-anchor label and a semantic global can occupy the same bytes. Only a source definition makes
+    // an address candidate a linker provider; redecorating every raw label creates undefined externals.
+    for (const auto& [id, declaration] : global_declarations) {
         const auto global = referenced_globals_by_id.find(id);
         if (global == referenced_globals_by_id.end())
             continue;
-        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-            global->second.name, global->second.namespace_name);
-        const auto declaration = global_declarations.find(id);
-        auto mangled = mangler.global(qualified_name, global->second.type_id, types,
-            declaration == global_declarations.end() ? std::string_view{} :
-                                                        std::string_view{declaration->second});
-        if (mangled && valid_msvc_link_name(*mangled))
-            link_names_by_entity.insert_or_assign(id, std::move(*mangled));
+        auto mangled = global_link_name(global->second, declaration);
+        if (!mangled)
+            continue;
+        link_names_by_entity.try_emplace(id, std::move(*mangled));
+        const core::Address address{core::AddressSpaceId{global->second.space}, global->second.address};
+        owned_global_ids_by_address.try_emplace(address, id);
     }
 
     std::map<core::Address, masm::Global> unresolved_global_storage;
@@ -819,14 +881,24 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         for (const auto& reference : references) {
             const auto target_address = reference.target.value_or(address);
             const bool local_branch = is_function_reference(reference.kind) && reference.target &&
-                std::ranges::any_of(functions, [&](const auto& function) {
-                    return function.body.contains(*reference.target);
+                instruction != instruction_locations.end() &&
+                std::ranges::all_of(instruction->second, [&](const auto& location) {
+                    const auto [function_index, instruction_index] = location;
+                    return input.functions[function_index].instructions[instruction_index].branch_target ==
+                           reference.target;
                 });
             auto target_id = reference.target_entity ? reference.target_entity->value() : std::string{};
-            if (target_id.empty() && reference.target) {
+            if (reference.target && (target_id.empty() || is_function_reference(reference.kind))) {
+                // A flow edge can name an archive label/alias even though it lands on an owned function entry.
+                // The entry's stable function identity owns the implementation, not the label's spelling.
                 if (const auto function = function_ids_by_reference_address.find(*reference.target);
                     function != function_ids_by_reference_address.end())
                     target_id = function->second;
+            }
+            if (reference.target && !link_names_by_entity.contains(target_id)) {
+                if (const auto owner = owned_global_ids_by_address.find(*reference.target);
+                    owner != owned_global_ids_by_address.end())
+                    target_id = owner->second;
             }
             if (target_id.empty() && reference.target) {
                 const auto symbols = reference_symbol_ids_by_address.find(*reference.target);
@@ -904,6 +976,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     source::GeneratedSourceRepository::write_generated(absolute_companion_path, output->content, write_error);
     if (write_error)
         throw RpcError{-32001, "Unable to publish the MASM companion: " + write_error.message()};
+    masm_span.attribute("recode.source.masm.function_count", static_cast<std::int64_t>(functions.size()));
+    masm_span.attribute("recode.source.masm.reference_count", static_cast<std::int64_t>(captured_references));
+    masm_span.attribute("recode.source.masm.function_declaration_count",
+                        static_cast<std::int64_t>(referenced_function_declarations.size()));
+    masm_span.result("published");
 }
 
 } // namespace recode::runtime::rpc::service

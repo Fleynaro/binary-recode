@@ -11,7 +11,11 @@ export namespace recode::source_materialization::masm {
 /// Pure MSVC x64 C++ name mangler for ordinary external function and data definitions.
 class MsvcNameMangler final {
 public:
-    /// Decorates one function using the same free-function form emitted by C++ materialization.
+    /// Decorates one ordinary function using the free-function form emitted by C++ materialization.
+    /// @param qualified_name Exact emitted function spelling, optionally namespace-qualified with `::`.
+    /// @param signature Recovered return and parameter types; must be non-null and non-variadic.
+    /// @param types Type descriptors used to resolve canonical identities; transient spellings are also supported.
+    /// @return The x64 MSVC linker name, or an unsupported diagnostic for an unrepresentable signature.
     /// The source renderer spells recovered `thiscall` receivers as explicit parameters inside namespaces.
     [[nodiscard]] core::Result<std::string> function(std::string_view qualified_name,
                                                       const core::FunctionSignature* signature,
@@ -35,7 +39,7 @@ public:
         }
         result += "@@YA";
 
-        const auto return_code = type_code(signature->return_type.value(), types, false, context);
+        const auto return_code = function_return_type_code(signature->return_type.value(), types, context);
         if (!return_code)
             return unsupported("The function return type has no supported MSVC x64 type encoding");
         result += *return_code;
@@ -45,7 +49,7 @@ public:
             return result;
         }
         for (const auto& parameter : signature->parameters) {
-            const auto parameter_code = type_code(parameter.type.value(), types, true, context);
+            const auto parameter_code = type_code(parameter.type.value(), types, true, context, nullptr, true);
             if (!parameter_code)
                 return unsupported("A function parameter has no supported MSVC x64 type encoding: " +
                                    parameter.name);
@@ -55,8 +59,12 @@ public:
         return result;
     }
 
-    /// Decorates one ordinary externally linked global definition.
-    /// @param cpp_declaration Optional exact emitted definition used only when the canonical type is incomplete.
+    /// Decorates one ordinary externally linked global definition, preferring its emitted declaration spelling.
+    /// @param qualified_name Exact emitted global spelling, optionally namespace-qualified with `::`.
+    /// @param type_id Canonical global type identity; its aggregate tag remains authoritative.
+    /// @param types Available descriptors used to resolve the canonical identity.
+    /// @param cpp_declaration Optional exact emitted definition used to recover spelling and declarator qualifiers.
+    /// @return The x64 MSVC linker name, or an unsupported diagnostic for an unrepresentable global type.
     [[nodiscard]] core::Result<std::string> global(std::string_view qualified_name, std::string_view type_id,
                                                    std::span<const core::DataTypeDescriptor> types,
                                                    std::string_view cpp_declaration = {}) const {
@@ -67,9 +75,12 @@ public:
         TypeEncodingContext context;
         for (auto component = parts.rbegin(); component != parts.rend(); ++component)
             context.name_back_references.emplace_back(*component);
-        const auto parsed_declaration = cpp_declaration.empty()
-                                            ? std::optional<SourceGlobalType>{}
-                                            : source_global_type(parts.back(), cpp_declaration);
+        auto parsed_declaration = cpp_declaration.empty()
+                                      ? std::optional<SourceGlobalType>{}
+                                      : source_global_type(parts.back(), cpp_declaration);
+        const auto canonical_aggregate_tag = aggregate_type_tag(type_id, types);
+        if (parsed_declaration && canonical_aggregate_tag)
+            parsed_declaration->aggregate_tag = *canonical_aggregate_tag;
         const auto declaration_base_code = parsed_declaration
                                                ? transient_type_code(parsed_declaration->base_name, false)
                                                : std::optional<std::string>{};
@@ -80,8 +91,8 @@ public:
         std::optional<std::string> code;
         bool pointer_object = is_pointer_object(type_id, types);
         bool top_level_const{};
-        if (parsed_declaration && declaration_has_intrinsic_type) {
-            code = source_global_type_code(*parsed_declaration);
+        if (parsed_declaration && (declaration_has_intrinsic_type || canonical_aggregate_tag)) {
+            code = source_global_type_code(*parsed_declaration, std::addressof(context));
             pointer_object = parsed_declaration->array_extents.empty() &&
                              parsed_declaration->pointer_depth != 0U;
             top_level_const = parsed_declaration->top_level_const ||
@@ -90,7 +101,7 @@ public:
         if (!code)
             code = global_type_code(type_id, types, context);
         if (!code && parsed_declaration) {
-            code = source_global_type_code(*parsed_declaration);
+            code = source_global_type_code(*parsed_declaration, std::addressof(context));
             pointer_object = parsed_declaration->array_extents.empty() &&
                              parsed_declaration->pointer_depth != 0U;
             top_level_const = parsed_declaration->top_level_const ||
@@ -115,8 +126,19 @@ public:
     }
 
 private:
+    /// Retains one complete parameter type so later parameters can reuse its ABI spelling.
+    struct TypeBackReference final {
+        /// Full encoded type spelling used as a fallback match when aliases share an ABI type.
+        std::string encoding;
+        /// Exact input identity, which preserves substitutions when nested name compression changes the spelling.
+        std::string identity;
+    };
+
+    /// Owns the independent type and identifier substitutions for one decorated function/global name.
     struct TypeEncodingContext final {
-        std::vector<std::string> back_references;
+        /// Ordered complete function parameter types eligible for numeric MSVC substitutions.
+        std::vector<TypeBackReference> back_references;
+        /// Ordered identifier fragments used by aggregate and scope-name compression.
         std::vector<std::string> name_back_references;
     };
 
@@ -182,25 +204,45 @@ private:
         return code.size() > 1U;
     }
 
-    [[nodiscard]] static std::string use_or_record_back_reference(std::string code,
+    /// Returns the compact token for one supported parameter-table index.
+    /// @param index Zero-based position in the function-parameter substitution table.
+    /// @return The MSVC digit/letter token for indices below 36, otherwise no token.
+    [[nodiscard]] static std::optional<std::string> back_reference_token(std::size_t index) {
+        if (index < 10U)
+            return std::string(1U, static_cast<char>('0' + index));
+        if (index < 36U)
+            return std::string(1U, static_cast<char>('A' + index - 10U));
+        return std::nullopt;
+    }
+
+    /// Applies MSVC's ordered parameter substitutions to a complete compound parameter type.
+    /// @param code Exact type encoding produced for the current parameter.
+    /// @param identity Canonical/transient type identity used to recognize nested repeats despite name compression.
+    /// @param context Shared function parameter substitutions.
+    /// @return A prior substitution token when available, or the full encoding for a new/unreferenceable type.
+    [[nodiscard]] static std::string use_or_record_back_reference(std::string code, std::string_view identity,
                                                                   TypeEncodingContext& context) {
         if (!is_referenceable(code))
             return code;
-        const auto found = std::ranges::find(context.back_references, code);
+        const auto found = std::ranges::find(context.back_references, code, &TypeBackReference::encoding);
         if (found != context.back_references.end()) {
             const auto index = static_cast<std::size_t>(std::distance(context.back_references.begin(), found));
-            if (index < 10U)
-                return std::string(1U, static_cast<char>('0' + index));
-            if (index < 36U)
-                return std::string(1U, static_cast<char>('A' + index - 10U));
+            if (const auto token = back_reference_token(index))
+                return *token;
+            return code;
         }
         if (context.back_references.size() < 36U)
-            context.back_references.push_back(code);
+            context.back_references.push_back({code, std::string{identity}});
         return code;
     }
 
+    /// Encodes an aggregate name while maintaining the distinct name-fragment substitutions used by MSVC.
+    /// @param name Aggregate type name in canonical qualified C++ spelling.
+    /// @param tag MSVC aggregate tag (`U`, `T`, or `W`) emitted before the type name.
+    /// @param context Optional mutable function/global context; null disables name substitution.
+    /// @return The aggregate encoding, or no value when the name is not a supported qualified identifier.
     [[nodiscard]] static std::optional<std::string> aggregate_code(
-        std::string_view name, char tag, const TypeEncodingContext* context = nullptr) {
+        std::string_view name, char tag, TypeEncodingContext* context = nullptr) {
         const auto parts = split_qualified_name(name);
         if (parts.empty())
             return std::nullopt;
@@ -208,41 +250,55 @@ private:
         const auto terminal = parts.back();
         const auto terminal_reference = context == nullptr
                                             ? std::vector<std::string>::const_iterator{}
-                                            : std::ranges::find(context->name_back_references, terminal);
+                                            : std::ranges::find(context->name_back_references.cbegin(),
+                                                                context->name_back_references.cend(), terminal);
         const bool terminal_is_back_reference = context != nullptr &&
-                                                terminal_reference != context->name_back_references.end() &&
-                                                std::distance(context->name_back_references.begin(),
+                                                terminal_reference != context->name_back_references.cend() &&
+                                                std::distance(context->name_back_references.cbegin(),
                                                               terminal_reference) < 10;
         if (terminal_is_back_reference) {
             const auto reference_index = static_cast<std::size_t>(
-                std::distance(context->name_back_references.begin(), terminal_reference));
+                std::distance(context->name_back_references.cbegin(), terminal_reference));
             code.push_back(static_cast<char>('0' + reference_index));
         } else {
             code.append(terminal);
+            if (context != nullptr && terminal_reference == context->name_back_references.cend())
+                context->name_back_references.emplace_back(terminal);
         }
-        bool previous_component_was_back_reference{};
+        bool previous_component_was_back_reference = terminal_is_back_reference;
         for (std::size_t index = parts.size() - 1U; index-- > 0U;) {
             const auto component = parts[index];
-            if (terminal_is_back_reference && index + 1U == parts.size() - 1U) {
-                code.append(component);
-                continue;
-            }
             const auto found = context == nullptr
                                    ? std::vector<std::string>::const_iterator{}
-                                   : std::ranges::find(context->name_back_references, component);
-            if (context != nullptr && found != context->name_back_references.end()) {
-                const auto reference_index = static_cast<std::size_t>(
-                    std::distance(context->name_back_references.begin(), found));
+                                   : std::ranges::find(context->name_back_references.cbegin(),
+                                                       context->name_back_references.cend(), component);
+            const auto reference_index = context != nullptr && found != context->name_back_references.cend()
+                                             ? static_cast<std::size_t>(
+                                                   std::distance(context->name_back_references.cbegin(), found))
+                                             : 10U;
+            if (terminal_is_back_reference && index + 1U == parts.size() - 1U) {
                 if (reference_index < 10U) {
-                    if (!previous_component_was_back_reference)
-                        code.push_back('@');
                     code.push_back(static_cast<char>('0' + reference_index));
                     previous_component_was_back_reference = true;
-                    continue;
+                } else {
+                    code.append(component);
+                    if (context != nullptr && found == context->name_back_references.cend())
+                        context->name_back_references.emplace_back(component);
+                    previous_component_was_back_reference = false;
                 }
+                continue;
+            }
+            if (reference_index < 10U) {
+                if (!previous_component_was_back_reference)
+                    code.push_back('@');
+                code.push_back(static_cast<char>('0' + reference_index));
+                previous_component_was_back_reference = true;
+                continue;
             }
             code.push_back('@');
             code.append(component);
+            if (context != nullptr && found == context->name_back_references.cend())
+                context->name_back_references.emplace_back(component);
             previous_component_was_back_reference = false;
         }
         code += previous_component_was_back_reference ? "@" : "@@";
@@ -279,6 +335,38 @@ private:
         return std::nullopt;
     }
 
+    /// Adds MSVC's aggregate-return qualifier without sharing the return with parameter substitutions.
+    /// @param type_id Canonical or supported transient return type identity.
+    /// @param types Available type descriptors used to resolve the identity.
+    /// @param context Shared name-fragment substitutions; return types do not enter the parameter table.
+    /// @return The function return encoding, or no value when the type is unsupported.
+    [[nodiscard]] static std::optional<std::string> function_return_type_code(
+        std::string_view type_id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context) {
+        auto code = type_code(type_id, types, false, context);
+        if (!code)
+            return std::nullopt;
+        if (code->starts_with('U') || code->starts_with('V') || code->starts_with('T') ||
+            code->starts_with('W'))
+            code->insert(0U, "?A");
+        return code;
+    }
+
+    /// Keeps nested type components out of the parameter substitution table.
+    /// @param code Complete or nested type encoding to return.
+    /// @param context Shared function type substitutions used only for complete parameter types.
+    /// @param save Whether this encoding is itself a complete function parameter type.
+    /// @param identity Input type identity retained for later repeats whose compressed spelling changes.
+    /// @return The original encoding for nested components, otherwise its MSVC substitution or first spelling.
+    [[nodiscard]] static std::string record_type_back_reference(std::string code, TypeEncodingContext& context,
+                                                                bool save, std::string_view identity) {
+        return save ? use_or_record_back_reference(std::move(code), identity, context) : std::move(code);
+    }
+
+    /// Encodes a nested free-function pointer signature in the enclosing parameter substitution context.
+    /// @param signature Function return type, parameters, calling convention, and variadic state.
+    /// @param types Available descriptors used to resolve each nested type identity.
+    /// @param context Shared substitutions, matching MSVC's nested function-type ordering.
+    /// @return A function-pointer encoding, or no value for variadic/unsupported signatures.
     [[nodiscard]] static std::optional<std::string> function_type_code(
         const core::DataTypeFunctionSignature& signature, std::span<const core::DataTypeDescriptor> types,
         TypeEncodingContext& context) {
@@ -287,7 +375,7 @@ private:
         const auto convention = function_pointer_calling_convention(signature.calling_convention);
         if (!convention)
             return std::nullopt;
-        const auto return_code = type_code(signature.return_type, types, false, context);
+        const auto return_code = function_return_type_code(signature.return_type, types, context);
         if (!return_code)
             return std::nullopt;
         std::string code{"P6"};
@@ -298,7 +386,7 @@ private:
             return code;
         }
         for (const auto& parameter : signature.parameters) {
-            const auto parameter_code = type_code(parameter.type_id, types, true, context);
+            const auto parameter_code = type_code(parameter.type_id, types, true, context, nullptr, true);
             if (!parameter_code)
                 return std::nullopt;
             code += *parameter_code;
@@ -307,19 +395,37 @@ private:
         return code;
     }
 
+    /// Encodes one type and saves substitutions only for complete function parameter types.
+    /// @param type_id Canonical or supported transient type identity to encode.
+    /// @param types Available canonical descriptors used to resolve the identity.
+    /// @param parameter_position Whether void and array types receive parameter-specific handling.
+    /// @param context Shared name and parameter substitutions for the enclosing function type.
+    /// @param path Active recursion path used to reject cyclic aliases and compound types.
+    /// @param save_type_back_reference True only for a complete parameter of a regular or nested function type.
+    /// @return The encoded type, or no value when cyclic or outside the supported subset.
     [[nodiscard]] static std::optional<std::string> type_code(
         std::string_view type_id, std::span<const core::DataTypeDescriptor> types, bool parameter_position,
-        TypeEncodingContext& context, std::unordered_set<std::string_view>* path = nullptr) {
+        TypeEncodingContext& context, std::unordered_set<std::string_view>* path = nullptr,
+        bool save_type_back_reference = false) {
         std::unordered_set<std::string_view> owned_path;
         if (path == nullptr)
             path = std::addressof(owned_path);
         if (!path->emplace(type_id).second)
             return std::nullopt;
+        if (save_type_back_reference) {
+            const auto found = std::ranges::find(context.back_references, type_id, &TypeBackReference::identity);
+            if (found != context.back_references.end()) {
+                const auto index = static_cast<std::size_t>(std::distance(context.back_references.begin(), found));
+                if (const auto token = back_reference_token(index))
+                    return *token;
+            }
+        }
 
         const auto* type = find_type(type_id, types);
         if (type == nullptr) {
             auto transient = transient_type_code(type_id, parameter_position, std::addressof(context));
-            return transient ? std::optional<std::string>{use_or_record_back_reference(std::move(*transient), context)}
+            return transient ? std::optional<std::string>{record_type_back_reference(
+                                   std::move(*transient), context, save_type_back_reference, type_id)}
                              : std::nullopt;
         }
 
@@ -327,19 +433,20 @@ private:
             case core::DataTypeKind::void_type:
                 return parameter_position ? std::nullopt : std::optional<std::string>{"X"};
             case core::DataTypeKind::boolean:
-                return use_or_record_back_reference("_N", context);
+                return record_type_back_reference("_N", context, save_type_back_reference, type_id);
             case core::DataTypeKind::signed_integer:
                 if (type->name == "char") return "D";
                 if (type->size == 1U) return "C";
                 if (type->size == 2U) return "F";
                 if (type->size == 4U) return type->name == "long" ? "J" : "H";
-                if (type->size == 8U) return use_or_record_back_reference("_J", context);
+                if (type->size == 8U)
+                    return record_type_back_reference("_J", context, save_type_back_reference, type_id);
                 return std::nullopt;
             case core::DataTypeKind::unsigned_integer:
                 if (type->name == "wchar_t" || type->name == "wchar" || type->name == "wchar_t_" ||
                     type->source_name == "wchar_t" || type->source_name == "wchar_t_" ||
                     type->source_name == "wchar")
-                    return use_or_record_back_reference("_W", context);
+                    return record_type_back_reference("_W", context, save_type_back_reference, type_id);
                 if (type->size == 1U) return "E";
                 if (type->size == 2U) return "G";
                 if (type->size == 4U)
@@ -347,7 +454,8 @@ private:
                     // The C++ source renderer intentionally emits that type as `unsigned long` on Windows, whose
                     // MSVC code is K; encoding it as uint4/I makes MASM references miss the compiled C++ symbol.
                     return type->name == "unsigned long" || type->source_name == "ulong" ? "K" : "I";
-                if (type->size == 8U) return use_or_record_back_reference("_K", context);
+                if (type->size == 8U)
+                    return record_type_back_reference("_K", context, save_type_back_reference, type_id);
                 return std::nullopt;
             case core::DataTypeKind::floating_point:
                 if (type->size == 4U) return "M";
@@ -361,22 +469,28 @@ private:
                        !element_type->element_type.empty() && visited_aliases.emplace(element_type->id).second)
                     element_type = find_type(element_type->element_type, types);
                 if (element_type != nullptr && element_type->function_signature) {
-                    return function_type_code(*element_type->function_signature, types, context);
+                    const auto code = function_type_code(*element_type->function_signature, types, context);
+                    return code ? std::optional<std::string>{record_type_back_reference(
+                                      *code, context, save_type_back_reference, type_id)}
+                                : std::nullopt;
                 }
-                const auto element = type_code(type->element_type, types, false, context, path);
-                return element ? std::optional<std::string>{use_or_record_back_reference("PEA" + *element, context)}
+                const auto element = type_code(type->element_type, types, false, context, path, false);
+                return element ? std::optional<std::string>{record_type_back_reference(
+                                     "PEA" + *element, context, save_type_back_reference, type_id)}
                                : std::nullopt;
             }
             case core::DataTypeKind::array: {
                 if (!parameter_position || type->element_type.empty()) return std::nullopt;
-                const auto element = type_code(type->element_type, types, false, context, path);
-                return element ? std::optional<std::string>{use_or_record_back_reference("PEA" + *element, context)}
+                const auto element = type_code(type->element_type, types, false, context, path, false);
+                return element ? std::optional<std::string>{record_type_back_reference(
+                                     "PEA" + *element, context, save_type_back_reference, type_id)}
                                : std::nullopt;
             }
             case core::DataTypeKind::typedef_type:
                 return type->element_type.empty()
                            ? std::nullopt
-                           : type_code(type->element_type, types, parameter_position, context, path);
+                           : type_code(type->element_type, types, parameter_position, context, path,
+                                       save_type_back_reference);
             case core::DataTypeKind::structure:
             case core::DataTypeKind::union_type:
             case core::DataTypeKind::enumeration: {
@@ -389,19 +503,22 @@ private:
                 if (!code) return std::nullopt;
                 if (type->kind == core::DataTypeKind::enumeration)
                     *code = "W4" + code->substr(1U);
-                return use_or_record_back_reference(std::move(*code), context);
+                return record_type_back_reference(std::move(*code), context, save_type_back_reference, type_id);
             }
             case core::DataTypeKind::unknown:
                 if (type->size == 1U) return type->signed_value ? "C" : "E";
                 if (type->size == 2U) return type->signed_value ? "F" : "G";
                 if (type->size == 4U) return type->signed_value ? "H" : "I";
                 if (type->size == 8U)
-                    return use_or_record_back_reference(type->signed_value ? "_J" : "_K", context);
+                    return record_type_back_reference(type->signed_value ? "_J" : "_K", context,
+                                                      save_type_back_reference, type_id);
                 return std::nullopt;
             case core::DataTypeKind::function_definition:
                 if (!parameter_position || !type->function_signature)
                     return std::nullopt;
-                return function_type_code(*type->function_signature, types, context);
+                if (const auto code = function_type_code(*type->function_signature, types, context))
+                    return record_type_back_reference(*code, context, save_type_back_reference, type_id);
+                return std::nullopt;
         }
         return std::nullopt;
     }
@@ -432,13 +549,40 @@ private:
         return type != nullptr && type->kind == core::DataTypeKind::pointer;
     }
 
+    /// Resolves a global's canonical aggregate tag through pointer, array, and typedef layers.
+    /// @param type_id Canonical global type identity to inspect.
+    /// @param types Available descriptors used to follow type-constructor chains.
+    /// @return The authoritative struct/union/enum tag, or no value for non-aggregate and unresolved types.
+    [[nodiscard]] static std::optional<char> aggregate_type_tag(
+        std::string_view type_id, std::span<const core::DataTypeDescriptor> types) {
+        const auto* type = find_type(type_id, types);
+        std::unordered_set<std::string_view> visited;
+        while (type != nullptr && (type->kind == core::DataTypeKind::typedef_type ||
+                                   type->kind == core::DataTypeKind::pointer ||
+                                   type->kind == core::DataTypeKind::array)) {
+            if (type->element_type.empty() || !visited.emplace(type->id).second)
+                return std::nullopt;
+            type = find_type(type->element_type, types);
+        }
+        if (type == nullptr)
+            return std::nullopt;
+        if (type->kind == core::DataTypeKind::structure)
+            return 'U';
+        if (type->kind == core::DataTypeKind::union_type)
+            return 'T';
+        if (type->kind == core::DataTypeKind::enumeration)
+            return 'W';
+        return std::nullopt;
+    }
+
     [[nodiscard]] static std::optional<SourceGlobalType> source_global_type(
         std::string_view variable_name, std::string_view declaration) {
         if (!valid_identifier(variable_name))
             return std::nullopt;
-        auto declarator_end = declaration.find_first_of("={");
-        if (declarator_end == std::string_view::npos)
-            declarator_end = declaration.size();
+        // Managed definitions may include trailing type annotations containing the same identifier as the
+        // variable. Stop at the declaration terminator as well as at the start of an initializer.
+        const auto terminator = declaration.find_first_of("={;");
+        const auto declarator_end = terminator == std::string_view::npos ? declaration.size() : terminator;
         std::size_t name_position{};
         std::optional<std::size_t> declarator_position;
         while ((name_position = declaration.find(variable_name, name_position)) != std::string_view::npos &&
@@ -551,10 +695,23 @@ private:
         return parsed;
     }
 
-    [[nodiscard]] static std::optional<std::string> source_global_type_code(const SourceGlobalType& type) {
+    /// Encodes the exact emitted global declaration while retaining canonical aggregate-kind metadata.
+    /// @param type Parsed declarator spelling, qualifiers, pointer depth, and array extents.
+    /// @param context Global-name substitutions shared with the selected C++ object identity.
+    /// @return The global's base and declarator type encoding, or no value for unsupported syntax.
+    [[nodiscard]] static std::optional<std::string> source_global_type_code(
+        const SourceGlobalType& type, TypeEncodingContext* context = nullptr) {
         auto base_code = transient_type_code(type.base_name, false);
-        if (!base_code)
-            base_code = aggregate_code(type.base_name, type.aggregate_tag);
+        const bool transient_is_aggregate = base_code &&
+                                            (base_code->starts_with('U') || base_code->starts_with('T') ||
+                                             base_code->starts_with('W'));
+        if (transient_is_aggregate) {
+            base_code = aggregate_code(type.base_name, type.aggregate_tag, context);
+            if (base_code && type.aggregate_tag == 'W')
+                *base_code = "W4" + base_code->substr(1U);
+        } else if (!base_code) {
+            base_code = aggregate_code(type.base_name, type.aggregate_tag, context);
+        }
         if (!base_code)
             return std::nullopt;
 
@@ -597,11 +754,14 @@ private:
         return code;
     }
 
-    /// Encodes bounded primitive spellings and forward-declared aggregate pointer spellings retained transiently by
-    /// C++ signature recovery. These identities have no catalog descriptor, but they are exact emitted C++ names.
+    /// Encodes transient source identities retained when signature recovery has no catalog descriptor.
+    /// @param identity Exact emitted type spelling, including pointer stars and optional aggregate keywords.
+    /// @param parameter_position Whether the type is in a function parameter position.
+    /// @param context Optional mutable name-substitution state for nested aggregate names.
+    /// @return The supported primitive/aggregate encoding, or no value for unsupported spellings.
     [[nodiscard]] static std::optional<std::string> transient_type_code(std::string_view identity,
                                                                         bool parameter_position,
-                                                                        const TypeEncodingContext* context = nullptr) {
+                                                                        TypeEncodingContext* context = nullptr) {
         identity = trim(identity);
         std::size_t pointer_depth{};
         while (!identity.empty() && identity.back() == '*') {

@@ -138,7 +138,8 @@ public:
                 code << label_for(instruction.address) << ":\n";
                 const bool local_branch_target = instruction.branch_target &&
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
-                const auto rendered = render_instruction(instruction, local_branch_target);
+                std::vector<std::string_view> operand_symbols;
+                const auto rendered = render_instruction(instruction, local_branch_target, operand_symbols);
                 if (!rendered) {
                     // Listing records can retain instruction boundaries without decoded text. Keep the companion
                     // assemblable and make the loss explicit rather than falling back to instruction DB bytes.
@@ -153,7 +154,11 @@ public:
                     code << "; branch target " << label_for(*instruction.branch_target) << '\n';
                 for (const auto& reference : instruction.references) {
                     code << "; " << safe_comment(reference_annotation(reference)) << '\n';
-                    add_external(reference, external_names, output.diagnostics);
+                    // ml64 records even an unused EXTERN in COFF. Analysis-only edges (e.g. a switch table
+                    // described by an indexed image-relative displacement) do not create linker dependencies.
+                    if (!valid_symbol(reference.link_name) ||
+                        std::ranges::contains(operand_symbols, std::string_view{reference.link_name}))
+                        add_external(reference, external_names, output.diagnostics);
                 }
                 ++output.instruction_count;
             }
@@ -190,7 +195,8 @@ public:
                 data << "; " << safe_comment(global.display_name) << " at " << address_text(global.address) << '\n';
                 for (const auto& reference : global.references) {
                     data << "; " << safe_comment(reference_annotation(reference)) << '\n';
-                    add_external(reference, external_names, output.diagnostics);
+                    if (!valid_symbol(reference.link_name))
+                        add_external(reference, external_names, output.diagnostics);
                 }
                 ++output.global_count;
             }
@@ -261,8 +267,14 @@ private:
         return std::ranges::find(branches, value) != branches.end();
     }
 
+    /// Renders a decoded instruction and reports only the identities inserted into its actual operands.
+    /// @param instruction Listing instruction and semantic reference candidates.
+    /// @param local_branch_target Whether the exact flow target is an instruction in this procedure.
+    /// @param operand_symbols Receives views into `instruction` for linker identities used by rendered operands.
+    /// @return Assembler source, or no value for unavailable Listing text.
     [[nodiscard]] static std::optional<std::string> render_instruction(const Instruction& instruction,
-                                                                       bool local_branch_target) {
+                                                                       bool local_branch_target,
+                                                                       std::vector<std::string_view>& operand_symbols) {
         const auto first = instruction.assembly.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
             return std::nullopt;
@@ -298,35 +310,19 @@ private:
                 normalized_mnemonic = std::string{operation};
             }
         }
-        const auto mnemonic_end = static_cast<std::size_t>(operation.data() - std::string_view{result}.data()) +
-                                  operation.size();
-        const auto operand_start = result.find_first_not_of(" \t", mnemonic_end);
-        const auto has_operands = operand_start != std::string::npos;
-
         if (local_branch_target && instruction.branch_target &&
             (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
              is_conditional_branch(normalized_mnemonic)))
             return normalized_mnemonic + " " + label_for(*instruction.branch_target);
 
-        if ((normalized_mnemonic == "CALL" || normalized_mnemonic == "CALLQ") && has_operands) {
-            const auto function = std::ranges::find_if(instruction.references, [](const auto& reference) {
-                return reference.kind == ReferenceKind::function && valid_symbol(reference.link_name);
-            });
-            if (function != instruction.references.end())
-                result.replace(operand_start, std::string::npos, assembler_name(function->link_name));
-        }
-
         for (const auto& reference : instruction.references) {
             if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
                 replace_address_literal(result, reference.target.offset, label_for(reference.target));
             else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global) &&
-                     valid_symbol(reference.link_name))
-                replace_address_literal(result, reference.target.offset, assembler_name(reference.link_name));
+                     valid_symbol(reference.link_name) &&
+                     replace_address_literal(result, reference.target.offset, assembler_name(reference.link_name)))
+                operand_symbols.emplace_back(reference.link_name);
         }
-        if (local_branch_target && instruction.branch_target &&
-            (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
-             is_conditional_branch(normalized_mnemonic)))
-            replace_address_literal(result, instruction.branch_target->offset, label_for(*instruction.branch_target));
 
         // Ghidra listing uses C-style 0xNN literals. MASM requires H-suffix literals and a leading zero when
         // the first hexadecimal digit is A-F. Convert only complete numeric tokens, preserving other text.
@@ -361,15 +357,27 @@ private:
         return result;
     }
 
-    static void replace_address_literal(std::string& text, std::uint64_t address, std::string_view symbol) {
+    /// Replaces an exact address token, leaving unrelated constants and register/memory syntax intact.
+    /// @param text Decoded instruction text to update in place.
+    /// @param address Target address supplied by the reference, not guessed from the instruction.
+    /// @param symbol MASM spelling for that target.
+    /// @return True only when a token was replaced and now refers to the symbol.
+    static bool replace_address_literal(std::string& text, std::uint64_t address, std::string_view symbol) {
         const auto digits = hex(address);
         auto hex_value = digits;
-        if (!hex_value.empty() && hex_value.front() >= 'A' && hex_value.front() <= 'F')
+        if (!hex_value.empty() && hex_value.front() >= 'a' && hex_value.front() <= 'f')
             hex_value.insert(hex_value.begin(), '0');
-        const std::array spellings{std::string{"0x"} + digits, std::string{"0X"} + digits, hex_value + "h",
-                                   hex_value + "H"};
+        const std::array spellings{std::string{"0x"} + digits, hex_value + "h"};
+        bool replaced{};
         for (const auto& spelling : spellings) {
-            for (std::size_t position{}; (position = text.find(spelling, position)) != std::string::npos;) {
+            std::size_t position{};
+            while (position < text.size()) {
+                const auto remaining = std::string_view{text}.substr(position);
+                const auto match = std::ranges::search(remaining, spelling,
+                    [](unsigned char left, unsigned char right) { return std::tolower(left) == right; });
+                if (match.empty())
+                    break;
+                position += static_cast<std::size_t>(match.begin() - remaining.begin());
                 const auto end = position + spelling.size();
                 const bool left_boundary = position == 0U ||
                     !(std::isalnum(static_cast<unsigned char>(text[position - 1U])) != 0 || text[position - 1U] == '_');
@@ -378,11 +386,13 @@ private:
                 if (left_boundary && right_boundary) {
                     text.replace(position, spelling.size(), symbol);
                     position += symbol.size();
+                    replaced = true;
                 } else {
                     position = end;
                 }
             }
         }
+        return replaced;
     }
 
     [[nodiscard]] static bool valid_symbol(std::string_view name) noexcept {

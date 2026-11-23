@@ -127,6 +127,24 @@ TEST(MasmMaterialization, WritesEachReferenceAnnotationOnItsOwnBoundedLine) {
     EXPECT_NE(output->content.find("; external_target => ?external_target@@YAXXZ\n"), std::string::npos);
 }
 
+/// A computed call may have both a static analysis flow edge and a real memory operand. Only the pointer
+/// backing the operand should appear in COFF, and its indirect call must not turn into a direct call.
+TEST(MasmMaterialization, DeclaresOnlyReferencesUsedByActualOperands) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[2U];
+    instruction.assembly = "CALL QWORD PTR [0x140001ABC]";
+    instruction.references.push_back({core::Address{instruction.address.space, 0x140001ABCU},
+                                      masm::ReferenceKind::global, "callback", "?callback@@3P6AXXZEA"});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("CALL QWORD PTR [?callback@@3P6AXXZEA]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?callback@@3P6AXXZEA:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("; beta => ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ"), std::string::npos);
+}
+
 TEST(MasmMaterialization, EmitsKnownZeroFillWithoutInventingInitializedBytes) {
     auto input = mixed_input();
     auto& global = input.globals.front();
@@ -451,6 +469,8 @@ TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) 
     EXPECT_EQ(*declaration_overrides_inaccurate_type, "?wide_c_locale_string@@3PA_WA");
 }
 
+/// The emitted definition and annotation both contain the variable's short name. The ABI must be derived
+/// from the declarator only, and the new namespace fragment must be spelled out rather than self-referenced.
 TEST(MsvcNameMangler, ParsesNamespacedEnumGlobalWhenTypeAndVariableNamesMatch) {
     core::DataTypeDescriptor enum_type;
     enum_type.id = "crt.app_type";
@@ -461,7 +481,7 @@ TEST(MsvcNameMangler, ParsesNamespacedEnumGlobalWhenTypeAndVariableNamesMatch) {
 
     const std::array types{enum_type};
     const auto name = masm::MsvcNameMangler{}.global(
-        "acrt::app_type", enum_type.id, types, "extern ::crt::app_type app_type;\n");
+        "acrt::app_type", enum_type.id, types, "::crt::app_type app_type; // acrt::app_type\n");
     ASSERT_TRUE(name) << name.error().message;
     EXPECT_EQ(*name, "?app_type@acrt@@3W40crt@@A");
 }
@@ -632,6 +652,110 @@ TEST(MsvcNameMangler, MatchesMSVCNestedFunctionPointerAndGlobalArrayDecorations)
         "_mbctypes", "unknown", types, "uint1 _mbctypes[1][257] = {};\n");
     ASSERT_TRUE(large_byte_array) << large_byte_array.error().message;
     EXPECT_EQ(*large_byte_array, "?_mbctypes@@3PAY0BAB@EA");
+}
+
+// These aggregate return and parameter forms were compiled for x86_64-pc-windows-msvc to verify that
+// return qualifiers, aggregate-name substitutions, and complete parameter substitutions stay independent.
+TEST(MsvcNameMangler, EncodesAggregateReturnsAndCompleteParameterBackReferences) {
+    std::vector<core::DataTypeDescriptor> types;
+    // This builder keeps all referenced type identities explicit so the test isolates encoding, not type recovery.
+    const auto add_type = [&types](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size = 0U, std::string element_type = {}) -> auto& {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.element_type = std::move(element_type);
+        types.push_back(std::move(type));
+        return types.back();
+    };
+    add_type("record", "S", core::DataTypeKind::structure, 4U);
+    add_type("record_ptr", "S*", core::DataTypeKind::pointer, 8U, "record");
+
+    core::FunctionSignature aggregate_value;
+    aggregate_value.return_type = core::DataTypeId{"record"};
+    aggregate_value.parameters = {{"first", core::DataTypeId{"record"}},
+                                  {"second", core::DataTypeId{"record"}}};
+    const auto value_name = masm::MsvcNameMangler{}.function("value_two", &aggregate_value, types);
+    ASSERT_TRUE(value_name) << value_name.error().message;
+    EXPECT_EQ(*value_name, "?value_two@@YA?AUS@@U1@0@Z");
+
+    core::FunctionSignature aggregate_pointers;
+    aggregate_pointers.return_type = core::DataTypeId{"record"};
+    aggregate_pointers.parameters = {{"first", core::DataTypeId{"record_ptr"}},
+                                     {"second", core::DataTypeId{"record_ptr"}}};
+    const auto pointer_name = masm::MsvcNameMangler{}.function("returns_and_args", &aggregate_pointers, types);
+    ASSERT_TRUE(pointer_name) << pointer_name.error().message;
+    EXPECT_EQ(*pointer_name, "?returns_and_args@@YA?AUS@@PEAU1@0@Z");
+
+    core::FunctionSignature pointer_return;
+    pointer_return.return_type = core::DataTypeId{"record_ptr"};
+    pointer_return.parameters = {{"first", core::DataTypeId{"record_ptr"}},
+                                 {"second", core::DataTypeId{"record_ptr"}}};
+    const auto pointer_return_name = masm::MsvcNameMangler{}.function("pointer_two", &pointer_return, types);
+    ASSERT_TRUE(pointer_return_name) << pointer_return_name.error().message;
+    EXPECT_EQ(*pointer_return_name, "?pointer_two@@YAPEAUS@@PEAU1@0@Z");
+}
+
+// The nested callback signature reuses aggregate pointers already seen by the outer function, as MSVC's
+// parameter substitution stream spans the entire decorated function type rather than restarting recursively.
+TEST(MsvcNameMangler, SharesParameterBackReferencesWithNestedFunctionPointerArguments) {
+    std::vector<core::DataTypeDescriptor> types;
+    // This builder creates the outer and nested signature types with stable, deliberately repeated identities.
+    const auto add_type = [&types](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size = 0U, std::string element_type = {}) -> auto& {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.element_type = std::move(element_type);
+        types.push_back(std::move(type));
+        return types.back();
+    };
+    add_type("void", "void", core::DataTypeKind::void_type);
+    add_type("int", "int", core::DataTypeKind::signed_integer, 4U);
+    add_type("record", "S", core::DataTypeKind::structure, 4U);
+    add_type("record_ptr", "S*", core::DataTypeKind::pointer, 8U, "record");
+    add_type("other_record", "T", core::DataTypeKind::structure, 4U);
+    add_type("other_record_ptr", "T*", core::DataTypeKind::pointer, 8U, "other_record");
+
+    core::DataTypeDescriptor callback_type;
+    callback_type.id = "callback";
+    callback_type.name = "Callback";
+    callback_type.kind = core::DataTypeKind::function_definition;
+    callback_type.function_signature = core::DataTypeFunctionSignature{
+        .return_type = "int",
+        .parameters = {{.type_id = "record_ptr"}, {.type_id = "record_ptr"}},
+        .calling_convention = "cdecl"};
+    types.push_back(callback_type);
+    add_type("callback_ptr", "Callback*", core::DataTypeKind::pointer, 8U, "callback");
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void"};
+    signature.parameters = {{"first", core::DataTypeId{"record_ptr"}},
+                            {"second", core::DataTypeId{"other_record_ptr"}},
+                            {"callback", core::DataTypeId{"callback_ptr"}}};
+    const auto name = masm::MsvcNameMangler{}.function("nested", &signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?nested@@YAXPEAUS@@PEAUT@@P6AH00@Z@Z");
+}
+
+// The declaration is the compiler-facing spelling for this definition, while the canonical descriptor remains
+// authoritative for its aggregate kind; preferring the archive's shorter name would identify a different symbol.
+TEST(MsvcNameMangler, UsesEmittedAggregateSpellingForGlobalsWithoutChangingCanonicalTag) {
+    core::DataTypeDescriptor state_type;
+    state_type.id = "crt.mbstatet";
+    state_type.name = "_Mbstatet";
+    state_type.kind = core::DataTypeKind::structure;
+    state_type.size = 16U;
+    const std::array types{state_type};
+
+    const auto name = masm::MsvcNameMangler{}.global(
+        "internal_pst", state_type.id, types, "extern struct _Mbstatet_ internal_pst;\n");
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?internal_pst@@3U_Mbstatet_@@A");
 }
 
 } // namespace

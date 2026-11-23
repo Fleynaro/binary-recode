@@ -370,6 +370,43 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcRewritesConstructor
     EXPECT_NE(editable_header.find("namespace Ped {"), std::string::npos) << editable_header;
 }
 
+/// Verifies cross-file MASM calls use the constructor's emitted ABI, including its explicit receiver, rather
+/// than assembling a different MSVC symbol from the archived prototype stored on the reference target.
+TEST_F(BackendServiceIntegrationTest, MasmCallUsesPublishedConstructorDefinitionIdentity) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> pdb_targets{"engine::Ped::Ped", "engine::Entity::Entity"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto callee_id = function_id_for_pdb_name(pdb_targets[1]);
+    const auto caller_id = function_id_for_pdb_name(pdb_targets[0]);
+
+    // Publish the callee before refreshing the caller so its current generated declaration is available.
+    // The two must still occupy distinct objects for a mismatched identity to be observable.
+    for (const auto& id : {callee_id, caller_id}) {
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", id}})));
+        static_cast<void>(wait_for_function_source_files(id));
+    }
+    const auto read_companion = [&](const std::string& id) {
+        const auto tree = wait_for_function_source_files(id);
+        for (const auto& file : tree.at("files").array()) {
+            if (!source_file_has_member(file, "function", id, "definition"))
+                continue;
+            auto path = project_root_ / "recode" / file.at("relativePath").string();
+            path.replace_extension(".asm");
+            std::ifstream source{path, std::ios::binary};
+            return std::string{std::istreambuf_iterator<char>{source}, std::istreambuf_iterator<char>{}};
+        }
+        return std::string{};
+    };
+    const auto callee = read_companion(callee_id);
+    const auto caller = read_companion(caller_id);
+    const auto public_position = callee.find("PUBLIC ?Entity@Entity@engine@@");
+    ASSERT_NE(public_position, std::string::npos) << callee;
+    const auto symbol_start = public_position + std::string_view{"PUBLIC "}.size();
+    const auto identity = callee.substr(symbol_start, callee.find('\n', symbol_start) - symbol_start);
+    EXPECT_NE(caller.find("EXTERN " + identity + ":PROC\n"), std::string::npos) << caller;
+    EXPECT_NE(caller.find("CALL " + identity + '\n'), std::string::npos) << caller;
+}
+
 /// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
     const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";
