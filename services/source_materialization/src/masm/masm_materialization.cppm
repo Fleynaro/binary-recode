@@ -108,9 +108,22 @@ public:
         };
         std::ostringstream code;
         std::ostringstream data;
-        std::ostringstream read_only_data;
         code << ".code\n";
-        for (const auto& function : input.functions) {
+        // Render source-owned bodies first. Private fallback procedures are held until the actual instruction
+        // operands have been rendered, so only a stub whose decorated name was inserted into emitted code remains.
+        std::vector<const Function*> ordered_functions;
+        ordered_functions.reserve(input.functions.size());
+        for (const auto& function : input.functions)
+            if (function.public_definition)
+                ordered_functions.push_back(std::addressof(function));
+        for (const auto& function : input.functions)
+            if (!function.public_definition)
+                ordered_functions.push_back(std::addressof(function));
+        std::set<std::string, std::less<>> used_operand_symbols;
+        for (const auto* function_pointer : ordered_functions) {
+            const auto& function = *function_pointer;
+            if (!function.public_definition && !used_operand_symbols.contains(function.msvc_link_name))
+                continue;
             if (!valid_definition_name(function.msvc_link_name, function.public_definition))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
@@ -141,6 +154,12 @@ public:
             std::ranges::sort(instruction_addresses);
             instruction_addresses.erase(std::unique(instruction_addresses.begin(), instruction_addresses.end()),
                                         instruction_addresses.end());
+            std::vector<JumpTable> function_jump_tables;
+            for (const auto& table : input.jump_tables)
+                if (!table.targets.empty() && std::ranges::all_of(table.targets, [&](const auto& target) {
+                        return std::ranges::binary_search(instruction_addresses, target);
+                    }))
+                    function_jump_tables.push_back(table);
             std::vector<core::Address> local_branch_targets;
             for (const auto& instruction : function.instructions)
                 if (instruction.branch_target &&
@@ -164,8 +183,10 @@ public:
                 std::vector<std::uint64_t> relocated_reference_targets;
                 const auto rendered = render_instruction(instruction, local_branch_target,
                                                           input.preferred_image_base, image_base_register,
-                                                          input.jump_tables, operand_symbols,
+                                                          function_jump_tables, operand_symbols,
                                                           relocated_reference_targets);
+                for (const auto symbol : operand_symbols)
+                    used_operand_symbols.emplace(symbol);
                 if (std::ranges::contains(operand_symbols, std::string_view{"__ImageBase"}))
                     external_names.try_emplace("__ImageBase", ReferenceKind::global);
                 std::set<std::string, std::less<>> annotations;
@@ -213,6 +234,21 @@ public:
                 code << '\n';
                 ++output.instruction_count;
             }
+            if (!function_jump_tables.empty()) {
+                // MASM PROC labels are scoped to their procedure. Keep switch tables in the owning PROC so
+                // IMAGEREL entries can legally refer to the procedure-local case labels.
+                code << ".const\n";
+                for (const auto& table : function_jump_tables) {
+                    if (table.targets.size() > 256U)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::unsupported,
+                            "A MASM switch table has an invalid bounded slot count"));
+                    code << jump_table_label(table.source_address) << " LABEL DWORD\n";
+                    for (const auto& target : table.targets)
+                        code << "DD IMAGEREL " << label_for(target) << '\n';
+                }
+                code << ".code\n";
+            }
             code << assembler_link_name << " ENDP\n\n";
         }
 
@@ -251,20 +287,6 @@ public:
             }
         }
 
-        if (!input.jump_tables.empty()) {
-            read_only_data << ".const\n";
-            for (const auto& table : input.jump_tables) {
-                if (table.targets.empty() || table.targets.size() > 256U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unsupported, "A MASM switch table has an invalid bounded slot count"));
-                const auto table_name = jump_table_label(table.source_address);
-                read_only_data << table_name << " LABEL DWORD\n";
-                for (const auto& target : table.targets)
-                    read_only_data << "DD IMAGEREL " << label_for(target) << '\n';
-            }
-            read_only_data << ".code\n";
-        }
-
         std::ostringstream assembly;
         assembly << "; Generated companion for " << safe_comment(input.implementation_relative_path) << ".\n";
         assembly << "; Function bodies use decoded MASM instructions; global initializer storage uses DB directives.\n";
@@ -277,8 +299,6 @@ public:
         }
         assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
-        if (!input.jump_tables.empty())
-            assembly << read_only_data.str();
         if (!input.globals.empty())
             assembly << data.str();
         assembly << "END\n";
@@ -499,6 +519,37 @@ private:
             literal.push_back('h');
             result.replace(cursor, end - cursor, literal);
             cursor += literal.size();
+        }
+
+        // Some listing providers already spell constants with MASM's H suffix. Make those literals legal too:
+        // tokens such as f8h are parsed as identifiers unless prefixed with a zero. Restrict the rewrite to
+        // complete hex-digit tokens so register, mnemonic, and decorated-symbol text is left untouched.
+        for (std::size_t cursor{}; cursor < result.size();) {
+            const auto is_hex_digit = [](unsigned char character) {
+                return std::isxdigit(character) != 0;
+            };
+            const bool token_start = cursor == 0U ||
+                !(std::isalnum(static_cast<unsigned char>(result[cursor - 1U])) != 0 ||
+                  result[cursor - 1U] == '_' || result[cursor - 1U] == '?' || result[cursor - 1U] == '@');
+            if (!token_start || ((result[cursor] < 'a' || result[cursor] > 'f') &&
+                                 (result[cursor] < 'A' || result[cursor] > 'F'))) {
+                ++cursor;
+                continue;
+            }
+            auto digits_end = cursor;
+            while (digits_end < result.size() &&
+                   is_hex_digit(static_cast<unsigned char>(result[digits_end])))
+                ++digits_end;
+            if (digits_end == cursor || digits_end == result.size() ||
+                (result[digits_end] != 'h' && result[digits_end] != 'H') ||
+                (digits_end + 1U < result.size() &&
+                 (std::isalnum(static_cast<unsigned char>(result[digits_end + 1U])) != 0 ||
+                  result[digits_end + 1U] == '_'))) {
+                cursor = std::max(cursor + 1U, digits_end);
+                continue;
+            }
+            result.insert(cursor, 1U, '0');
+            cursor = digits_end + 2U;
         }
 
         if (mnemonic(result).empty())

@@ -160,6 +160,12 @@ TEST(MasmMaterialization, RelocatesImageBaseIndexedGlobalDisplacementWithImageRe
               std::string::npos);
     EXPECT_NE(output->content.find("DD IMAGEREL L_ram_140001007"), std::string::npos);
     EXPECT_NE(output->content.find("DD IMAGEREL L_ram_140001012"), std::string::npos);
+    const auto scoped_table = output->content.find("_recode_jt_ram_140003000 LABEL DWORD");
+    const auto procedure_end = output->content.find("?alpha@@YAHXZ ENDP");
+    ASSERT_NE(scoped_table, std::string::npos);
+    ASSERT_NE(procedure_end, std::string::npos);
+    EXPECT_LT(output->content.rfind(".const", scoped_table), procedure_end);
+    EXPECT_LT(scoped_table, procedure_end);
 }
 
 TEST(MasmMaterialization, HashesLongMsvcNamesWithoutLinkerAliases) {
@@ -256,7 +262,7 @@ TEST(MasmMaterialization, KeepsBranchesOutsideTheCapturedFunctionAsNumericOperan
 
 TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) {
     auto input = mixed_input();
-    input.functions.front().instructions[0U].assembly = "MOV qword ptr [RSP + 0x8], RBX";
+    input.functions.front().instructions[0U].assembly = "MOV qword ptr [RSP + 0xf8], RBX";
     input.functions.front().instructions[0U].bytes = {0x48U, 0x89U, 0x5CU, 0x24U, 0x08U};
     input.functions.front().instructions[1U].assembly = "JZ 0x140001000";
     input.functions.front().instructions[2U].assembly = "CALL 0x140001100";
@@ -265,7 +271,7 @@ TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) 
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("MOV qword ptr [RSP + 8h], RBX"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV qword ptr [RSP + 0F8h], RBX"), std::string::npos);
     EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
@@ -274,20 +280,41 @@ TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) 
 
 TEST(MasmMaterialization, KeepsSyntheticFunctionStubsLocalToTheAssemblyUnit) {
     auto input = mixed_input();
-    auto& function = input.functions.front();
-    function.public_definition = false;
-    function.msvc_link_name = "?__recode_local_function_ram_140002000@@YAXXZ";
-    function.instructions = {{core::Address{core::AddressSpaceId{"ram"}, 0x140002000U}, {0xC3U}, "RET",
-                              std::nullopt, {}}};
-    input.globals.clear();
+    constexpr std::string_view stub_link_name{"?__recode_local_function_ram_140002000@@YAXXZ"};
+    masm::Function stub;
+    stub.entity_id = "masm.local.function.ram:140002000";
+    stub.display_name = "unresolved target";
+    stub.msvc_link_name = stub_link_name;
+    stub.public_definition = false;
+    stub.instructions = {{core::Address{core::AddressSpaceId{"ram"}, 0x140002000U}, {0xC3U}, "RET",
+                          std::nullopt, {}}};
+    input.functions.push_back(stub);
 
-    const auto output = masm::MaterializationService{}.materialize(input);
+    const auto unused_output = masm::MaterializationService{}.materialize(input);
 
-    ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE\n"), std::string::npos);
-    EXPECT_EQ(output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"), std::string::npos);
-    EXPECT_EQ(output->content.find(".data"), std::string::npos);
-    EXPECT_EQ(output->content.find("__recode_local_data"), std::string::npos);
+    ASSERT_TRUE(unused_output) << unused_output.error().message;
+    EXPECT_EQ(unused_output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE"),
+              std::string::npos);
+    EXPECT_EQ(unused_output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"),
+              std::string::npos);
+
+    auto& caller = input.functions.front();
+    const core::Address target{core::AddressSpaceId{"ram"}, 0x140002000U};
+    caller.instructions.push_back({core::Address{target.space, 0x140001013U}, {0xE8U, 0U, 0U, 0U, 0U},
+                                   "CALL 140002000h", std::nullopt,
+                                   {{target, masm::ReferenceKind::function, "unresolved target",
+                                     std::string{stub_link_name}}}});
+    const auto used_output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(used_output) << used_output.error().message;
+    EXPECT_NE(used_output->content.find("CALL ?__recode_local_function_ram_140002000@@YAXXZ"),
+              std::string::npos);
+    EXPECT_NE(used_output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE\n"),
+              std::string::npos);
+    EXPECT_EQ(used_output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"),
+              std::string::npos);
+    EXPECT_EQ(used_output->content.find(".data"), std::string::npos);
+    EXPECT_EQ(used_output->content.find("__recode_local_data"), std::string::npos);
 }
 
 TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefixes) {

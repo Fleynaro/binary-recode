@@ -46,61 +46,6 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     return result;
 }
 
-[[nodiscard]] std::string local_masm_literal_name(const core::Address& address) {
-    std::string result{"recode_masm_literal_"};
-    for (const unsigned char character : address.space.name())
-        result.push_back(((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
-                          (character >= '0' && character <= '9') || character == '_')
-                             ? static_cast<char>(character)
-                             : '_');
-    if (result.back() != '_')
-        result.push_back('_');
-    result += std::format("{:x}", address.offset);
-    return result;
-}
-
-[[nodiscard]] bool contains_absolute_address_literal(std::string_view assembly, std::uint64_t address) {
-    const auto digits = std::format("{:x}", address);
-    auto masm_digits = digits;
-    if (!masm_digits.empty() && masm_digits.front() >= 'a' && masm_digits.front() <= 'f')
-        masm_digits.insert(masm_digits.begin(), '0');
-    const std::array spellings{std::string{"0x"} + digits, masm_digits + 'h'};
-    for (const auto& spelling : spellings) {
-        std::size_t cursor{};
-        while (cursor < assembly.size()) {
-            const auto remaining = assembly.substr(cursor);
-            const auto match = std::ranges::search(remaining, spelling,
-                [](unsigned char left, unsigned char right) { return std::tolower(left) == right; });
-            if (match.empty())
-                break;
-            const auto begin = cursor + static_cast<std::size_t>(match.begin() - remaining.begin());
-            const auto end = begin + spelling.size();
-            const bool left_boundary = begin == 0U ||
-                !(std::isalnum(static_cast<unsigned char>(assembly[begin - 1U])) != 0 || assembly[begin - 1U] == '_');
-            const bool right_boundary = end == assembly.size() ||
-                !(std::isalnum(static_cast<unsigned char>(assembly[end])) != 0 || assembly[end] == '_');
-            if (left_boundary && right_boundary)
-                return true;
-            cursor = end;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] std::optional<std::size_t> explicit_memory_operand_size(std::string_view assembly) {
-    std::string uppercase{assembly};
-    std::ranges::transform(uppercase, uppercase.begin(), [](unsigned char character) {
-        return static_cast<char>(std::toupper(character));
-    });
-    constexpr std::array<std::pair<std::string_view, std::size_t>, 8U> widths{{
-        {"ZMMWORD PTR", 64U}, {"YMMWORD PTR", 32U}, {"XMMWORD PTR", 16U}, {"TBYTE PTR", 10U},
-        {"QWORD PTR", 8U}, {"DWORD PTR", 4U}, {"WORD PTR", 2U}, {"BYTE PTR", 1U}}};
-    for (const auto& [spelling, size] : widths)
-        if (uppercase.find(spelling) != std::string::npos)
-            return size;
-    return std::nullopt;
-}
-
 [[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
     return !value.empty() && value.size() <= 4096U && value.front() == '?' &&
            std::ranges::all_of(value, [](unsigned char character) {
@@ -933,20 +878,24 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         owned_global_ids_by_address.try_emplace(global.address, global.entity_id);
     // A section-anchor label and a semantic global can occupy the same bytes. Only a source definition makes
     // an address candidate a linker provider; redecorating every raw label creates undefined externals.
-    for (const auto& [id, declaration] : global_declarations) {
-        const auto global = referenced_globals_by_id.find(id);
-        if (global == referenced_globals_by_id.end())
-            continue;
-        auto mangled = global_link_name(global->second, declaration);
+    for (const auto& [id, global] : referenced_globals_by_id) {
+        const auto declaration = global_declarations.find(id);
+        // A global can be resolved by its DB symbol/address even when its generated definition block is not
+        // available yet (for example, the file-owner projection has not been published). The canonical type
+        // descriptor still gives MSVC mangling enough information for ordinary globals such as engine_state.
+        auto mangled = global_link_name(global, declaration == global_declarations.end()
+                                                     ? std::string_view{}
+                                                     : std::string_view{declaration->second});
         if (!mangled)
             continue;
         link_names_by_entity.try_emplace(id, std::move(*mangled));
-        const core::Address address{core::AddressSpaceId{global->second.space}, global->second.address};
-        owned_global_ids_by_address.try_emplace(address, id);
+        if (declaration != global_declarations.end()) {
+            const core::Address address{core::AddressSpaceId{global.space}, global.address};
+            owned_global_ids_by_address.try_emplace(address, id);
+        }
     }
 
     std::map<core::Address, masm::Function> unresolved_function_stubs;
-    std::map<core::Address, masm::Global> unresolved_image_literals;
     std::unordered_map<std::string, std::string> readable_reference_names_by_id;
     for (const auto& function : referenced_functions)
         readable_reference_names_by_id.emplace(function.key.entity.value(), function_name(function));
@@ -971,7 +920,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         if (link_names_by_entity.contains(global.id))
             global_owner_candidates.push_back({global.id, std::addressof(global)});
     for (const auto& [id, global] : referenced_globals_by_id)
-        if (link_names_by_entity.contains(id))
+        if (link_names_by_entity.contains(id) && global_declarations.contains(id))
             global_owner_candidates.push_back({id, std::addressof(global)});
     std::ranges::sort(global_owner_candidates, [](const auto& left, const auto& right) {
         if (left.symbol->space != right.symbol->space)
@@ -1042,7 +991,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     function != function_ids_by_reference_address.end())
                     target_id = function->second;
             }
-            if (reference.target && !link_names_by_entity.contains(target_id)) {
+            if (reference.target && !local_branch && !is_function_reference(reference.kind)) {
                 if (const auto owner = owned_global_ids_by_address.find(*reference.target);
                     owner != owned_global_ids_by_address.end())
                     target_id = owner->second;
@@ -1076,56 +1025,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         {*reference.target, {0xC3U}, "RET", std::nullopt, {}});
                 }
                 effective_link_name = stub->second.msvc_link_name;
-            } else if (!local_branch && reference.target && !is_function_reference(reference.kind) &&
-                       reference.location_kind == core::ReferenceLocationKind::memory &&
-                       instruction != instruction_locations.end()) {
-                std::optional<std::size_t> literal_size;
-                for (const auto& [function_index, instruction_index] : instruction->second) {
-                    const auto& source_instruction = input.functions[function_index].instructions[instruction_index];
-                    if (!contains_absolute_address_literal(source_instruction.assembly, reference.target->offset))
-                        continue;
-                    literal_size = explicit_memory_operand_size(source_instruction.assembly);
-                    if (literal_size)
-                        break;
-                }
-                if (literal_size) {
-                    auto image_literal = unresolved_image_literals.find(*reference.target);
-                    if (image_literal == unresolved_image_literals.end() ||
-                        image_literal->second.storage_size < *literal_size) {
-                        const auto region = query->memory_region_at(*reference.target);
-                        if (!region)
-                            throw RpcError{-32001, "Unable to classify MASM literal storage: " + region.error().message};
-                        if (region->has_value()) {
-                            masm::Global literal;
-                            literal.entity_id = "masm.image.literal." + reference.target->space.name() + ":" +
-                                                std::format("{:x}", reference.target->offset);
-                            literal.display_name = reference.location_name;
-                            literal.msvc_link_name = local_masm_literal_name(*reference.target);
-                            literal.address = *reference.target;
-                            literal.alignment = 1U;
-                            literal.storage_size = *literal_size;
-                            literal.public_definition = false;
-                            const auto& memory_region = region->value();
-                            if (!memory_region.initialized && !memory_region.file_backed) {
-                                literal.zero_fill = true;
-                            } else {
-                                const auto bytes = context_.project_state.facade->read_project_memory(
-                                    *reference.target, *literal_size);
-                                if (bytes && bytes->size() == *literal_size)
-                                    literal.bytes = bytes->values();
-                            }
-                            if (literal.zero_fill || literal.bytes.size() == literal.storage_size) {
-                                if (image_literal == unresolved_image_literals.end())
-                                    image_literal = unresolved_image_literals.emplace(
-                                        *reference.target, std::move(literal)).first;
-                                else
-                                    image_literal->second = std::move(literal);
-                            }
-                        }
-                    }
-                    if (image_literal != unresolved_image_literals.end())
-                        effective_link_name = image_literal->second.msvc_link_name;
-                }
             }
             masm::ResolvedReference converted;
             converted.target = target_address;
@@ -1216,11 +1115,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         static_cast<void>(address);
         input.functions.push_back(std::move(stub));
     }
-    for (auto& [address, literal] : unresolved_image_literals) {
-        static_cast<void>(address);
-        input.globals.push_back(std::move(literal));
-    }
-
     const auto output = masm::MaterializationService{}.materialize(input);
     if (!output)
         throw RpcError{-32001, "Unable to render MASM companion: " + output.error().message};
