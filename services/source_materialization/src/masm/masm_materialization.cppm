@@ -8,7 +8,7 @@ import recode.core.diagnostics;
 
 export namespace recode::source_materialization::masm {
 
-enum class ReferenceKind : std::uint8_t { function, global, external, local_label };
+enum class ReferenceKind : std::uint8_t { function, global, external, local_label, local_data };
 
 /// One already-resolved project reference used for MASM declarations and readable address annotations.
 struct ResolvedReference final {
@@ -62,6 +62,14 @@ struct JumpTable final {
     std::vector<core::Address> targets;
 };
 
+/// One bounded byte range copied from the original read-only image data into this assembly object.
+struct ReadOnlyData final {
+    core::Address source_address;
+    std::string label;
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t alignment{1U};
+};
+
 /// All bounded source facts needed to materialize one `.cpp` file's `.asm` companion.
 struct Input final {
     std::string implementation_relative_path;
@@ -70,6 +78,7 @@ struct Input final {
     std::vector<Function> functions;
     std::vector<Global> globals;
     std::vector<JumpTable> jump_tables;
+    std::vector<ReadOnlyData> read_only_data;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
 };
 
@@ -93,7 +102,7 @@ public:
             input.maximum_output_bytes == 0U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                       "MASM input requires a .cpp path and a positive output budget"));
-        if (input.functions.empty() && input.globals.empty())
+        if (input.functions.empty() && input.globals.empty() && input.read_only_data.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                       "MASM input contains no function or global definitions"));
 
@@ -103,6 +112,31 @@ public:
         output.relative_path = relative_path.generic_string();
         std::set<std::string, std::less<>> public_names;
         std::map<std::string, ReferenceKind, std::less<>> external_names;
+        std::size_t read_only_data_bytes{};
+        std::set<std::string, std::less<>> read_only_data_labels;
+        std::map<std::string, core::Address, std::less<>> read_only_data_addresses;
+        for (const auto& blob : input.read_only_data) {
+            if (!valid_assembler_identifier(blob.label) || blob.bytes.empty() || blob.alignment == 0U ||
+                blob.alignment > 4096U || !std::has_single_bit(blob.alignment) ||
+                blob.bytes.size() > maximum_read_only_data_bytes -
+                                        std::min(maximum_read_only_data_bytes, read_only_data_bytes) ||
+                !read_only_data_labels.emplace(blob.label).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A MASM read-only data range has an invalid label, alignment, extent, or duplicate identity"));
+            read_only_data_bytes += blob.bytes.size();
+            read_only_data_addresses.emplace(blob.label, blob.source_address);
+        }
+        for (const auto& function : input.functions)
+            for (const auto& instruction : function.instructions)
+                for (const auto& reference : instruction.references)
+                    if (reference.kind == ReferenceKind::local_data) {
+                        const auto label = read_only_data_addresses.find(reference.link_name);
+                        if (label == read_only_data_addresses.end() || label->second != reference.target)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "A MASM local-data reference has no matching copied read-only data label"));
+                    }
         const auto valid_definition_name = [](std::string_view name, bool public_definition) {
             return public_definition ? valid_symbol(name) : valid_assembler_identifier(name);
         };
@@ -222,6 +256,8 @@ public:
                     image_base_register.clear();
                 }
                 for (const auto& reference : instruction.references) {
+                    if (reference.kind == ReferenceKind::local_data)
+                        continue;
                     // ml64 records even an unused EXTERN in COFF. Analysis-only edges (e.g. a switch table
                     // described by an indexed image-relative displacement) do not create linker dependencies.
                     if (!valid_symbol(reference.link_name) &&
@@ -287,6 +323,17 @@ public:
             }
         }
 
+        std::ostringstream read_only_data;
+        if (!input.read_only_data.empty()) {
+            read_only_data << "recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'\n";
+            for (const auto& blob : input.read_only_data) {
+                read_only_data << "ALIGN " << blob.alignment << '\n';
+                read_only_data << blob.label << " LABEL BYTE\n";
+                write_bytes(read_only_data, blob.bytes);
+            }
+            read_only_data << "recode_masm_rdata ENDS\n";
+        }
+
         std::ostringstream assembly;
         assembly << "; Generated companion for " << safe_comment(input.implementation_relative_path) << ".\n";
         assembly << "; Function bodies use decoded MASM instructions; global initializer storage uses DB directives.\n";
@@ -301,6 +348,8 @@ public:
         assembly << code.str();
         if (!input.globals.empty())
             assembly << data.str();
+        if (!input.read_only_data.empty())
+            assembly << read_only_data.str();
         assembly << "END\n";
         output.content = assembly.str();
         if (output.content.size() > input.maximum_output_bytes)
@@ -317,6 +366,7 @@ public:
 
 private:
     static constexpr std::size_t maximum_masm_identifier_bytes{240U};
+    static constexpr std::size_t maximum_read_only_data_bytes{16U * 1024U * 1024U};
 
     [[nodiscard]] static std::string assembler_name(std::string_view link_name) {
         if (link_name.size() <= maximum_masm_identifier_bytes)
@@ -462,7 +512,17 @@ private:
         }
 
         for (const auto& reference : instruction.references) {
-            if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
+            if (reference.kind == ReferenceKind::local_data &&
+                valid_assembler_identifier(reference.link_name)) {
+                if (preferred_image_base != 0U && image_base_register.size() != 0U &&
+                    reference.target.offset >= preferred_image_base) {
+                    const auto rva = reference.target.offset - preferred_image_base;
+                    if (replace_address_literal(result, rva, "IMAGEREL " + reference.link_name))
+                        relocated_reference_targets.push_back(reference.target.offset);
+                } else if (replace_address_literal(result, reference.target.offset, reference.link_name)) {
+                    relocated_reference_targets.push_back(reference.target.offset);
+                }
+            } else if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
                 replace_address_literal(result, reference.target.offset, label_for(reference.target));
             else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global) &&
                      valid_symbol(reference.link_name)) {

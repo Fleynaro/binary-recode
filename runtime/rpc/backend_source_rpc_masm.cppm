@@ -16,6 +16,8 @@ constexpr std::size_t maximum_masm_references_per_file{8'192U};
 constexpr std::size_t maximum_masm_references_per_address{256U};
 constexpr std::size_t maximum_masm_types_per_file{16'384U};
 constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
+constexpr std::size_t maximum_masm_read_only_data_bytes_per_file{16U * 1024U * 1024U};
+constexpr std::size_t maximum_masm_read_only_data_range_bytes{64U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_file_bytes{16U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
 
@@ -53,6 +55,38 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
                       (character >= '0' && character <= '9') || character == '_' || character == '@' ||
                       character == '$' || character == '?';
            });
+}
+
+[[nodiscard]] bool is_read_only_data_section(std::string_view name) noexcept {
+    return name == ".rdata" || name.starts_with(".rdata$");
+}
+
+[[nodiscard]] std::string local_read_only_data_label(const core::Address& address) {
+    std::string label{"L_rdata_"};
+    for (const unsigned char character : address.space.name()) {
+        if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') || character == '_')
+            label.push_back(static_cast<char>(character));
+        else if (!label.ends_with('_'))
+            label.push_back('_');
+    }
+    label += '_' + std::format("{:x}", address.offset);
+    return label;
+}
+
+[[nodiscard]] std::size_t memory_operand_access_size(std::string_view assembly) noexcept {
+    std::string upper{assembly};
+    std::ranges::transform(upper, upper.begin(), [](unsigned char character) {
+        return static_cast<char>(std::toupper(character));
+    });
+    constexpr std::array<std::pair<std::string_view, std::size_t>, 9U> access_sizes{{
+        {"ZMMWORD PTR", 64U}, {"YMMWORD PTR", 32U}, {"XMMWORD PTR", 16U}, {"TBYTE PTR", 10U},
+        {"FWORD PTR", 6U}, {"QWORD PTR", 8U}, {"DWORD PTR", 4U}, {"WORD PTR", 2U}, {"BYTE PTR", 1U},
+    }};
+    for (const auto& [spelling, size] : access_sizes)
+        if (upper.find(spelling) != std::string::npos)
+            return size;
+    return 1U;
 }
 
 [[nodiscard]] std::string_view strip_leading_cpp_line_comments(std::string_view declaration) noexcept {
@@ -883,6 +917,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         if (!external_function_ids.contains(symbol.id.value()) && symbol.kind != core::SymbolKind::label &&
             symbol.kind != core::SymbolKind::data && valid_msvc_link_name(symbol.external_identity))
             link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
+    std::unordered_map<std::string, core::SymbolKind> referenced_symbol_kinds_by_id;
+    referenced_symbol_kinds_by_id.reserve(referenced_symbols.size());
+    for (const auto& symbol : referenced_symbols)
+        referenced_symbol_kinds_by_id.emplace(symbol.id.value(), symbol.kind);
 
     std::map<core::Address, std::string> owned_global_ids_by_address;
     for (const auto& global : input.globals)
@@ -974,6 +1012,111 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         return std::pair{nearest->entity_id, target.offset - nearest->symbol->address};
     };
 
+    // Collect read-only ranges in section-sized batches. References to unmaterialized `.rdata` symbols are copied
+    // into this object and receive private labels; no symbol from the preceding C++ global is borrowed for them.
+    std::map<core::AddressSpaceId, std::vector<core::Address>> target_addresses_by_space;
+    for (const auto& address : reference_target_addresses)
+        target_addresses_by_space[address.space].push_back(address);
+    std::map<core::Address, core::MemoryRegion> target_memory_regions;
+    for (const auto& [space, addresses] : target_addresses_by_space) {
+        if (addresses.empty())
+            continue;
+        const core::AddressRange requested_range{addresses.front(), addresses.back()};
+        const auto regions = query->memory_regions_in_range(requested_range, 512U);
+        if (!regions)
+            throw RpcError{-32001, "Unable to resolve MASM reference memory regions: " + regions.error().message};
+        for (const auto& address : addresses) {
+            const auto selected = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
+                return region.range.contains(address);
+            });
+            if (selected != regions->end())
+                target_memory_regions.emplace(address, *selected);
+        }
+        static_cast<void>(space);
+    }
+
+    std::set<core::Address> exact_unmaterialized_read_only_symbols;
+    for (const auto& [id, global] : referenced_globals_by_id) {
+        const auto kind = referenced_symbol_kinds_by_id.find(id);
+        if (kind == referenced_symbol_kinds_by_id.end() || global_declarations.contains(id) ||
+            (kind->second != core::SymbolKind::data && kind->second != core::SymbolKind::label))
+            continue;
+        exact_unmaterialized_read_only_symbols.emplace(core::Address{core::AddressSpaceId{global.space},
+                                                                       global.address});
+    }
+
+    std::map<core::Address, std::size_t> read_only_copy_sizes;
+    for (const auto& [source_address, references] : references_by_address) {
+        const auto locations = instruction_locations.find(source_address);
+        if (locations == instruction_locations.end())
+            continue;
+        for (const auto& reference : references) {
+            if (!reference.target || is_function_reference(reference.kind) ||
+                owned_global_ids_by_address.contains(*reference.target))
+                continue;
+            if (reference.target_entity && global_declarations.contains(reference.target_entity->value()))
+                continue;
+            const auto region = target_memory_regions.find(*reference.target);
+            if (region == target_memory_regions.end() || !is_read_only_data_section(region->second.name) ||
+                !region->second.permissions.readable || region->second.permissions.writable ||
+                region->second.permissions.executable || !region->second.initialized ||
+                reference.location_name.find("switchdata") != std::string::npos)
+                continue;
+            const auto exact_symbol_ids = reference_symbol_ids_by_address.find(*reference.target);
+            const bool is_switch_table = exact_symbol_ids != reference_symbol_ids_by_address.end() &&
+                std::ranges::any_of(exact_symbol_ids->second, [&](const std::string& id) {
+                    const auto global = referenced_globals_by_id.find(id);
+                    return global != referenced_globals_by_id.end() &&
+                           global->second.name.find("switchdata") != std::string::npos;
+                });
+            if (is_switch_table)
+                continue;
+            const bool has_exact_unmaterialized_read_only_symbol =
+                exact_unmaterialized_read_only_symbols.contains(*reference.target);
+            if (!has_exact_unmaterialized_read_only_symbol && find_global_owner(*reference.target))
+                continue;
+
+            std::size_t copy_size{};
+            for (const auto& [function_index, instruction_index] : locations->second) {
+                const auto& instruction = input.functions[function_index].instructions[instruction_index];
+                copy_size = std::max(copy_size, memory_operand_access_size(instruction.assembly));
+            }
+            for (const auto& [id, global] : referenced_globals_by_id) {
+                static_cast<void>(id);
+                if (global.space == reference.target->space.name() && global.address == reference.target->offset)
+                    copy_size = std::max(copy_size, static_cast<std::size_t>(global.size));
+            }
+            if (copy_size == 0U)
+                copy_size = 1U;
+            copy_size = std::min(copy_size, maximum_masm_read_only_data_range_bytes);
+            const auto bytes_after_target = region->second.range.end.offset - reference.target->offset;
+            const auto remaining_region_bytes = bytes_after_target == std::numeric_limits<std::uint64_t>::max()
+                                                    ? bytes_after_target
+                                                    : bytes_after_target + 1U;
+            copy_size = std::min(copy_size, static_cast<std::size_t>(std::min<std::uint64_t>(
+                                                  remaining_region_bytes, maximum_masm_read_only_data_range_bytes)));
+            auto& selected_size = read_only_copy_sizes[*reference.target];
+            selected_size = std::max(selected_size, copy_size);
+        }
+    }
+
+    std::map<core::Address, std::string> local_read_only_labels;
+    std::size_t copied_read_only_bytes{};
+    for (const auto& [address, requested_size] : read_only_copy_sizes) {
+        if (requested_size == 0U || requested_size > maximum_masm_read_only_data_bytes_per_file -
+                                                        std::min(maximum_masm_read_only_data_bytes_per_file,
+                                                                 copied_read_only_bytes))
+            continue;
+        const auto bytes = context_.project_state.facade->read_project_memory(address, requested_size);
+        if (!bytes || bytes->size() != requested_size)
+            continue;
+        auto label = local_read_only_data_label(address);
+        const auto alignment = static_cast<std::uint32_t>(std::bit_floor(std::min<std::size_t>(16U, requested_size)));
+        input.read_only_data.push_back({address, label, bytes->values(), alignment});
+        local_read_only_labels.emplace(address, std::move(label));
+        copied_read_only_bytes += requested_size;
+    }
+
     for (const auto& [address, references] : references_by_address) {
         const auto instruction = instruction_locations.find(address);
         for (const auto& reference : references) {
@@ -990,6 +1133,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     return input.functions[function_index].instructions[instruction_index].branch_target ==
                            reference.target;
                 });
+            const auto local_read_only = !local_branch && reference.target &&
+                    !is_function_reference(reference.kind)
+                ? local_read_only_labels.find(*reference.target)
+                : local_read_only_labels.end();
+            const bool local_read_only_reference = local_read_only != local_read_only_labels.end();
             auto target_id = reference.target_entity ? reference.target_entity->value() : std::string{};
             if (reference.target && (target_id.empty() || is_function_reference(reference.kind))) {
                 // A flow edge can name an archive label/alias even though it lands on an owned function entry.
@@ -1009,7 +1157,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     target_id = symbols->second.front();
             }
             std::uint64_t reference_addend{};
-            if (!local_branch && reference.target && !is_function_reference(reference.kind)) {
+            if (!local_branch && !local_read_only_reference && reference.target &&
+                !is_function_reference(reference.kind)) {
                 if (const auto owner = find_global_owner(*reference.target)) {
                     target_id = owner->first;
                     reference_addend = owner->second;
@@ -1036,15 +1185,18 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             masm::ResolvedReference converted;
             converted.target = target_address;
             converted.kind = local_branch ? masm::ReferenceKind::local_label
-                               : (is_function_reference(reference.kind) ? masm::ReferenceKind::function
-                                                                        : masm::ReferenceKind::global);
+                               : (local_read_only_reference ? masm::ReferenceKind::local_data
+                                  : is_function_reference(reference.kind) ? masm::ReferenceKind::function
+                                                                          : masm::ReferenceKind::global);
             if (const auto readable = readable_reference_names_by_id.find(target_id);
                 readable != readable_reference_names_by_id.end())
                 converted.display_name = readable->second;
             else if (!reference.location_name.empty() && reference.location_name.find('?') == std::string::npos &&
                      !reference.location_name.starts_with("Symbols:"))
                 converted.display_name = reference.location_name;
-            if (target_link != link_names_by_entity.end())
+            if (local_read_only_reference)
+                converted.link_name = local_read_only->second;
+            else if (target_link != link_names_by_entity.end())
                 converted.link_name = target_link->second;
             else
                 converted.link_name = std::move(effective_link_name);

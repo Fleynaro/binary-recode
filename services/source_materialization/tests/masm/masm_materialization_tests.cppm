@@ -85,6 +85,58 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
 }
 
+TEST(MasmMaterialization, EmitsReadOnlyFallbackBytesAndReplacesReferenceWithLocalLabel) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[3U];
+    instruction.assembly = "MOVDQA XMM0, XMMWORD PTR [140003020h]";
+    instruction.references = {{core::Address{instruction.address.space, 0x140003020U},
+                               masm::ReferenceKind::local_data, "__xmm_fixture_constant",
+                               "L_rdata_ram_140003020"}};
+    input.read_only_data.push_back({core::Address{instruction.address.space, 0x140003020U},
+                                    "L_rdata_ram_140003020",
+                                    {0x29U, 0x00U, 0x00U, 0x00U, 0x17U, 0x00U, 0x00U, 0x00U,
+                                     0x07U, 0x00U, 0x00U, 0x00U, 0x09U, 0x00U, 0x00U, 0x00U},
+                                    16U});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOVDQA XMM0, XMMWORD PTR [L_rdata_ram_140003020]"), std::string::npos);
+    EXPECT_NE(output->content.find("recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("L_rdata_ram_140003020 LABEL BYTE\nDB 29h,00h,00h,00h,17h,00h,00h,00h,"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN L_rdata_ram_140003020"), std::string::npos);
+    EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
+}
+
+TEST(MasmMaterialization, UsesImageRelativeLocalReadOnlyLabelForImageBaseIndexedOperand) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& anchor = input.functions.front().instructions.front();
+    anchor.bytes = {0x4CU, 0x8DU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U};
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back({core::Address{anchor.address.space, 0x140000000U},
+                                 masm::ReferenceKind::global, "image base", ""});
+    auto& indexed = input.functions.front().instructions[1U];
+    indexed.bytes = {0x4CU, 0x8BU, 0x84U, 0xF8U, 0x20U, 0x30U, 0x00U, 0x00U};
+    indexed.assembly = "MOV RAX, QWORD PTR [R8 + R13*8h + 3020h]";
+    indexed.references = {{core::Address{indexed.address.space, 0x140003020U},
+                           masm::ReferenceKind::local_data, "__xmm_fixture_constant",
+                           "L_rdata_ram_140003020"}};
+    input.read_only_data.push_back({core::Address{indexed.address.space, 0x140003020U},
+                                    "L_rdata_ram_140003020", {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}, 8U});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOV RAX, QWORD PTR [R8 + R13*8h + IMAGEREL L_rdata_ram_140003020]"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("R13*8h + 3020h"), std::string::npos);
+}
+
 TEST(MasmMaterialization, RelocatesReferencedImageBaseAndGlobalInteriorWithoutChangingInstructionCount) {
     auto image_base_input = mixed_input();
     image_base_input.preferred_image_base = 0x140000000U;

@@ -4,7 +4,7 @@ This directory contains unit tests for the pure MASM materialization service. Te
 
 ## Navigation and build
 
-- [`masm_materialization_tests.cppm`](masm_materialization_tests.cppm) checks deterministic `.asm` paths, decorated symbol declarations, local branch labels, raw-byte fallback for external branches, supported call/global rewrites, initialized and zero-filled globals, `INCLUDE` absence, MSVC mangling samples, and rejection of incomplete inputs.
+- [`masm_materialization_tests.cppm`](masm_materialization_tests.cppm) checks deterministic `.asm` paths, decorated symbol declarations, local branch labels, supported call/global rewrites, initialized and zero-filled globals, bounded read-only data blobs with local labels, image-relative local-data operands, `INCLUDE` absence, MSVC mangling samples, and rejection of incomplete inputs.
 - The renderer is documented in [`../../src/masm/README.md`](../../src/masm/README.md).
 - The GTest target and test registration live in [`../../CMakeLists.txt`](../../CMakeLists.txt).
 - Run the focused target with `build.bat source_materialization --test` from the repository root.
