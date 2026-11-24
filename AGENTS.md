@@ -208,6 +208,14 @@ The project uses environment variables. Keep this table up to date.
 - Instrument aggregate and stage boundaries rather than hot per-item loops. Pure helpers do not need artificial spans or logs when their caller already instruments the meaningful operation.
 - Use the shared API in [`observability/cpp/telemetry.cppm`](observability/cpp/telemetry.cppm) and follow [`OBSERVABILITY.md`](docs/OBSERVABILITY.md). Include focused telemetry/context-propagation coverage when the feature changes those contracts or boundaries.
 
+## Generalized Behavior Coverage
+
+- Treat a task's concrete example as an illustration of the requested behavior, not as the complete specification. Infer the underlying rule and implement it across the full supported input, state, and interaction space, including meaningful boundary and failure cases.
+- Before implementing a fix or feature, consider the relevant categories and combinations of inputs and state. Prefer a shared rule, abstraction, or data-driven approach that handles those cases consistently; do not hard-code only the example or accumulate one-off checks and branches for individual cases.
+- Do not grow behavior into an unbounded chain of case-specific `if`/`else` branches. Generalize and unify the logic around the actual invariant or contract, and keep special cases within a clear, limited scope.
+- When a genuinely necessary narrow condition or special-case branch cannot be handled by the general rule, place a detailed English comment immediately before it. Explain the specific constraint or invariant that requires the branch, why the general path is insufficient, and the intended scope of the exception.
+- Add focused tests for the generalized behavior: cover representative variations, boundaries, and relevant failure paths rather than testing only the task's example. Make the supported behavior and any intentionally unsupported cases clear.
+
 ## Code Quality
 
 - Write modern, clear, well-structured code with sound architecture.
