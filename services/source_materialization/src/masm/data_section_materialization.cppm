@@ -588,33 +588,43 @@ public:
         const auto append_trailing_address_comment = [&](std::uint64_t offset) {
             return assembly.append(" ; Address: 0x") && assembly.append_hex(input.start.offset + offset);
         };
+        std::optional<std::uint64_t> last_checked_offset;
         const auto append_offset_check = [&](std::uint64_t offset, std::size_t indentation = 0U) {
-            return append_tabs(indentation) && assembly.append("CHECK_OFFSET ") &&
-                   assembly.append(section_start_label) && assembly.append(", ") &&
-                   assembly.append_hex_literal(offset) && assembly.append("h\n");
+            const bool appended = append_tabs(indentation) && assembly.append("CHECK_OFFSET ") &&
+                                  assembly.append(section_start_label) && assembly.append(", ") &&
+                                  assembly.append_hex_literal(offset) && assembly.append("h\n");
+            if (appended)
+                last_checked_offset = offset;
+            return appended;
         };
-        bool separator_after_relocation{};
+        bool separator_before_next_block{};
         while (cursor < section_size) {
             const auto offset = static_cast<std::uint64_t>(cursor);
             std::erase_if(active_layout_ranges, [offset](const auto& range) { return range.first <= offset; });
             const bool symbol_starts_here = symbol_position != symbols_at.end() && symbol_position->first == offset;
             if (global_layout_end_position != global_layout_ends.end() && *global_layout_end_position == offset) {
-                if (!symbol_starts_here && !separator_after_relocation && !assembly.append('\n'))
+                if ((!last_checked_offset || *last_checked_offset != offset) && !append_offset_check(offset))
                     return output_limit_error();
+                if (!separator_before_next_block && !assembly.append('\n'))
+                    return output_limit_error();
+                separator_before_next_block = true;
                 ++global_layout_end_position;
             }
             if (symbol_starts_here) {
-                if (!separator_after_relocation && !assembly.append('\n'))
+                if (!separator_before_next_block && !assembly.append('\n'))
                     return output_limit_error();
+                separator_before_next_block = false;
                 for (const auto* symbol : symbol_position->second) {
                     if (!assembly.append("PUBLIC ") || !assembly.append(symbol->link_name) || !assembly.append('\n'))
                         return output_limit_error();
+                    bool defer_offset_check{};
                     if (symbol->kind == SymbolKind::global) {
                         const auto* type = find_type(symbol->data_type_id);
                         const auto* layout = layout_type(symbol->data_type_id);
                         const auto display_type = type ? type_name(type_name, symbol->data_type_id, 0U) : "unknown";
                         const auto display_size =
                             layout && layout->size != 0U ? layout->size : symbol->data_size;
+                        defer_offset_check = display_size != 0U;
                         if (layout && (layout->kind == core::DataTypeKind::structure ||
                                        layout->kind == core::DataTypeKind::union_type)) {
                             if (!assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union "
@@ -666,18 +676,18 @@ public:
                         return output_limit_error();
                     }
                     if (!assembly.append(symbol->link_name) || !assembly.append(" LABEL BYTE\n") ||
-                        !append_offset_check(offset))
+                        (!defer_offset_check && !append_offset_check(offset)))
                         return output_limit_error();
                 }
                 ++symbol_position;
             }
-            separator_after_relocation = false;
 
             if (layout_position != layout_comments_at.end() && layout_position->first == offset) {
                 for (const auto& comment : layout_position->second) {
                     if (!append_tabs(comment.depth) || !assembly.append("; ") ||
                         !assembly.append(safe_comment(comment.text)) || !assembly.append('\n'))
                         return output_limit_error();
+                    separator_before_next_block = false;
                     if (comment.end > offset)
                         active_layout_ranges.emplace_back(comment.end, comment.depth);
                 }
@@ -694,22 +704,25 @@ public:
                         !assembly.append(safe_comment(slot->api_name)) ||
                         !assembly.append("; original bytes retained.\n"))
                         return output_limit_error();
+                separator_before_next_block = false;
                 ++import_position;
             }
 
             if (relocation_position != relocations_at.end() && relocation_position->first == offset) {
                 const auto& item = *relocation_position->second;
                 if (!item.target_display_name.empty()) {
-                    if (!assembly.append('\n'))
+                    if (layout_depth == 0U && !separator_before_next_block && !assembly.append('\n'))
                         return output_limit_error();
                     if (!append_tabs(layout_depth) || !assembly.append("; Reference: ") ||
                         !assembly.append(safe_comment(item.target_display_name)) || !assembly.append('\n'))
                         return output_limit_error();
+                    separator_before_next_block = false;
                 }
                 if (!append_tabs(layout_depth) || !assembly.append(item.width == 8U ? "DQ " : "DD ") ||
                     !assembly.append(item.encoding == RelocationEncoding::image_relative ? "IMAGEREL " : "OFFSET ") ||
                     !assembly.append(item.target_link_name))
                     return output_limit_error();
+                separator_before_next_block = false;
                 if (item.addend > 0) {
                     if (!assembly.append(" + ") ||
                         !assembly.append_hex_literal(static_cast<std::uint64_t>(item.addend)) || !assembly.append('h'))
@@ -725,7 +738,7 @@ public:
                     (cursor + item.width < section_size && !assembly.append('\n')))
                     return output_limit_error();
                 cursor += item.width;
-                separator_after_relocation = cursor < section_size;
+                separator_before_next_block = cursor < section_size;
                 ++output.relocation_count;
                 ++relocation_position;
                 continue;
@@ -739,6 +752,7 @@ public:
                     !assembly.append(safe_comment(reference.description)) ||
                     !assembly.append("; original bytes retained.\n"))
                     return output_limit_error();
+                separator_before_next_block = false;
                 unresolved_reference_end = offset + reference.width;
                 ++unresolved_reference_position;
             }
@@ -778,12 +792,14 @@ public:
                         !assembly.append_byte_hex(first_byte) || !assembly.append("h)") ||
                         !append_trailing_address_comment(index) || !assembly.append('\n'))
                         return assembly.error_or_output_limit();
+                    separator_before_next_block = false;
                     index = repeated_end;
                     continue;
                 }
 
                 if (!append_tabs(layout_depth) || !assembly.append("DB "))
                     return assembly.error_or_output_limit();
+                separator_before_next_block = false;
                 auto run_end = index;
                 const auto line_end = std::min<std::uint64_t>(raw_end, index + 16U);
                 while (run_end < line_end) {
@@ -811,10 +827,15 @@ public:
             output.raw_byte_count += end - cursor;
             cursor = end;
         }
-        if (global_layout_end_position != global_layout_ends.end() &&
-            *global_layout_end_position == section_size && !separator_after_relocation && !assembly.append('\n'))
+        if (global_layout_end_position != global_layout_ends.end() && *global_layout_end_position == section_size) {
+            if ((!last_checked_offset || *last_checked_offset != section_size) && !append_offset_check(section_size))
+                return output_limit_error();
+            if (!separator_before_next_block && !assembly.append('\n'))
+                return output_limit_error();
+        }
+        if ((!last_checked_offset || *last_checked_offset != section_size) && !append_offset_check(section_size))
             return output_limit_error();
-        if (!append_offset_check(section_size) || !assembly.append(section_end_label) ||
+        if (!assembly.append(section_end_label) ||
             !assembly.append(" LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
             !assembly.append(" ENDS\n\nEND\n"))
             return assembly.error_or_output_limit();

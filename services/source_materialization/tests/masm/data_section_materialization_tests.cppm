@@ -140,11 +140,12 @@ TEST(MasmDataSectionMaterialization, RendersNestedStructuresAndArraysWithTabsWit
     EXPECT_NE(output->content.find("\t; [0] : Row\n\t\t; + id : uint32_t\n"), std::string::npos);
     EXPECT_NE(output->content.find("\t\t; + coordinates : uint32_t[2]\n\t\t\t; [0] : uint32_t\n"), std::string::npos);
     EXPECT_EQ(output->content.find(": unknown"), std::string::npos);
-    EXPECT_NE(output->content.find("?g_rows@@3URows@@A LABEL BYTE\nCHECK_OFFSET recode_rdata_start, 0h\n"),
-              std::string::npos);
-    EXPECT_NE(output->content.find("\n\t\t\t; Reference: callback\n"
+    EXPECT_NE(output->content.find("?g_rows@@3URows@@A LABEL BYTE\n\t; [0] : Row\n"), std::string::npos);
+    EXPECT_NE(output->content.find("\t\t\t; [0] : uint32_t\n\t\t\t; Reference: callback\n"
                                    "\t\t\tDD IMAGEREL ?callback@@YAXXZ ; Address: 0x140040004\n"
                                    "\t\t\tCHECK_OFFSET recode_rdata_start, 8h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rdata_start, 18h\n\nrecode_rdata_end LABEL BYTE\n"),
               std::string::npos);
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size() - 4U);
 }
@@ -166,8 +167,8 @@ TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSect
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("recode_data_start LABEL BYTE\n\nPUBLIC ?g_value@@3KA\n"), std::string::npos);
-    EXPECT_NE(output->content.find("?g_value@@3KA LABEL BYTE\nCHECK_OFFSET recode_data_start, 0h\n"
-                                   "DB 1h,2h,3h,4h ; Address: 0x140040100\n\n"
+    EXPECT_NE(output->content.find("?g_value@@3KA LABEL BYTE\nDB 1h,2h,3h,4h ; Address: 0x140040100\n"
+                                   "CHECK_OFFSET recode_data_start, 4h\n\n"
                                    "DB 5h,6h,7h,8h ; Address: 0x140040104\n"),
               std::string::npos);
 }
