@@ -41,21 +41,6 @@ struct Function final {
     bool public_definition{true};
 };
 
-/// Initialized global definition owned by one generated implementation file.
-struct Global final {
-    std::string entity_id;
-    std::string display_name;
-    std::string msvc_link_name;
-    core::Address address;
-    std::uint32_t alignment{1U};
-    std::vector<std::uint8_t> bytes;
-    std::size_t storage_size{};
-    bool zero_fill{};
-    std::vector<ResolvedReference> references;
-    /// False for bounded local placeholders used only to keep unresolved referenced storage linkable.
-    bool public_definition{true};
-};
-
 /// A bounded image-relative switch table whose slots resolve to labels in the same generated assembly file.
 struct JumpTable final {
     core::Address source_address;
@@ -76,7 +61,6 @@ struct Input final {
     /// Preferred VA base from the imported PE metadata; zero means unavailable.
     std::uint64_t preferred_image_base{};
     std::vector<Function> functions;
-    std::vector<Global> globals;
     std::vector<JumpTable> jump_tables;
     std::vector<ReadOnlyData> read_only_data;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
@@ -88,7 +72,6 @@ struct Output final {
     std::string content;
     std::vector<std::string> diagnostics;
     std::size_t instruction_count{};
-    std::size_t global_count{};
     bool compile_ready{};
 };
 
@@ -102,10 +85,6 @@ public:
             input.maximum_output_bytes == 0U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                       "MASM input requires a .cpp path and a positive output budget"));
-        if (input.functions.empty() && input.globals.empty() && input.read_only_data.empty())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                      "MASM input contains no function or global definitions"));
-
         Output output;
         auto relative_path = std::filesystem::path{input.implementation_relative_path};
         relative_path.replace_extension(".asm");
@@ -141,7 +120,6 @@ public:
             return public_definition ? valid_symbol(name) : valid_assembler_identifier(name);
         };
         std::ostringstream code;
-        std::ostringstream data;
         code << ".code\n";
         // Render source-owned bodies first. Private fallback procedures are held until the actual instruction
         // operands have been rendered, so only a stub whose decorated name was inserted into emitted code remains.
@@ -288,41 +266,6 @@ public:
             code << assembler_link_name << " ENDP\n\n";
         }
 
-        if (!input.globals.empty()) {
-            data << ".data\n";
-            for (const auto& global : input.globals) {
-                if (!valid_definition_name(global.msvc_link_name, global.public_definition))
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unsupported,
-                        "A global definition has no valid MSVC decorated linker name: " + global.entity_id));
-                const auto assembler_link_name = assembler_name(global.msvc_link_name);
-                if (!public_names.emplace(assembler_link_name).second)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::conflict,
-                        "Multiple definitions resolve to the same MSVC decorated name: " + global.msvc_link_name));
-                if (global.alignment == 0U || global.alignment > 4096U || !std::has_single_bit(global.alignment))
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                              "A global has an invalid MASM alignment"));
-                if (global.storage_size == 0U || (!global.zero_fill && global.bytes.size() != global.storage_size))
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unsupported,
-                        "A global initializer is incomplete or has an unknown storage extent: " + global.entity_id));
-                data << "ALIGN " << global.alignment << '\n';
-                if (global.public_definition)
-                    data << "PUBLIC " << assembler_link_name << '\n';
-                data << assembler_link_name << " LABEL BYTE\n";
-                if (global.zero_fill)
-                    write_zero_fill(data, global.storage_size);
-                else
-                    write_bytes(data, global.bytes);
-                for (const auto& reference : global.references) {
-                    if (!valid_symbol(reference.link_name))
-                        add_external(reference, external_names, output.diagnostics);
-                }
-                ++output.global_count;
-            }
-        }
-
         std::ostringstream read_only_data;
         if (!input.read_only_data.empty()) {
             read_only_data << "recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'\n";
@@ -336,7 +279,7 @@ public:
 
         std::ostringstream assembly;
         assembly << "; Generated companion for " << safe_comment(input.implementation_relative_path) << ".\n";
-        assembly << "; Function bodies use decoded MASM instructions; global initializer storage uses DB directives.\n";
+        assembly << "; Function bodies use decoded MASM instructions; generated C++ globals remain in their C++ files.\n";
         // MSVC decorated names are case-sensitive; MASM otherwise folds identifiers to uppercase.
         assembly << "OPTION CASEMAP:NONE\n";
         for (const auto& [name, kind] : external_names) {
@@ -346,8 +289,6 @@ public:
         }
         assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
-        if (!input.globals.empty())
-            assembly << data.str();
         if (!input.read_only_data.empty())
             assembly << read_only_data.str();
         assembly << "END\n";
@@ -756,15 +697,6 @@ private:
                 output << std::uppercase << std::hex << static_cast<unsigned>(byte) << 'h' << std::dec;
             }
             output << '\n';
-        }
-    }
-
-    static void write_zero_fill(std::ostringstream& output, std::size_t size) {
-        constexpr std::size_t maximum_dup_count{4096U};
-        while (size != 0U) {
-            const auto count = std::min(size, maximum_dup_count);
-            output << "DB " << count << " DUP (0)\n";
-            size -= count;
         }
     }
 

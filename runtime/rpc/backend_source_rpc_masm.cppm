@@ -9,13 +9,11 @@ namespace {
 namespace masm = recode::source_materialization::masm;
 
 constexpr std::size_t maximum_masm_functions_per_file{9'000U};
-constexpr std::size_t maximum_masm_globals_per_file{16'384U};
 constexpr std::size_t maximum_masm_instructions_per_file{25'000U};
 constexpr std::size_t maximum_masm_instruction_bytes_per_file{2U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_references_per_file{8'192U};
 constexpr std::size_t maximum_masm_references_per_address{256U};
 constexpr std::size_t maximum_masm_types_per_file{16'384U};
-constexpr std::size_t maximum_masm_global_bytes_per_file{16U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_read_only_data_bytes_per_file{16U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_read_only_data_range_bytes{64U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_file_bytes{16U * 1024U * 1024U};
@@ -123,30 +121,6 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     default:
         return false;
     }
-}
-
-[[nodiscard]] std::optional<std::string> global_definition_declaration(std::string_view source,
-                                                                        std::string_view entity_id) {
-    if (entity_id.empty() || entity_id.size() > 4096U)
-        return std::nullopt;
-    const std::string marker = "// <recode-global id=\"" + std::string{entity_id} + "\">";
-    const auto begin = source.find(marker);
-    if (begin == std::string_view::npos)
-        return std::nullopt;
-    constexpr std::string_view end_marker{"// </recode-global>"};
-    const auto end = source.find(end_marker, begin + marker.size());
-    if (end == std::string_view::npos)
-        return std::nullopt;
-    const auto first_declaration_line = source.find('\n', begin + marker.size());
-    if (first_declaration_line == std::string_view::npos || first_declaration_line >= end)
-        return std::nullopt;
-    const auto declaration = source.substr(first_declaration_line + 1U, end - first_declaration_line - 1U);
-    if (declaration.empty() || declaration.size() > 64U * 1024U)
-        return std::nullopt;
-    // Managed global blocks can start with an explanatory `//` comment. Keep that presentation text out of the
-    // declaration parser: punctuation in the comment (notably `;`) must not truncate name/type recovery.
-    const auto source_declaration = strip_leading_cpp_line_comments(declaration);
-    return source_declaration.empty() ? std::nullopt : std::optional<std::string>{source_declaration};
 }
 
 /// Looks up only the selected generated member blocks, grouping indexed owner lookups and disk reads by file.
@@ -342,21 +316,28 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         throw RpcError{-32001, "MSVC MASM materialization currently supports only x64 implementation files."};
 
     std::vector<std::string> function_ids;
-    std::vector<std::string> global_ids;
     function_ids.reserve(layout.members.size());
-    global_ids.reserve(layout.members.size());
     for (const auto& member : layout.members) {
         if (member.role != core::GeneratedSourceEntityRole::definition)
             continue;
         if (member.entity_kind == core::GeneratedSourceEntityKind::function)
             function_ids.push_back(member.entity_id);
-        else if (member.entity_kind == core::GeneratedSourceEntityKind::global)
-            global_ids.push_back(member.entity_id);
     }
-    if (function_ids.size() > maximum_masm_functions_per_file || global_ids.size() > maximum_masm_globals_per_file)
+    if (function_ids.size() > maximum_masm_functions_per_file)
         throw RpcError{-32001, "MASM source-file membership exceeds its bounded definition count."};
-    if (function_ids.empty() && global_ids.empty()) {
-        remove_companion();
+    if (function_ids.empty()) {
+        // Keep the requested companion artifact for global-only C++ translation units, but do not emit any global
+        // storage definitions in MASM. Their definitions stay in the C++ translation unit.
+        masm::Input empty_input;
+        empty_input.implementation_relative_path = source_file.relative_path;
+        empty_input.preferred_image_base = context_.query_state.preferred_image_base;
+        const auto empty_output = masm::MaterializationService{}.materialize(empty_input);
+        if (!empty_output)
+            throw RpcError{-32001, "Unable to render empty MASM companion: " + empty_output.error().message};
+        std::error_code write_error;
+        source::GeneratedSourceRepository::write_generated(absolute_companion_path, empty_output->content, write_error);
+        if (write_error)
+            throw RpcError{-32001, "Unable to publish the MASM companion: " + write_error.message()};
         return;
     }
 
@@ -409,19 +390,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         signatures.push_back(std::move(*signature));
         function_declarations.push_back(declaration);
     }
-
-    std::map<std::string, GeneratedGlobalSymbol, std::less<>> globals_by_id;
-    constexpr std::size_t global_batch_size{core::contracts::maximum_project_model_symbol_descriptor_lookup_count};
-    for (std::size_t offset{}; offset < global_ids.size(); offset += global_batch_size) {
-        const auto count = std::min(global_batch_size, global_ids.size() - offset);
-        auto resolved = project_global_symbols_by_identity(
-            query, std::span<const std::string>{global_ids}.subspan(offset, count));
-        apply_global_symbol_overlays(resolved);
-        globals_by_id.insert(std::make_move_iterator(resolved.begin()), std::make_move_iterator(resolved.end()));
-    }
-    for (const auto& id : global_ids)
-        if (!globals_by_id.contains(id))
-            throw RpcError{-32001, "Unable to resolve MASM global definition " + id};
 
     masm::Input input;
     input.implementation_relative_path = source_file.relative_path;
@@ -517,12 +485,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         input.functions.push_back(std::move(masm_function));
     }
 
-    auto global_values = std::vector<GeneratedGlobalSymbol>{};
-    global_values.reserve(global_ids.size());
-    for (const auto& id : global_ids)
-        global_values.push_back(globals_by_id.at(id));
-    std::ranges::sort(global_values, {}, &GeneratedGlobalSymbol::id);
-
     std::vector<std::string> type_ids;
     const auto append_type_id = [&type_ids](std::string_view type_id) {
         if (!type_id.empty())
@@ -533,8 +495,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         for (const auto& parameter : signature.parameters)
             append_type_id(parameter.type.value());
     }
-    for (const auto& global : global_values)
-        append_type_id(global.type_id);
     std::ranges::sort(type_ids);
     type_ids.erase(std::unique(type_ids.begin(), type_ids.end()), type_ids.end());
     std::vector<core::DataTypeDescriptor> types;
@@ -600,62 +560,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         link_names_by_entity.emplace(input.functions[index].entity_id, std::move(link_name));
     }
 
-    std::size_t global_bytes{};
-    for (const auto& global : global_values) {
-        const auto type = std::ranges::find(types, global.type_id, &core::DataTypeDescriptor::id);
-        const auto source_declaration = global_definition_declaration(source_file.content, global.id);
-        auto size = type == types.end() || type->size == 0U ? static_cast<std::size_t>(global.size)
-                                                            : static_cast<std::size_t>(type->size);
-        // An opaque imported type can still be represented by a one-byte storage label for linking. The declaration
-        // below supplies the exact MSVC data symbol identity; object extent and runtime value are outside this base.
-        if (size == 0U && source_declaration)
-            size = 1U;
-        if (size == 0U || size > maximum_masm_global_bytes_per_file -
-                                         std::min(maximum_masm_global_bytes_per_file, global_bytes))
-            throw RpcError{-32001, "MASM global storage extent is unknown or exceeds its 16 MiB file bound: " +
-                                       global.id};
-        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-            global.name, global.namespace_name);
-        auto mangled = global_link_name(global, source_declaration ? std::string_view{*source_declaration}
-                                                                 : std::string_view{});
-        if (!mangled)
-            throw RpcError{-32001, "Unable to decorate MASM global " + global.name +
-                                       (mangled ? std::string{} : ": " + mangled.error().message)};
-
-        masm::Global converted;
-        converted.entity_id = global.id;
-        converted.display_name = qualified_name;
-        converted.msvc_link_name = *mangled;
-        converted.address = core::Address{core::AddressSpaceId{global.space}, global.address};
-        converted.storage_size = size;
-        converted.alignment = type != types.end() && type->alignment != 0U ? type->alignment : 1U;
-        const auto region = query->memory_region_at(converted.address);
-        if (!region)
-            throw RpcError{-32001, "Unable to classify MASM global storage: " + region.error().message};
-        const bool uninitialized = region->has_value() && !region->value().initialized &&
-                                   !region->value().file_backed;
-        if (uninitialized) {
-            converted.zero_fill = true;
-        } else {
-            const auto bytes = context_.project_state.facade->read_project_memory(converted.address, size);
-            if (!bytes || bytes->size() != size) {
-                // Retain a syntactically complete definition when initializer bytes are unavailable. Runtime fidelity
-                // is explicitly outside this compileability-first base.
-                converted.zero_fill = true;
-            } else {
-                converted.bytes = bytes->values();
-            }
-        }
-        global_bytes += size;
-        reference_addresses.push_back(converted.address);
-        link_names_by_entity.emplace(converted.entity_id, converted.msvc_link_name);
-        input.globals.push_back(std::move(converted));
-    }
-
     std::ranges::sort(reference_addresses);
     reference_addresses.erase(std::unique(reference_addresses.begin(), reference_addresses.end()),
                               reference_addresses.end());
-    if (reference_addresses.size() > maximum_masm_instructions_per_file + maximum_masm_globals_per_file)
+    if (reference_addresses.size() > maximum_masm_instructions_per_file)
         throw RpcError{-32001, "MASM reference capture exceeds its per-file source-address bound."};
     std::vector<std::string> reference_target_ids;
     std::size_t captured_references{};
@@ -923,8 +831,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         referenced_symbol_kinds_by_id.emplace(symbol.id.value(), symbol.kind);
 
     std::map<core::Address, std::string> owned_global_ids_by_address;
-    for (const auto& global : input.globals)
-        owned_global_ids_by_address.try_emplace(global.address, global.entity_id);
     // A section-anchor label and a semantic global can occupy the same bytes. Only a source definition makes
     // an address candidate a linker provider; redecorating every raw label creates undefined externals.
     for (const auto& [id, global] : referenced_globals_by_id) {
@@ -952,8 +858,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         readable_reference_names_by_id.insert_or_assign(
             global.id, source::TypeRendering::source_qualified_function_name(global.name, global.namespace_name));
     };
-    for (const auto& global : global_values)
-        add_readable_global_name(global);
     for (const auto& [id, global] : referenced_globals_by_id) {
         static_cast<void>(id);
         add_readable_global_name(global);
@@ -964,10 +868,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         const GeneratedGlobalSymbol* symbol{};
     };
     std::vector<GlobalOwnerCandidate> global_owner_candidates;
-    global_owner_candidates.reserve(global_values.size() + referenced_globals_by_id.size());
-    for (const auto& global : global_values)
-        if (link_names_by_entity.contains(global.id))
-            global_owner_candidates.push_back({global.id, std::addressof(global)});
+    global_owner_candidates.reserve(referenced_globals_by_id.size());
     for (const auto& [id, global] : referenced_globals_by_id)
         if (link_names_by_entity.contains(id) && global_declarations.contains(id))
             global_owner_candidates.push_back({id, std::addressof(global)});
@@ -1204,9 +1105,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             if (instruction != instruction_locations.end())
                 for (const auto& [function_index, instruction_index] : instruction->second)
                     input.functions[function_index].instructions[instruction_index].references.push_back(converted);
-            const auto global = std::ranges::find(input.globals, address, &masm::Global::address);
-            if (global != input.globals.end())
-                global->references.push_back(std::move(converted));
         }
     }
 

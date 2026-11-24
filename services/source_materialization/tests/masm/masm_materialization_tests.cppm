@@ -39,26 +39,16 @@ namespace {
         {core::Address{entry.space, 0x140001012U}, {0xC3U}, "RET", std::nullopt, {}});
     input.functions.push_back(std::move(function));
 
-    masm::Global global;
-    global.entity_id = "global.health";
-    global.display_name = "g_health";
-    global.msvc_link_name = "?g_health@@3HA";
-    global.address = core::Address{entry.space, 0x140003000U};
-    global.alignment = 4U;
-    global.bytes = {0x78U, 0x56U, 0x34U, 0x12U};
-    global.storage_size = global.bytes.size();
-    input.globals.push_back(std::move(global));
     return input;
 }
 
-TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
+TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) {
     const auto output = masm::MaterializationService{}.materialize(mixed_input());
 
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_EQ(output->relative_path, "functions/alpha/alpha.asm");
     EXPECT_TRUE(output->compile_ready);
     EXPECT_EQ(output->instruction_count, 5U);
-    EXPECT_EQ(output->global_count, 1U);
     EXPECT_NE(output->content.find("PUBLIC ?alpha@@YAHXZ"), std::string::npos);
     EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
     EXPECT_NE(output->content.find("L_ram_140001000:"), std::string::npos);
@@ -67,10 +57,11 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
     EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?g_health@@3HA:BYTE"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC ?g_health@@3HA"), std::string::npos);
+    EXPECT_EQ(output->content.find("?g_health@@3HA LABEL BYTE"), std::string::npos);
     EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
     EXPECT_NE(output->content.find("RET\n"), std::string::npos);
-    EXPECT_NE(output->content.find("PUBLIC ?g_health@@3HA"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 78h,56h,34h,12h"), std::string::npos);
     EXPECT_NE(output->content.find("; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
     EXPECT_NE(output->content.find("; ns::g_health\nMOV ECX, DWORD PTR [?g_health@@3HA]\n\n"), std::string::npos);
     EXPECT_EQ(output->content.find("=> ?beta@@YAXXZ"), std::string::npos);
@@ -83,6 +74,21 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_EQ(output->content.substr(function_begin, function_end - function_begin).find("DB "),
               std::string::npos);
     EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsACompilableEmptyCompanionForGlobalOnlyCppFiles) {
+    masm::Input input;
+    input.implementation_relative_path = "globals/default.cpp";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relative_path, "globals/default.asm");
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find(".code\n"), std::string::npos);
+    EXPECT_NE(output->content.find("END\n"), std::string::npos);
+    EXPECT_EQ(output->content.find(".data"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC"), std::string::npos);
 }
 
 TEST(MasmMaterialization, EmitsReadOnlyFallbackBytesAndReplacesReferenceWithLocalLabel) {
@@ -286,20 +292,6 @@ TEST(MasmMaterialization, DeclaresOnlyReferencesUsedByActualOperands) {
     EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ"), std::string::npos);
 }
 
-TEST(MasmMaterialization, EmitsKnownZeroFillWithoutInventingInitializedBytes) {
-    auto input = mixed_input();
-    auto& global = input.globals.front();
-    global.bytes.clear();
-    global.zero_fill = true;
-    global.storage_size = 5000U;
-
-    const auto output = masm::MaterializationService{}.materialize(input);
-
-    ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("DB 4096 DUP (0)"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 904 DUP (0)"), std::string::npos);
-}
-
 TEST(MasmMaterialization, KeepsBranchesOutsideTheCapturedFunctionAsNumericOperands) {
     auto input = mixed_input();
     const core::Address external_target{core::AddressSpaceId{"ram"}, 0x140002000U};
@@ -416,13 +408,9 @@ TEST(MasmMaterialization, EmitsCompileabilityStubForAnEmptyCapturedBody) {
     EXPECT_EQ(output->instruction_count, 1U);
 }
 
-TEST(MasmMaterialization, RejectsMissingDecoratedIdentityAndUnknownStorageExtent) {
+TEST(MasmMaterialization, RejectsMissingDecoratedFunctionIdentity) {
     auto input = mixed_input();
     input.functions.front().msvc_link_name.clear();
-    EXPECT_FALSE(masm::MaterializationService{}.materialize(input));
-
-    input = mixed_input();
-    input.globals.front().storage_size = 0U;
     EXPECT_FALSE(masm::MaterializationService{}.materialize(input));
 }
 
