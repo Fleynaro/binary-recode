@@ -539,7 +539,18 @@ TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoratio
     EXPECT_EQ(first_runtime_function->at("value").string(), "_IMAGE_RUNTIME_FUNCTION_ENTRY")
         << pdata_page.stringify();
     EXPECT_EQ(first_runtime_function->find("coveredByDataType"), nullptr) << pdata_page.stringify();
+    EXPECT_EQ(first_runtime_function->find("dataReferenceTarget"), nullptr) << pdata_page.stringify();
     ASSERT_EQ(first_runtime_function->at("children").array().size(), 3U) << pdata_page.stringify();
+    const auto& first_runtime_fields = first_runtime_function->at("children").array();
+    const auto first_begin_address = std::ranges::find_if(first_runtime_fields, [](const auto& field) {
+        return field.at("name").string() == "BeginAddress";
+    });
+    ASSERT_NE(first_begin_address, first_runtime_fields.end()) << pdata_page.stringify();
+    ASSERT_NE(first_begin_address->find("dataReferenceTarget"), nullptr) << pdata_page.stringify();
+    EXPECT_EQ(first_begin_address->at("dataReferenceTarget").at("kind").string(), "function")
+        << pdata_page.stringify();
+    EXPECT_EQ(first_begin_address->at("dataReferenceTarget").at("name").string(), "recursive_score")
+        << pdata_page.stringify();
 
     const auto second_runtime_function_address = std::format("0x{:X}", preferred_base + 0x1900CU);
     const auto second_runtime_function = std::ranges::find_if(pdata_entries, [&](const auto& entry) {
@@ -550,6 +561,103 @@ TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoratio
     EXPECT_EQ(second_runtime_function->at("dataTypeName").string(), "::PE::IMAGE::RUNTIME_FUNCTION_ENTRY")
         << pdata_page.stringify();
     EXPECT_EQ(second_runtime_function->find("coveredByDataType"), nullptr) << pdata_page.stringify();
+    EXPECT_EQ(second_runtime_function->find("dataReferenceTarget"), nullptr) << pdata_page.stringify();
+    const auto& second_runtime_fields = second_runtime_function->at("children").array();
+    const auto second_begin_address = std::ranges::find_if(second_runtime_fields, [](const auto& field) {
+        return field.at("name").string() == "BeginAddress";
+    });
+    ASSERT_NE(second_begin_address, second_runtime_fields.end()) << pdata_page.stringify();
+    ASSERT_NE(second_begin_address->find("dataReferenceTarget"), nullptr) << pdata_page.stringify();
+    EXPECT_EQ(second_begin_address->at("dataReferenceTarget").at("kind").string(), "function")
+        << pdata_page.stringify();
+    EXPECT_EQ(second_begin_address->at("dataReferenceTarget").at("name").string(), "mutual_alpha")
+        << pdata_page.stringify();
+
+    const auto third_runtime_function_address = std::format("0x{:X}", preferred_base + 0x19018U);
+    const auto third_runtime_function = std::ranges::find_if(pdata_entries, [&](const auto& entry) {
+        return entry.at("address").string() == third_runtime_function_address;
+    });
+    ASSERT_NE(third_runtime_function, pdata_entries.end()) << pdata_page.stringify();
+    EXPECT_EQ(third_runtime_function->find("dataReferenceTarget"), nullptr) << pdata_page.stringify();
+    const auto& third_runtime_fields = third_runtime_function->at("children").array();
+    const auto third_begin_address = std::ranges::find_if(third_runtime_fields, [](const auto& field) {
+        return field.at("name").string() == "BeginAddress";
+    });
+    ASSERT_NE(third_begin_address, third_runtime_fields.end()) << pdata_page.stringify();
+    ASSERT_NE(third_begin_address->find("dataReferenceTarget"), nullptr) << pdata_page.stringify();
+    EXPECT_EQ(third_begin_address->at("dataReferenceTarget").at("kind").string(), "function")
+        << pdata_page.stringify();
+    EXPECT_EQ(third_begin_address->at("dataReferenceTarget").at("address").string(),
+              std::format("0x{:X}", preferred_base + 0x11B0U))
+        << pdata_page.stringify();
+
+    // An array of nested records with unrelated names and an ordinary integer field must resolve the same
+    // exact source reference at its most specific field, without relying on PE-specific names or types.
+    const std::string nested_record_id{"type.rpc.listing.nested_reference.record"};
+    const std::string nested_record_field_id{"field.rpc.listing.nested_reference.payload"};
+    const auto nested_record_field = object({{"id", nested_record_field_id},
+                                             {"name", "payload"},
+                                             {"typeId", "type.uint4"},
+                                             {"offset", std::int64_t{0}},
+                                             {"length", std::int64_t{4}}});
+    const auto nested_record_type = object({{"id", nested_record_id},
+                                            {"name", "ArbitraryRecord"},
+                                            {"kind", "struct"},
+                                            {"size", std::int64_t{4}},
+                                            {"alignment", std::int64_t{4}},
+                                            {"fields", JsonValue{JsonValue::Array{nested_record_field}}}});
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"type", nested_record_type}})));
+    const std::string nested_record_array_id{"type.rpc.listing.nested_reference.record_array"};
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"type", object({{"id", nested_record_array_id},
+                                                 {"name", "ArbitraryRecordArray"},
+                                                 {"kind", "array"},
+                                                 {"elementTypeId", nested_record_id},
+                                                 {"elementCount", std::int64_t{3}},
+                                                 {"size", std::int64_t{12}},
+                                                 {"alignment", std::int64_t{4}}})}})));
+    const std::string nested_container_id{"type.rpc.listing.nested_reference.container"};
+    const auto nested_container_field = object({{"id", "field.rpc.listing.nested_reference.records"},
+                                                {"name", "records"},
+                                                {"typeId", nested_record_array_id},
+                                                {"offset", std::int64_t{0}},
+                                                {"length", std::int64_t{12}}});
+    const auto nested_container_type = object({{"id", nested_container_id},
+                                                {"name", "ArbitraryContainer"},
+                                                {"kind", "struct"},
+                                                {"size", std::int64_t{12}},
+                                                {"alignment", std::int64_t{4}},
+                                                {"fields", JsonValue{JsonValue::Array{nested_container_field}}}});
+    static_cast<void>(migration_service.handle(
+        "type/create", object({{"type", nested_container_type}})));
+    const auto second_runtime_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", second_runtime_function_address}}));
+    static_cast<void>(migration_service.handle(
+        "listing/data/setType", object({{"imageId", image},
+                                         {"address", second_runtime_function_address},
+                                         {"typeId", nested_container_id}})));
+    const auto nested_array_page = migration_service.handle(
+        "listing/range", object({{"imageId", image},
+                                 {"startPosition", second_runtime_position.at("position").integer()},
+                                 {"count", std::int64_t{1}}}));
+    ASSERT_EQ(nested_array_page.at("entries").array().size(), 1U) << nested_array_page.stringify();
+    const auto& nested_array_root = nested_array_page.at("entries").array().front();
+    EXPECT_EQ(nested_array_root.at("dataTypeKind").string(), "struct") << nested_array_page.stringify();
+    EXPECT_EQ(nested_array_root.find("dataReferenceTarget"), nullptr) << nested_array_page.stringify();
+    ASSERT_EQ(nested_array_root.at("children").array().size(), 1U) << nested_array_page.stringify();
+    const auto& records_array = nested_array_root.at("children").array().front();
+    EXPECT_EQ(records_array.at("name").string(), "records") << nested_array_page.stringify();
+    EXPECT_EQ(records_array.find("dataReferenceTarget"), nullptr) << nested_array_page.stringify();
+    ASSERT_EQ(records_array.at("children").array().size(), 3U) << nested_array_page.stringify();
+    const auto& first_record_element = records_array.at("children").array().front();
+    EXPECT_EQ(first_record_element.find("dataReferenceTarget"), nullptr) << nested_array_page.stringify();
+    ASSERT_EQ(first_record_element.at("children").array().size(), 1U) << nested_array_page.stringify();
+    const auto& nested_payload = first_record_element.at("children").array().front();
+    EXPECT_EQ(nested_payload.at("name").string(), "payload") << nested_array_page.stringify();
+    ASSERT_NE(nested_payload.find("dataReferenceTarget"), nullptr) << nested_array_page.stringify();
+    EXPECT_EQ(nested_payload.at("dataReferenceTarget").at("name").string(), "mutual_alpha")
+        << nested_array_page.stringify();
 
     // An explicit global array type must replace the migrated one-slot DataObject type in the Listing too.
     static_cast<void>(migration_service.handle(

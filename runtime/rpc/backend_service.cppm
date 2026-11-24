@@ -5301,9 +5301,9 @@ private:
         return result;
     }
 
-    /// Replaces typed root and child pointer address literals with destination names while retaining navigation.
-    /// All pointer nodes in the current Listing page are resolved together, within its existing field-node budget.
-    void decorate_listing_pointer_fields(
+    /// Resolves references on every typed Listing node from its exact storage address, retaining field navigation.
+    /// The recursive walk and all lookups stay within the current page's existing field-node budget.
+    void decorate_listing_reference_fields(
         JsonValue::Array& entries,
         const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) const {
         struct Candidate final {
@@ -5312,10 +5312,16 @@ private:
             std::optional<core::Address> target;
         };
         std::vector<Candidate> candidates;
+        std::unordered_map<std::string, bool> pointer_types;
+        std::unordered_map<JsonValue*, std::optional<std::string>> original_values;
         const auto collect_field = [&](const auto& self, JsonValue& field, bool root,
                                        core::Address parent_address) -> void {
             const auto* type_id = field.find(root ? "dataTypeId" : "typeId");
             const auto* value = field.find("value");
+            if (value != nullptr && value->is_string())
+                original_values.try_emplace(std::addressof(field), value->string());
+            else
+                original_values.try_emplace(std::addressof(field), std::nullopt);
             const auto* existing_target = field.find("dataReferenceTarget");
             auto source_address = parent_address;
             if (!root) {
@@ -5327,22 +5333,25 @@ private:
                 source_address.offset += static_cast<std::uint64_t>(offset->integer());
             }
             std::optional<core::Address> literal_target;
-            if (type_id != nullptr && type_id->is_string() && value != nullptr && value->is_string() &&
+            if (type_id != nullptr && type_id->is_string() && !type_id->string().empty() &&
                 existing_target == nullptr) {
-                const auto type = type_query->data_type(type_id->string());
-                if (type && type->kind == core::DataTypeKind::pointer) {
-                    if (!value->string().empty()) {
-                        try {
-                            literal_target = parse_address(value->string());
-                        } catch (const std::exception&) {
-                            // Keep opaque and non-address pointer spellings as-is (for example unresolved imports).
-                        }
-                    }
-                    // Prefer a concrete pointer literal, but retain its storage address as a fallback: imported
-                    // analysis references can identify function-pointer fields even when the archived bytes are
-                    // zero-filled or the nested field decoder cannot render a literal value.
-                    candidates.push_back(Candidate{std::addressof(field), source_address, literal_target});
+                // Exact references are meaningful for any typed storage field. Only pointer types may also
+                // use their displayed absolute literal when an explicit reference is absent. Cache the small
+                // kind lookup by type identity so large aggregate pages do not issue one query per field.
+                auto pointer_type = pointer_types.find(type_id->string());
+                if (pointer_type == pointer_types.end()) {
+                    const auto type = type_query->data_type(type_id->string());
+                    pointer_type = pointer_types.emplace(
+                        type_id->string(), type && type->kind == core::DataTypeKind::pointer).first;
                 }
+                if (pointer_type->second && value != nullptr && value->is_string() && !value->string().empty()) {
+                    try {
+                        literal_target = parse_address(value->string());
+                    } catch (const std::exception&) {
+                        // Keep opaque and non-address pointer spellings as-is (for example unresolved imports).
+                    }
+                }
+                candidates.push_back(Candidate{std::addressof(field), source_address, literal_target});
             }
             if (auto* nested = field.find("children"); nested != nullptr && nested->is_array())
                 for (auto& child : nested->array())
@@ -5355,16 +5364,17 @@ private:
                 address != nullptr && address->is_string())
                 collect_field(collect_field, entry, true, parse_address(address->string()));
         }
-        if (candidates.empty())
-            return;
 
-        // Resolve pointer slots from exact source-address references as well as from their displayed byte value.
-        // Nested function-pointer members may have zero/stale bytes in a migrated archive while the reference
-        // projection still records the true destination. Query all selected slots in bounded indexed batches.
+        // Query each distinct source address once even when nested containers and their first elements share
+        // storage. The existing range bounds cap unique sources by the bounded field tree.
         std::vector<core::Address> source_addresses;
         source_addresses.reserve(candidates.size());
         for (const auto& candidate : candidates)
-            source_addresses.push_back(candidate.source);
+            if (!candidate.target)
+                source_addresses.push_back(candidate.source);
+        std::ranges::sort(source_addresses);
+        source_addresses.erase(std::unique(source_addresses.begin(), source_addresses.end()), source_addresses.end());
+        std::map<core::Address, core::Address> reference_targets;
         constexpr std::size_t reference_source_batch_size{64U};
         for (std::size_t offset{}; offset < source_addresses.size(); offset += reference_source_batch_size) {
             const auto count = std::min(reference_source_batch_size, source_addresses.size() - offset);
@@ -5373,22 +5383,20 @@ private:
             if (!pages || pages->size() != count)
                 continue;
             for (std::size_t page_index{}; page_index < count; ++page_index) {
-                auto& candidate = candidates[offset + page_index];
-                if (candidate.target)
-                    continue;
                 for (const auto& reference : (*pages)[page_index].references) {
                     const bool addressable_memory =
                         reference.location_kind == core::ReferenceLocationKind::memory ||
                         reference.location_kind == core::ReferenceLocationKind::offset_memory ||
                         reference.location_kind == core::ReferenceLocationKind::shifted_memory;
-                    if (reference.source != candidate.source || !reference.target || reference.external ||
+                    if (reference.source != source_addresses[offset + page_index] || !reference.target ||
+                        reference.external ||
                         !addressable_memory || reference.source_reference ||
                         (reference.kind != core::ReferenceKind::data &&
                          reference.kind != core::ReferenceKind::data_indirect &&
                          reference.kind != core::ReferenceKind::read &&
                          reference.kind != core::ReferenceKind::read_indirect))
                         continue;
-                    candidate.target = *reference.target;
+                    reference_targets.try_emplace(source_addresses[offset + page_index], *reference.target);
                     break;
                 }
             }
@@ -5396,29 +5404,69 @@ private:
 
         std::vector<core::Address> addresses;
         addresses.reserve(candidates.size());
-        for (const auto& candidate : candidates)
+        for (auto& candidate : candidates) {
+            if (!candidate.target)
+                if (const auto found = reference_targets.find(candidate.source); found != reference_targets.end())
+                    candidate.target = found->second;
             if (candidate.target)
                 addresses.push_back(*candidate.target);
-        if (addresses.empty())
-            return;
-        auto destinations = resolve_listing_reference_destinations(type_query, addresses);
-        if (!destinations)
-            return;
-        std::size_t destination_index{};
+        }
+        std::ranges::sort(addresses);
+        addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+        std::map<core::Address, std::optional<ListingReferenceDestination>> destinations_by_address;
+        if (!addresses.empty()) {
+            const auto destinations = resolve_listing_reference_destinations(type_query, addresses);
+            if (destinations && destinations->size() == addresses.size())
+                for (std::size_t index{}; index < addresses.size(); ++index)
+                    destinations_by_address.emplace(addresses[index], (*destinations)[index]);
+        }
         for (auto& candidate : candidates) {
             if (!candidate.target)
                 continue;
-            if (destination_index >= destinations->size())
-                break;
-            const auto& destination = (*destinations)[destination_index++];
-            if (!destination)
+            const auto destination = destinations_by_address.find(*candidate.target);
+            if (destination == destinations_by_address.end() || !destination->second)
                 continue;
-            const auto& resolved_destination = *destination;
+            const auto& resolved_destination = *destination->second;
             auto& fields = candidate.field->object();
             fields["value"] = resolved_destination.name;
             fields["dataReferenceTarget"] = object({{"address", address_string(resolved_destination.address)},
                                                       {"kind", resolved_destination.kind},
                                                       {"name", resolved_destination.name}});
+        }
+
+        // A reference on an aggregate root can duplicate a reference owned by one of its nested fields. Keep
+        // the target on the most specific field(s) sharing that destination and remove it from containers.
+        // The walk is response-bounded and also handles array-element nodes, which have nested children too.
+        const auto strip_shadowed_container_targets = [&](const auto& self,
+                                                          JsonValue& field) -> std::vector<std::string> {
+            std::vector<std::string> descendant_targets;
+            if (auto* nested = field.find("children"); nested != nullptr && nested->is_array())
+                for (auto& child : nested->array()) {
+                    auto child_targets = self(self, child);
+                    descendant_targets.insert(descendant_targets.end(), child_targets.begin(), child_targets.end());
+                }
+            auto* target = field.find("dataReferenceTarget");
+            const auto* target_address = target != nullptr ? target->find("address") : nullptr;
+            if (target_address != nullptr && target_address->is_string()) {
+                const auto target_text = target_address->string();
+                if (std::ranges::find(descendant_targets, target_text) != descendant_targets.end()) {
+                    field.object().erase("dataReferenceTarget");
+                    if (const auto original = original_values.find(std::addressof(field));
+                        original != original_values.end()) {
+                        if (original->second)
+                            field.object()["value"] = *original->second;
+                        else
+                            field.object().erase("value");
+                    }
+                }
+                descendant_targets.push_back(target_text);
+            }
+            return descendant_targets;
+        };
+        for (auto& entry : entries) {
+            const auto* kind = entry.find("kind");
+            if (kind != nullptr && kind->is_string() && kind->string() == "data")
+                static_cast<void>(strip_shadowed_container_targets(strip_shadowed_container_targets, entry));
         }
     }
 
@@ -6029,7 +6077,7 @@ private:
                 DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
         }
 
-        decorate_listing_pointer_fields(entries, type_query);
+        decorate_listing_reference_fields(entries, type_query);
 
         for (auto& entry : entries) {
             const auto* kind_value = entry.find("kind");
