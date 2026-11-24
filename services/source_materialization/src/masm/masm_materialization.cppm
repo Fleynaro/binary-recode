@@ -17,6 +17,8 @@ struct ResolvedReference final {
     std::string display_name;
     /// Exact MSVC decorated linker identity. Empty references remain visible as diagnostics.
     std::string link_name;
+    /// Byte offset from the referenced global's start for proven interior addresses.
+    std::uint64_t addend{};
 };
 
 /// One captured instruction boundary. Assembly text is the source for MASM instruction emission; bytes validate
@@ -54,11 +56,20 @@ struct Global final {
     bool public_definition{true};
 };
 
+/// A bounded image-relative switch table whose slots resolve to labels in the same generated assembly file.
+struct JumpTable final {
+    core::Address source_address;
+    std::vector<core::Address> targets;
+};
+
 /// All bounded source facts needed to materialize one `.cpp` file's `.asm` companion.
 struct Input final {
     std::string implementation_relative_path;
+    /// Preferred VA base from the imported PE metadata; zero means unavailable.
+    std::uint64_t preferred_image_base{};
     std::vector<Function> functions;
     std::vector<Global> globals;
+    std::vector<JumpTable> jump_tables;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
 };
 
@@ -97,6 +108,7 @@ public:
         };
         std::ostringstream code;
         std::ostringstream data;
+        std::ostringstream read_only_data;
         code << ".code\n";
         for (const auto& function : input.functions) {
             if (!valid_definition_name(function.msvc_link_name, function.public_definition))
@@ -129,16 +141,33 @@ public:
             std::ranges::sort(instruction_addresses);
             instruction_addresses.erase(std::unique(instruction_addresses.begin(), instruction_addresses.end()),
                                         instruction_addresses.end());
+            std::vector<core::Address> local_branch_targets;
+            for (const auto& instruction : function.instructions)
+                if (instruction.branch_target &&
+                    std::ranges::binary_search(instruction_addresses, *instruction.branch_target))
+                    local_branch_targets.push_back(*instruction.branch_target);
+            std::ranges::sort(local_branch_targets);
+            local_branch_targets.erase(std::unique(local_branch_targets.begin(), local_branch_targets.end()),
+                                      local_branch_targets.end());
+            std::string image_base_register;
             for (const auto& instruction : function.instructions) {
                 if (instruction.bytes.empty() || instruction.bytes.size() > 15U)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::unsupported,
                         "An instruction has an invalid x86 encoding length in " + function.entity_id));
+                if (std::ranges::binary_search(local_branch_targets, instruction.address))
+                    image_base_register.clear();
                 code << label_for(instruction.address) << ":\n";
                 const bool local_branch_target = instruction.branch_target &&
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
                 std::vector<std::string_view> operand_symbols;
-                const auto rendered = render_instruction(instruction, local_branch_target, operand_symbols);
+                std::vector<std::uint64_t> relocated_reference_targets;
+                const auto rendered = render_instruction(instruction, local_branch_target,
+                                                          input.preferred_image_base, image_base_register,
+                                                          input.jump_tables, operand_symbols,
+                                                          relocated_reference_targets);
+                if (std::ranges::contains(operand_symbols, std::string_view{"__ImageBase"}))
+                    external_names.try_emplace("__ImageBase", ReferenceKind::global);
                 std::set<std::string, std::less<>> annotations;
                 for (const auto& reference : instruction.references) {
                     if (reference.kind == ReferenceKind::local_label || reference.display_name.empty() ||
@@ -159,9 +188,24 @@ public:
                 } else {
                     code << *rendered << '\n';
                 }
+                auto operation = std::string{mnemonic(instruction.assembly)};
+                std::ranges::transform(operation, operation.begin(), [](unsigned char character) {
+                    return static_cast<char>(std::toupper(character));
+                });
+                if (operation == "CALL" || operation.starts_with('J'))
+                    image_base_register.clear();
+                else if (const auto anchor = image_base_anchor_register(instruction, input.preferred_image_base)) {
+                    image_base_register = *anchor;
+                } else if (!image_base_register.empty() &&
+                           writes_register(instruction.assembly, image_base_register)) {
+                    image_base_register.clear();
+                }
                 for (const auto& reference : instruction.references) {
                     // ml64 records even an unused EXTERN in COFF. Analysis-only edges (e.g. a switch table
                     // described by an indexed image-relative displacement) do not create linker dependencies.
+                    if (!valid_symbol(reference.link_name) &&
+                        std::ranges::contains(relocated_reference_targets, reference.target.offset))
+                        continue;
                     if (!valid_symbol(reference.link_name) ||
                         std::ranges::contains(operand_symbols, std::string_view{reference.link_name}))
                         add_external(reference, external_names, output.diagnostics);
@@ -207,6 +251,20 @@ public:
             }
         }
 
+        if (!input.jump_tables.empty()) {
+            read_only_data << ".const\n";
+            for (const auto& table : input.jump_tables) {
+                if (table.targets.empty() || table.targets.size() > 256U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::unsupported, "A MASM switch table has an invalid bounded slot count"));
+                const auto table_name = jump_table_label(table.source_address);
+                read_only_data << table_name << " LABEL DWORD\n";
+                for (const auto& target : table.targets)
+                    read_only_data << "DD IMAGEREL " << label_for(target) << '\n';
+            }
+            read_only_data << ".code\n";
+        }
+
         std::ostringstream assembly;
         assembly << "; Generated companion for " << safe_comment(input.implementation_relative_path) << ".\n";
         assembly << "; Function bodies use decoded MASM instructions; global initializer storage uses DB directives.\n";
@@ -219,6 +277,8 @@ public:
         }
         assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
+        if (!input.jump_tables.empty())
+            assembly << read_only_data.str();
         if (!input.globals.empty())
             assembly << data.str();
         assembly << "END\n";
@@ -251,6 +311,10 @@ private:
         return result.str();
     }
 
+    [[nodiscard]] static std::string jump_table_label(const core::Address& address) {
+        return "_recode_jt_" + address.space.name() + "_" + hex(address.offset);
+    }
+
     [[nodiscard]] static std::string_view mnemonic(std::string_view assembly) noexcept {
         const auto begin = assembly.find_first_not_of(" \t");
         if (begin == std::string_view::npos)
@@ -280,7 +344,11 @@ private:
     /// @return Assembler source, or no value for unavailable Listing text.
     [[nodiscard]] static std::optional<std::string> render_instruction(const Instruction& instruction,
                                                                        bool local_branch_target,
-                                                                       std::vector<std::string_view>& operand_symbols) {
+                                                                       std::uint64_t preferred_image_base,
+                                                                       std::string_view image_base_register,
+                                                                       std::span<const JumpTable> jump_tables,
+                                                                       std::vector<std::string_view>& operand_symbols,
+                                                                       std::vector<std::uint64_t>& relocated_reference_targets) {
         const auto first = instruction.assembly.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
             return std::nullopt;
@@ -321,13 +389,88 @@ private:
              is_conditional_branch(normalized_mnemonic)))
             return normalized_mnemonic + " " + label_for(*instruction.branch_target);
 
+        if (normalized_mnemonic == "LEA" && preferred_image_base != 0U &&
+            std::ranges::any_of(instruction.references, [preferred_image_base](const ResolvedReference& reference) {
+                return reference.target.offset == preferred_image_base;
+            }) && replace_address_literal(result, preferred_image_base, "__ImageBase")) {
+            operand_symbols.emplace_back("__ImageBase");
+            relocated_reference_targets.push_back(preferred_image_base);
+        }
+
+        // A reference proves that this exact token is an address. If it has no usable global linker name,
+        // retain the original instruction and express the proven in-image address relative to the new image base.
+        if (preferred_image_base != 0U) {
+            for (const auto& reference : instruction.references) {
+                if (reference.kind != ReferenceKind::global || valid_symbol(reference.link_name) ||
+                    reference.target.offset <= preferred_image_base)
+                    continue;
+                const auto rva = reference.target.offset - preferred_image_base;
+                auto rva_literal = hex(rva);
+                if (!rva_literal.empty() && rva_literal.front() >= 'a' && rva_literal.front() <= 'f')
+                    rva_literal.insert(rva_literal.begin(), '0');
+                if (replace_address_literal(result, reference.target.offset,
+                                            "__ImageBase + " + rva_literal + "h")) {
+                    operand_symbols.emplace_back("__ImageBase");
+                    relocated_reference_targets.push_back(reference.target.offset);
+                }
+            }
+        }
+
+        if (!image_base_register.empty() && preferred_image_base != 0U) {
+            auto upper = result;
+            std::ranges::transform(upper, upper.begin(), [](unsigned char character) {
+                return static_cast<char>(std::toupper(character));
+            });
+            auto memory_begin = upper.find('[');
+            while (memory_begin != std::string::npos) {
+                const auto memory_end = upper.find(']', memory_begin);
+                if (memory_end == std::string::npos)
+                    break;
+                const auto expression = std::string_view{upper}.substr(memory_begin, memory_end - memory_begin);
+                auto normalized_base_register = std::string{image_base_register};
+                std::ranges::transform(normalized_base_register, normalized_base_register.begin(),
+                                       [](unsigned char character) {
+                                           return static_cast<char>(std::toupper(character));
+                                       });
+                const auto base_position = expression.find(normalized_base_register);
+                if (base_position != std::string_view::npos &&
+                    (base_position == 0U || !std::isalnum(static_cast<unsigned char>(expression[base_position - 1U])))) {
+                    for (const auto& reference : instruction.references) {
+                        if (reference.kind != ReferenceKind::global || !valid_symbol(reference.link_name) ||
+                            reference.target.offset < preferred_image_base)
+                            continue;
+                        const auto rva = reference.target.offset - preferred_image_base;
+                        const auto table = std::ranges::find(jump_tables, reference.target,
+                                                             &JumpTable::source_address);
+                        if (table != jump_tables.end()) {
+                            const auto table_name = jump_table_label(table->source_address);
+                            if (replace_address_literal(result, rva, "IMAGEREL " + table_name))
+                                continue;
+                        }
+                        auto symbol = "IMAGEREL " + assembler_name(reference.link_name);
+                        if (reference.addend != 0U)
+                            symbol += " + " + hex(reference.addend) + "h";
+                        if (replace_address_literal(result, rva, symbol))
+                            operand_symbols.emplace_back(reference.link_name);
+                    }
+                }
+                memory_begin = upper.find('[', memory_end + 1U);
+            }
+        }
+
         for (const auto& reference : instruction.references) {
             if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
                 replace_address_literal(result, reference.target.offset, label_for(reference.target));
             else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global) &&
-                     valid_symbol(reference.link_name) &&
-                     replace_address_literal(result, reference.target.offset, assembler_name(reference.link_name)))
-                operand_symbols.emplace_back(reference.link_name);
+                     valid_symbol(reference.link_name)) {
+                auto expression = assembler_name(reference.link_name);
+                if (reference.addend != 0U)
+                    expression += " + " + hex(reference.addend) + "h";
+                if (replace_address_literal(result, reference.target.offset, expression)) {
+                    operand_symbols.emplace_back(reference.link_name);
+                    relocated_reference_targets.push_back(reference.target.offset);
+                }
+            }
         }
 
         // Ghidra listing uses C-style 0xNN literals. MASM requires H-suffix literals and a leading zero when
@@ -361,6 +504,46 @@ private:
         if (mnemonic(result).empty())
             return std::nullopt;
         return result;
+    }
+
+    [[nodiscard]] static std::optional<std::string> image_base_anchor_register(const Instruction& instruction,
+                                                                                 std::uint64_t preferred_image_base) {
+        auto operation = std::string{mnemonic(instruction.assembly)};
+        std::ranges::transform(operation, operation.begin(), [](unsigned char character) {
+            return static_cast<char>(std::toupper(character));
+        });
+        if (preferred_image_base == 0U || operation != "LEA" ||
+            !std::ranges::any_of(instruction.references, [preferred_image_base](const ResolvedReference& reference) {
+                return reference.target.offset == preferred_image_base;
+            }))
+            return std::nullopt;
+        const auto comma = instruction.assembly.find(',');
+        if (comma == std::string::npos)
+            return std::nullopt;
+        const auto begin = instruction.assembly.find_first_not_of(" \t", instruction.assembly.find(' ') + 1U);
+        if (begin == std::string::npos || begin >= comma)
+            return std::nullopt;
+        auto end = instruction.assembly.find_first_of(" \t", begin);
+        if (end == std::string::npos || end > comma)
+            end = comma;
+        return instruction.assembly.substr(begin, end - begin);
+    }
+
+    [[nodiscard]] static bool writes_register(std::string_view assembly, std::string_view register_name) {
+        const auto comma = assembly.find(',');
+        if (comma == std::string_view::npos)
+            return false;
+        auto upper = std::string{assembly.substr(0, comma)};
+        std::ranges::transform(upper, upper.begin(), [](unsigned char character) {
+            return static_cast<char>(std::toupper(character));
+        });
+        auto register_upper = std::string{register_name};
+        std::ranges::transform(register_upper, register_upper.begin(), [](unsigned char character) {
+            return static_cast<char>(std::toupper(character));
+        });
+        const auto destination = upper.find_first_of(" \t");
+        return destination != std::string::npos &&
+               upper.find(register_upper, destination) != std::string::npos;
     }
 
     /// Replaces an exact address token, leaving unrelated constants and register/memory syntax intact.

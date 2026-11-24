@@ -85,6 +85,83 @@ TEST(MasmMaterialization, EmitsOneIndependentMixedFunctionAndGlobalFile) {
     EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
 }
 
+TEST(MasmMaterialization, RelocatesReferencedImageBaseAndGlobalInteriorWithoutChangingInstructionCount) {
+    auto image_base_input = mixed_input();
+    image_base_input.preferred_image_base = 0x140000000U;
+    auto& anchor = image_base_input.functions.front().instructions.front();
+    anchor.bytes = {0x4CU, 0x8DU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U};
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back(
+        {core::Address{anchor.address.space, 0x140000000U}, masm::ReferenceKind::global, "image base", ""});
+
+    auto& interior = image_base_input.functions.front().instructions[3U];
+    interior.assembly = "MOV ECX, DWORD PTR [140003002h]";
+    interior.references.front().target = core::Address{interior.address.space, 0x140003002U};
+    interior.references.front().addend = 2U;
+    const auto output = masm::MaterializationService{}.materialize(image_base_input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->instruction_count, 5U);
+    EXPECT_NE(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("LEA R8, [__ImageBase]"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA + 2h]"), std::string::npos);
+}
+
+TEST(MasmMaterialization, UsesImageBaseRvaForReferencedGlobalWithoutAUsableLinkerName) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/unnamed_data.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function function;
+    function.entity_id = "fn.unnamed_data";
+    function.display_name = "unnamed_data";
+    function.msvc_link_name = "?unnamed_data@@YAHXZ";
+    const core::Address instruction_address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions.push_back(
+        {instruction_address, {0x8BU, 0x04U, 0x25U, 0U, 0U, 0U, 0U},
+         "MOV EAX, DWORD PTR [140003000h]", std::nullopt,
+         {{core::Address{instruction_address.space, 0x140003000U}, masm::ReferenceKind::global,
+           "unresolved image data", ""}}});
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->instruction_count, 1U);
+    EXPECT_NE(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV EAX, DWORD PTR [__ImageBase + 3000h]"), std::string::npos);
+    EXPECT_TRUE(output->diagnostics.empty());
+}
+
+TEST(MasmMaterialization, RelocatesImageBaseIndexedGlobalDisplacementWithImageRel) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    auto& anchor = function.instructions.front();
+    anchor.bytes = {0x4CU, 0x8DU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U};
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back(
+        {core::Address{anchor.address.space, 0x140000000U}, masm::ReferenceKind::global, "image base", ""});
+
+    auto& indexed = function.instructions[1U];
+    indexed.assembly = "MOV RAX, QWORD PTR [R8 + R13*8h + 3000h]";
+    indexed.references.push_back(
+        {core::Address{indexed.address.space, 0x140003000U}, masm::ReferenceKind::global,
+         "ns::g_health", "?g_health@@3HA"});
+    input.jump_tables.push_back(
+        {core::Address{indexed.address.space, 0x140003000U},
+         {function.instructions[2U].address, function.instructions[4U].address}});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOV RAX, QWORD PTR [R8 + R13*8h + IMAGEREL _recode_jt_ram_140003000]"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DD IMAGEREL L_ram_140001007"), std::string::npos);
+    EXPECT_NE(output->content.find("DD IMAGEREL L_ram_140001012"), std::string::npos);
+}
+
 TEST(MasmMaterialization, HashesLongMsvcNamesWithoutLinkerAliases) {
     auto input = mixed_input();
     auto long_definition = std::string{"?"} + std::string(300U, 'd') + "@@YAXXZ";

@@ -423,6 +423,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
 
     masm::Input input;
     input.implementation_relative_path = source_file.relative_path;
+    input.preferred_image_base = context_.query_state.preferred_image_base;
     std::unordered_map<std::string, std::string> link_names_by_entity;
     std::map<core::Address, std::vector<core::Reference>> references_by_address;
     std::vector<core::Address> reference_addresses;
@@ -938,6 +939,59 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         add_readable_global_name(global);
     }
 
+    struct GlobalOwnerCandidate final {
+        std::string entity_id;
+        const GeneratedGlobalSymbol* symbol{};
+    };
+    std::vector<GlobalOwnerCandidate> global_owner_candidates;
+    global_owner_candidates.reserve(global_values.size() + referenced_globals_by_id.size());
+    for (const auto& global : global_values)
+        if (link_names_by_entity.contains(global.id))
+            global_owner_candidates.push_back({global.id, std::addressof(global)});
+    for (const auto& [id, global] : referenced_globals_by_id)
+        if (link_names_by_entity.contains(id))
+            global_owner_candidates.push_back({id, std::addressof(global)});
+    std::ranges::sort(global_owner_candidates, [](const auto& left, const auto& right) {
+        if (left.symbol->space != right.symbol->space)
+            return left.symbol->space < right.symbol->space;
+        if (left.symbol->address != right.symbol->address)
+            return left.symbol->address < right.symbol->address;
+        return left.entity_id < right.entity_id;
+    });
+    global_owner_candidates.erase(
+        std::unique(global_owner_candidates.begin(), global_owner_candidates.end(), [](const auto& left,
+                                                                                       const auto& right) {
+            return left.entity_id == right.entity_id;
+        }),
+        global_owner_candidates.end());
+    const auto find_global_owner = [&](const core::Address& target)
+        -> std::optional<std::pair<std::string, std::uint64_t>> {
+        const auto after = std::upper_bound(
+            global_owner_candidates.begin(), global_owner_candidates.end(),
+            std::pair{target.space.name(), target.offset}, [](const auto& key, const GlobalOwnerCandidate& candidate) {
+                return key.first < candidate.symbol->space ||
+                       (key.first == candidate.symbol->space && key.second < candidate.symbol->address);
+            });
+        if (after == global_owner_candidates.begin())
+            return std::nullopt;
+        const auto nearest = std::prev(after);
+        const auto nearest_space = nearest->symbol->space;
+        const auto nearest_address = nearest->symbol->address;
+        if (nearest_space != target.space.name())
+            return std::nullopt;
+        if (nearest != global_owner_candidates.begin()) {
+            const auto previous = std::prev(nearest);
+            // Same-address aliases have no canonical linker identity in the available source metadata.
+            if (previous->symbol->space == nearest_space && previous->symbol->address == nearest_address)
+                return std::nullopt;
+        }
+        if (nearest->symbol->size == 0U ||
+            nearest->symbol->address > std::numeric_limits<std::uint64_t>::max() - nearest->symbol->size ||
+            target.offset >= nearest->symbol->address + nearest->symbol->size)
+            return std::nullopt;
+        return std::pair{nearest->entity_id, target.offset - nearest->symbol->address};
+    };
+
     for (const auto& [address, references] : references_by_address) {
         const auto instruction = instruction_locations.find(address);
         for (const auto& reference : references) {
@@ -971,6 +1025,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 const auto symbols = reference_symbol_ids_by_address.find(*reference.target);
                 if (symbols != reference_symbol_ids_by_address.end() && !symbols->second.empty())
                     target_id = symbols->second.front();
+            }
+            std::uint64_t reference_addend{};
+            if (!local_branch && reference.target && !is_function_reference(reference.kind)) {
+                if (const auto owner = find_global_owner(*reference.target)) {
+                    target_id = owner->first;
+                    reference_addend = owner->second;
+                }
             }
             const auto target_link = link_names_by_entity.find(target_id);
             std::string effective_link_name;
@@ -1055,12 +1116,73 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 converted.link_name = target_link->second;
             else
                 converted.link_name = std::move(effective_link_name);
+            converted.addend = reference_addend;
             if (instruction != instruction_locations.end())
                 for (const auto& [function_index, instruction_index] : instruction->second)
                     input.functions[function_index].instructions[instruction_index].references.push_back(converted);
             const auto global = std::ranges::find(input.globals, address, &masm::Global::address);
             if (global != input.globals.end())
                 global->references.push_back(std::move(converted));
+        }
+    }
+
+    std::set<core::Address> emitted_jump_table_addresses;
+    for (const auto& function : input.functions) {
+        std::set<core::Address> local_instruction_addresses;
+        for (const auto& instruction : function.instructions)
+            local_instruction_addresses.emplace(instruction.address);
+        for (const auto& instruction : function.instructions) {
+            if (!instruction.assembly.starts_with("JMP "))
+                continue;
+            std::vector<core::Address> referenced_local_targets;
+            for (const auto& reference : instruction.references)
+                if (local_instruction_addresses.contains(reference.target))
+                    referenced_local_targets.push_back(reference.target);
+            if (referenced_local_targets.empty() || referenced_local_targets.size() > 256U)
+                continue;
+            const std::set<core::Address> allowed_targets{referenced_local_targets.begin(),
+                                                          referenced_local_targets.end()};
+
+            for (const auto& candidate_instruction : function.instructions) {
+                for (const auto& table_reference : candidate_instruction.references) {
+                    if (table_reference.display_name.find("switchdata") == std::string::npos ||
+                        table_reference.target.offset < context_.query_state.preferred_image_base ||
+                        emitted_jump_table_addresses.contains(table_reference.target))
+                        continue;
+                    const auto byte_count = referenced_local_targets.size() * 4U;
+                    const auto bytes = context_.project_state.facade->read_project_memory(
+                        table_reference.target, byte_count);
+                    if (!bytes || bytes->size() != byte_count)
+                        continue;
+                    const auto raw = bytes->values();
+                    masm::JumpTable table;
+                    table.source_address = table_reference.target;
+                    bool valid_table = true;
+                    for (std::size_t slot{}; slot < referenced_local_targets.size(); ++slot) {
+                        const auto offset = slot * 4U;
+                        const auto rva = static_cast<std::uint32_t>(raw[offset]) |
+                                         (static_cast<std::uint32_t>(raw[offset + 1U]) << 8U) |
+                                         (static_cast<std::uint32_t>(raw[offset + 2U]) << 16U) |
+                                         (static_cast<std::uint32_t>(raw[offset + 3U]) << 24U);
+                        if (rva > std::numeric_limits<std::uint64_t>::max() -
+                                      context_.query_state.preferred_image_base) {
+                            valid_table = false;
+                            break;
+                        }
+                        const core::Address target{table.source_address.space,
+                                                   context_.query_state.preferred_image_base + rva};
+                        if (!allowed_targets.contains(target)) {
+                            valid_table = false;
+                            break;
+                        }
+                        table.targets.push_back(target);
+                    }
+                    if (valid_table && table.targets.size() == referenced_local_targets.size()) {
+                        input.jump_tables.push_back(std::move(table));
+                        emitted_jump_table_addresses.emplace(table_reference.target);
+                    }
+                }
+            }
         }
     }
 
