@@ -63,6 +63,81 @@ TEST(MasmDataSectionMaterialization, OverlaysGlobalLabelsOnOriginalBytesWithoutC
     EXPECT_EQ(output->content.find("#include"), std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, EmitsAssemblyTimeChecksForSymbolsStorageAndSectionExtent) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140025000U};
+    input.original_bytes = {0x11U, 0x22U, 0x33U, 0x44U, 0x01U, 0x00U, 0x00U, 0x00U};
+    input.symbols.push_back({4U, "?g_checked@@3HA", data_sections::SymbolKind::global, "g_checked"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find(
+                  "CHECK_OFFSET MACRO base_label, expected_offset\n"
+                  "    .ERRNZ (($ - base_label) - expected_offset)\n"
+                  "ENDM\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "recode_data_start LABEL BYTE\n"
+                  "CHECK_OFFSET recode_data_start, 0h\n"
+                  "CHECK_OFFSET recode_data_start, 0h\n"
+                  "; Address: 0x140025000\nDB 11h,22h,33h,44h\n"
+                  "CHECK_OFFSET recode_data_start, 4h\n"
+                  "PUBLIC ?g_checked@@3HA\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "CHECK_OFFSET recode_data_start, 4h\n"
+                  "; Address: 0x140025004\nDB 1h,0h,0h,0h\n"
+                  "CHECK_OFFSET recode_data_start, 8h\n"
+                  "recode_data_end LABEL BYTE\n"),
+              std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, FormatsHexLiteralsWithLeadingLettersAsValidMasmNumbers) {
+    data_sections::Input input;
+    input.section_name = "Headers";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000000U};
+    input.original_bytes.resize(0xC1U, 0U);
+    input.original_bytes[0U] = 0x0EU;
+    input.original_bytes[1U] = 0x0AU;
+    input.original_bytes[2U] = 0xCAU;
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DB 0Eh,0Ah,0CAh"), std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_Headers_start, 0C0h\n"), std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_Headers_start, 0C1h\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, SplitsRawByteListsIntoAssemblerSizedStatements) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000000U};
+    input.original_bytes.resize(64U);
+    for (std::size_t index{}; index < input.original_bytes.size(); ++index)
+        input.original_bytes[index] = static_cast<std::uint8_t>(index);
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    std::size_t raw_statements{};
+    std::istringstream lines{output->content};
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.starts_with("DB "))
+            continue;
+        ++raw_statements;
+        EXPECT_LE(static_cast<std::size_t>(std::ranges::count(line, ',')) + 1U, 16U) << line;
+    }
+    EXPECT_EQ(raw_statements, 4U);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rdata_start, 10h\n; Address: 0x140000010\nDB 10h"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rdata_start, 30h\n; Address: 0x140000030\nDB 30h"),
+              std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, EmitsEvidenceBackedGlobalAndFunctionRelocations) {
     data_sections::Input input;
     input.section_name = ".rdata";
@@ -146,6 +221,7 @@ TEST(MasmDataSectionMaterialization, AnnotatesUnresolvedReferenceFieldsForAnySec
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find(
                   "; Function pointer to recursive_score; source declaration is not materialized; original bytes retained.\n"
+                  "CHECK_OFFSET recode_rdata_start, 0h\n"
                   "; Address: 0x140019000\nDB 50h,11h,0h,0h\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("; Address: 0x140019004\nDB 77h,11h,0h,0h,64h,11h,0h,0h\n"),

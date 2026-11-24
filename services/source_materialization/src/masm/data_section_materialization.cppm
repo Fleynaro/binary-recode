@@ -324,11 +324,16 @@ public:
                 external_names.try_emplace(relocation->target_link_name, relocation->target_kind);
         }
 
+        const auto section_start_label = "recode_" + safe_section + "_start";
+        const auto section_end_label = "recode_" + safe_section + "_end";
         TextBuilder assembly{input.maximum_output_bytes, write_text};
         if (!assembly.append("; Generated data section ") || !assembly.append(safe_comment(input.section_name)) ||
             !assembly.append(".\n; Original start: ") || !assembly.append_hex(input.start.offset) ||
             !assembly.append("; size: ") || !assembly.append_hex(extent) ||
-            !assembly.append(".\nOPTION CASEMAP:NONE\n\n"))
+            !assembly.append(".\nOPTION CASEMAP:NONE\n\n") ||
+            !assembly.append("CHECK_OFFSET MACRO base_label, expected_offset\n") ||
+            !assembly.append("    .ERRNZ (($ - base_label) - expected_offset)\n") ||
+            !assembly.append("ENDM\n\n"))
             return output_limit_error();
         for (const auto& [name, kind] : external_names) {
             if (!assembly.append("EXTERN ") || !assembly.append(name) ||
@@ -342,6 +347,10 @@ public:
                                   (input.kind == SectionKind::read_only ? "READ ALIAS(\".rdata\") 'CONST'\n"
                                                                        : "READ WRITE ALIAS(\".data\") 'DATA'\n");
         if (!assembly.append(segment_name))
+            return output_limit_error();
+        if (!assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n") ||
+            !assembly.append("CHECK_OFFSET ") || !assembly.append(section_start_label) ||
+            !assembly.append(", 0h\n"))
             return output_limit_error();
         std::size_t cursor{};
         auto symbol_position = symbols_at.begin();
@@ -369,9 +378,15 @@ public:
             return assembly.append("; Address: 0x") && assembly.append_hex(input.start.offset + offset) &&
                    assembly.append('\n');
         };
+        const auto append_offset_check = [&](std::uint64_t offset) {
+            return assembly.append("CHECK_OFFSET ") && assembly.append(section_start_label) &&
+                   assembly.append(", ") && assembly.append_hex_literal(offset) && assembly.append("h\n");
+        };
         while (cursor < section_size) {
             const auto offset = static_cast<std::uint64_t>(cursor);
             if (symbol_position != symbols_at.end() && symbol_position->first == offset) {
+                if (!append_offset_check(offset))
+                    return output_limit_error();
                 for (const auto* symbol : symbol_position->second) {
                     if (!assembly.append("PUBLIC ") || !assembly.append(symbol->link_name) ||
                         !assembly.append('\n'))
@@ -397,6 +412,8 @@ public:
 
             if (relocation_position != relocations_at.end() && relocation_position->first == offset) {
                 const auto& item = *relocation_position->second;
+                if (!append_offset_check(offset))
+                    return output_limit_error();
                 if (!item.target_display_name.empty())
                     if (!assembly.append("; Reference: ") ||
                         !assembly.append(safe_comment(item.target_display_name)) || !assembly.append('\n'))
@@ -407,11 +424,12 @@ public:
                     return output_limit_error();
                 if (item.addend > 0) {
                     if (!assembly.append(" + ") ||
-                        !assembly.append_hex(static_cast<std::uint64_t>(item.addend)) || !assembly.append('h'))
+                        !assembly.append_hex_literal(static_cast<std::uint64_t>(item.addend)) ||
+                        !assembly.append('h'))
                         return output_limit_error();
                 } else if (item.addend < 0) {
                     if (!assembly.append(" - ") ||
-                        !assembly.append_hex(static_cast<std::uint64_t>(-(item.addend + 1)) + 1U) ||
+                        !assembly.append_hex_literal(static_cast<std::uint64_t>(-(item.addend + 1)) + 1U) ||
                         !assembly.append('h'))
                         return output_limit_error();
                 }
@@ -458,7 +476,7 @@ public:
                        byte_window[static_cast<std::size_t>(repeated_end - byte_window_start)] == first_byte)
                     ++repeated_end;
                 if (repeated_end - index >= 8U) {
-                    if (!append_address_comment(index) || !assembly.append("DB ") ||
+                    if (!append_offset_check(index) || !append_address_comment(index) || !assembly.append("DB ") ||
                         !assembly.append_decimal(repeated_end - index) ||
                         !assembly.append(" DUP (") || !assembly.append_byte_hex(first_byte) ||
                         !assembly.append("h)\n"))
@@ -467,13 +485,14 @@ public:
                     continue;
                 }
 
-                if (!append_address_comment(index) || !assembly.append("DB "))
+                if (!append_offset_check(index) || !append_address_comment(index) || !assembly.append("DB "))
                     return assembly.error_or_output_limit();
                 auto run_end = index;
-                while (run_end < raw_end) {
+                const auto line_end = std::min<std::uint64_t>(raw_end, index + 16U);
+                while (run_end < line_end) {
                     const auto current = byte_window[static_cast<std::size_t>(run_end - byte_window_start)];
                     auto candidate_end = run_end + 1U;
-                    while (candidate_end < raw_end &&
+                    while (candidate_end < line_end &&
                            byte_window[static_cast<std::size_t>(candidate_end - byte_window_start)] == current)
                         ++candidate_end;
                     if (candidate_end - run_end >= 8U)
@@ -495,8 +514,8 @@ public:
             output.raw_byte_count += end - cursor;
             cursor = end;
         }
-        if (!assembly.append("recode_") || !assembly.append(safe_section) ||
-            !assembly.append("_end LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
+        if (!append_offset_check(section_size) || !assembly.append(section_end_label) ||
+            !assembly.append(" LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
             !assembly.append(" ENDS\n\nEND\n"))
             return assembly.error_or_output_limit();
         if (!assembly.finish())
@@ -552,6 +571,19 @@ private:
             return append(std::string_view{buffer.data(), static_cast<std::size_t>(end - buffer.data())});
         }
 
+        [[nodiscard]] bool append_hex_literal(std::uint64_t value) {
+            std::array<char, 16U> buffer{};
+            const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, 16);
+            if (error != std::errc{})
+                return false;
+            std::ranges::transform(buffer.data(), end, buffer.data(), [](char digit) {
+                return digit >= 'a' && digit <= 'f' ? static_cast<char>(digit - 'a' + 'A') : digit;
+            });
+            const auto first = buffer.front();
+            return ((first >= 'A' && first <= 'F') ? append('0') : true) &&
+                   append(std::string_view{buffer.data(), static_cast<std::size_t>(end - buffer.data())});
+        }
+
         [[nodiscard]] bool append_decimal(std::uint64_t value) {
             std::array<char, 20U> buffer{};
             const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, 10);
@@ -562,7 +594,7 @@ private:
         [[nodiscard]] bool append_byte_hex(std::uint8_t value) {
             constexpr char digits[]{"0123456789ABCDEF"};
             const auto high = static_cast<std::uint8_t>(value >> 4U);
-            if (high >= 0x0AU && !append('0'))
+            if ((high >= 0x0AU || (value >= 0x0AU && value < 0x10U)) && !append('0'))
                 return false;
             if (value >= 0x10U)
                 return append(digits[high]) && append(digits[value & 0x0FU]);
