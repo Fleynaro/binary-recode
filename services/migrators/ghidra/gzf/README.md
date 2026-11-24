@@ -2,6 +2,8 @@
 
 This C++23 module imports saved Ghidra Program archives without starting Java or requiring an installed Ghidra runtime. It validates the packed-item envelope, expands Ghidra's compressed LocalBufferFile, reads its DBHandle tables and B-trees, reconstructs ProgramDB addresses and chained memory bytes, and streams normalized entities through the provider-neutral [migration contract](../../../../core/contracts/migration.cppm). The normalized stream is temporary staging used only during import. The runtime converts supported records into ordinary project events and publishes instructions through the same immutable listing chunks used by analyzer-created projects; no migration entity table or retained source snapshot remains afterward.
 
+Saved rows from Ghidra's `Data` table are imported as ordinary address-backed `DataObject` facts with their canonical datatype and bounded fixed extent. Decoded strings continue through the separate string family so one source row does not create duplicate Listing roots.
+
 ## Module map
 
 - [`gzf_archive_reader.cppm`](gzf_archive_reader.cppm) validates the ObjectStream, modified UTF-8 metadata, Program content type, ZIP entry, and declared bounds.

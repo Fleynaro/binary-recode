@@ -1121,6 +1121,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::size_t decoded_instruction_count{};
     std::size_t decoded_string_count{};
     bool known_fixture_string_found{};
+    std::size_t typed_defined_data_count{};
+    std::size_t sized_defined_data_count{};
     std::string known_string_record{"No string entity had the Ghidra address 0x14000c290"};
     bool image_header_bytes_found{};
     bool source_file_header_bytes_found{};
@@ -1282,6 +1284,15 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 EXPECT_LE(model.value("size", 0U), 16U) << entity.source_id << ": " << model.dump();
                 EXPECT_LE(model.value("alignment", 0U), 16U) << entity.source_id << ": " << model.dump();
             }
+        } else if (entity.kind == "defined_data") {
+            const auto payload =
+                parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
+            ASSERT_TRUE(payload.contains("address")) << payload.dump();
+            ASSERT_TRUE(payload.contains("data_type_id")) << payload.dump();
+            ASSERT_TRUE(payload.contains("is_string_data")) << payload.dump();
+            ++typed_defined_data_count;
+            if (payload.value("byte_length", 0U) > 0U)
+                ++sized_defined_data_count;
         } else if (entity.kind == "generated_source_file") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1437,6 +1448,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(counts["data_type"], 4'837U);
     EXPECT_LT(counts["generated_source_file"], data_type_ids.size());
     EXPECT_EQ(counts["defined_data"], 3'179U);
+    EXPECT_EQ(typed_defined_data_count, counts["defined_data"]);
+    EXPECT_GT(sized_defined_data_count, 0U)
+        << "Defined data must retain a bounded type-derived extent for address-backed Listing objects";
     EXPECT_EQ(counts["string"], 800U);
     EXPECT_GT(decoded_string_count, 0U);
     EXPECT_TRUE(known_fixture_string_found) << known_string_record;

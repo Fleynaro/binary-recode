@@ -659,6 +659,40 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     return std::optional<core::DataObject>{std::move(object)};
 }
 
+/// Converts one saved Ghidra Data row into its address-backed typed object.
+/// @param entity View of source address, canonical datatype identity, and fixed source extent.
+/// @return Typed object, or no object for string rows which are imported through the decoded-string family.
+[[nodiscard]] core::Result<std::optional<core::DataObject>> promote_migration_defined_data(
+    const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "defined_data"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
+    if (payload.value("is_string_data", false))
+        return std::optional<core::DataObject>{};
+    if (!payload.contains("address") || !payload["address"].is_string() ||
+        !payload.contains("data_type_id") || !payload["data_type_id"].is_string() ||
+        payload["data_type_id"].get_ref<const std::string&>().empty())
+        return std::optional<core::DataObject>{};
+    const auto address = migration_address(payload["address"].get_ref<const std::string&>());
+    if (!address)
+        return std::unexpected(migration_entity_error("A normalized defined-data address is invalid"));
+    auto length = payload.value("byte_length", std::uint32_t{});
+    // The canonical type descriptor supplies the exact listing extent if this source ID was beyond the bounded
+    // extractor lookup. Retain the source root at a minimum one-byte range so it remains address-queryable.
+    length = std::max<std::uint32_t>(length, 1U);
+    if (static_cast<std::uint64_t>(length - 1U) > std::numeric_limits<std::uint64_t>::max() - address->offset)
+        return std::unexpected(migration_entity_error("A normalized defined-data range overflows its address space"));
+    core::DataObject object;
+    object.id = core::EntityId{std::string{entity.source_id}};
+    object.range = {*address, core::Address{address->space, address->offset + length - 1U}};
+    object.type = core::DataTypeId{payload["data_type_id"].get<std::string>()};
+    object.type_state = core::FactState::present;
+    object.display = payload.value("data_type_name", std::string{});
+    object.selection = core::CandidateSelectionState::selected;
+    object.provenance = "ghidra_gzf";
+    return std::optional<core::DataObject>{std::move(object)};
+}
+
 /// Converts one normalized reference to the existing canonical reference model.
 /// @param entity View of provider-neutral source/target reference and provenance.
 /// @return Typed reference or an integrity diagnostic.
@@ -856,6 +890,7 @@ struct PreparedMigrationEntity final {
         return prepared;
     }
     const bool supported = source.kind == "instruction" || source.kind == "function" || source.kind == "symbol" ||
+                           source.kind == "defined_data" ||
                            source.kind == "data_type" || source.kind == "generated_source_file" ||
                            source.kind == "string" || source.kind == "reference" || source.kind == "bookmark";
     if (!supported)
@@ -913,6 +948,11 @@ struct PreparedMigrationEntity final {
         auto promoted = promote_migration_string(entity);
         if (!promoted)
             return fail(promoted.error(), "decode_string");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "defined_data") {
+        auto promoted = promote_migration_defined_data(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_defined_data");
         prepared.value = std::move(*promoted);
     } else if (kind == "reference") {
         auto promoted = promote_migration_reference(entity);
@@ -4218,6 +4258,15 @@ public:
                         if (string.has_value()) {
                             promoted = queue_event(core::events::data_object_state_changed(
                                 config_.id, *string, correlation, "project-migrator.ghidra-gzf"), entity.kind, 1U);
+                            string_materialized = true;
+                        } else {
+                            ++unsupported_entity_count;
+                        }
+                    } else if (entity.kind == "defined_data") {
+                        auto& data = std::get<std::optional<core::DataObject>>(entity.value);
+                        if (data.has_value()) {
+                            promoted = queue_event(core::events::data_object_state_changed(
+                                config_.id, *data, correlation, "project-migrator.ghidra-gzf"), entity.kind, 1U);
                             string_materialized = true;
                         } else {
                             ++unsupported_entity_count;

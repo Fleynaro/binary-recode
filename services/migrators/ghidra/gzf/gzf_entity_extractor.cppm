@@ -91,6 +91,8 @@ struct GzfResolvedDataType final {
     std::string canonical_identity;
     /// Saved source spelling when it fit the bounded aggregate name budget.
     std::optional<std::string> source_name;
+    /// Fixed storage extent used to promote defined Data records into canonical address-backed objects.
+    std::uint32_t byte_length{};
     /// True when the exact name was omitted from the bounded map and must be loaded from the indexed source table.
     bool source_name_requires_lookup{};
 };
@@ -2269,6 +2271,13 @@ public:
                                 return std::unexpected(associated.error());
                         }
                     }
+                    const auto is_string = table.name == "Data"
+                                               ? is_string_data(row, string_types)
+                                               : core::Result<bool>{false};
+                    if (!is_string)
+                        return std::unexpected(is_string.error());
+                    if (table.name == "Data")
+                        record_payload["is_string_data"] = *is_string;
                     if (kind == "symbol" && function_signature_owner_tracking_complete &&
                         record_payload.contains("data_type_id"))
                         add_function_type_use("source.symbol." + row.key, record_payload["data_type_id"],
@@ -2278,11 +2287,6 @@ public:
                     if (!result)
                         return std::unexpected(result.error());
 
-                    const auto is_string = table.name == "Data"
-                                               ? is_string_data(row, string_types)
-                                               : core::Result<bool>{false};
-                    if (!is_string)
-                        return std::unexpected(is_string.error());
                     if (*is_string) {
                         auto string_payload = record_payload;
                         string_payload["source_table"] = "Data";
@@ -7445,6 +7449,26 @@ private:
                                                          row, builtin_type_widths)
                                                    : std::nullopt;
                 resolved.canonical_identity = canonical_builtin.value_or("ghidra.type." + std::to_string(type_id));
+                auto byte_length = nonnegative_value(field_value(row.fields_json, "Length"))
+                                       .value_or(nonnegative_value(field_value(row.fields_json, "Size")).value_or(0U));
+                if (table_name == "Built-in datatypes" && byte_length == 0U) {
+                    const auto class_name = field_value(row.fields_json, "Class Name");
+                    const auto type_name = field_value(row.fields_json, "Name");
+                    if (class_name.is_string() && type_name.is_string())
+                        if (const auto inferred = builtin_type_size(class_name.get_ref<const std::string&>(),
+                                                                    type_name.get_ref<const std::string&>(),
+                                                                    builtin_type_widths))
+                            byte_length = *inferred;
+                }
+                if (table_name == "Arrays") {
+                    const auto dimension = unsigned_value(field_value(row.fields_json, "Dimension")).value_or(0U);
+                    if (byte_length != 0U && dimension != 0U)
+                        byte_length = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                            static_cast<std::uint64_t>(byte_length) * dimension, 0xffffffffU));
+                }
+                if (table_name == "Pointers" && byte_length > 16U)
+                    byte_length = 0U;
+                resolved.byte_length = static_cast<std::uint32_t>(std::min<std::uint64_t>(byte_length, 0xffffffffU));
                 if (name_value.is_string() && !name_value.get<std::string>().empty()) {
                     const auto& name = name_value.get_ref<const std::string&>();
                     if (name.size() <= maximum_data_type_name_bytes - retained_name_bytes) {
@@ -9702,6 +9726,7 @@ private:
                                                                  : data_type_lookup->entries.find(*type_id);
                 if (data_type_lookup != nullptr && cached != data_type_lookup->entries.end()) {
                     payload["data_type_id"] = cached->second.canonical_identity;
+                    payload["byte_length"] = cached->second.byte_length;
                     if (cached->second.source_name)
                         payload["data_type_name"] = *cached->second.source_name;
                     else if (cached->second.source_name_requires_lookup) {
@@ -9716,6 +9741,8 @@ private:
                     if (!canonical)
                         return std::unexpected(canonical.error());
                     payload["data_type_id"] = *canonical;
+                    // The runtime can still render an uncached type from its canonical imported descriptor.
+                    payload["byte_length"] = 0U;
                     const auto type_name = source_type_name(source_index, *type_id);
                     if (!type_name)
                         return std::unexpected(type_name.error());

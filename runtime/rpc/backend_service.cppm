@@ -5727,7 +5727,15 @@ private:
                                                                  : std::optional<core::DataTypeDescriptor>{};
             const bool explicitly_assigned_array =
                 has_global_type_override && override_type && override_type->kind == core::DataTypeKind::array;
-            if (pointer_reference_row && !explicitly_assigned_array) {
+            const auto selected_data_type = data_object != nullptr && !type_id.empty()
+                                                ? type_query->data_type(type_id)
+                                                : std::optional<core::DataTypeDescriptor>{};
+            const bool has_selected_aggregate_type =
+                selected_data_type &&
+                (selected_data_type->kind == core::DataTypeKind::structure ||
+                 selected_data_type->kind == core::DataTypeKind::union_type ||
+                 selected_data_type->kind == core::DataTypeKind::array);
+            if (pointer_reference_row && !has_selected_aggregate_type && !explicitly_assigned_array) {
                 // The Listing service has already rendered this address as an inferred pointer and resolved its
                 // destination. Reapplying a one-byte symbol/generated-global type here destroys that visual extent
                 // and replaces the destination label with a scalar value. Preserve pointer fields while still
@@ -6031,10 +6039,14 @@ private:
                 (kind_value->string() != "data" && kind_value->string() != "padding"))
                 continue;
             const auto address = parse_address(address_value->string());
-            const auto covered = std::ranges::any_of(data_object_ranges, [&](const auto& range) {
+            // A selected root remains a semantic row even when an overlapping range is stale or inferred.
+            const bool selected_data_root = objects_by_start.contains(address);
+            const bool covered = std::ranges::any_of(data_object_ranges, [&](const auto& range) {
                 return range.start.space == address.space && address.offset >= range.start.offset &&
                        address.offset <= range.end.offset && address != range.start;
             });
+            if (selected_data_root && !covered)
+                entry.object().erase("coveredByDataType");
             if (covered)
                 entry.object()["coveredByDataType"] = true;
         }

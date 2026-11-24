@@ -520,6 +520,37 @@ TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoratio
         EXPECT_EQ(covered->at("coveredByDataType").boolean(), true) << covered_address;
     }
 
+    // Explicit GZF runtime-function records must win over the pointer targets inferred from their RVA fields.
+    const auto pdata_address = std::format("0x{:X}", preferred_base + 0x19000U);
+    const auto pdata_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", pdata_address}}));
+    const auto pdata_page = migration_service.handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", pdata_position.at("position").integer()},
+                                 {"count", std::int64_t{26}}}));
+    const auto& pdata_entries = pdata_page.at("entries").array();
+    const auto first_runtime_function = std::ranges::find_if(pdata_entries, [&](const auto& entry) {
+        return entry.at("address").string() == pdata_address;
+    });
+    ASSERT_NE(first_runtime_function, pdata_entries.end()) << pdata_page.stringify();
+    EXPECT_EQ(first_runtime_function->at("kind").string(), "data") << pdata_page.stringify();
+    EXPECT_EQ(first_runtime_function->at("dataTypeKind").string(), "struct") << pdata_page.stringify();
+    EXPECT_EQ(first_runtime_function->at("dataTypeName").string(), "::PE::IMAGE::RUNTIME_FUNCTION_ENTRY")
+        << pdata_page.stringify();
+    EXPECT_EQ(first_runtime_function->at("value").string(), "_IMAGE_RUNTIME_FUNCTION_ENTRY")
+        << pdata_page.stringify();
+    EXPECT_EQ(first_runtime_function->find("coveredByDataType"), nullptr) << pdata_page.stringify();
+    ASSERT_EQ(first_runtime_function->at("children").array().size(), 3U) << pdata_page.stringify();
+
+    const auto second_runtime_function_address = std::format("0x{:X}", preferred_base + 0x1900CU);
+    const auto second_runtime_function = std::ranges::find_if(pdata_entries, [&](const auto& entry) {
+        return entry.at("address").string() == second_runtime_function_address;
+    });
+    ASSERT_NE(second_runtime_function, pdata_entries.end()) << pdata_page.stringify();
+    EXPECT_EQ(second_runtime_function->at("kind").string(), "data") << pdata_page.stringify();
+    EXPECT_EQ(second_runtime_function->at("dataTypeName").string(), "::PE::IMAGE::RUNTIME_FUNCTION_ENTRY")
+        << pdata_page.stringify();
+    EXPECT_EQ(second_runtime_function->find("coveredByDataType"), nullptr) << pdata_page.stringify();
+
     // An explicit global array type must replace the migrated one-slot DataObject type in the Listing too.
     static_cast<void>(migration_service.handle(
         "type/create", object({{"id", "type.rpc.vtable_array.pointer"}, {"name", "vtable_array_pointer"},
@@ -606,6 +637,30 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     auto database = storage::SqliteConnection::open_readonly(projection_path);
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
+    const auto migrated_typed_data = (*database)->query_text_rows(
+        "SELECT printf('0x%X',d.start_address),t.name,CAST(t.size AS TEXT) FROM data_objects d "
+        "JOIN data_types t ON t.entity_id=d.type WHERE d.provenance='ghidra_gzf' AND d.selection=1 "
+        "AND d.type_state=3 AND t.kind='structure' AND t.size>1 ORDER BY d.start_key LIMIT 1;");
+    ASSERT_TRUE(migrated_typed_data.has_value())
+        << (migrated_typed_data ? "" : migrated_typed_data.error().message);
+    ASSERT_FALSE(migrated_typed_data->empty())
+        << "Ghidra Data manager structure roots must be projected as typed DataObjects";
+    ASSERT_EQ(migrated_typed_data->front().size(), 3U);
+    const auto migrated_workspace = migration_service.handle("workspace/load", object({{"functionLimit", std::int64_t{0}}}));
+    const auto migrated_image_id = migrated_workspace.at("image").at("imageId").string();
+    const auto typed_data_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", migrated_image_id},
+                                           {"address", migrated_typed_data->front()[0]}}));
+    const auto typed_data_listing = migration_service.handle(
+        "listing/range", object({{"imageId", migrated_image_id},
+                                 {"startPosition", typed_data_position.at("position").integer()},
+                                 {"count", std::int64_t{1}}}));
+    ASSERT_EQ(typed_data_listing.at("entries").array().size(), 1U) << typed_data_listing.stringify();
+    const auto& migrated_typed_entry = typed_data_listing.at("entries").array().front();
+    EXPECT_EQ(migrated_typed_entry.at("dataTypeKind").string(), "struct") << typed_data_listing.stringify();
+    EXPECT_EQ(migrated_typed_entry.at("byteLength").integer(), std::stoll(migrated_typed_data->front()[2]))
+        << typed_data_listing.stringify();
+    EXPECT_TRUE(migrated_typed_entry.at("expandable").boolean()) << typed_data_listing.stringify();
     const auto migration_tables = (*database)->scalar_u64(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
         "('migration_entities','migration_imports','migration_type_search_documents','migration_type_search_fts');");
