@@ -139,6 +139,7 @@ TEST(MasmDataSectionMaterialization, RendersNestedStructuresAndArraysWithTabsWit
     EXPECT_NE(output->content.find("; Row g_rows[2] (24 bytes)\n"), std::string::npos);
     EXPECT_NE(output->content.find("\t; [0] : Row\n\t\t; + id : uint32_t\n"), std::string::npos);
     EXPECT_NE(output->content.find("\t\t; + coordinates : uint32_t[2]\n\t\t\t; [0] : uint32_t\n"), std::string::npos);
+    EXPECT_EQ(output->content.find(": unknown"), std::string::npos);
     EXPECT_NE(output->content.find("?g_rows@@3URows@@A LABEL BYTE\nCHECK_OFFSET recode_rdata_start, 0h\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("\n\t\t\t; Reference: callback\n"

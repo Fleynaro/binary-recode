@@ -418,6 +418,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         types.insert(types.end(), page->begin(), page->end());
         for (const auto& type : *page) {
             add_type_id(type.element_type);
+            for (const auto& field : type.fields)
+                add_type_id(field.type_id);
             if (type.function_signature) {
                 add_type_id(type.function_signature->return_type);
                 for (const auto& parameter : type.function_signature->parameters)
