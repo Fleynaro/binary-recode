@@ -839,6 +839,79 @@ TEST(RuntimeInfrastructureTest, ListingXrefPreviewStopsAfterTruncationProbe) {
     EXPECT_TRUE((*pages)[1U].total_count_is_exact);
 }
 
+/// Verifies data-section reference capture pages only source rows in the requested indexed address interval.
+TEST(RuntimeInfrastructureTest, SqliteReferenceRangePagesUseTheSourceAddressIndex) {
+    const auto directory = temporary_project_path("masm-section-reference-range-page");
+    const auto database_path = directory / "projection.sqlite";
+    const auto connection_result = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(connection_result) << (connection_result ? "" : connection_result.error().message);
+    auto& connection = **connection_result;
+    ASSERT_TRUE(storage::create_analyzer_reference_projection_schema(connection));
+    ASSERT_TRUE(connection.execute("BEGIN;"));
+
+    constexpr std::uint64_t start{0x140020000ULL};
+    constexpr std::uint64_t end{0x1400200FFULL};
+    constexpr std::array source_offsets{0x14001FFF0ULL, 0x140020000ULL, 0x140020000ULL, 0x140020020ULL,
+                                        0x140020040ULL, 0x140020060ULL, 0x140020100ULL};
+    std::vector<storage::ListingFlowReferenceInput> references;
+    references.reserve(source_offsets.size());
+    for (std::size_t index{}; index < source_offsets.size(); ++index)
+        references.push_back(storage::ListingFlowReferenceInput{
+            .source_space = "ram",
+            .source_address = source_offsets[index],
+            .flow_kind = core::FlowKind::branch,
+            .target = core::Address{core::AddressSpaceId{"ram"}, 0x140030000ULL + index * 0x10ULL}});
+    const auto persisted = storage::persist_listing_flow_reference_batch(connection, references, "fixture", 1U);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    ASSERT_TRUE(connection.execute("COMMIT;"));
+
+    const auto plan = connection.query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM references_projection AS r INDEXED BY "
+        "references_projection_source_key WHERE r.source_space_id=1 AND r.source_address_key BETWEEN "
+        "X'0000000140020000' AND X'00000001400200FF' AND "
+        "(r.source_address_key,r.order_sequence,r.order_index,r.entity_id) > "
+        "(X'0000000140020000',1,0,'range-cursor') ORDER BY r.source_address_key,r.order_sequence,"
+        "r.order_index,r.entity_id LIMIT 3;");
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().message);
+    std::string plan_text;
+    for (const auto& row : *plan)
+        if (!row.empty())
+            plan_text += row.back() + "\n";
+    EXPECT_TRUE(std::ranges::any_of(*plan, [](const auto& row) {
+        return !row.empty() &&
+               row.back().find("SEARCH r USING COVERING INDEX references_projection_source_key") !=
+                   std::string::npos;
+    })) << plan_text;
+    EXPECT_FALSE(std::ranges::any_of(*plan, [](const auto& row) {
+        return !row.empty() && row.back().starts_with("SCAN r ");
+    }));
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader) << (reader ? "" : reader.error().message);
+    storage::SqliteReferenceQuery reference_query{*reader};
+    const core::AddressRange range{core::Address{core::AddressSpaceId{"ram"}, start},
+                                   core::Address{core::AddressSpaceId{"ram"}, end}};
+    const auto page = reference_query.page_from_range(range, std::nullopt, 2U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    ASSERT_EQ(page->references.size(), 2U);
+    EXPECT_EQ(page->references[0U].source.offset, 0x140020000ULL);
+    EXPECT_EQ(page->references[1U].source.offset, 0x140020000ULL);
+    ASSERT_TRUE(page->next_cursor);
+
+    const auto next_page = reference_query.page_from_range(range, page->next_cursor, 2U);
+    ASSERT_TRUE(next_page) << (next_page ? "" : next_page.error().message);
+    ASSERT_EQ(next_page->references.size(), 2U);
+    EXPECT_EQ(next_page->references[0U].source.offset, 0x140020020ULL);
+    EXPECT_EQ(next_page->references[1U].source.offset, 0x140020040ULL);
+    ASSERT_TRUE(next_page->next_cursor);
+
+    const auto final_page = reference_query.page_from_range(range, next_page->next_cursor, 2U);
+    ASSERT_TRUE(final_page) << (final_page ? "" : final_page.error().message);
+    ASSERT_EQ(final_page->references.size(), 1U);
+    EXPECT_EQ(final_page->references.front().source.offset, 0x140020060ULL);
+    EXPECT_FALSE(final_page->next_cursor);
+}
+
 /// Verifies edge queries filter high-fan-in data references in SQLite before ranking control-flow rows.
 TEST(RuntimeInfrastructureTest, SqliteControlFlowReferencePagesExcludeDataRowsBeforeRanking) {
     const auto directory = temporary_project_path("listing-control-flow-reference-filter");

@@ -1300,6 +1300,27 @@ struct RegenerateSourceFileTask final {
     std::uint32_t estimated_work_units{1U};
 };
 
+/// Carries one immutable mapped-section identity to the standalone MASM data-section publisher.
+struct RegenerateMasmDataSectionTask final {
+    recode::core::MemoryRegion region;
+    std::string artifact_name;
+};
+
+/// Carries one renamed symbol address to the bounded background section-dependency fan-out task.
+struct RefreshMasmDataSectionsForSymbolTask final {
+    recode::core::Address address;
+};
+
+/// Coalesces one broad section-catalog refresh request into the background MASM worker lane.
+struct RefreshMasmDataSectionInventoryTask final {};
+
+/// Selects initialized mapped regions that can be reproduced as standalone MASM data segments.
+[[nodiscard]] bool is_masm_data_like_region(const recode::core::MemoryRegion& region) noexcept {
+    return region.initialized && region.file_backed && !region.headers && region.permissions.readable &&
+           !region.permissions.executable && region.range.start.space == region.range.end.space &&
+           region.range.start.offset <= region.range.end.offset && !region.name.empty();
+}
+
 /// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
 struct DecompileAllFunctionsTask final {
     std::uint64_t project_revision{};
@@ -1985,6 +2006,201 @@ parse_regenerate_source_file_task(std::string_view payload) {
     return RegenerateSourceFileTask{{json["fileId"].get<std::string>()}, source_cache_generation_id};
 }
 
+/// Serializes only the bounded mapped-section identity; image bytes remain in the immutable object store.
+[[nodiscard]] std::string serialize_regenerate_masm_data_section_task(const RegenerateMasmDataSectionTask& task) {
+    const auto& region = task.region;
+    const nlohmann::json payload{{"schemaVersion", 1},
+                                 {"regionId", region.id.value()},
+                                 {"name", region.name},
+                                 {"artifactName", task.artifact_name.empty() ? region.name : task.artifact_name},
+                                 {"space", region.range.start.space.name()},
+                                 {"start", region.range.start.offset},
+                                 {"end", region.range.end.offset},
+                                 {"initialized", region.initialized},
+                                 {"headers", region.headers},
+                                 {"fileBacked", region.file_backed},
+                                 {"readable", region.permissions.readable},
+                                 {"writable", region.permissions.writable},
+                                 {"executable", region.permissions.executable},
+                                 {"contentObjectId", region.content_object_id},
+                                 {"contentObjectNamespace", region.content_object_namespace},
+                                 {"contentObjectSchemaVersion", region.content_object_schema_version},
+                                 {"contentObjectByteLength", region.content_object_byte_length}};
+    return "regenerate-masm-data-section-v1;" + payload.dump();
+}
+
+/// Parses one versioned mapped-section identity after checking its address and object-store bounds.
+[[nodiscard]] std::optional<RegenerateMasmDataSectionTask>
+parse_regenerate_masm_data_section_task(std::string_view payload_text) {
+    constexpr std::string_view prefix{"regenerate-masm-data-section-v1;"};
+    if (!payload_text.starts_with(prefix))
+        return std::nullopt;
+    const auto json = nlohmann::json::parse(payload_text.substr(prefix.size()), nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json.contains("regionId") || !json["regionId"].is_string() || json["regionId"].get<std::string>().empty() ||
+        !json.contains("name") || !json["name"].is_string() || json["name"].get<std::string>().empty() ||
+        !json.contains("artifactName") || !json["artifactName"].is_string() ||
+        json["artifactName"].get<std::string>().empty() ||
+        !json.contains("space") || !json["space"].is_string() || json["space"].get<std::string>().empty() ||
+        !json.contains("start") || !json["start"].is_number_unsigned() ||
+        !json.contains("end") || !json["end"].is_number_unsigned() ||
+        !json.contains("contentObjectId") || !json["contentObjectId"].is_string() ||
+        !json.contains("contentObjectNamespace") || !json["contentObjectNamespace"].is_string() ||
+        !json.contains("contentObjectSchemaVersion") || !json["contentObjectSchemaVersion"].is_number_unsigned() ||
+        !json.contains("contentObjectByteLength") || !json["contentObjectByteLength"].is_number_unsigned())
+        return std::nullopt;
+
+    const auto read_bool = [&json](std::string_view key) -> std::optional<bool> {
+        const auto found = json.find(key);
+        if (found == json.end() || !found->is_boolean())
+            return std::nullopt;
+        return found->get<bool>();
+    };
+    const auto initialized = read_bool("initialized");
+    const auto headers = read_bool("headers");
+    const auto file_backed = read_bool("fileBacked");
+    const auto readable = read_bool("readable");
+    const auto writable = read_bool("writable");
+    const auto executable = read_bool("executable");
+    if (!initialized || !headers || !file_backed || !readable || !writable || !executable)
+        return std::nullopt;
+
+    auto region_id = json["regionId"].get<std::string>();
+    auto space_name = json["space"].get<std::string>();
+    const auto start = json["start"].get<std::uint64_t>();
+    const auto end = json["end"].get<std::uint64_t>();
+    const auto schema = json["contentObjectSchemaVersion"].get<std::uint32_t>();
+    const auto byte_length = json["contentObjectByteLength"].get<std::uint64_t>();
+    if (region_id.size() > 4096U || space_name.size() > 4096U || start > end)
+        return std::nullopt;
+    recode::core::MemoryRegion region;
+    region.id = recode::core::EntityId{std::move(region_id)};
+    const recode::core::AddressSpaceId space{std::move(space_name)};
+    region.range = {recode::core::Address{space, start}, recode::core::Address{space, end}};
+    region.name = json["name"].get<std::string>();
+    region.initialized = *initialized;
+    region.headers = *headers;
+    region.file_backed = *file_backed;
+    region.permissions = {*readable, *writable, *executable};
+    region.content_object_id = json["contentObjectId"].get<std::string>();
+    region.content_object_namespace = json["contentObjectNamespace"].get<std::string>();
+    region.content_object_schema_version = schema;
+    region.content_object_byte_length = byte_length;
+    return RegenerateMasmDataSectionTask{std::move(region), json["artifactName"].get<std::string>()};
+}
+
+/// Creates a stable one-region task input; exact bytes are loaded on demand by the source-layer worker.
+[[nodiscard]] recode::runtime::task_queue::TaskRequest
+make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTask& task,
+                                               std::uint64_t project_revision) {
+    const auto serialized = serialize_regenerate_masm_data_section_task(task);
+    const auto resource = "masm-data-section-" + recode::core::sha256_digest_hex(task.region.id.value());
+    const auto fingerprint = recode::core::sha256_digest_hex(
+        "masm-data-section-input-v1;" + resource + ";" + std::to_string(project_revision) + ";" +
+        task.region.content_object_id + ";" + task.artifact_name + ";" +
+        std::to_string(task.region.range.start.offset) + ";" +
+        std::to_string(task.region.range.end.offset));
+    return {.queue_name = "masm_data_sections",
+            .task_kind = "regenerate_masm_data_section",
+            .deduplication_key = resource,
+            .function_identity = resource,
+            .payload_json = serialized,
+            .input_fingerprint = fingerprint,
+            .requested_revision = project_revision,
+            .priority = 50,
+            .parameters_json = resource,
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = true,
+            .restart_payload_json = serialized,
+            .task_name = "Regenerate MASM data section: " + task.region.name};
+}
+
+/// Serializes one symbol address without embedding any project entities or reference rows.
+[[nodiscard]] std::string serialize_refresh_masm_data_sections_for_symbol_task(
+    const RefreshMasmDataSectionsForSymbolTask& task) {
+    const nlohmann::json payload{{"schemaVersion", 1},
+                                 {"space", task.address.space.name()},
+                                 {"offset", task.address.offset}};
+    return "refresh-masm-data-sections-for-symbol-v1;" + payload.dump();
+}
+
+/// Parses and bounds the stable address carried by a background section-dependency fan-out row.
+[[nodiscard]] std::optional<RefreshMasmDataSectionsForSymbolTask>
+parse_refresh_masm_data_sections_for_symbol_task(std::string_view payload_text) {
+    constexpr std::string_view prefix{"refresh-masm-data-sections-for-symbol-v1;"};
+    if (!payload_text.starts_with(prefix))
+        return std::nullopt;
+    const auto json = nlohmann::json::parse(payload_text.substr(prefix.size()), nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json.contains("space") || !json["space"].is_string() || json["space"].get<std::string>().empty() ||
+        json["space"].get<std::string>().size() > 4096U || !json.contains("offset") ||
+        !json["offset"].is_number_unsigned())
+        return std::nullopt;
+    return RefreshMasmDataSectionsForSymbolTask{
+        recode::core::Address{recode::core::AddressSpaceId{json["space"].get<std::string>()},
+                              json["offset"].get<std::uint64_t>()}};
+}
+
+/// Creates a coalesced durable fan-out task for one symbol address and project revision.
+[[nodiscard]] recode::runtime::task_queue::TaskRequest
+make_refresh_masm_data_sections_for_symbol_task_request(const RefreshMasmDataSectionsForSymbolTask& task,
+                                                         std::uint64_t project_revision) {
+    const auto serialized = serialize_refresh_masm_data_sections_for_symbol_task(task);
+    const auto identity = "masm-data-section-symbol-" + recode::core::sha256_digest_hex(
+        task.address.space.name() + ";" + std::to_string(task.address.offset));
+    const auto fingerprint = recode::core::sha256_digest_hex(
+        "masm-data-section-symbol-input-v1;" + identity + ";" + std::to_string(project_revision));
+    return {.queue_name = "masm_data_sections",
+            .task_kind = "refresh_masm_data_sections_for_symbol",
+            .deduplication_key = identity,
+            .function_identity = identity,
+            .payload_json = serialized,
+            .input_fingerprint = fingerprint,
+            .requested_revision = project_revision,
+            .priority = 40,
+            .parameters_json = identity,
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = true,
+            .restart_payload_json = serialized,
+            .task_name = "Refresh MASM sections referencing " + core::format_address(task.address)};
+}
+
+/// Names the stable queue identity for one symbol-address fan-out task.
+[[nodiscard]] std::string masm_data_section_symbol_task_resource_key(const core::Address& address) {
+    return "masm-data-section-symbol-" + core::sha256_digest_hex(
+        address.space.name() + ";" + std::to_string(address.offset));
+}
+
+/// Creates the constant-size durable task that expands the bounded PE section catalog off the RPC path.
+[[nodiscard]] recode::runtime::task_queue::TaskRequest
+make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revision) {
+    constexpr std::string_view identity{"masm-data-section-inventory"};
+    constexpr std::string_view payload{"refresh-masm-data-section-inventory-v1;{}"};
+    const auto fingerprint = recode::core::sha256_digest_hex(
+        "masm-data-section-inventory-input-v1;" + std::string{identity} + ";" +
+        std::to_string(project_revision));
+    return {.queue_name = "masm_data_sections",
+            .task_kind = "refresh_masm_data_section_inventory",
+            .deduplication_key = std::string{identity},
+            .function_identity = std::string{identity},
+            .payload_json = std::string{payload},
+            .input_fingerprint = fingerprint,
+            .requested_revision = project_revision,
+            .priority = 40,
+            .parameters_json = std::string{identity},
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = true,
+            .restart_payload_json = std::string{payload},
+            .task_name = "Refresh MASM data-section inventory"};
+}
+
+/// Names one mapped section's stable queue resource for task identity validation.
+[[nodiscard]] std::string masm_data_section_task_resource_key(std::string_view region_id) {
+    return "masm-data-section-" + recode::core::sha256_digest_hex(region_id);
+}
+
 /// Reads the shared source-cache generation from a queued file task; older persisted rows safely use generation zero.
 [[nodiscard]] std::optional<std::uint64_t>
 parse_source_file_cache_generation(std::string_view parameters_json) {
@@ -2401,6 +2617,10 @@ namespace listing = recode::runtime::storage::listing;
 using GeneratedSourceFileTaskPublisher = std::function<core::Result<void>(
     const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::uint64_t, std::stop_token)>;
 
+/// Publishes one standalone data-section MASM object from a bounded immutable region/task snapshot.
+using GeneratedMasmDataSectionTaskPublisher = std::function<core::Result<void>(
+    const core::MemoryRegion&, std::string_view, std::uint64_t, std::string_view, std::stop_token)>;
+
 /// Persists one bounded set of generated function-file layouts before its decompilation tasks are admitted.
 /// The expected revision fences layout planning against unrelated project mutations.
 using GeneratedSourceFunctionLayoutPreparer = std::function<core::Result<core::Revision>(
@@ -2594,6 +2814,14 @@ public:
         if (const auto configured = (*runtime_queue)->configure_queue(
                 "decompilation", static_cast<std::uint32_t>(decompilation_workers)); !configured)
             return fail_open("runtime_task_queue_configure", configured.error());
+        // Section rendering owns up to hundreds of thousands of labels and reference facts. Keep a dedicated
+        // single-worker lane so several large sections cannot multiply that working set at once.
+        constexpr std::uint32_t masm_data_section_workers{1U};
+        if (const auto configured = (*runtime_queue)->configure_queue("masm_data_sections", masm_data_section_workers);
+            !configured)
+            return fail_open("runtime_masm_data_section_queue_configure", configured.error());
+        open_span.attribute("recode.task_queue.masm_data_sections_concurrency_limit",
+                            static_cast<std::int64_t>(masm_data_section_workers));
         open_span.attribute("recode.task_queue.decompilation_concurrency_limit",
                             static_cast<std::int64_t>(decompilation_workers));
         auto dependency_index = decompilation_index::SqliteDependencyIndex::open(config.directory / "runtime.sqlite",
@@ -2645,6 +2873,45 @@ public:
             });
         if (const auto started = session->task_dispatcher_->start(true); !started)
             return fail_open("runtime_task_dispatcher_start", started.error());
+        session->masm_data_section_dispatcher_ = std::make_unique<task_queue::DurableTaskDispatcher>(
+            session->task_queue_, "masm_data_sections", session->runtime_session_id_, session->runtime_session_id_,
+            [weak_session](const task_queue::TaskRecord& task, std::stop_token stop)
+                -> core::Result<task_queue::TaskHandlerResult> {
+                const auto owner = weak_session.lock();
+                if (!owner)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                             "Project session ended before MASM data-section work"));
+                auto submitted = owner->workers_->submit(
+                    owner->config_.id, workers::WorkPriority::background,
+                    [owner, task, stop](workers::CancellationToken cancellation)
+                        -> core::Result<task_queue::TaskHandlerResult> {
+                        if (stop.stop_requested() || cancellation.stop_requested())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::cancelled,
+                                "MASM data-section generation stopped before worker execution"));
+                        if (task.task_kind == "refresh_masm_data_sections_for_symbol")
+                            return owner->execute_masm_data_section_symbol_refresh_task(task, stop);
+                        if (task.task_kind == "refresh_masm_data_section_inventory")
+                            return owner->execute_masm_data_section_inventory_refresh_task(task, stop);
+                        return owner->execute_masm_data_section_task(task, stop);
+                    },
+                    telemetry::capture_context(), true);
+                if (!submitted)
+                    return std::unexpected(submitted.error());
+                try {
+                    return submitted->get();
+                } catch (const std::exception& error) {
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "Runtime worker failed while generating a MASM section",
+                                                             error.what()));
+                } catch (...) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Runtime worker failed while generating a MASM section"));
+                }
+            });
+        if (const auto started = session->masm_data_section_dispatcher_->start(true); !started)
+            return fail_open("runtime_masm_data_section_dispatcher_start", started.error());
         if (const auto registered = session->analyzer_registry_->register_analyzer(
                 std::make_shared<recode::services::analyzers::EntryMaterializationAnalyzer>());
             !registered) {
@@ -2717,6 +2984,7 @@ public:
             return fail_open("analysis_trigger_subscription", subscribed.error());
         if (!session->config_.defer_task_dispatch_until_callbacks_registered) {
             session->task_dispatcher_->enable_dispatch();
+            session->masm_data_section_dispatcher_->enable_dispatch();
             session->decompilation_dispatch_enabled_.store(true, std::memory_order_release);
         }
         if (const auto started = session->start_dependency_backfill_worker(); !started)
@@ -2745,6 +3013,8 @@ public:
         stop_dependency_backfill_worker();
         if (task_dispatcher_)
             task_dispatcher_->stop();
+        if (masm_data_section_dispatcher_)
+            masm_data_section_dispatcher_->stop();
         std::unique_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed) {
             span.result("already_closed");
@@ -2825,6 +3095,8 @@ public:
         stop_dependency_backfill_worker();
         if (task_dispatcher_)
             task_dispatcher_->stop();
+        if (masm_data_section_dispatcher_)
+            masm_data_section_dispatcher_->stop();
         if (automatic_analysis_subscription_)
             bus_->unsubscribe(*automatic_analysis_subscription_);
         if (task_queue_)
@@ -2954,6 +3226,136 @@ public:
     void set_generated_source_file_task_publisher(GeneratedSourceFileTaskPublisher publisher) {
         std::scoped_lock lock{generated_source_task_publisher_mutex_};
         generated_source_file_task_publisher_ = std::move(publisher);
+    }
+
+    /// Registers the independent section-object publisher used by the dedicated single-worker MASM queue.
+    void set_generated_masm_data_section_task_publisher(GeneratedMasmDataSectionTaskPublisher publisher) {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        generated_masm_data_section_task_publisher_ = std::move(publisher);
+    }
+
+    /// Queues initialized non-code image sections after shared declarations are current.
+    /// It reads only the bounded mapped-region catalog and admits work in pages of at most 128 tasks; a dedicated
+    /// single-worker dispatcher caps concurrent symbol vectors and staged output memory.
+    [[nodiscard]] core::Result<std::size_t>
+    enqueue_masm_data_section_generation(std::uint64_t project_revision) {
+        if (!projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM data-section task runtime is unavailable"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query || query->current_revision().value != project_revision)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "MASM section inventory changed before task admission"));
+        const auto regions = query->memory_regions();
+        constexpr std::size_t maximum_pe_region_count{65'535U};
+        if (regions.size() > maximum_pe_region_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Mapped section catalog exceeds the PE section-table bound"));
+        std::vector<std::string> selected_region_ids;
+        selected_region_ids.reserve(regions.size());
+        for (const auto& region : regions)
+            if (project_session_detail::is_masm_data_like_region(region))
+                selected_region_ids.push_back(region.id.value());
+        return enqueue_masm_data_section_regions(regions, selected_region_ids, project_revision);
+    }
+
+    /// Queues one constant-size inventory refresh request; section enumeration and 128-row task admission happen on
+    /// the background MASM worker instead of the source-tree RPC request path.
+    [[nodiscard]] core::Result<std::size_t> enqueue_masm_data_section_inventory_refresh() {
+        if (!task_queue_ || !masm_data_section_dispatcher_ || !projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM data-section task runtime is unavailable"));
+        {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_masm_data_section_task_publisher_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "MASM data-section publisher is not registered for this backend session"));
+        }
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Cannot pin the MASM section inventory revision"));
+        const auto request = project_session_detail::make_refresh_masm_data_section_inventory_task_request(
+            query->current_revision().value);
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (enqueued->size() != 0U) {
+            masm_data_section_dispatcher_->enable_dispatch();
+            masm_data_section_dispatcher_->wake();
+        }
+        return enqueued->size();
+    }
+
+    /// Requeues only data-like sections that own or reference one renamed symbol address.
+    /// The target-reference query uses the reverse address index; section lookup is a bounded sort/binary search over
+    /// the PE section catalog, so work is proportional to incoming references rather than all project references.
+    [[nodiscard]] core::Result<std::size_t>
+    enqueue_masm_data_sections_for_symbol_address(const core::Address& address, std::uint64_t project_revision) {
+        if (!projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM data-section task runtime is unavailable"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query || query->current_revision().value != project_revision)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "MASM section inventory changed before task admission"));
+        const auto regions = query->memory_regions();
+        constexpr std::size_t maximum_pe_region_count{65'535U};
+        if (regions.size() > maximum_pe_region_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Mapped section catalog exceeds the PE section-table bound"));
+
+        std::vector<const core::MemoryRegion*> data_regions;
+        data_regions.reserve(regions.size());
+        for (const auto& region : regions)
+            if (project_session_detail::is_masm_data_like_region(region))
+                data_regions.push_back(&region);
+        std::ranges::sort(data_regions, [](const auto* left, const auto* right) {
+            return left->range.start < right->range.start;
+        });
+        const auto region_for_address = [&data_regions](const core::Address& target)
+            -> const core::MemoryRegion* {
+            const auto after = std::ranges::upper_bound(
+                data_regions, target, {}, [](const core::MemoryRegion* region) { return region->range.start; });
+            if (after == data_regions.begin())
+                return nullptr;
+            const auto* candidate = *std::prev(after);
+            return candidate->range.start.space == target.space && candidate->range.start.offset <= target.offset &&
+                           candidate->range.end.offset >= target.offset
+                       ? candidate
+                       : nullptr;
+        };
+
+        std::vector<std::string> selected_region_ids;
+        selected_region_ids.reserve(8U);
+        const auto add_region = [&selected_region_ids](const core::MemoryRegion* region) {
+            if (region != nullptr)
+                selected_region_ids.push_back(region->id.value());
+        };
+        add_region(region_for_address(address));
+
+        constexpr std::size_t reference_page_size{8192U};
+        constexpr std::size_t maximum_symbol_incoming_references{65'536U};
+        std::size_t offset{};
+        for (;;) {
+            const auto page = query->references_to_page_checked(address, offset, reference_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->total_count > maximum_symbol_incoming_references)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Symbol has more incoming references than the bounded MASM refresh can inspect"));
+            for (const auto& reference : page->references)
+                add_region(region_for_address(reference.source));
+            offset += page->references.size();
+            if (offset >= page->total_count || page->references.empty())
+                break;
+        }
+        std::ranges::sort(selected_region_ids);
+        selected_region_ids.erase(std::unique(selected_region_ids.begin(), selected_region_ids.end()),
+                                  selected_region_ids.end());
+        return enqueue_masm_data_section_regions(regions, selected_region_ids, project_revision);
     }
 
     /// Returns whether this project composition supports durable physical-file regeneration.
@@ -6010,6 +6412,13 @@ private:
         }
         generated_project_headers_failure_reported_.store(false, std::memory_order_release);
         generated_project_headers_published_.store(true, std::memory_order_release);
+        const auto masm_section_tasks = enqueue_masm_data_section_generation(state->completed_project_revision);
+        if (!masm_section_tasks) {
+            span.fail(masm_section_tasks.error(), "queue_masm_data_sections");
+            return std::unexpected(masm_section_tasks.error());
+        }
+        span.attribute("recode.task_queue.project_headers.masm_data_section_tasks",
+                       static_cast<std::int64_t>(*masm_section_tasks));
         span.attribute("recode.task_queue.project_headers.file_count",
                        static_cast<std::int64_t>(state->completed_files));
         span.result("completed");
@@ -6372,6 +6781,129 @@ private:
         return task_queue::TaskHandlerResult{"source_file_regenerated", false};
     }
 
+    /// Publishes one selected data-like section through the registered streamed source-layer callback.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_masm_data_section_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.masm_data_section", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "MASM data-section generation stopped before capture"));
+        if (task.queue_name != "masm_data_sections" || task.task_kind != "regenerate_masm_data_section")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM section queue received an unsupported task"));
+        const auto parsed = project_session_detail::parse_regenerate_masm_data_section_task(task.payload_json);
+        if (!parsed || task.function_identity != project_session_detail::masm_data_section_task_resource_key(
+                                                   parsed->region.id.value()) ||
+            task.parameters_json != task.function_identity)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM section task has an invalid identity or payload"));
+        GeneratedMasmDataSectionTaskPublisher publisher;
+        {
+            std::scoped_lock lock{generated_source_task_publisher_mutex_};
+            publisher = generated_masm_data_section_task_publisher_;
+        }
+        if (!publisher)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM data-section publisher is not registered"));
+        const auto live_query = projection_ ? projection_->pinned_snapshot() : nullptr;
+        if (!live_query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM section task cannot pin the current project snapshot"));
+        const auto current_region = live_query->memory_region_at(parsed->region.range.start);
+        if (!current_region)
+            return std::unexpected(current_region.error());
+        if (!current_region->has_value() || current_region->value().id != parsed->region.id ||
+            !project_session_detail::is_masm_data_like_region(current_region->value())) {
+            span.result("section_removed_or_no_longer_data_like");
+            return task_queue::TaskHandlerResult{"masm_data_section_superseded", false};
+        }
+        const auto current_task = project_session_detail::RegenerateMasmDataSectionTask{
+            current_region->value(), parsed->artifact_name};
+        const auto current_request = project_session_detail::make_regenerate_masm_data_section_task_request(
+            current_task, live_query->current_revision().value);
+        const auto published = publisher(current_region->value(), parsed->artifact_name,
+                                         live_query->current_revision().value, current_request.input_fingerprint, stop);
+        if (!published) {
+            span.fail(published.error(), "masm_data_section_publication");
+            return std::unexpected(published.error());
+        }
+        span.attribute("recode.task_queue.requested_revision", static_cast<std::int64_t>(task.requested_revision));
+        span.attribute("recode.task_queue.materialized_revision",
+                       static_cast<std::int64_t>(live_query->current_revision().value));
+        span.attribute("recode.task_queue.section_name", parsed->artifact_name);
+        span.result("published");
+        return task_queue::TaskHandlerResult{"masm_data_section_regenerated", false};
+    }
+
+    /// Resolves the indexed incoming-reference sections for one renamed symbol off the mutation request path.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_masm_data_section_symbol_refresh_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.masm_data_section_symbol_refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "MASM symbol dependency refresh stopped before lookup"));
+        if (task.queue_name != "masm_data_sections" ||
+            task.task_kind != "refresh_masm_data_sections_for_symbol")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM section queue received an unsupported dependency task"));
+        const auto parsed = project_session_detail::parse_refresh_masm_data_sections_for_symbol_task(
+            task.payload_json);
+        if (!parsed || task.function_identity !=
+                           project_session_detail::masm_data_section_symbol_task_resource_key(parsed->address) ||
+            task.parameters_json != task.function_identity)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM symbol dependency task has an invalid identity or payload"));
+        const auto query = projection_ ? projection_->pinned_snapshot() : nullptr;
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM symbol dependency task cannot pin the project snapshot"));
+        const auto queued = enqueue_masm_data_sections_for_symbol_address(parsed->address,
+                                                                           query->current_revision().value);
+        if (!queued) {
+            span.fail(queued.error(), "enqueue_affected_masm_sections");
+            return std::unexpected(queued.error());
+        }
+        span.attribute("recode.source.masm.section.refresh_count", static_cast<std::int64_t>(*queued));
+        span.result("affected_sections_queued");
+        return task_queue::TaskHandlerResult{"masm_symbol_sections_queued", false};
+    }
+
+    /// Expands a coalesced inventory request into bounded per-section tasks off user-facing RPC paths.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_masm_data_section_inventory_refresh_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.masm_data_section_inventory_refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        constexpr std::string_view identity{"masm-data-section-inventory"};
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "MASM section inventory refresh stopped before enumeration"));
+        if (task.queue_name != "masm_data_sections" ||
+            task.task_kind != "refresh_masm_data_section_inventory" || task.function_identity != identity ||
+            task.parameters_json != identity || task.payload_json != "refresh-masm-data-section-inventory-v1;{}")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM section inventory task has an invalid identity or payload"));
+        const auto query = projection_ ? projection_->pinned_snapshot() : nullptr;
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM section inventory task cannot pin the project snapshot"));
+        const auto queued = enqueue_masm_data_section_generation(query->current_revision().value);
+        if (!queued) {
+            span.fail(queued.error(), "enqueue_masm_data_section_inventory");
+            return std::unexpected(queued.error());
+        }
+        span.attribute("recode.source.masm.section.refresh_count", static_cast<std::int64_t>(*queued));
+        span.result("section_tasks_queued");
+        return task_queue::TaskHandlerResult{"masm_section_inventory_queued", false};
+    }
+
     /// Runs one revision-pinned decompilation and keeps configured tasks leased through function-file publication.
     /// @param task Durable row whose function identity and generation were claimed by the queue.
     /// @param stop Cooperative dispatcher shutdown signal checked before and after the synchronous native call.
@@ -6391,6 +6923,10 @@ private:
         }
         if (task.task_kind == "regenerate_source_file")
             return execute_source_file_regeneration_task(task, stop);
+        if (task.task_kind == "regenerate_masm_data_section")
+            return execute_masm_data_section_task(task, stop);
+        if (task.task_kind == "refresh_masm_data_sections_for_symbol")
+            return execute_masm_data_section_symbol_refresh_task(task, stop);
         telemetry::Span span{"task_queue.decompile_function", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "decompiler"};
         span.attribute("recode.program.id", config_.id.value());
@@ -8496,6 +9032,92 @@ public:
     }
 
 private:
+    /// Admits selected data-section tasks while deriving collision-safe artifact names from the complete bounded PE
+    /// section catalog. The durable queue receives at most 128 rows per write transaction.
+    [[nodiscard]] core::Result<std::size_t> enqueue_masm_data_section_regions(
+        const std::vector<core::MemoryRegion>& regions, std::vector<std::string> selected_region_ids,
+        std::uint64_t project_revision) {
+        if (!task_queue_ || !masm_data_section_dispatcher_ || !projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "MASM data-section task runtime is unavailable"));
+        {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_masm_data_section_task_publisher_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "MASM data-section publisher is not registered for this backend session"));
+        }
+        std::ranges::sort(selected_region_ids);
+        selected_region_ids.erase(std::unique(selected_region_ids.begin(), selected_region_ids.end()),
+                                  selected_region_ids.end());
+        std::map<std::string, std::size_t, std::less<>> same_name_counts;
+        for (const auto& region : regions)
+            if (project_session_detail::is_masm_data_like_region(region))
+                ++same_name_counts[region.name];
+
+        constexpr std::size_t enqueue_page_size{128U};
+        std::vector<task_queue::TaskRequest> requests;
+        requests.reserve(enqueue_page_size);
+        std::size_t queued{};
+        for (const auto& region : regions) {
+            if (!project_session_detail::is_masm_data_like_region(region) ||
+                !std::ranges::binary_search(selected_region_ids, region.id.value()))
+                continue;
+            auto task = project_session_detail::RegenerateMasmDataSectionTask{region, region.name};
+            if (same_name_counts[region.name] > 1U)
+                task.artifact_name += "_rva_" + std::format("{:x}", region.range.start.offset);
+            requests.push_back(project_session_detail::make_regenerate_masm_data_section_task_request(
+                task, project_revision));
+            if (requests.size() < enqueue_page_size)
+                continue;
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            queued += enqueued->size();
+            requests.clear();
+        }
+        if (!requests.empty()) {
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            queued += enqueued->size();
+        }
+        if (queued != 0U) {
+            masm_data_section_dispatcher_->enable_dispatch();
+            masm_data_section_dispatcher_->wake();
+        }
+        return queued;
+    }
+
+    /// Queues a non-blocking section refresh after a committed symbol rename or ABI-signature change.
+    /// The project mutation remains committed if optional generated-source scheduling fails; the failure is logged.
+    void refresh_masm_data_sections_for_symbol_address(const core::Address& address,
+                                                       std::uint64_t project_revision) {
+        {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_masm_data_section_task_publisher_)
+                return;
+        }
+        if (!task_queue_ || !masm_data_section_dispatcher_) {
+            telemetry::log(telemetry::Severity::warning, "source",
+                           "MASM symbol refresh could not be queued because the section task lane is unavailable");
+            return;
+        }
+        const auto request = project_session_detail::make_refresh_masm_data_sections_for_symbol_task_request(
+            project_session_detail::RefreshMasmDataSectionsForSymbolTask{address}, project_revision);
+        const auto queued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!queued) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                      "queue_masm_data_section_symbol_refresh", queued.error());
+            return;
+        }
+        masm_data_section_dispatcher_->enable_dispatch();
+        masm_data_section_dispatcher_->wake();
+        telemetry::log(telemetry::Severity::info, "source", "Queued MASM data-section dependency refresh",
+                       std::array{telemetry::Field{"recode.source.masm.section.refresh_address",
+                                                    core::format_address(address)}});
+    }
+
     /// Normalizes names across namespace children and the source entity families that share a C++ scope.
     /// The work is bounded to one serialized event frame and performs indexed, batched reads for exact names.
     [[nodiscard]] core::Result<std::optional<std::vector<core::events::EventDraft>>>
@@ -10279,6 +10901,7 @@ private:
                                       std::move(direct_refresh_functions));
         if (!committed)
             return std::unexpected(committed.error());
+        refresh_masm_data_sections_for_symbol_address(current->key.entry, committed->committed_revision.value);
         return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
                                                 core::contracts::CommandResult{*current}, {},
                                                 committed->committed_revision, {}};
@@ -10307,6 +10930,7 @@ private:
                                       std::move(direct_refresh_functions));
         if (!committed)
             return std::unexpected(committed.error());
+        refresh_masm_data_sections_for_symbol_address(current->key.entry, committed->committed_revision.value);
         return core::contracts::CommandResponse{request.id,
                                                 core::contracts::CommandStatus::completed,
                                                 core::contracts::CommandResult{*current},
@@ -10422,6 +11046,7 @@ private:
         const auto committed = commit(std::span{&draft, 1U}, expected);
         if (!committed)
             return std::unexpected(committed.error());
+        refresh_masm_data_sections_for_symbol_address(*symbol.address, committed->committed_revision.value);
         const auto updated_symbol = projection_->symbol_by_identity(command.symbol.value());
         const auto result_name = updated_symbol ? updated_symbol->name : source_name_base;
         return core::contracts::CommandResponse{request.id,
@@ -10817,6 +11442,8 @@ private:
     mutable std::mutex generated_source_task_publisher_mutex_;
     /// Source-layer callback retained only by the active project composition root for one-file refreshes.
     GeneratedSourceFileTaskPublisher generated_source_file_task_publisher_;
+    /// Source-layer callback that streams one initialized non-code image region into recode/asm.
+    GeneratedMasmDataSectionTaskPublisher generated_masm_data_section_task_publisher_;
     /// Source-layer callback that registers generated function paths before concurrent task publication begins.
     GeneratedSourceFunctionLayoutPreparer generated_source_function_layout_preparer_;
     /// Backend source callback that invalidates bounded dependent pages before their queued source tasks can run.
@@ -10829,6 +11456,8 @@ private:
     GeneratedProjectHeaderFinalizer generated_project_header_finalizer_;
     /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
+    /// Dedicated one-slot lane that bounds concurrent section symbol vectors and staged MASM output.
+    std::unique_ptr<task_queue::DurableTaskDispatcher> masm_data_section_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.
     std::jthread dependency_backfill_thread_;
     /// Project-owned count-only Listing rank repair, bounded to 16 address scopes per SQLite transaction.

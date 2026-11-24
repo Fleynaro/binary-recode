@@ -6,7 +6,7 @@ Canonical migration frames first commit their rows to SQLite. When `SoftwareMode
 
 - [`software_model_projection.cppm`](software_model_projection.cppm) reduces memory, instruction, function, symbol, data-type, and generic generated-source file/member events. It also exposes the bounded current-function text-search contract backed by the pinned SQLite entity query. Replaying the same event history rebuilds the same current model.
 - [`../storage/reference_projection.cppm`](../storage/reference_projection.cppm) stores analyzer references and instruction-derived direct call/jump rows in one table, with indexed source and target address keys.
-- [`../storage/sqlite_reference_query.cppm`](../storage/sqlite_reference_query.cppm) performs bounded source/target reads and one-query target batches; pinned readers keep their SQLite transaction for the snapshot lifetime.
+- [`../storage/sqlite_reference_query.cppm`](../storage/sqlite_reference_query.cppm) performs bounded source/target reads, one-query target batches, and keyset-paged source-address-range scans using the persistent composite index; range scans avoid repeated counts and offset work, while pinned readers keep their SQLite transaction for the snapshot lifetime.
 - [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the Ghidra source comparison, transferred reference behavior, intentional event/projection differences, known gaps, and follow-up work.
 - [`software_model/README.md`](software_model/README.md) describes query copies, bounded content fingerprints, and reference materialization.
 - Project event application stages all row changes before publication; a rejected event batch leaves the previous visible model intact.

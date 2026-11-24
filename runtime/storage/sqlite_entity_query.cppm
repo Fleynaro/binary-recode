@@ -679,7 +679,9 @@ public:
     /// restrict the selected owner to a real emitted global without loading the symbol catalog into RAM.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
     nearest_generated_global_symbols_at_or_before(std::span<const core::Address> targets) const {
-        constexpr std::size_t maximum_targets{128U};
+        // Two bind values per requested address plus three project filters remain below SQLite's minimum
+        // supported 999-variable limit. Larger indexed batches amortize compiler-owned MASM global resolution.
+        constexpr std::size_t maximum_targets{384U};
         if (!connection_ || !event_store_ || targets.size() > maximum_targets ||
             std::ranges::any_of(targets, [](const core::Address& target) { return target.space.empty(); }))
             return std::unexpected(core::Error::make(

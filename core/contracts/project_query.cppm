@@ -2605,6 +2605,22 @@ public:
     [[nodiscard]] virtual Result<ReferencePage> references_from_page_checked(Address address, std::size_t offset,
                                                                              std::size_t limit) const = 0;
 
+    /// Reads one bounded keyset page of references whose source addresses fall inside an inclusive image range.
+    /// @param range Inclusive source-address interval, normally one initialized data-section extent.
+    /// @param after Optional cursor returned by the preceding page; empty starts at the first indexed row.
+    /// @param limit Maximum number of reference rows copied into the page.
+    /// @return Bounded rows and the next cursor, or the underlying query or validation error.
+    [[nodiscard]] virtual Result<ReferenceRangePage>
+    references_from_range_page_checked(AddressRange range, std::optional<ReferenceRangeCursor> after,
+                                       std::size_t limit) const {
+        static_cast<void>(range);
+        static_cast<void>(after);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot read references from an address range"));
+    }
+
     /// Reads a checked destination-indexed reference page without hiding SQLite or projection failures.
     /// @param address Exact target address whose incoming references are requested.
     /// @param offset Zero-based page offset in deterministic event order.

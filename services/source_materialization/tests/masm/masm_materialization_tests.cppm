@@ -66,7 +66,8 @@ TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) 
     EXPECT_NE(output->content.find("; ns::g_health\nMOV ECX, DWORD PTR [?g_health@@3HA]\n\n"), std::string::npos);
     EXPECT_EQ(output->content.find("=> ?beta@@YAXXZ"), std::string::npos);
     EXPECT_EQ(output->content.find("=> ?g_health@@3HA"), std::string::npos);
-    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC\n\n\n\n; Generated MASM companion"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC\nEXTERN ?g_health@@3HA:BYTE\n\n\n\n; Generated MASM companion"),
+              std::string::npos);
     const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
     const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
     ASSERT_NE(function_begin, std::string::npos);

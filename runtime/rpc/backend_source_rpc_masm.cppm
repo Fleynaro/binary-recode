@@ -7,6 +7,7 @@ namespace recode::runtime::rpc::service {
 namespace {
 
 namespace masm = recode::source_materialization::masm;
+namespace data_sections = recode::source_materialization::masm::data_sections;
 
 constexpr std::size_t maximum_masm_functions_per_file{9'000U};
 constexpr std::size_t maximum_masm_instructions_per_file{25'000U};
@@ -16,7 +17,7 @@ constexpr std::size_t maximum_masm_references_per_address{256U};
 constexpr std::size_t maximum_masm_types_per_file{16'384U};
 constexpr std::size_t maximum_masm_read_only_data_bytes_per_file{16U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_read_only_data_range_bytes{64U * 1024U};
-constexpr std::size_t maximum_masm_global_declaration_file_bytes{16U * 1024U * 1024U};
+constexpr std::size_t maximum_masm_global_declaration_file_bytes{128U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
 
 [[nodiscard]] std::string local_masm_function_name(const core::Address& address,
@@ -129,7 +130,7 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
 /// @param ids Stable identities of the members referenced by one companion.
 /// @param kind Selects the marker grammar and physical definition/declaration needed for the ABI.
 /// @return Bounded source spelling by stable identity; missing or not-yet-published blocks are omitted.
-[[nodiscard]] std::map<std::string, std::string, std::less<>> generated_masm_declarations(
+[[nodiscard]] std::map<std::string, std::string, std::less<>> collect_generated_masm_declarations(
     const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view project_root,
     std::span<const std::string> ids, core::GeneratedSourceEntityKind kind) {
     std::map<std::string, std::string, std::less<>> declarations;
@@ -209,6 +210,35 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
                     continue;
                 }
             }
+            if (!is_function) {
+                if (line == end_marker) {
+                    const auto source_declaration = strip_leading_cpp_line_comments(declaration);
+                    if (!source_declaration.empty())
+                        declarations.insert_or_assign(current_id, std::string{source_declaration});
+                    pending_ids.erase(current_id);
+                    current_id.clear();
+                    declaration.clear();
+                    continue;
+                }
+                declaration.append(line);
+                declaration.push_back('\n');
+                const auto source_declaration = strip_leading_cpp_line_comments(declaration);
+                const auto terminator = source_declaration.find_first_of("={;");
+                if (terminator != std::string_view::npos) {
+                    const auto prefix = source_declaration.substr(0U, terminator);
+                    if (!prefix.empty())
+                        declarations.insert_or_assign(current_id, std::string{prefix});
+                    pending_ids.erase(current_id);
+                    current_id.clear();
+                    declaration.clear();
+                    continue;
+                }
+                if (declaration.size() > maximum_masm_global_declaration_bytes) {
+                    current_id.clear();
+                    declaration.clear();
+                }
+                continue;
+            }
             if (line == end_marker) {
                 if (!declaration.empty()) {
                     const auto source_declaration = is_function
@@ -279,6 +309,13 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
 }
 
 } // namespace
+
+std::map<std::string, std::string, std::less<>>
+BackendSourceRpcService::generated_masm_declarations(
+    const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view project_root,
+    std::span<const std::string> ids, core::GeneratedSourceEntityKind kind) const {
+    return collect_generated_masm_declarations(query, project_root, ids, kind);
+}
 
 void BackendSourceRpcService::publish_masm_companion(const core::SourceMaterializedFile& source_file) const {
     if (source_file.file_kind != core::GeneratedSourceFileKind::implementation ||

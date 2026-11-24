@@ -33,6 +33,37 @@ namespace recode::runtime::rpc::tests {
 namespace {
 namespace telemetry = recode::observability::telemetry;
 
+/// Exercises real indexed section capture, MASM rendering, and atomic artifact publication through the durable queue.
+TEST_F(BackendServiceIntegrationTest, MaterializesStandaloneMasmDataSections) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    static_cast<void>(wait_for_generated_source_tree());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    const auto asm_directory = project_root_ / "recode" / "asm";
+    std::filesystem::path artifact_path;
+    do {
+        if (std::filesystem::is_directory(asm_directory)) {
+            for (const auto& entry : std::filesystem::directory_iterator{asm_directory}) {
+                if (entry.is_regular_file() && entry.path().extension() == ".asm") {
+                    artifact_path = entry.path();
+                    break;
+                }
+            }
+        }
+        if (!artifact_path.empty() || std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    } while (true);
+    ASSERT_FALSE(artifact_path.empty()) << "Background source-tree generation published no standalone section artifact";
+    std::ifstream artifact{artifact_path, std::ios::binary};
+    ASSERT_TRUE(artifact) << artifact_path.string();
+    const std::string assembly{std::istreambuf_iterator<char>{artifact}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(assembly.find("OPTION CASEMAP:NONE"), std::string::npos) << artifact_path.string();
+    EXPECT_NE(assembly.find("END\n"), std::string::npos) << artifact_path.string();
+    EXPECT_EQ(assembly.find("INCLUDE "), std::string::npos) << artifact_path.string();
+    EXPECT_EQ(assembly.find("PUBLIC __imp_"), std::string::npos) << artifact_path.string();
+}
+
 /// Verifies generated layout members expose the same fully qualified C++ name for declaration and definition files.
 TEST_F(BackendServiceIntegrationTest, GeneratedFunctionLayoutDisplaysItsQualifiedCppName) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

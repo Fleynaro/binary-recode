@@ -24,6 +24,7 @@ target_sources(recode_source_materialization PUBLIC
         src/cpp/materialization_service.cppm
         src/cpp/source_materialization.cppm
         src/masm/masm_materialization.cppm
+        src/masm/data_section_materialization.cppm
         src/masm/msvc_name_mangler.cppm
 )
 add_library(ReCode::SourceMaterialization ALIAS recode_source_materialization)
@@ -54,6 +55,7 @@ if(BUILD_TESTING)
               tests/global_initializer_planner_tests.cppm
               tests/materialization_service_tests.cppm
               tests/masm/masm_materialization_tests.cppm
+              tests/masm/data_section_materialization_tests.cppm
     )
     target_link_libraries(source_materialization_tests PRIVATE
         ReCode::SourceMaterialization

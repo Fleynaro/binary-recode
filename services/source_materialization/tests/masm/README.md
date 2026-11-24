@@ -5,6 +5,7 @@ This directory contains unit tests for the pure MASM materialization service. Te
 ## Navigation and build
 
 - [`masm_materialization_tests.cppm`](masm_materialization_tests.cppm) checks deterministic `.asm` paths, function declarations, C++ global references without MASM definitions, local branch labels, bounded read-only data blobs with local labels, empty compilable companions for global-only `.cpp` files, image-relative local-data operands, `INCLUDE` absence, MSVC mangling samples, and rejection of incomplete inputs.
+- [`data_section_materialization_tests.cppm`](data_section_materialization_tests.cppm) checks full-section byte preservation, labels for current globals, symbolic pointer/RVA relocations, retained import-slot bytes with English comments, overlap diagnostics, deterministic output, 20,000-label throughput, bounded 64 KiB streaming reads, buffered sink writes, repeated-byte `DUP` compaction, and output limits. The performance coverage asserts bounded shapes, not wall-clock thresholds.
 - The renderer is documented in [`../../src/masm/README.md`](../../src/masm/README.md).
 - The GTest target and test registration live in [`../../CMakeLists.txt`](../../CMakeLists.txt).
 - Run the focused target with `build.bat source_materialization --test` from the repository root.

@@ -1027,7 +1027,7 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Nearest generated-global target has an empty address space"));
         if (auto entity_query = entity_query_handle(); entity_query) {
-            constexpr std::size_t batch_size{128U};
+            constexpr std::size_t batch_size{384U};
             std::unordered_set<std::string> seen;
             for (std::size_t offset{}; offset < targets.size(); offset += batch_size) {
                 const auto count = std::min(batch_size, targets.size() - offset);
@@ -3921,6 +3921,17 @@ public:
         if (!query)
             return std::unexpected(query.error());
         return (*query)->page_from(address, offset, limit);
+    }
+
+    /// Returns one bounded source page for an inclusive range through the persistent SQLite source index.
+    [[nodiscard]] core::Result<core::ReferenceRangePage>
+    references_from_range_page_checked(core::AddressRange range,
+                                        std::optional<core::ReferenceRangeCursor> after,
+                                        std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->page_from_range(range, std::move(after), limit);
     }
 
     /// Returns a bounded target page while preserving SQLite errors for RPC callers.

@@ -17,6 +17,7 @@ import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.runtime_core;
 import recode.runtime.decompilation_index.index;
 import recode.runtime.decompilation_index.snapshot;
+import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
@@ -1649,6 +1650,111 @@ TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAd
         << "A type-only edit must not restart the complete function registry scan";
     EXPECT_EQ(after_metadata->value().cursor_function_identity, backfill_progress->value().cursor_function_identity);
 
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
+/// Verifies data-like sections use a separate durable queue with one active publisher at a time.
+TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
+    const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"masm-data-section-queue-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-masm-data-section-queue-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+    auto opened = recode::runtime::project::ProjectSession::open(
+        config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened.has_value()) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+    const auto loaded = session->load_primary_binary();
+    ASSERT_TRUE(loaded.has_value()) << (loaded ? "" : loaded.error().message);
+
+    auto snapshot = session->query()->pinned_snapshot();
+    ASSERT_TRUE(snapshot);
+    const auto expected_revision = snapshot->current_revision().value;
+    const auto regions = snapshot->memory_regions();
+    const auto is_data_like = [](const core::MemoryRegion& region) {
+        return region.initialized && region.file_backed && !region.headers && region.permissions.readable &&
+               !region.permissions.executable;
+    };
+    const auto expected_sections = static_cast<std::size_t>(std::ranges::count_if(regions, is_data_like));
+    ASSERT_GT(expected_sections, 0U) << "The PE fixture should contain initialized non-code sections";
+
+    std::atomic_uint32_t active_publishers{};
+    std::atomic_uint32_t maximum_active_publishers{};
+    std::atomic_uint32_t completed_publishers{};
+    session->set_generated_masm_data_section_task_publisher(
+        [&](const core::MemoryRegion& region, std::string_view artifact_name, std::uint64_t revision,
+            std::string_view fingerprint, std::stop_token stop) {
+            EXPECT_TRUE(is_data_like(region));
+            EXPECT_FALSE(artifact_name.empty());
+            EXPECT_EQ(revision, expected_revision);
+            EXPECT_FALSE(fingerprint.empty());
+            EXPECT_FALSE(stop.stop_requested());
+            const auto active = active_publishers.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+            auto maximum = maximum_active_publishers.load(std::memory_order_relaxed);
+            while (active > maximum &&
+                   !maximum_active_publishers.compare_exchange_weak(maximum, active, std::memory_order_relaxed)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            active_publishers.fetch_sub(1U, std::memory_order_acq_rel);
+            completed_publishers.fetch_add(1U, std::memory_order_release);
+            return core::Result<void>{};
+        });
+
+    const auto queued = session->enqueue_masm_data_section_generation(expected_revision);
+    ASSERT_TRUE(queued.has_value()) << (queued ? "" : queued.error().message);
+    EXPECT_EQ(*queued, expected_sections);
+    const auto lane = session->runtime_task_queue()->configuration("masm_data_sections");
+    ASSERT_TRUE(lane.has_value()) << (lane ? "" : lane.error().message);
+    EXPECT_EQ(lane->concurrency_limit, 1U);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    std::vector<recode::runtime::task_queue::TaskPageRecord> tasks;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto page = session->runtime_task_queue()->list("masm_data_sections", 0, 500U);
+        ASSERT_TRUE(page.has_value()) << (page ? "" : page.error().message);
+        tasks = *page;
+        const auto complete = std::ranges::count_if(tasks, [](const auto& task) {
+            return task.status == "completed";
+        });
+        if (static_cast<std::size_t>(complete) == expected_sections)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    ASSERT_EQ(tasks.size(), expected_sections);
+    EXPECT_TRUE(std::ranges::all_of(tasks, [](const auto& task) { return task.status == "completed"; }));
+    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_sections);
+    EXPECT_EQ(maximum_active_publishers.load(std::memory_order_acquire), 1U);
+
+    const auto selected_region = std::ranges::find_if(regions, is_data_like);
+    ASSERT_NE(selected_region, regions.end());
+    const auto targeted_refresh = session->enqueue_masm_data_sections_for_symbol_address(
+        selected_region->range.start, expected_revision);
+    ASSERT_TRUE(targeted_refresh.has_value())
+        << (targeted_refresh ? "" : targeted_refresh.error().message);
+    EXPECT_GE(*targeted_refresh, 1U);
+    EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_sections)
+        << "An identical section revision should coalesce with its already completed task";
+
+    snapshot.reset();
     session->close();
     session.reset();
     workers->shutdown();

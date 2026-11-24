@@ -22,6 +22,19 @@ namespace recode::runtime::rpc::service {
                        {"files", JsonValue::Array{}}});
     }
 
+    // A background source-tree regeneration also refreshes the independent original-layout MASM objects. Queue
+    // admission is revision-coalesced and section work stays on its dedicated single-worker lane.
+    if (background_generation && !generation_finalizer) {
+        const auto masm_sections = context_.project_state.facade->enqueue_masm_data_section_generation();
+        if (!masm_sections) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                      "queue_masm_data_sections_from_source_tree", masm_sections.error());
+        } else {
+            span.attribute("recode.source.tree.masm_data_section_tasks",
+                           static_cast<std::int64_t>(*masm_sections));
+        }
+    }
+
     // Function source files are materialized only by explicit task-queue admission or an interactive request.
     const bool function_generation_allowed = context_.project_state.analyzed;
     span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);

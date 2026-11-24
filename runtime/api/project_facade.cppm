@@ -162,6 +162,12 @@ public:
         session_->set_generated_source_file_task_publisher(std::move(publisher));
     }
 
+    /// Registers streaming publication for standalone MASM data-section regeneration tasks.
+    void set_generated_masm_data_section_task_publisher(
+        project::GeneratedMasmDataSectionTaskPublisher publisher) {
+        session_->set_generated_masm_data_section_task_publisher(std::move(publisher));
+    }
+
     /// Registers bounded generated-file layout preparation before coordinator child tasks are admitted.
     void set_generated_source_function_layout_preparer(
         project::GeneratedSourceFunctionLayoutPreparer preparer) {
@@ -190,6 +196,11 @@ public:
     /// Enqueues shared-header work through the existing source-refresh coordinator and file-regeneration tasks.
     [[nodiscard]] core::Result<task_queue::EnqueueResult> enqueue_project_headers_generation() {
         return session_->enqueue_project_headers_generation();
+    }
+
+    /// Queues a constant-size request to refresh the initialized data-like section catalog in the background.
+    [[nodiscard]] core::Result<std::size_t> enqueue_masm_data_section_generation() {
+        return session_->enqueue_masm_data_section_inventory_refresh();
     }
 
     /// Reads the stable project-header coordinator row for task queue and source-tree lifecycle decisions.
