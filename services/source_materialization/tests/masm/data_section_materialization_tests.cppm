@@ -149,6 +149,47 @@ TEST(MasmDataSectionMaterialization, RendersNestedStructuresAndArraysWithTabsWit
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size() - 4U);
 }
 
+TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSectionBytes) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040100U};
+    input.original_bytes = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    core::DataTypeDescriptor scalar;
+    scalar.id = "u32";
+    scalar.name = "uint32_t";
+    scalar.kind = core::DataTypeKind::unsigned_integer;
+    scalar.size = 4U;
+    input.data_types = std::span{&scalar, 1U};
+    input.symbols.push_back({0U, "?g_value@@3KA", data_sections::SymbolKind::global, "g_value", scalar.id, 8U});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("recode_data_start LABEL BYTE\n\nPUBLIC ?g_value@@3KA\n"), std::string::npos);
+    EXPECT_NE(output->content.find("?g_value@@3KA LABEL BYTE\nCHECK_OFFSET recode_data_start, 0h\n"
+                                   "DB 1h,2h,3h,4h ; Address: 0x140040100\n\n"
+                                   "DB 5h,6h,7h,8h ; Address: 0x140040104\n"),
+              std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, SeparatesRawBytesAfterSymbolicRelocations) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040200U};
+    input.original_bytes = {0U, 0U, 0U, 0U, 0x11U, 0x22U, 0x33U, 0x44U};
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative, "?target@@3HA",
+                                 data_sections::SymbolKind::global, "target", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DD IMAGEREL ?target@@3HA ; Address: 0x140040200\n"
+                                   "CHECK_OFFSET recode_rdata_start, 4h\n\n"
+                                   "DB 11h,22h,33h,44h ; Address: 0x140040204\n"),
+              std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, UsesCxxStyleCommentsForStructsAndDistinguishesFunctions) {
     data_sections::Input input;
     input.section_name = ".data";

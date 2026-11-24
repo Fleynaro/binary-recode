@@ -295,7 +295,7 @@ public:
                  root_type->kind != core::DataTypeKind::union_type && root_type->kind != core::DataTypeKind::array))
                 continue;
             const auto available = extent - symbol.offset;
-            const auto declared_size = symbol.data_size != 0U ? symbol.data_size : root_type->size;
+            const auto declared_size = root_type->size != 0U ? root_type->size : symbol.data_size;
             const auto root_size = std::min<std::uint64_t>(declared_size, available);
             if (root_size == 0U)
                 continue;
@@ -417,6 +417,19 @@ public:
                     return left.depth < right.depth;
                 return left.text < right.text;
             });
+        }
+
+        std::set<std::uint64_t> global_layout_ends;
+        for (const auto& [offset, labels] : symbols_at) {
+            for (const auto* symbol : labels) {
+                if (symbol->kind != SymbolKind::global || offset >= extent)
+                    continue;
+                const auto* type = layout_type(symbol->data_type_id);
+                const auto declared_size = type && type->size != 0U ? type->size : symbol->data_size;
+                const auto bounded_size = std::min<std::uint64_t>(declared_size, extent - offset);
+                if (bounded_size != 0U)
+                    global_layout_ends.emplace(offset + bounded_size);
+            }
         }
 
         std::vector<const Relocation*> ordered_relocations;
@@ -546,6 +559,7 @@ public:
         auto relocation_position = relocations_at.begin();
         auto unresolved_reference_position = unresolved_references_at.begin();
         auto layout_position = layout_comments_at.begin();
+        auto global_layout_end_position = global_layout_ends.begin();
         std::vector<std::pair<std::uint64_t, std::size_t>> active_layout_ranges;
         std::array<std::uint8_t, 64U * 1024U> byte_window{};
         std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
@@ -579,11 +593,18 @@ public:
                    assembly.append(section_start_label) && assembly.append(", ") &&
                    assembly.append_hex_literal(offset) && assembly.append("h\n");
         };
+        bool separator_after_relocation{};
         while (cursor < section_size) {
             const auto offset = static_cast<std::uint64_t>(cursor);
             std::erase_if(active_layout_ranges, [offset](const auto& range) { return range.first <= offset; });
-            if (symbol_position != symbols_at.end() && symbol_position->first == offset) {
-                if (!assembly.append('\n'))
+            const bool symbol_starts_here = symbol_position != symbols_at.end() && symbol_position->first == offset;
+            if (global_layout_end_position != global_layout_ends.end() && *global_layout_end_position == offset) {
+                if (!symbol_starts_here && !separator_after_relocation && !assembly.append('\n'))
+                    return output_limit_error();
+                ++global_layout_end_position;
+            }
+            if (symbol_starts_here) {
+                if (!separator_after_relocation && !assembly.append('\n'))
                     return output_limit_error();
                 for (const auto* symbol : symbol_position->second) {
                     if (!assembly.append("PUBLIC ") || !assembly.append(symbol->link_name) || !assembly.append('\n'))
@@ -593,7 +614,7 @@ public:
                         const auto* layout = layout_type(symbol->data_type_id);
                         const auto display_type = type ? type_name(type_name, symbol->data_type_id, 0U) : "unknown";
                         const auto display_size =
-                            symbol->data_size != 0U ? symbol->data_size : (layout ? layout->size : 0U);
+                            layout && layout->size != 0U ? layout->size : symbol->data_size;
                         if (layout && (layout->kind == core::DataTypeKind::structure ||
                                        layout->kind == core::DataTypeKind::union_type)) {
                             if (!assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union "
@@ -650,6 +671,7 @@ public:
                 }
                 ++symbol_position;
             }
+            separator_after_relocation = false;
 
             if (layout_position != layout_comments_at.end() && layout_position->first == offset) {
                 for (const auto& comment : layout_position->second) {
@@ -699,9 +721,11 @@ public:
                         return output_limit_error();
                 }
                 if (!append_trailing_address_comment(offset) || !assembly.append('\n') ||
-                    !append_offset_check(offset + item.width, layout_depth))
+                    !append_offset_check(offset + item.width, layout_depth) ||
+                    (cursor + item.width < section_size && !assembly.append('\n')))
                     return output_limit_error();
                 cursor += item.width;
+                separator_after_relocation = cursor < section_size;
                 ++output.relocation_count;
                 ++relocation_position;
                 continue;
@@ -730,6 +754,8 @@ public:
                 end = std::min(end, static_cast<std::size_t>(unresolved_reference_position->first));
             if (unresolved_reference_end.has_value())
                 end = std::min(end, static_cast<std::size_t>(*unresolved_reference_end));
+            if (global_layout_end_position != global_layout_ends.end())
+                end = std::min(end, static_cast<std::size_t>(*global_layout_end_position));
             if (layout_position != layout_comments_at.end())
                 end = std::min(end, static_cast<std::size_t>(layout_position->first));
             for (const auto& active_range : active_layout_ranges)
@@ -785,6 +811,9 @@ public:
             output.raw_byte_count += end - cursor;
             cursor = end;
         }
+        if (global_layout_end_position != global_layout_ends.end() &&
+            *global_layout_end_position == section_size && !separator_after_relocation && !assembly.append('\n'))
+            return output_limit_error();
         if (!append_offset_check(section_size) || !assembly.append(section_end_label) ||
             !assembly.append(" LABEL BYTE\nrecode_") || !assembly.append(safe_section) ||
             !assembly.append(" ENDS\n\nEND\n"))
