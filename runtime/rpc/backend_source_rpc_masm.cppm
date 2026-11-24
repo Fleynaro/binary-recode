@@ -110,6 +110,21 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
            });
 }
 
+[[nodiscard]] std::string_view strip_leading_cpp_line_comments(std::string_view declaration) noexcept {
+    while (true) {
+        const auto first = declaration.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos)
+            return {};
+        declaration.remove_prefix(first);
+        if (!declaration.starts_with("//"))
+            return declaration;
+        const auto line_end = declaration.find('\n');
+        if (line_end == std::string_view::npos)
+            return {};
+        declaration.remove_prefix(line_end + 1U);
+    }
+}
+
 [[nodiscard]] bool is_function_reference(core::ReferenceKind kind) noexcept {
     switch (kind) {
     case core::ReferenceKind::conditional_jump:
@@ -149,7 +164,10 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     const auto declaration = source.substr(first_declaration_line + 1U, end - first_declaration_line - 1U);
     if (declaration.empty() || declaration.size() > 64U * 1024U)
         return std::nullopt;
-    return std::string{declaration};
+    // Managed global blocks can start with an explanatory `//` comment. Keep that presentation text out of the
+    // declaration parser: punctuation in the comment (notably `;`) must not truncate name/type recovery.
+    const auto source_declaration = strip_leading_cpp_line_comments(declaration);
+    return source_declaration.empty() ? std::nullopt : std::optional<std::string>{source_declaration};
 }
 
 /// Looks up only the selected generated member blocks, grouping indexed owner lookups and disk reads by file.
@@ -239,8 +257,13 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
                 }
             }
             if (line == end_marker) {
-                if (!declaration.empty())
-                    declarations.insert_or_assign(current_id, declaration);
+                if (!declaration.empty()) {
+                    const auto source_declaration = is_function
+                        ? std::string_view{declaration}
+                        : strip_leading_cpp_line_comments(declaration);
+                    if (!source_declaration.empty())
+                        declarations.insert_or_assign(current_id, source_declaration);
+                }
                 pending_ids.erase(current_id);
                 current_id.clear();
                 declaration.clear();
@@ -885,7 +908,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     }
     const auto global_declarations = generated_masm_declarations(
         query, context_.project_state.descriptor.rootPath, referenced_global_ids, core::GeneratedSourceEntityKind::global);
-
     for (const auto& function : referenced_functions) {
         const auto& id = function.key.entity.value();
         if (link_names_by_entity.contains(id) || function.external || function.body.ranges().empty())
@@ -979,6 +1001,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         const auto nearest_address = nearest->symbol->address;
         if (nearest_space != target.space.name())
             return std::nullopt;
+        // An exact symbol start establishes ownership by identity; aliases at the same address do not make
+        // that exact identity ambiguous. The ambiguity matters only when assigning an interior offset.
+        if (target.offset == nearest_address)
+            return std::pair{nearest->entity_id, std::uint64_t{0U}};
         if (nearest != global_owner_candidates.begin()) {
             const auto previous = std::prev(nearest);
             // Same-address aliases have no canonical linker identity in the available source metadata.
