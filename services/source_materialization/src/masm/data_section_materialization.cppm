@@ -12,6 +12,34 @@ enum class SectionKind : std::uint8_t { writable, read_only };
 enum class SymbolKind : std::uint8_t { global, function };
 enum class RelocationEncoding : std::uint8_t { pointer, image_relative };
 
+/// Storage format proven by comparing a reference target with its original encoded bytes.
+struct ReferenceFieldEncoding final {
+    std::uint8_t width{};
+    RelocationEncoding encoding{RelocationEncoding::pointer};
+};
+
+/// Matches original bytes against supported x64 VA-pointer and PE RVA field encodings.
+/// Unmatched values are deliberately left as original bytes; a reference alone does not prove a pointer slot.
+[[nodiscard]] inline std::optional<ReferenceFieldEncoding>
+match_reference_field_encoding(std::span<const std::uint8_t> bytes, std::uint64_t target_address,
+                               std::uint64_t preferred_image_base, std::uint8_t pointer_size) noexcept {
+    const auto read_little_endian = [](std::span<const std::uint8_t> value) {
+        std::uint64_t result{};
+        for (std::size_t index{}; index < value.size(); ++index)
+            result |= static_cast<std::uint64_t>(value[index]) << (index * 8U);
+        return result;
+    };
+    if (pointer_size == 8U && bytes.size() >= 8U && read_little_endian(bytes.first(8U)) == target_address)
+        return ReferenceFieldEncoding{8U, RelocationEncoding::pointer};
+    if (preferred_image_base != 0U && target_address >= preferred_image_base) {
+        const auto rva = target_address - preferred_image_base;
+        if (rva <= std::numeric_limits<std::uint32_t>::max() && bytes.size() >= 4U &&
+            read_little_endian(bytes.first(4U)) == rva)
+            return ReferenceFieldEncoding{4U, RelocationEncoding::image_relative};
+    }
+    return std::nullopt;
+}
+
 /// Converts an original section name to the deterministic file/segment suffix shared by runtime publication.
 [[nodiscard]] inline std::string safe_section_file_stem(std::string_view name) {
     if (name.starts_with('.'))
@@ -62,6 +90,13 @@ struct ImportSlot final {
     std::string api_name;
 };
 
+/// A reference-proven pointer field whose target is not yet available as a linkable symbol.
+struct UnresolvedReferenceField final {
+    std::uint64_t offset{};
+    std::uint8_t width{};
+    std::string description;
+};
+
 /// All bounded facts required to render one initialized data-like region.
 struct Input final {
     std::string section_name;
@@ -73,6 +108,7 @@ struct Input final {
     std::vector<Symbol> symbols;
     std::vector<Relocation> relocations;
     std::vector<ImportSlot> import_slots;
+    std::vector<UnresolvedReferenceField> unresolved_reference_fields;
     std::uint8_t pointer_size{8U};
     std::size_t maximum_section_bytes{64U * 1024U * 1024U};
     std::size_t maximum_output_bytes{256U * 1024U * 1024U};
@@ -168,6 +204,7 @@ public:
         std::map<std::string, std::uint64_t, std::less<>> defined_names;
         std::map<std::uint64_t, const Relocation*> relocations_at;
         std::map<std::uint64_t, const ImportSlot*> imports_at;
+        std::map<std::uint64_t, const UnresolvedReferenceField*> unresolved_references_at;
         std::map<std::string, SymbolKind, std::less<>> external_names;
 
         for (const auto& symbol : input.symbols) {
@@ -229,6 +266,17 @@ public:
                 continue;
             }
             imports_at.try_emplace(slot.offset, std::addressof(slot));
+        }
+
+        for (const auto& reference : input.unresolved_reference_fields) {
+            const auto width = static_cast<std::uint64_t>(reference.width);
+            if ((width != 4U && width != input.pointer_size) || reference.description.empty() ||
+                reference.offset > extent || width > extent - reference.offset) {
+                output.diagnostics.push_back("Invalid unresolved-reference field at section offset " +
+                                             hex(reference.offset) + "; original bytes retained.");
+                continue;
+            }
+            unresolved_references_at.try_emplace(reference.offset, std::addressof(reference));
         }
 
         std::map<std::uint64_t, std::vector<const ImportSlot*>> import_comments;
@@ -299,6 +347,7 @@ public:
         auto symbol_position = symbols_at.begin();
         auto import_position = import_comments.begin();
         auto relocation_position = relocations_at.begin();
+        auto unresolved_reference_position = unresolved_references_at.begin();
         std::array<std::uint8_t, 64U * 1024U> byte_window{};
         std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
         std::size_t byte_window_size{};
@@ -374,6 +423,17 @@ public:
                 continue;
             }
 
+            std::optional<std::uint64_t> unresolved_reference_end;
+            if (unresolved_reference_position != unresolved_references_at.end() &&
+                unresolved_reference_position->first == offset) {
+                const auto& reference = *unresolved_reference_position->second;
+                if (!assembly.append("; ") || !assembly.append(safe_comment(reference.description)) ||
+                    !assembly.append("; original bytes retained.\n"))
+                    return output_limit_error();
+                unresolved_reference_end = offset + reference.width;
+                ++unresolved_reference_position;
+            }
+
             std::size_t end = std::min(cursor + 64U, section_size);
             if (symbol_position != symbols_at.end())
                 end = std::min(end, static_cast<std::size_t>(symbol_position->first));
@@ -381,6 +441,10 @@ public:
                 end = std::min(end, static_cast<std::size_t>(relocation_position->first));
             if (import_position != import_comments.end())
                 end = std::min(end, static_cast<std::size_t>(import_position->first));
+            if (unresolved_reference_position != unresolved_references_at.end())
+                end = std::min(end, static_cast<std::size_t>(unresolved_reference_position->first));
+            if (unresolved_reference_end.has_value())
+                end = std::min(end, static_cast<std::size_t>(*unresolved_reference_end));
             if (end <= cursor)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::unknown,
                                                           "MASM section renderer could not advance its byte cursor"));

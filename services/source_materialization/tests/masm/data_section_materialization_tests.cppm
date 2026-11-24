@@ -12,6 +12,35 @@ import std;
 namespace recode::services::source_materialization::tests {
 namespace data_sections = recode::source_materialization::masm::data_sections;
 
+TEST(MasmDataSectionMaterialization, MatchesReferenceFieldsUsingTheirEncodedWidth) {
+    constexpr std::uint64_t image_base{0x140000000U};
+    constexpr std::uint64_t target{0x140019000U};
+    const std::array<std::uint8_t, 8U> directory_entry{0x00U, 0x90U, 0x01U, 0x00U,
+                                                       0x34U, 0x12U, 0x00U, 0x00U};
+
+    const auto encoding = data_sections::match_reference_field_encoding(directory_entry, target, image_base, 8U);
+
+    ASSERT_TRUE(encoding.has_value());
+    EXPECT_EQ(encoding->width, 4U);
+    EXPECT_EQ(encoding->encoding, data_sections::RelocationEncoding::image_relative);
+    EXPECT_FALSE(data_sections::match_reference_field_encoding(directory_entry, target, image_base + 1U, 8U));
+}
+
+TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerBytesAgree) {
+    constexpr std::uint64_t image_base{0x140000000U};
+    constexpr std::uint64_t target{0x140019000U};
+    const std::array<std::uint8_t, 8U> pointer_bytes{0x00U, 0x90U, 0x01U, 0x40U,
+                                                     0x01U, 0x00U, 0x00U, 0x00U};
+
+    const auto encoding = data_sections::match_reference_field_encoding(pointer_bytes, target, image_base, 8U);
+
+    ASSERT_TRUE(encoding.has_value());
+    EXPECT_EQ(encoding->width, 8U);
+    EXPECT_EQ(encoding->encoding, data_sections::RelocationEncoding::pointer);
+    EXPECT_FALSE(data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target,
+                                                                image_base, 8U));
+}
+
 TEST(MasmDataSectionMaterialization, OverlaysGlobalLabelsOnOriginalBytesWithoutChangingLayout) {
     data_sections::Input input;
     input.section_name = ".data";
@@ -57,6 +86,70 @@ TEST(MasmDataSectionMaterialization, EmitsEvidenceBackedGlobalAndFunctionRelocat
     EXPECT_NE(output->content.find("; Address: 0x140030000\nDQ OFFSET ?g_target@@3HA + 4h\n"), std::string::npos);
     EXPECT_NE(output->content.find("; Address: 0x140030008\nDD IMAGEREL ?fn_target@@YAXXZ\n"), std::string::npos);
     EXPECT_NE(output->content.find("READ ALIAS(\".rdata\") 'CONST'"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsRvaAndAdjacentSizeAsSeparateFourByteFields) {
+    data_sections::Input input;
+    input.section_name = "Headers";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000198U};
+    input.original_bytes = {0x00U, 0x90U, 0x01U, 0x00U, 0x34U, 0x12U, 0x00U, 0x00U};
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative, "?export_directory@@3HA",
+                                 data_sections::SymbolKind::global, "export_directory", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; Address: 0x140000198\nDD IMAGEREL ?export_directory@@3HA\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x14000019C\nDB 34h,12h,0h,0h\n"), std::string::npos)
+        << output->content;
+    EXPECT_EQ(output->content.find("DQ OFFSET ?export_directory@@3HA"), std::string::npos);
+    EXPECT_EQ(output->raw_byte_count, 4U);
+    EXPECT_EQ(output->relocation_count, 1U);
+}
+
+TEST(MasmDataSectionMaterialization, EmitsFourByteFunctionRvaAsImageRelativeAddress) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
+    input.original_bytes = {0x50U, 0x11U, 0x00U, 0x00U, 0x77U, 0x11U, 0x00U, 0x00U,
+                            0x64U, 0x11U, 0x00U, 0x00U};
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative,
+                                 "?recursive_score@@YAHH@Z", data_sections::SymbolKind::function,
+                                 "recursive_score", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; Address: 0x140019000\nDD IMAGEREL ?recursive_score@@YAHH@Z\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140019004\nDB 77h,11h,0h,0h,64h,11h,0h,0h\n"),
+              std::string::npos);
+    EXPECT_EQ(output->raw_byte_count, 8U);
+    EXPECT_EQ(output->relocation_count, 1U);
+}
+
+TEST(MasmDataSectionMaterialization, AnnotatesUnresolvedReferenceFieldsForAnySection) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
+    input.original_bytes = {0x50U, 0x11U, 0x00U, 0x00U, 0x77U, 0x11U, 0x00U, 0x00U,
+                            0x64U, 0x11U, 0x00U, 0x00U};
+    input.unresolved_reference_fields.push_back(
+        {0U, 4U, "Function pointer to recursive_score; source declaration is not materialized"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find(
+                  "; Function pointer to recursive_score; source declaration is not materialized; original bytes retained.\n"
+                  "; Address: 0x140019000\nDB 50h,11h,0h,0h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140019004\nDB 77h,11h,0h,0h,64h,11h,0h,0h\n"),
+              std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishComment) {

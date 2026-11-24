@@ -5803,6 +5803,7 @@ private:
                                                                                    state.worklist_run_id);
                 !cleared)
                 return std::unexpected(cleared.error());
+            queue_masm_data_section_inventory_refresh_after_source_publication();
             return task_queue::TaskHandlerResult{"all_internal_function_artifacts_complete", false};
         }
 
@@ -5902,6 +5903,7 @@ private:
                 span.attribute("recode.source_refresh.all_functions.unique_source_files",
                                static_cast<std::int64_t>(state.completed_source_files));
                 source_page_span.result("worklist_complete");
+                queue_masm_data_section_inventory_refresh_after_source_publication();
                 return task_queue::TaskHandlerResult{
                     state.failed_source_files == 0U ? "all_internal_functions_and_sources_complete"
                                                     : "all_internal_functions_sources_partial",
@@ -6143,6 +6145,7 @@ private:
                                                                                            state.worklist_run_id);
                         !cleared)
                         return std::unexpected(cleared.error());
+                queue_masm_data_section_inventory_refresh_after_source_publication();
                 return task_queue::TaskHandlerResult{
                     incomplete ? "source_refresh_partial" : "source_refresh_complete", false};
             }
@@ -9116,6 +9119,28 @@ private:
         telemetry::log(telemetry::Severity::info, "source", "Queued MASM data-section dependency refresh",
                        std::array{telemetry::Field{"recode.source.masm.section.refresh_address",
                                                     core::format_address(address)}});
+    }
+
+    /// Queues a coalesced section-inventory rebuild after function artifacts and their owner source files settle.
+    /// Newly materialized function/global declarations can make previously raw address fields symbolically
+    /// resolvable; waiting for a later unrelated rename leaves section artifacts stale. The inventory request is
+    /// constant-size and all section enumeration/rendering remains on the dedicated background MASM lane.
+    void queue_masm_data_section_inventory_refresh_after_source_publication() {
+        {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_masm_data_section_task_publisher_)
+                return;
+        }
+        const auto queued = enqueue_masm_data_section_inventory_refresh();
+        if (!queued) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                      "queue_masm_sections_after_function_source_publication", queued.error());
+            return;
+        }
+        telemetry::log(telemetry::Severity::debug, "source",
+                       "Queued MASM section refresh after function source publication",
+                       std::array{telemetry::Field{"recode.source.masm.section.refresh_task_count",
+                                                    static_cast<std::int64_t>(*queued)}});
     }
 
     /// Normalizes names across namespace children and the source entity families that share a C++ scope.
