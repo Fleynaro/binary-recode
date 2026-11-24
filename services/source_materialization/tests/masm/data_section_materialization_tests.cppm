@@ -29,8 +29,8 @@ TEST(MasmDataSectionMaterialization, OverlaysGlobalLabelsOnOriginalBytesWithoutC
     EXPECT_NE(output->content.find("READ WRITE ALIAS(\".data\") 'DATA'"), std::string::npos);
     EXPECT_NE(output->content.find("PUBLIC ?g_first@@3HA\n; Global/function: g_first\n?g_first@@3HA LABEL BYTE\n"),
               std::string::npos);
-    EXPECT_NE(output->content.find("DB 11h,22h,33h,44h\n"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 1h,0h,0h,0h\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140020000\nDB 11h,22h,33h,44h\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140020004\nDB 1h,0h,0h,0h\n"), std::string::npos);
     EXPECT_EQ(output->content.find("#include"), std::string::npos);
 }
 
@@ -54,8 +54,8 @@ TEST(MasmDataSectionMaterialization, EmitsEvidenceBackedGlobalAndFunctionRelocat
     EXPECT_EQ(output->raw_byte_count, 4U);
     EXPECT_EQ(output->relocation_count, 2U);
     EXPECT_NE(output->content.find("EXTERN ?fn_target@@YAXXZ:PROC\n"), std::string::npos);
-    EXPECT_NE(output->content.find("DQ OFFSET ?g_target@@3HA + 4h\n"), std::string::npos);
-    EXPECT_NE(output->content.find("DD IMAGEREL ?fn_target@@YAXXZ\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140030000\nDQ OFFSET ?g_target@@3HA + 4h\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140030008\nDD IMAGEREL ?fn_target@@YAXXZ\n"), std::string::npos);
     EXPECT_NE(output->content.find("READ ALIAS(\".rdata\") 'CONST'"), std::string::npos);
 }
 
@@ -78,7 +78,7 @@ TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishC
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
     EXPECT_NE(output->content.find("; IAT slot for imported API: kernel32.dll!GetTickCount; original bytes retained."),
               std::string::npos);
-    EXPECT_NE(output->content.find("DB 10h,20h,30h,40h,50h,60h,70h,80h,90h,5h,6h,7h,8h,9h"),
+    EXPECT_NE(output->content.find("; Address: 0x140040002\nDB 10h,20h,30h,40h,50h,60h,70h,80h,90h,5h,6h,7h,8h,9h"),
               std::string::npos);
     EXPECT_EQ(output->content.find("EXTERN __imp_GetTickCount"), std::string::npos);
     EXPECT_EQ(output->content.find("PUBLIC __imp_GetTickCount"), std::string::npos);
@@ -100,7 +100,7 @@ TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocation
     EXPECT_EQ(output->relocation_count, 1U);
     ASSERT_EQ(output->diagnostics.size(), 1U);
     EXPECT_NE(output->diagnostics.front().find("Overlapping relocation"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 8 DUP (0CCh)"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140050008\nDB 8 DUP (0CCh)"), std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, KeepsOriginalBytesWhenALabelFallsInsideRelocationStorage) {
@@ -122,8 +122,8 @@ TEST(MasmDataSectionMaterialization, KeepsOriginalBytesWhenALabelFallsInsideRelo
     EXPECT_NE(output->diagnostics.front().find("Symbol label inside relocation"), std::string::npos);
     EXPECT_EQ(output->content.find("DQ OFFSET ?g_target@@3HA"), std::string::npos);
     EXPECT_NE(output->content.find("?g_inner@@3HA LABEL BYTE"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 10h,11h,12h,13h\n"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 20h,21h,22h,23h"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140055000\nDB 10h,11h,12h,13h\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140055004\nDB 20h,21h,22h,23h"), std::string::npos);
 }
 
 TEST(MasmDataSectionMaterialization, RenderingIsDeterministicForUnorderedEquivalentFacts) {
@@ -142,6 +142,34 @@ TEST(MasmDataSectionMaterialization, RenderingIsDeterministicForUnorderedEquival
     ASSERT_TRUE(first) << first.error().message;
     ASSERT_TRUE(second) << second.error().message;
     EXPECT_EQ(first->content, second->content);
+}
+
+TEST(MasmDataSectionMaterialization, PlacesOriginalAddressImmediatelyBeforeEveryStorageDirective) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x1400A0000U};
+    input.original_bytes.resize(96U, 0x5AU);
+    input.symbols.push_back({24U, "?g_overlay@@3HA", data_sections::SymbolKind::global, "g_overlay"});
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?g_target@@3HA",
+                                 data_sections::SymbolKind::global, "g_target", 0});
+    input.relocations.push_back({40U, 4U, data_sections::RelocationEncoding::image_relative, "?fn_target@@YAXXZ",
+                                 data_sections::SymbolKind::function, "fn_target", 0});
+    input.import_slots.push_back({64U, 8U, "kernel32.dll", "GetTickCount"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    std::string previous_line;
+    std::size_t storage_directive_count{};
+    std::istringstream lines{output->content};
+    for (std::string line; std::getline(lines, line); previous_line = line) {
+        if (!line.starts_with("DB ") && !line.starts_with("DD ") && !line.starts_with("DQ "))
+            continue;
+        EXPECT_TRUE(previous_line.starts_with("; Address: 0x")) << previous_line << "\n" << line;
+        ++storage_directive_count;
+    }
+    EXPECT_GE(storage_directive_count, 4U);
 }
 
 TEST(MasmDataSectionMaterialization, HandlesTensOfThousandsOfGlobalLabelsInOneSection) {
@@ -221,9 +249,9 @@ TEST(MasmDataSectionMaterialization, StreamsThroughBoundedWindowsAndCompressesRe
     EXPECT_EQ(streamed_text, in_memory->content);
     EXPECT_LE(largest_read, 64U * 1024U);
     EXPECT_LT(sink_calls, 32U);
-    EXPECT_NE(streamed_text.find("DB 32 DUP (0h)"), std::string::npos);
-    EXPECT_NE(streamed_text.find("DB 32 DUP (0A5h)"), std::string::npos);
-    EXPECT_NE(streamed_text.find("DB 0FFh,10h"), std::string::npos);
+    EXPECT_NE(streamed_text.find("; Address: 0x140090000\nDB 32 DUP (0h)"), std::string::npos);
+    EXPECT_NE(streamed_text.find("; Address: 0x140090020\nDB 32 DUP (0A5h)"), std::string::npos);
+    EXPECT_NE(streamed_text.find("; Address: 0x140090040\nDB 0FFh,10h"), std::string::npos);
 }
 
 } // namespace recode::services::source_materialization::tests

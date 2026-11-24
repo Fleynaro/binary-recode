@@ -316,6 +316,10 @@ public:
             }
             return true;
         };
+        const auto append_address_comment = [&](std::uint64_t offset) {
+            return assembly.append("; Address: 0x") && assembly.append_hex(input.start.offset + offset) &&
+                   assembly.append('\n');
+        };
         while (cursor < section_size) {
             const auto offset = static_cast<std::uint64_t>(cursor);
             if (symbol_position != symbols_at.end() && symbol_position->first == offset) {
@@ -348,7 +352,7 @@ public:
                     if (!assembly.append("; Reference: ") ||
                         !assembly.append(safe_comment(item.target_display_name)) || !assembly.append('\n'))
                         return output_limit_error();
-                if (!assembly.append(item.width == 8U ? "DQ " : "DD ") ||
+                if (!append_address_comment(offset) || !assembly.append(item.width == 8U ? "DQ " : "DD ") ||
                     !assembly.append(item.encoding == RelocationEncoding::image_relative ? "IMAGEREL " : "OFFSET ") ||
                     !assembly.append(item.target_link_name))
                     return output_limit_error();
@@ -390,7 +394,8 @@ public:
                        byte_window[static_cast<std::size_t>(repeated_end - byte_window_start)] == first_byte)
                     ++repeated_end;
                 if (repeated_end - index >= 8U) {
-                    if (!assembly.append("DB ") || !assembly.append_decimal(repeated_end - index) ||
+                    if (!append_address_comment(index) || !assembly.append("DB ") ||
+                        !assembly.append_decimal(repeated_end - index) ||
                         !assembly.append(" DUP (") || !assembly.append_byte_hex(first_byte) ||
                         !assembly.append("h)\n"))
                         return assembly.error_or_output_limit();
@@ -398,7 +403,7 @@ public:
                     continue;
                 }
 
-                if (!assembly.append("DB "))
+                if (!append_address_comment(index) || !assembly.append("DB "))
                     return assembly.error_or_output_limit();
                 auto run_end = index;
                 while (run_end < raw_end) {
