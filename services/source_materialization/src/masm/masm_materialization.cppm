@@ -309,7 +309,9 @@ public:
         // Diagnostics report references whose database facts did not provide a decorated identity. Their listing
         // operands remain as decoded numeric values; callers can inspect these diagnostics without hiding bytes in
         // an instruction DB fallback.
-        output.compile_ready = true;
+        output.compile_ready = std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
+            return diagnostic.find("has no valid MSVC decorated name") != std::string::npos;
+        });
         return output;
     }
 
@@ -415,25 +417,6 @@ private:
             }) && replace_address_literal(result, preferred_image_base, "__ImageBase")) {
             operand_symbols.emplace_back("__ImageBase");
             relocated_reference_targets.push_back(preferred_image_base);
-        }
-
-        // A reference proves that this exact token is an address. If it has no usable global linker name,
-        // retain the original instruction and express the proven in-image address relative to the new image base.
-        if (preferred_image_base != 0U) {
-            for (const auto& reference : instruction.references) {
-                if (reference.kind != ReferenceKind::global || valid_symbol(reference.link_name) ||
-                    reference.target.offset <= preferred_image_base)
-                    continue;
-                const auto rva = reference.target.offset - preferred_image_base;
-                auto rva_literal = hex(rva);
-                if (!rva_literal.empty() && rva_literal.front() >= 'a' && rva_literal.front() <= 'f')
-                    rva_literal.insert(rva_literal.begin(), '0');
-                if (replace_address_literal(result, reference.target.offset,
-                                            "__ImageBase + " + rva_literal + "h")) {
-                    operand_symbols.emplace_back("__ImageBase");
-                    relocated_reference_targets.push_back(reference.target.offset);
-                }
-            }
         }
 
         if (!image_base_register.empty() && preferred_image_base != 0U) {

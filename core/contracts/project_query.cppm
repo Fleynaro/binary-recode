@@ -1950,6 +1950,17 @@ public:
             "This project query provider cannot resolve symbols in bounded address ranges"));
     }
 
+    /// Resolves the nearest preceding generated C++ global for each bounded target address.
+    /// The selected owner is identity-backed by a current generated definition. MASM address relocation policy
+    /// allows an addend beyond its declared size; runtime placement equivalence is outside this query contract.
+    [[nodiscard]] virtual Result<std::vector<Symbol>>
+    nearest_generated_global_symbols_at_or_before(std::span<const Address> targets) const {
+        static_cast<void>(targets);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve nearest generated globals by address"));
+    }
+
     /// Resolves named data symbols usable by the native decompiler over bounded address ranges.
     /// Providers should discard unnamed rows and generated `DAT_<hex-address>` defaults before event hydration.
     /// @param ranges Inclusive address ranges, capped per SQL statement by the shared 128-range limit.

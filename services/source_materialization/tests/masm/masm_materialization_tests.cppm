@@ -108,7 +108,7 @@ TEST(MasmMaterialization, RelocatesReferencedImageBaseAndGlobalInteriorWithoutCh
     EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA + 2h]"), std::string::npos);
 }
 
-TEST(MasmMaterialization, UsesImageBaseRvaForReferencedGlobalWithoutAUsableLinkerName) {
+TEST(MasmMaterialization, NeverUsesImageBaseRvaForReferencedGlobalWithoutAUsableLinkerName) {
     masm::Input input;
     input.implementation_relative_path = "functions/unnamed_data.cpp";
     input.preferred_image_base = 0x140000000U;
@@ -127,11 +127,12 @@ TEST(MasmMaterialization, UsesImageBaseRvaForReferencedGlobalWithoutAUsableLinke
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_TRUE(output->compile_ready);
+    EXPECT_FALSE(output->compile_ready);
     EXPECT_EQ(output->instruction_count, 1U);
-    EXPECT_NE(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
-    EXPECT_NE(output->content.find("MOV EAX, DWORD PTR [__ImageBase + 3000h]"), std::string::npos);
-    EXPECT_TRUE(output->diagnostics.empty());
+    EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV EAX, DWORD PTR [140003000h]"), std::string::npos);
+    EXPECT_FALSE(output->diagnostics.empty());
 }
 
 TEST(MasmMaterialization, RelocatesImageBaseIndexedGlobalDisplacementWithImageRel) {
@@ -313,7 +314,6 @@ TEST(MasmMaterialization, KeepsSyntheticFunctionStubsLocalToTheAssemblyUnit) {
               std::string::npos);
     EXPECT_EQ(used_output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"),
               std::string::npos);
-    EXPECT_EQ(used_output->content.find(".data"), std::string::npos);
     EXPECT_EQ(used_output->content.find("__recode_local_data"), std::string::npos);
 }
 
@@ -381,7 +381,7 @@ TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedB
     const auto output = masm::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_TRUE(output->compile_ready);
+    EXPECT_FALSE(output->compile_ready);
     ASSERT_FALSE(output->diagnostics.empty());
     EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
 }

@@ -3741,6 +3741,61 @@ TEST(RuntimeInfrastructureTest, SqliteAddressScopedSymbolHydrationUsesBoundedEve
     std::filesystem::remove_all(directory, error);
 }
 
+/// Confirms address ownership skips labels without a C++ definition and permits interior offsets beyond object size.
+TEST(RuntimeInfrastructureTest, SqliteNearestGeneratedGlobalLookupUsesIdentityAndIndexedAddressOrder) {
+    const auto directory = temporary_project_path("sqlite-nearest-generated-global");
+    {
+        const core::ProjectId project{"sqlite-nearest-generated-global-project"};
+        const core::CorrelationId correlation{"sqlite-nearest-generated-global-correlation"};
+        auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+        ASSERT_TRUE(log) << (log ? "" : log.error().message);
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+        core::Symbol owner;
+        owner.id = core::EntityId{"global.owner"};
+        owner.name = "engine_state";
+        owner.kind = core::SymbolKind::data;
+        owner.source = core::SymbolSource::analysis;
+        owner.address = core::Address{core::AddressSpaceId{"ram"}, 0x140010000U};
+        core::Symbol closer_label;
+        closer_label.id = core::EntityId{"label.not_global"};
+        closer_label.name = "__xmm_import_label";
+        closer_label.kind = core::SymbolKind::data;
+        closer_label.source = core::SymbolSource::import;
+        closer_label.address = core::Address{core::AddressSpaceId{"ram"}, 0x140010100U};
+        core::GeneratedSourceFile source_file;
+        source_file.id = "globals/default.cpp";
+        source_file.relative_path = "globals/default.cpp";
+        source_file.kind = core::GeneratedSourceFileKind::implementation;
+        source_file.revision = 1U;
+        source_file.members = {{core::GeneratedSourceEntityKind::global, owner.id.value(),
+                                core::GeneratedSourceEntityRole::definition}};
+        const std::array drafts{
+            core::events::symbol_state_changed(project, owner, correlation),
+            core::events::symbol_state_changed(project, closer_label, correlation),
+            core::events::generated_source_file_state_changed(project, source_file, correlation, true)};
+        const auto committed = coordinator.commit(project, drafts);
+        ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
+        const auto snapshot = projection->pinned_snapshot();
+        ASSERT_NE(snapshot, nullptr);
+        const std::array targets{core::Address{core::AddressSpaceId{"ram"}, 0x140010500U}};
+        const auto selected = snapshot->nearest_generated_global_symbols_at_or_before(targets);
+        ASSERT_TRUE(selected) << (selected ? "" : selected.error().message);
+        ASSERT_EQ(selected->size(), 1U);
+        EXPECT_EQ(selected->front().id, owner.id);
+        ASSERT_TRUE(selected->front().address);
+        EXPECT_EQ(selected->front().address->offset, 0x140010000U);
+    }
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies p-code count markers are discovered with a body-scoped SQLite address-index query.
 TEST(RuntimeInfrastructureTest, SqlitePcodeCandidateQueryIsBodyScopedAndExcludesZeroCountEvents) {
     const auto directory = temporary_project_path("sqlite-pcode-candidate-ranges");

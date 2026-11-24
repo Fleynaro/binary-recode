@@ -1016,6 +1016,51 @@ public:
         return result;
     }
 
+    /// Resolves nearest preceding generated C++ global owners for a bounded address batch.
+    [[nodiscard]] core::Result<std::vector<core::Symbol>>
+    nearest_generated_global_symbols_at_or_before(std::span<const core::Address> targets) const override {
+        constexpr std::size_t maximum_results{16'384U};
+        std::vector<core::Symbol> result;
+        if (targets.empty())
+            return result;
+        if (std::ranges::any_of(targets, [](const core::Address& target) { return target.space.empty(); }))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Nearest generated-global target has an empty address space"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            constexpr std::size_t batch_size{128U};
+            std::unordered_set<std::string> seen;
+            for (std::size_t offset{}; offset < targets.size(); offset += batch_size) {
+                const auto count = std::min(batch_size, targets.size() - offset);
+                auto selected = (*entity_query)->nearest_generated_global_symbols_at_or_before(
+                    targets.subspan(offset, count));
+                if (!selected) {
+                    log_entity_query_failure("nearest_generated_global_symbols_at_or_before", selected.error());
+                    return std::unexpected(selected.error());
+                }
+                for (const auto& event : *selected) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    if (decoded->kind != core::SymbolKind::data || !decoded->address ||
+                        !seen.insert(decoded->id.value()).second)
+                        continue;
+                    if (result.size() == maximum_results)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Nearest generated-global lookup exceeds the 16,384-symbol per-request limit"));
+                    result.push_back(std::move(*decoded));
+                }
+            }
+            if (const auto hydrated = hydrate_namespace_names(std::span{result}); !hydrated)
+                return std::unexpected(hydrated.error());
+            return result;
+        }
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_unavailable,
+            "Nearest generated-global lookup requires the indexed SQLite entity query"));
+    }
+
     /// Resolves named project data symbols that can affect native global-name rendering.
     /// The SQLite path filters generated defaults before hydrating authoritative event payloads.
     [[nodiscard]] core::Result<std::vector<core::Symbol>>

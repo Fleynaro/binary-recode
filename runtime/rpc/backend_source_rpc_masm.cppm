@@ -681,6 +681,17 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::ranges::sort(reference_target_addresses);
     reference_target_addresses.erase(std::unique(reference_target_addresses.begin(), reference_target_addresses.end()),
                                      reference_target_addresses.end());
+    // For address-backed references without an exact generated symbol, pick the closest preceding emitted C++
+    // global by identity. Follow address identity even for addends beyond the declared size: references can name
+    // fields or array elements, and compileability takes priority over runtime layout equivalence here.
+    const auto nearest_globals = query->nearest_generated_global_symbols_at_or_before(reference_target_addresses);
+    if (!nearest_globals)
+        throw RpcError{-32001, "Unable to resolve nearest generated MASM global owners: " +
+                                   nearest_globals.error().message};
+    for (const auto& symbol : *nearest_globals)
+        if (!symbol.id.value().empty())
+            reference_global_symbol_ids.insert(symbol.id.value());
+
     std::vector<core::AddressRange> reference_target_ranges;
     reference_target_ranges.reserve(reference_target_addresses.size());
     for (const auto& address : reference_target_addresses)
@@ -960,10 +971,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             if (previous->symbol->space == nearest_space && previous->symbol->address == nearest_address)
                 return std::nullopt;
         }
-        if (nearest->symbol->size == 0U ||
-            nearest->symbol->address > std::numeric_limits<std::uint64_t>::max() - nearest->symbol->size ||
-            target.offset >= nearest->symbol->address + nearest->symbol->size)
-            return std::nullopt;
         return std::pair{nearest->entity_id, target.offset - nearest->symbol->address};
     };
 

@@ -674,6 +674,59 @@ public:
         return events;
     }
 
+    /// Finds the closest preceding symbol that has a current generated C++ global definition.
+    /// The composite symbol address index seeks each target independently; membership and file indexes
+    /// restrict the selected owner to a real emitted global without loading the symbol catalog into RAM.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    nearest_generated_global_symbols_at_or_before(std::span<const core::Address> targets) const {
+        constexpr std::size_t maximum_targets{128U};
+        if (!connection_ || !event_store_ || targets.size() > maximum_targets ||
+            std::ranges::any_of(targets, [](const core::Address& target) { return target.space.empty(); }))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Nearest generated-global query exceeds its 128-address bound or contains an invalid address"));
+        if (targets.empty())
+            return std::vector<core::events::EventEnvelope>{};
+
+        std::string sql{"WITH requested(ordinal,space,target_address) AS MATERIALIZED (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(targets.size() * 2U + 3U);
+        for (std::size_t index{}; index < targets.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += '(' + std::to_string(index) + ",?,?)";
+            parameters.push_back(targets[index].space.name());
+            parameters.push_back(std::to_string(targets[index].offset));
+        }
+        sql += ") SELECT current.event_id,s.entity_id FROM requested "
+               "JOIN symbols AS s INDEXED BY symbols_by_kind_address ON s.space=requested.space "
+               "AND s.kind='data' AND s.address=(SELECT MAX(candidate.address) "
+               "FROM symbols AS candidate INDEXED BY symbols_by_kind_address "
+               "WHERE candidate.space=requested.space AND candidate.kind='data' "
+               "AND candidate.address<=requested.target_address AND EXISTS ("
+               "SELECT 1 FROM current_generated_source_members AS member "
+               "JOIN generated_source_files AS file ON file.project_id=member.project_id "
+               "AND file.file_id=member.file_id WHERE member.project_id=? "
+               "AND member.entity_kind='global' AND member.entity_id=candidate.entity_id "
+               "AND member.role='definition' AND file.kind='implementation')) "
+               "JOIN current_generated_source_members AS owner ON owner.project_id=? "
+               "AND owner.entity_kind='global' AND owner.entity_id=s.entity_id "
+               "AND owner.role='definition' JOIN generated_source_files AS file "
+               "ON file.project_id=owner.project_id AND file.file_id=owner.file_id "
+               "AND file.kind='implementation' "
+               "JOIN current_entity_events AS current ON current.project_id=? "
+               "AND current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+               "GROUP BY current.event_id,s.entity_id ORDER BY MIN(requested.ordinal),s.entity_id;";
+        parameters.insert(parameters.end(), {project_.value(), project_.value(), project_.value()});
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        auto events = read_verified_events(*rows, "symbol", "SymbolStateChanged");
+        if (!events)
+            return std::unexpected(events.error());
+        return events;
+    }
+
     /// Returns one address-ordered page of direct instruction events, function entries, or address-backed symbols.
     /// @param request Bounded row family, inclusive address interval, offset, and limit.
     /// @return Exact total and verified current events for the selected page.
