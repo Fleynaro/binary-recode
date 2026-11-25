@@ -28,6 +28,8 @@ struct _Copy_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.2491917eb76261e469a66df7630a876dd47d8e21ba6901d2c6904df7666221a5">

@@ -26,6 +26,8 @@ struct hmodule_traits;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 // <recode-type id="type.pdb.named.d266da20183f715c472ad3762f4f5588d71192a68dc530c70a4ab80b18d49c0d">
 #ifndef RECODE_TYPE_DECL_a9b4508d859422d0

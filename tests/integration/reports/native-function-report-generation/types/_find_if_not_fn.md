@@ -28,6 +28,8 @@ struct _Find_if_not_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.5f01c26474a471bf30233c61e0f4bb0439d48eb558d6aa05b2960615d33fd8fa">

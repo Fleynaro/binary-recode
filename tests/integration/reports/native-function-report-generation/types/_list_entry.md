@@ -31,6 +31,8 @@
 struct _LIST_ENTRY;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.4022dd7ff700d2f02f4d718473e2fbf96ff89f47124cab834815ed3545f0e6ae">
 #ifndef RECODE_TYPE_DECL_e1dc4bcbe2ca67d5
 #define RECODE_TYPE_DECL_e1dc4bcbe2ca67d5

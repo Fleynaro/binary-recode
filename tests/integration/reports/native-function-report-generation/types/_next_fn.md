@@ -28,6 +28,8 @@ struct _Next_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.e305db191313c800c3845d0a745d1dcf0dbb7c5acf44bd2909c383768d81fb77">

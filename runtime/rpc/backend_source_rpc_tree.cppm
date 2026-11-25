@@ -31,6 +31,29 @@ namespace recode::runtime::rpc::service {
     if (!queued_project_headers)
         throw RpcError{-32001, "Unable to inspect queued project-header generation: " +
                                    queued_project_headers.error().message};
+    if (queued_project_headers->has_value()) {
+        const auto& task = queued_project_headers->value();
+        if (task.status == "failed" || task.status == "cancelled" || task.status == "superseded") {
+            const auto code = task.status == "cancelled" ? core::DiagnosticCode::cancelled
+                              : task.status == "superseded" ? core::DiagnosticCode::conflict
+                                                             : core::DiagnosticCode::generation_failed;
+            const auto detail = !task.last_error.empty() ? task.last_error : task.result_key;
+            const auto diagnostic = core::Error::make(
+                code, "Required project-header generation ended as " + task.status,
+                "Task " + std::to_string(task.task_id) + (detail.empty() ? std::string{} : ": " + detail));
+            span.attribute("recode.source.tree.project_headers_task_id", task.task_id);
+            span.attribute("recode.source.tree.project_headers_task_status", task.status);
+            span.fail(diagnostic, "project_headers_task_failed");
+            telemetry::log_required(
+                telemetry::Severity::error, "source", "Required project-header generation did not complete",
+                std::array{telemetry::Field{"recode.task.id", task.task_id},
+                           telemetry::Field{"recode.task.status", task.status},
+                           telemetry::Field{"recode.error.code", std::string{core::diagnostic_code_name(code)}},
+                           telemetry::Field{"recode.error.message", diagnostic.message},
+                           telemetry::Field{"recode.error.remediation", diagnostic.remediation}});
+            throw RpcError{-32001, diagnostic.message + ": " + diagnostic.remediation};
+        }
+    }
     if (queued_project_headers->has_value() &&
         queued_project_headers->value().status != "completed") {
         std::size_t type_count{};
@@ -46,6 +69,10 @@ namespace recode::runtime::rpc::service {
         // dependency index only once its singleton summary covers the live revision; migration itself never waits
         // for background indexing and reports a zero/unknown denominator until that bounded summary is ready.
         span.attribute("recode.source.tree.defer_reason", "project_headers_task_queue");
+        span.attribute("recode.source.tree.global_source_generation_deferred", true);
+        telemetry::log(telemetry::Severity::debug, "source",
+                       "Deferring source tree before global source publication",
+                       std::array{telemetry::Field{"recode.source.tree.defer_reason", "project_headers_task_queue"}});
         return deferred_source_tree(type_count);
     }
 
@@ -74,6 +101,14 @@ namespace recode::runtime::rpc::service {
             types->total_count > synchronous_catalog_limit) {
             const auto file_count = types->total_count;
             span.attribute("recode.source.tree.defer_reason", "large_type_catalog");
+            span.attribute("recode.source.tree.global_source_generation_deferred", true);
+            span.attribute("recode.source.tree.global_source_type_count",
+                           static_cast<std::int64_t>(file_count));
+            telemetry::log(telemetry::Severity::debug, "source",
+                           "Deferring source tree before global source publication",
+                           std::array{telemetry::Field{"recode.source.tree.defer_reason", "large_type_catalog"},
+                                      telemetry::Field{"recode.source.tree.type_count",
+                                                       static_cast<std::int64_t>(file_count)}});
             return deferred_source_tree(file_count);
         }
     }

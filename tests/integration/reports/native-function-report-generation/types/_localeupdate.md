@@ -40,6 +40,7 @@ struct pointers;
 } // namespace crt
 
 
+#include "types/builtins.h"
 #include "types/pdb/crt/locale/locale.h"
 
 // <recode-type id="type.pdb.named.7192084118c84b72b98cf2872c6bbe68df7ccbdccff757f8acab49b31ad18a0e">

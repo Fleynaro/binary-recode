@@ -419,7 +419,19 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                 stored_file_count == nullptr || !stored_file_count->is_integer() ||
                 stored_file_count->integer() != static_cast<std::int64_t>(inventory->second))
                 return std::nullopt;
-            return static_cast<std::size_t>(stored_global_count->integer());
+            const auto global_count = static_cast<std::size_t>(stored_global_count->integer());
+            if (global_count != 0U) {
+                const auto definition_path =
+                    project_root / "recode" / core::generated_global_definition_relative_path(
+                                                    GeneratedSourceRepository::global_header_relative_path()
+                                                        .generic_string());
+                error.clear();
+                const auto definition_status = std::filesystem::symlink_status(definition_path, error);
+                if (error || std::filesystem::is_symlink(definition_status) ||
+                    !std::filesystem::is_regular_file(definition_status))
+                    return std::nullopt;
+            }
+            return global_count;
         } catch (...) {
             return std::nullopt;
         }
@@ -533,7 +545,19 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                 stored_global_count == nullptr || !stored_global_count->is_integer() ||
                 stored_global_count->integer() < 0)
                 return std::nullopt;
-            return static_cast<std::size_t>(stored_global_count->integer());
+            const auto global_count = static_cast<std::size_t>(stored_global_count->integer());
+            if (global_count != 0U) {
+                const auto definition_path =
+                    project_root / "recode" / core::generated_global_definition_relative_path(
+                                                    GeneratedSourceRepository::global_header_relative_path()
+                                                        .generic_string());
+                error.clear();
+                const auto definition_status = std::filesystem::symlink_status(definition_path, error);
+                if (error || std::filesystem::is_symlink(definition_status) ||
+                    !std::filesystem::is_regular_file(definition_status))
+                    return std::nullopt;
+            }
+            return global_count;
         } catch (...) {
             return std::nullopt;
         }

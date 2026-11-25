@@ -68,7 +68,7 @@ struct alignas(8) cached_ptd_host_ {
 #if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
 #error ReCode could not recover a typed member with its required layout
 #endif
-    ::std::uint8_t _locale_status[1]; // offset 40 | No comment
+    ::re::unknown_bytes<1U> _locale_status[1]; // offset 40 | No comment
     ::std::uint8_t recode_padding_1[3]; // layout gap (synthetic)
     ::PdbNestedType_4607 _current_errno; // offset 44 | No comment
     ::PdbNestedType_4565 _current_doserrno; // offset 52 | No comment

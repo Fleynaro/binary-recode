@@ -25,6 +25,8 @@ struct Calculator;
 
 
 // Empty instance layout of demangle_fixture::Calculator; its methods add no storage.
+#include "types/builtins.h"
+
 // <recode-type id="type.integration.calculator">
 #ifndef RECODE_TYPE_DECL_4249c928fd21dfb5
 #define RECODE_TYPE_DECL_4249c928fd21dfb5
@@ -74,6 +76,8 @@ namespace demangle_fixture {
 struct Calculator_;
 } // namespace demangle_fixture
 
+
+#include "types/builtins.h"
 
 namespace demangle_fixture {
 // <recode-type id="type.pdb.named.d536af2ea5799a7ea5b2123aaa43d8c471679944687e8fbe7c35e06304c58924">

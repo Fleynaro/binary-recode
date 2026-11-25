@@ -30,6 +30,8 @@
 enum class PlayerKind : ::std::uint32_t;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.player_kind">
 #ifndef RECODE_TYPE_DECL_9f3d96725f6c2fdf
 #define RECODE_TYPE_DECL_9f3d96725f6c2fdf

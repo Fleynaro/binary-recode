@@ -24,6 +24,8 @@
 struct _s__RTTIBaseClassArray_;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.a803b6342cf185fc7dd24f053fbe0def4619539e29d5aa196a661c7243f36edd">
 #ifndef RECODE_TYPE_DECL_30a95995d591edb1
 #define RECODE_TYPE_DECL_30a95995d591edb1

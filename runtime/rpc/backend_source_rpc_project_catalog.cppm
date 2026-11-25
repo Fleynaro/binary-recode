@@ -654,10 +654,16 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             source_revision = source_version();
             std::set<std::string> active_global_paths;
             std::uint64_t global_file_bytes{};
+            std::uint64_t global_definition_bytes{};
+            std::size_t global_definition_file_count{};
             for (const auto& file : global_files) {
                 active_global_paths.emplace(file.file.relative_path);
                 if (file.materialized)
                     global_file_bytes += file.materialized->content.size();
+                for (const auto& companion : file.companion_materialized) {
+                    global_definition_bytes += companion.content.size();
+                    ++global_definition_file_count;
+                }
             }
             constexpr std::array<std::string_view, 1> global_extensions{".h"};
             static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
@@ -671,6 +677,8 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                         throw RpcError{-32001, "Global header repair omitted source dependencies for " +
                                                    file.file.relative_path};
                     publish_materialized_source_file(*file.materialized);
+                    for (const auto& companion : file.companion_materialized)
+                        publish_materialized_source_file(companion);
                 }
                 if (global_error)
                     break;
@@ -712,6 +720,10 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             span.attribute("recode.source.headers.global_file_count",
                            static_cast<std::int64_t>(global_files.size()));
             span.attribute("recode.source.headers.global_file_bytes", static_cast<std::int64_t>(global_file_bytes));
+            span.attribute("recode.source.headers.global_definition_file_count",
+                           static_cast<std::int64_t>(global_definition_file_count));
+            span.attribute("recode.source.headers.global_definition_bytes",
+                           static_cast<std::int64_t>(global_definition_bytes));
             span.attribute("recode.source.headers.global_manifest_persisted", global_manifest_persisted);
             span.attribute("recode.source.headers.manifest_persisted", type_manifest_persisted);
             span.result("repaired_global_header_only");
@@ -880,10 +892,16 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
 
         std::set<std::string> active_global_paths;
         std::uint64_t global_file_bytes{};
+        std::uint64_t global_definition_bytes{};
+        std::size_t global_definition_file_count{};
         for (const auto& file : global_files) {
             active_global_paths.emplace(file.file.relative_path);
             if (file.materialized)
                 global_file_bytes += file.materialized->content.size();
+            for (const auto& companion : file.companion_materialized) {
+                global_definition_bytes += companion.content.size();
+                ++global_definition_file_count;
+            }
         }
         constexpr std::array<std::string_view, 1> global_extensions{".h"};
         static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
@@ -897,6 +915,8 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                     throw RpcError{-32001, "Initial global-header publication omitted source dependencies for " +
                                                file.file.relative_path};
                 publish_materialized_source_file(*file.materialized);
+                for (const auto& companion : file.companion_materialized)
+                    publish_materialized_source_file(companion);
             }
             if (error)
                 break;
@@ -953,6 +973,17 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         span.attribute("recode.source.headers.global_file_count", static_cast<std::int64_t>(global_files.size()));
         span.attribute("recode.source.headers.generated_file_bytes", static_cast<std::int64_t>(generated_file_bytes));
         span.attribute("recode.source.headers.global_file_bytes", static_cast<std::int64_t>(global_file_bytes));
+        span.attribute("recode.source.headers.global_definition_file_count",
+                       static_cast<std::int64_t>(global_definition_file_count));
+        span.attribute("recode.source.headers.global_definition_bytes",
+                       static_cast<std::int64_t>(global_definition_bytes));
+        telemetry::log(
+            telemetry::Severity::info, "source", "Published initial global definition sources",
+            std::array{telemetry::Field{"recode.source.headers.global_definition_file_count",
+                                        static_cast<std::int64_t>(global_definition_file_count)},
+                       telemetry::Field{"recode.source.headers.global_definition_bytes",
+                                        static_cast<std::int64_t>(global_definition_bytes)},
+                       telemetry::Field{"recode.project.id", project_id}});
         span.result("published_before_decompilation");
         return {};
     } catch (const std::exception& exception) {

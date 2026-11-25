@@ -35,6 +35,7 @@ struct VersionedStream;
 } // namespace tag
 
 
+#include "types/builtins.h"
 #include "types/pdb/_global/_global.h"
 
 namespace tag {

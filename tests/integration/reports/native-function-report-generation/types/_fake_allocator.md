@@ -26,6 +26,8 @@ struct _Fake_allocator;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.39ffb5d08b1034451e5b93aa4b368fed997d1889640f482a615b6d1fc5a3da5d">
 #ifndef RECODE_TYPE_DECL_e1dd3e10d25e4e16

@@ -26,6 +26,8 @@ struct _Leave_proxy_unbound;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.75560a35efd62f670b0e2414903b4c20a8d49d4e3594d27237c393fbbe7abb96">
 #ifndef RECODE_TYPE_DECL_f528776bd14f89f4

@@ -26,6 +26,8 @@ struct _Fake_proxy_ptr_impl;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.06b8360749ff8640abc6a1afbe5fa44e4305746d974c39c1b63b74f80219c485">
 #ifndef RECODE_TYPE_DECL_c9d1fa281b798240

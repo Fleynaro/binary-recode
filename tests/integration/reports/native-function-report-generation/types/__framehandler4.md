@@ -24,6 +24,8 @@
 struct __FrameHandler4;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.bdfc50d183989224860b9f94c23ff3f085ddfa649466769d3a1f6687334799f8">
 #ifndef RECODE_TYPE_DECL_6bc72046fd2d4a61
 #define RECODE_TYPE_DECL_6bc72046fd2d4a61

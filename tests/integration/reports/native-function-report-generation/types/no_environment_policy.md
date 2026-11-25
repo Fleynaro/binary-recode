@@ -26,6 +26,8 @@ struct no_environment_policy;
 } // namespace scrt
 
 
+#include "types/builtins.h"
+
 namespace scrt {
 // <recode-type id="type.pdb.named.0c9ae792edceea59cc1605ee67a8ecb994b20c6be68deb1a728d90d8526fde32">
 #ifndef RECODE_TYPE_DECL_36a919bec565a9f9

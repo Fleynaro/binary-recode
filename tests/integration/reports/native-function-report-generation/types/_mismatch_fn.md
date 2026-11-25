@@ -28,6 +28,8 @@ struct _Mismatch_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.16d5c820ce5be576f7a1d27f3edbbccb0b4d49118531583413918c2dda7adece">

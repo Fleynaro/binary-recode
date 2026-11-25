@@ -26,6 +26,8 @@ struct nullopt_t;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.cf4f2c7f935d7ec2b7514dfdc99e1adfd1e91c004c54b87931b0587ed1d8c456">
 #ifndef RECODE_TYPE_DECL_b2b6c902ff8b4abb

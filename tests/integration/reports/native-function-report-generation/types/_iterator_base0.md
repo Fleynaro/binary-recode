@@ -26,6 +26,8 @@ struct _Iterator_base0;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.7ae492c442d56fa2a4e67e3a5ef8c2bae573d7e9d9a16ccf6b38c3eff85711fb">
 #ifndef RECODE_TYPE_DECL_f3ceb1756e8e11eb

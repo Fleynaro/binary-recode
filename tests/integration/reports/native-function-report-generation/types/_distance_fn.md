@@ -28,6 +28,8 @@ struct _Distance_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.a2e35bf5f54447ef294de17baa36e7931e26450da000951eb72b5521a3e23ed3">

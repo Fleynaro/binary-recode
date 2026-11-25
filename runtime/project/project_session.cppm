@@ -6559,7 +6559,7 @@ private:
                     }
                     if (state->failed_files != 0U) {
                         const auto diagnostic = core::Error::make(
-                            core::DiagnosticCode::io_failure,
+                            core::DiagnosticCode::generation_failed,
                             "Project header generation failed for " + std::to_string(state->failed_files) +
                                 " generated files",
                             "Inspect failed regenerate_source_file rows in Task Queue, then restart Generate project headers.");

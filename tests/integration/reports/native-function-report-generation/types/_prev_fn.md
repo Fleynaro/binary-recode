@@ -28,6 +28,8 @@ struct _Prev_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.12e4a15cc709465f9543b67b6d5e28773b54492566f9ed93a51d515a446b83c5">

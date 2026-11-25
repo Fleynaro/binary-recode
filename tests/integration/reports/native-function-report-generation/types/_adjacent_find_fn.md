@@ -28,6 +28,8 @@ struct _Adjacent_find_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.0ae85e3e6c2140be6c6bcd846a67be54a46305a3f6338fa29e975265aa49c61d">

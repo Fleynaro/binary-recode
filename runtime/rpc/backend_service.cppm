@@ -5371,8 +5371,40 @@ private:
             const auto* kind = entry.find("kind");
             const auto* address = entry.find("address");
             if (kind != nullptr && kind->is_string() && kind->string() == "data" &&
-                address != nullptr && address->is_string())
+                address != nullptr && address->is_string()) {
+                const auto* data_type_kind = entry.find("dataTypeKind");
+                const bool aggregate_container =
+                    data_type_kind != nullptr && data_type_kind->is_string() &&
+                    (data_type_kind->string() == "struct" || data_type_kind->string() == "union" ||
+                     data_type_kind->string() == "array");
+                auto* existing_target = entry.find("dataReferenceTarget");
+                auto* children = entry.find("children");
+                if (aggregate_container && existing_target != nullptr && existing_target->is_object() &&
+                    children != nullptr && children->is_array()) {
+                    // A row can arrive from the Listing as an inferred pointer before a persisted aggregate type
+                    // is overlaid. Move that old pointer destination onto the offset-zero pointer field that owns
+                    // it, then let the aggregate row retain its record identity and scalar value.
+                    const auto inherited_target = *existing_target;
+                    for (auto& child : children->array()) {
+                        const auto* offset = child.find("offset");
+                        const auto* type_id = child.find("typeId");
+                        if (offset == nullptr || !offset->is_integer() || offset->integer() != 0 ||
+                            type_id == nullptr || !type_id->is_string() || type_id->string().empty() ||
+                            child.find("dataReferenceTarget") != nullptr)
+                            continue;
+                        const auto child_type = type_query->data_type(type_id->string());
+                        if (!child_type || child_type->kind != core::DataTypeKind::pointer)
+                            continue;
+                        auto& child_fields = child.object();
+                        child_fields["dataReferenceTarget"] = inherited_target;
+                        if (const auto* target_name = inherited_target.find("name"); target_name != nullptr)
+                            child_fields["value"] = *target_name;
+                        break;
+                    }
+                    entry.object().erase("dataReferenceTarget");
+                }
                 collect_field(collect_field, entry, true, parse_address(address->string()));
+            }
         }
 
         // Query each distinct source address once even when nested containers and their first elements share
@@ -5380,8 +5412,7 @@ private:
         std::vector<core::Address> source_addresses;
         source_addresses.reserve(candidates.size());
         for (const auto& candidate : candidates)
-            if (!candidate.target)
-                source_addresses.push_back(candidate.source);
+            source_addresses.push_back(candidate.source);
         std::ranges::sort(source_addresses);
         source_addresses.erase(std::unique(source_addresses.begin(), source_addresses.end()), source_addresses.end());
         std::map<core::Address, core::Address> reference_targets;
@@ -5413,13 +5444,12 @@ private:
         }
 
         std::vector<core::Address> addresses;
-        addresses.reserve(candidates.size());
+        addresses.reserve(candidates.size() * 2U);
         for (auto& candidate : candidates) {
-            if (!candidate.target)
-                if (const auto found = reference_targets.find(candidate.source); found != reference_targets.end())
-                    candidate.target = found->second;
             if (candidate.target)
                 addresses.push_back(*candidate.target);
+            if (const auto found = reference_targets.find(candidate.source); found != reference_targets.end())
+                addresses.push_back(found->second);
         }
         std::ranges::sort(addresses);
         addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
@@ -5431,9 +5461,16 @@ private:
                     destinations_by_address.emplace(addresses[index], (*destinations)[index]);
         }
         for (auto& candidate : candidates) {
-            if (!candidate.target)
-                continue;
-            const auto destination = destinations_by_address.find(*candidate.target);
+            auto selected_target = candidate.target;
+            auto destination = selected_target ? destinations_by_address.find(*selected_target)
+                                               : destinations_by_address.end();
+            if (destination == destinations_by_address.end() || !destination->second) {
+                if (const auto reference = reference_targets.find(candidate.source);
+                    reference != reference_targets.end()) {
+                    selected_target = reference->second;
+                    destination = destinations_by_address.find(*selected_target);
+                }
+            }
             if (destination == destinations_by_address.end() || !destination->second)
                 continue;
             const auto& resolved_destination = *destination->second;

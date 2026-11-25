@@ -33,6 +33,7 @@ struct info_;
 } // namespace type
 
 
+#include "types/builtins.h"
 #include "types/pdb/_global/_global.h"
 
 namespace type {

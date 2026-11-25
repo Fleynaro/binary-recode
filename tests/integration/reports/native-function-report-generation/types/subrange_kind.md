@@ -36,6 +36,8 @@ enum class subrange_kind : ::std::uint8_t;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.a686f6a3d33fa4db181b7bc8ac11500e7ec73c772279b1c91772442ab4de0a0b">

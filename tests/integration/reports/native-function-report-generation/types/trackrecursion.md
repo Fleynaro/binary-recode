@@ -30,6 +30,8 @@ struct TrackRecursion;
 } // namespace UnDecorator
 
 
+#include "types/builtins.h"
+
 namespace UnDecorator {
 namespace getDecoratedName {
 namespace __l2 {

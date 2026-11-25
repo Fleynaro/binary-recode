@@ -56,7 +56,7 @@ struct alignas(8) EHExceptionRecord_ {
 #if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
 #error ReCode could not recover a typed member with its required layout
 #endif
-    ::std::uint8_t params[32]; // offset 32 | No comment
+    ::re::unknown_bytes<1U> params[32]; // offset 32 | No comment
 };
 #pragma pack(pop)
 // </recode-type>

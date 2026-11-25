@@ -30,6 +30,8 @@ struct process_end_policy_properties;
 } // namespace acrt
 
 
+#include "types/builtins.h"
+
 namespace acrt {
 namespace get_process_end_policy {
 namespace __l2 {

@@ -30,6 +30,8 @@
 struct _SLIST_ENTRY;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.ee0beb3795001f387f62dfdee2a50f11f9c06495e067de402e5427944247faa1">
 #ifndef RECODE_TYPE_DECL_e9537448f3f463eb
 #define RECODE_TYPE_DECL_e9537448f3f463eb

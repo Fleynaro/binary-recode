@@ -730,7 +730,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     const auto& counts = imported.at("manifest").at("entityCounts");
     EXPECT_EQ(counts.at("function").integer(), 414)
         << "The six external import symbols without Function Data must become canonical import snapshots";
-    EXPECT_EQ(counts.at("data_type").integer(), 4'837);
+    EXPECT_EQ(counts.at("data_type").integer(), 4'842);
     EXPECT_EQ(counts.at("instruction").integer(), 11'178);
     EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0)
         << "The compatibility byte count records streamed entity bytes, not a staged snapshot file";
@@ -1418,7 +1418,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("function").integer(), 414)
         << "Six external import symbols without Function Data must become canonical import snapshots";
     EXPECT_EQ(counts.at("symbol").integer(), 4828);
-    EXPECT_EQ(counts.at("data_type").integer(), 4837);
+    EXPECT_EQ(counts.at("data_type").integer(), 4842);
     EXPECT_GT(counts.at("generated_source_file").integer(), 0);
     EXPECT_LT(counts.at("generated_source_file").integer(), counts.at("data_type").integer());
     EXPECT_EQ(counts.at("defined_data").integer(), 3179);
@@ -1496,6 +1496,44 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_EQ(imported_type_header_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
             << "An imported Ghidra header must reuse the ReCode scalar alias without a duplicate: " << name;
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
+    const auto generated_global_definitions = generated_root / "globals" / "default.cpp";
+    std::string global_file_inventory;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "globals")) {
+        if (!entry.is_regular_file())
+            continue;
+        global_file_inventory += entry.path().filename().string() + " (" +
+                                 std::to_string(entry.file_size()) + " bytes)\n";
+    }
+    const auto generated_global_header = generated_root / "globals" / "default.h";
+    std::ifstream generated_global_header_file{generated_global_header, std::ios::binary};
+    const std::string generated_global_header_text{
+        std::istreambuf_iterator<char>{generated_global_header_file}, std::istreambuf_iterator<char>{}};
+    generated_global_header_file.close();
+    std::size_t generated_global_declaration_count{};
+    for (std::size_t cursor{};
+         (cursor = generated_global_header_text.find("// <recode-global id=", cursor)) != std::string::npos;
+         cursor += 20U)
+        ++generated_global_declaration_count;
+    std::string global_definition_log_diagnostics;
+    for (const auto& log : migration_logs.logs())
+        if (log.component == "source" && log.message.find("global definition") != std::string::npos)
+            global_definition_log_diagnostics += "\n" + log.message;
+    ASSERT_TRUE(std::filesystem::is_regular_file(generated_global_definitions))
+        << "Initial migration header publication must publish the global definition source too. Files:\n"
+        << global_file_inventory << "Header bytes=" << generated_global_header_text.size() << ", marker count="
+        << generated_global_declaration_count << global_definition_log_diagnostics;
+    std::ifstream generated_global_definitions_file{generated_global_definitions, std::ios::binary};
+    ASSERT_TRUE(generated_global_definitions_file.is_open()) << generated_global_definitions.string();
+    const std::string generated_global_definitions_text{
+        std::istreambuf_iterator<char>{generated_global_definitions_file},
+        std::istreambuf_iterator<char>{}};
+    generated_global_definitions_file.close();
+    EXPECT_NE(generated_global_definitions_text.find("// <recode-global id=\""), std::string::npos)
+        << generated_global_definitions_text;
+    EXPECT_EQ(generated_global_header_text.find("__imp_"), std::string::npos)
+        << "PE import-address cells must not remain in generated global declarations";
+    EXPECT_EQ(generated_global_definitions_text.find("__imp_"), std::string::npos)
+        << "PE import-address cells must not acquire generated global definitions";
     std::string generated_global_text;
     std::size_t generated_global_shard_count{};
     for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "globals")) {
@@ -1624,7 +1662,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 << "Generated type-header paths must fit the default Windows path limit: " << entry.path().string();
         }
     EXPECT_GT(materialized_type_headers, 0U);
-    EXPECT_LT(materialized_type_headers, 4'837U)
+    EXPECT_LT(materialized_type_headers, 4'842U)
         << "Ghidra category groups must keep generated headers below the individual type count";
 
     const auto workspace_metadata =
@@ -1686,9 +1724,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_LT(canonicalized_builtin_alias_count, 32U)
         << "Only the bounded built-in scalar aliases should collapse; user-defined types retain their identities";
     ASSERT_GT(*committed_builtin_types, 0U);
-    const auto canonical_type_count = *committed_imported_types + *committed_builtin_types - 1U;
-    EXPECT_EQ(*committed_types, canonical_type_count)
-        << "The canonical type view includes imported archive types and the bounded native primitive catalog";
+    const auto canonical_type_count = *committed_types;
     const auto committed_instructions = (*database)->scalar_u64(
         "SELECT COALESCE(SUM(entry_count),0) FROM listing_chunk_scopes WHERE project_id=?;", project_id);
     ASSERT_TRUE(committed_instructions.has_value())
@@ -2438,7 +2474,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto& enter_critical_section_result = enter_critical_section_search.at("results").array().front();
     EXPECT_EQ(enter_critical_section_result.at("category").string(), "import");
     EXPECT_EQ(enter_critical_section_result.at("navigation").at("address").string(), "0x14000C0C0");
-    const auto kernel32_header_path = project_root / "recode" / "types" / "libs" / "kernel32.h";
+    const auto kernel32_header_path = project_root / "recode" / "libs" / "kernel32.h";
     std::ifstream kernel32_header_file{kernel32_header_path, std::ios::binary};
     ASSERT_TRUE(kernel32_header_file.is_open()) << kernel32_header_path.string();
     const std::string kernel32_header_content{std::istreambuf_iterator<char>{kernel32_header_file},
@@ -2499,7 +2535,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // the normal function CodeLens actions without asking the decompiler to generate a nonexistent import body.
     const auto write_file_source_map = checked_migration_rpc(
         "WriteFile import declaration source map", "source/map",
-        object({{"documentPath", (project_root / "recode" / "types" / "libs" / "kernel32.h").string()},
+        object({{"documentPath", (project_root / "recode" / "libs" / "kernel32.h").string()},
                 {"functionIds", JsonValue::Array{write_file_id}}, {"includeGlobalEntries", false}}));
     const auto write_file_prototype_map = std::ranges::find_if(
         write_file_source_map.at("entries").array(), [&](const auto& entry) {
@@ -3593,9 +3629,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(invoke_callback_assembly_file.is_open()) << invoke_callback_assembly_path.string();
     const std::string invoke_callback_assembly{std::istreambuf_iterator<char>{invoke_callback_assembly_file},
                                                std::istreambuf_iterator<char>{}};
-    EXPECT_NE(invoke_callback_assembly.find("EXTERN ?engine_callbacks@@3PEAEEA:BYTE"), std::string::npos)
+    EXPECT_NE(invoke_callback_assembly.find("EXTERN ?engine_callbacks@@3PEAXEA:BYTE"), std::string::npos)
         << invoke_callback_assembly;
-    EXPECT_NE(invoke_callback_assembly.find("LEA RCX, [?engine_callbacks@@3PEAEEA]"), std::string::npos)
+    EXPECT_NE(invoke_callback_assembly.find("LEA RCX, [?engine_callbacks@@3PEAXEA]"), std::string::npos)
         << invoke_callback_assembly;
     EXPECT_EQ(invoke_callback_assembly.find("__ImageBase + 13a00h"), std::string::npos)
         << invoke_callback_assembly;

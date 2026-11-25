@@ -35,6 +35,7 @@ struct typeid_;
 } // namespace std_
 
 
+#include "types/builtins.h"
 #include "types/pdb/_global/_global.h"
 
 namespace std_ {

@@ -26,6 +26,8 @@ struct public_free_policy;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 // <recode-type id="type.pdb.named.f6938a97f78ff3b5f61dbbe8e6316d37354d763ccf95a7dd792b0881e1456676">
 #ifndef RECODE_TYPE_DECL_73c36d9c04f3e588

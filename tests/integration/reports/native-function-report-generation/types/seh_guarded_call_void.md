@@ -26,6 +26,8 @@ struct seh_guarded_call_void_;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 // <recode-type id="type.pdb.named.3b8b85e0e578e3cf076d7d0c675836285f75d0e150c4c855e914596ebc7fecb2">
 #ifndef RECODE_TYPE_DECL_402bff76759ee221

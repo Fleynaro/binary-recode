@@ -2051,8 +2051,8 @@ TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
     }
 }
 
-/// Verifies stable unsupported work is terminal on the first attempt instead of consuming retry slots.
-TEST(RuntimeTaskQueueDispatcher, StableNativeFailureDoesNotRetryIdenticalInput) {
+/// Verifies required generated-source failures are terminal instead of consuming coordinator retry slots.
+TEST(RuntimeTaskQueueDispatcher, GeneratedArtifactFailureDoesNotRetryIdenticalInput) {
     ScopedTaskQueueDirectory directory{"dispatcher-terminal-failure"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
@@ -2071,8 +2071,9 @@ TEST(RuntimeTaskQueueDispatcher, StableNativeFailureDoesNotRetryIdenticalInput) 
         [&](const task_queue::TaskRecord&, std::stop_token) {
             executions.fetch_add(1U, std::memory_order_relaxed);
             return core::Result<task_queue::TaskHandlerResult>{std::unexpected(core::Error::make(
-                core::DiagnosticCode::unsupported, "Native decompilation failed deterministically for this input",
-                "simulated filesystem sharing violation"))};
+                core::DiagnosticCode::generation_failed,
+                "Project header generation failed for 1 generated file",
+                "The global definition layout contains an unmaterialized import cell."))};
         }};
     ASSERT_TRUE(dispatcher.start());
     dispatcher.wake();
@@ -2095,7 +2096,8 @@ TEST(RuntimeTaskQueueDispatcher, StableNativeFailureDoesNotRetryIdenticalInput) 
     EXPECT_EQ(persisted->attempt_count, 1U);
     EXPECT_EQ(persisted->status, "failed");
     EXPECT_EQ(persisted->last_error,
-              "Native decompilation failed deterministically for this input: simulated filesystem sharing violation");
+              "Project header generation failed for 1 generated file: The global definition layout contains an "
+              "unmaterialized import cell.");
 }
 
 /// Verifies the persisted queue concurrency limit admits multiple workers and no slot is lost to a blocked handler.

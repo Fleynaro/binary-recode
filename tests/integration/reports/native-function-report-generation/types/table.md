@@ -37,6 +37,8 @@ struct table;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 namespace locale {
 namespace string {

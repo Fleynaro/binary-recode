@@ -26,6 +26,8 @@ struct _Unused_parameter;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.da6930a91441c041b1b1069910898c7d6ca82c7e4a66cd1120b6caf034aea47e">
 #ifndef RECODE_TYPE_DECL_0b71caedc86f198e

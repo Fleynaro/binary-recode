@@ -24,6 +24,8 @@
 struct IDispatch;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.1ca377704dd52b70af21676f5632538636e0969780fc2f7b776e174f613718fd">
 #ifndef RECODE_TYPE_DECL_a6036d588be796c8
 #define RECODE_TYPE_DECL_a6036d588be796c8

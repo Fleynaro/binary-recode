@@ -26,6 +26,8 @@ struct _Num_base;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.09242bddf73436a27612efc5a827f1ece97a47c32ee0ebb3305cc5dbb6ce5363">
 #ifndef RECODE_TYPE_DECL_88dd460ebe7c77e6

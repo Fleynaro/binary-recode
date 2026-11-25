@@ -24,6 +24,8 @@
 struct IUnknown;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.39472191c743c8a6ec4544931668a48543fb4535ee0282ba6d7887280337db71">
 #ifndef RECODE_TYPE_DECL_a7ebf4f91f8a19cb
 #define RECODE_TYPE_DECL_a7ebf4f91f8a19cb

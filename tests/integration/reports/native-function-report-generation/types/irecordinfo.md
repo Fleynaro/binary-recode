@@ -24,6 +24,8 @@
 struct IRecordInfo;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.b4e9816cc5d9713e2091932cb78a5858ad0d68f9fff35edde0100012bc0b2c67">
 #ifndef RECODE_TYPE_DECL_06c16b22ef1d1fe9
 #define RECODE_TYPE_DECL_06c16b22ef1d1fe9

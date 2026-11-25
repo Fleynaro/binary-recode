@@ -37,6 +37,7 @@ struct TYPEDESC;
 } // namespace tag
 
 
+#include "types/builtins.h"
 #include "types/pdb/tag/tag.h"
 
 namespace tag {

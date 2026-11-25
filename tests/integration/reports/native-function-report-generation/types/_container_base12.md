@@ -33,6 +33,8 @@ struct _Container_proxy;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.834114a62b051722cba670a541830d123ff5b3099288edf44eaf12bdc41da7ec">
 #ifndef RECODE_TYPE_DECL_22cf94c62dd3aad6

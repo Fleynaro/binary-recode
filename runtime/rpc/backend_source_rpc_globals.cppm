@@ -474,6 +474,19 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
                    member.role == core::GeneratedSourceEntityRole::declaration &&
                    !symbols.contains(member.entity_id) && !recovered_global_symbols.contains(member.entity_id);
         });
+        // Import-address-table cells are deliberately absent from materialized C++. Remove their old
+        // declaration memberships as well, or the paired .cpp layout will still require definitions for symbols
+        // that the renderer correctly omits.
+        std::erase_if(file.members, [&](const auto& member) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                member.role != core::GeneratedSourceEntityRole::declaration)
+                return false;
+            const auto symbol = symbols.find(member.entity_id);
+            if (symbol != symbols.end())
+                return symbol->second.name.starts_with("__imp_");
+            const auto recovered = recovered_global_symbols.find(member.entity_id);
+            return recovered != recovered_global_symbols.end() && recovered->second.name.starts_with("__imp_");
+        });
         if (file.members.size() != previous_member_count)
             changed_shards.emplace(index);
     }
@@ -481,8 +494,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     std::vector<core::GeneratedSourceFileMember> global_members;
     global_members.reserve(symbols.size());
     for (const auto& [id, symbol] : symbols) {
-        static_cast<void>(symbol);
-        if (global_aliases.contains(id))
+        if (global_aliases.contains(id) || symbol.name.starts_with("__imp_"))
             continue;
         global_members.push_back(
             {core::GeneratedSourceEntityKind::global, id, core::GeneratedSourceEntityRole::declaration});
@@ -537,11 +549,13 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
                               })));
     const auto shard_plan = context_.materialization_service->plan_global_source_shards(
         core::SourceMaterializationGlobalShardPlanRequest{
-            .candidate_count = symbols.size(),
+            .candidate_count = static_cast<std::size_t>(std::ranges::count_if(
+                symbols, [](const auto& item) { return !item.second.name.starts_with("__imp_"); })),
             .visit_candidates = [&symbols](const auto& visit) {
                 for (const auto& [unused_id, symbol] : symbols) {
                     static_cast<void>(unused_id);
-                    visit(symbol);
+                    if (!symbol.name.starts_with("__imp_"))
+                        visit(symbol);
                 }
             },
             .existing_member_counts = std::move(global_counts),
@@ -2626,6 +2640,17 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     const core::GeneratedSourceFile& file,
     std::optional<core::GeneratedSourceFileMember> replacement_member, std::string_view replacement_text,
     bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata) const {
+    const bool is_default_global_header =
+        file.relative_path == source::GeneratedSourceRepository::global_header_relative_path().generic_string();
+    std::unique_ptr<telemetry::Span> global_definition_span;
+    if (is_default_global_header) {
+        global_definition_span = std::make_unique<telemetry::Span>(
+            "source.global_definition.layout_publish", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "source");
+        global_definition_span->attribute("recode.source.global_definition.header_path", file.relative_path);
+        global_definition_span->attribute("recode.source.global_definition.header_member_count",
+                                          static_cast<std::int64_t>(file.members.size()));
+    }
     if (!context_.project_state.facade)
         throw RpcError{-32001, "A project must be open before publishing a generated source header."};
     const auto live_query = context_.project_state.facade->query();
@@ -2680,6 +2705,16 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
             definition_members.push_back(
                 {core::GeneratedSourceEntityKind::global, member.entity_id,
                  core::GeneratedSourceEntityRole::definition});
+    if (global_definition_span)
+        global_definition_span->attribute("recode.source.global_definition.member_count",
+                                          static_cast<std::int64_t>(definition_members.size()));
+    if (global_definition_span)
+        telemetry::log(
+            telemetry::Severity::info, "source", "Publishing default global definition layout",
+            std::array{telemetry::Field{"recode.source.global_definition.member_count",
+                                        static_cast<std::int64_t>(definition_members.size())},
+                       telemetry::Field{"recode.source.global_definition.companion_count",
+                                        static_cast<std::int64_t>(companion_outputs.size())}});
     if (!definition_members.empty()) {
         auto current_query = context_.project_state.facade->query();
         std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
@@ -2738,15 +2773,109 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
         if (!layouts)
             throw RpcError{-32001, "Unable to read current global definition layouts: " + layouts.error().message};
         for (const auto& definition_layout : *layouts) {
-            publish_function_file_layout(definition_layout);
-            changes.changed_files.push_back(definition_layout.relative_path);
-            changes.invalidated_files.push_back(definition_layout.relative_path);
+            auto publish_layout = definition_layout;
+            std::vector<std::string> definition_symbol_ids;
+            for (const auto& member : publish_layout.members)
+                if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                    member.role == core::GeneratedSourceEntityRole::definition)
+                    definition_symbol_ids.push_back(member.entity_id);
+            std::map<std::string, GeneratedGlobalSymbol, std::less<>> definition_symbols;
+            constexpr auto definition_symbol_batch_size =
+                core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+            for (std::size_t offset{}; offset < definition_symbol_ids.size(); offset += definition_symbol_batch_size) {
+                const auto count = std::min(definition_symbol_batch_size, definition_symbol_ids.size() - offset);
+                const auto resolved = project_global_symbols_by_identity(
+                    current_query, std::span<const std::string>{definition_symbol_ids}.subspan(offset, count));
+                definition_symbols.insert(resolved.begin(), resolved.end());
+            }
+            const auto original_definition_member_count = publish_layout.members.size();
+            std::erase_if(publish_layout.members, [&](const auto& member) {
+                if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                    member.role != core::GeneratedSourceEntityRole::definition)
+                    return false;
+                const auto symbol = definition_symbols.find(member.entity_id);
+                return symbol != definition_symbols.end() && symbol->second.name.starts_with("__imp_");
+            });
+            const auto removed_import_definition_count =
+                original_definition_member_count - publish_layout.members.size();
+            if (removed_import_definition_count != 0U) {
+                const auto committed = context_.project_state.facade->mutate_generated_source_files(
+                    {publish_layout}, {}, current_query->current_revision());
+                if (!committed)
+                    throw RpcError{-32001, "Unable to prune import-address cells from the global definition layout: " +
+                                               committed.error().message};
+                current_query = context_.project_state.facade->query();
+                if (!current_query)
+                    throw RpcError{-32001, "Unable to reload the global definition layout after pruning imports."};
+                if (global_definition_span)
+                    global_definition_span->attribute(
+                        "recode.source.global_definition.pruned_import_definition_count",
+                        static_cast<std::int64_t>(removed_import_definition_count));
+            }
+            try {
+                publish_function_file_layout(publish_layout);
+            } catch (const std::exception& error) {
+                if (global_definition_span) {
+                    global_definition_span->attribute("recode.source.global_definition.failure_reason", error.what());
+                    telemetry::log_required(
+                        telemetry::Severity::error, "source", "Failed to publish default global definition source",
+                        std::array{telemetry::Field{"recode.source.global_definition.path",
+                                                    publish_layout.relative_path},
+                                   telemetry::Field{"recode.source.global_definition.member_count",
+                                                    static_cast<std::int64_t>(publish_layout.members.size())},
+                                   telemetry::Field{"recode.source.global_definition.failure_reason", error.what()}});
+                }
+                throw;
+            }
+            if (global_definition_span) {
+                std::error_code publication_error;
+                const auto published_path = std::filesystem::path{context_.project_state.descriptor.rootPath} /
+                                            "recode" / publish_layout.relative_path;
+                const bool published = std::filesystem::is_regular_file(published_path, publication_error);
+                const auto byte_count = published && !publication_error
+                                            ? std::filesystem::file_size(published_path, publication_error)
+                                            : 0U;
+                telemetry::log(
+                    telemetry::Severity::info, "source", "Published default global definition source",
+                    std::array{telemetry::Field{"recode.source.global_definition.path",
+                                                publish_layout.relative_path},
+                               telemetry::Field{"recode.source.global_definition.member_count",
+                                                static_cast<std::int64_t>(publish_layout.members.size())},
+                               telemetry::Field{"recode.source.global_definition.published",
+                                                published && !publication_error},
+                               telemetry::Field{"recode.source.global_definition.bytes",
+                                                static_cast<std::int64_t>(
+                                                    std::min<std::uintmax_t>(
+                                                        byte_count,
+                                                        static_cast<std::uintmax_t>(
+                                                            std::numeric_limits<std::int64_t>::max())))}});
+            }
+            if (global_definition_span) {
+                global_definition_span->attribute("recode.source.global_definition.definition_path",
+                                                  publish_layout.relative_path);
+                global_definition_span->attribute("recode.source.global_definition.definition_member_count",
+                                                  static_cast<std::int64_t>(publish_layout.members.size()));
+            }
+            changes.changed_files.push_back(publish_layout.relative_path);
+            changes.invalidated_files.push_back(publish_layout.relative_path);
         }
+        if (global_definition_span)
+            global_definition_span->result("definition_layouts_published");
     } else {
         for (auto& companion : companion_outputs) {
             publish_materialized_source_file(companion);
             changes.changed_files.push_back(companion.relative_path);
             changes.invalidated_files.push_back(companion.relative_path);
+        }
+        if (global_definition_span) {
+            global_definition_span->attribute("recode.source.global_definition.companion_count",
+                                              static_cast<std::int64_t>(companion_outputs.size()));
+            global_definition_span->result("header_and_companions_published");
+            if (definition_members.empty())
+                telemetry::log(telemetry::Severity::warning, "source",
+                               "Default global header had no definition members to publish",
+                               std::array{telemetry::Field{"recode.source.global_definition.header_member_count",
+                                                           static_cast<std::int64_t>(file.members.size())}});
         }
     }
     changes.source_version = source_version();

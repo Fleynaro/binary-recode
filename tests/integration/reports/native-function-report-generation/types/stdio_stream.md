@@ -33,6 +33,8 @@ struct stdio_stream_data;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 // <recode-type id="type.pdb.named.5342c7f16143f159d0ecd3dc87ca0125d6f1f7b5e8a1dc04493313c3bc08044a">
 #ifndef RECODE_TYPE_DECL_782a56bf50e7a6e1

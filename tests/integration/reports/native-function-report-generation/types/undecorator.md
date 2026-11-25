@@ -32,6 +32,7 @@ struct Replicator;
 struct UnDecorator_;
 
 
+#include "types/builtins.h"
 #include "types/pdb/_global/_global.h"
 
 // <recode-type id="type.pdb.named.8dcee88fb19ac04272b921fb4c6ffadb9d15f0fb25b4b37253803a5da6cdaa2a">

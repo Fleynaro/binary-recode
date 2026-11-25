@@ -26,6 +26,8 @@ struct _Container_base0;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.aa68d96488d0bbeff957bb4a2af8fbff9814b60bd144dbca9023f8e3ea986c7b">
 #ifndef RECODE_TYPE_DECL_210325abe5ef8f8d

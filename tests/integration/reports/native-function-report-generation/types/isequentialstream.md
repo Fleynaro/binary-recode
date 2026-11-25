@@ -24,6 +24,8 @@
 struct ISequentialStream;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.9d0bba07d746795970e523d3fc26a02aa03da7a4d55b72690f7d88eb3cf020b5">
 #ifndef RECODE_TYPE_DECL_e3243b5cf0217818
 #define RECODE_TYPE_DECL_e3243b5cf0217818

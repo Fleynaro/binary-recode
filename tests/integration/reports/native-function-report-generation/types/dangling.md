@@ -28,6 +28,8 @@ struct dangling;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.d38068e56b750c3f3d2111e4083ec5eab91add813eaf6de0a6edf172e97db364">

@@ -24,6 +24,8 @@
 struct DNameNode;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.09415a148276d087706b4e43cec197fc8373935aa1af9ec43bfd358cfe8bce03">
 #ifndef RECODE_TYPE_DECL_070e4f8c538272f2
 #define RECODE_TYPE_DECL_070e4f8c538272f2

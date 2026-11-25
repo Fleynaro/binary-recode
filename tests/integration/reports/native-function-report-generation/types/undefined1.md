@@ -22,10 +22,12 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.undefined1">
 #ifndef RECODE_TYPE_DECL_c2b146135e2d77da
 #define RECODE_TYPE_DECL_c2b146135e2d77da
-using undefined1 = ::std::uint8_t;
+using undefined1 = ::re::unknown_bytes<1U>;
 // </recode-type>
 
 #endif // RECODE_TYPE_DECL_c2b146135e2d77da

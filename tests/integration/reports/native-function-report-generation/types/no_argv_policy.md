@@ -26,6 +26,8 @@ struct no_argv_policy;
 } // namespace scrt
 
 
+#include "types/builtins.h"
+
 namespace scrt {
 // <recode-type id="type.pdb.named.ec4e05d7bfeb3f969963708a5766bf92a69f3ac6fd08f5a58e6ac234a9c52444">
 #ifndef RECODE_TYPE_DECL_9e461d4a6d6e8cf2

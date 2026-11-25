@@ -24,6 +24,8 @@
 struct IStream;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.6f44067859e5df3d2f2978a31b3b0c38b6a83c87f8d7f280c68e52d1932a45c1">
 #ifndef RECODE_TYPE_DECL_d51b56bff9a4d813
 #define RECODE_TYPE_DECL_d51b56bff9a4d813

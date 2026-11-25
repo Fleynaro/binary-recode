@@ -26,6 +26,8 @@ struct _Nontrivial_dummy_type;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.5525d0faa3c89d06b397fcc98db9a6a3dd9447438b43958bc101b8c3a03bf453">
 #ifndef RECODE_TYPE_DECL_c1953acae4cd6bef

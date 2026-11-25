@@ -26,6 +26,8 @@ struct _Default_allocate_traits;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.3944f55105f08bd11707d76f41792ca555729965460febd1c02a6385a4e23a3d">
 #ifndef RECODE_TYPE_DECL_8e5a04a23c43e73e

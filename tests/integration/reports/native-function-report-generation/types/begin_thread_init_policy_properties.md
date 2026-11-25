@@ -30,6 +30,8 @@ struct begin_thread_init_policy_properties;
 } // namespace acrt
 
 
+#include "types/builtins.h"
+
 namespace acrt {
 namespace get_begin_thread_init_policy {
 namespace __l2 {

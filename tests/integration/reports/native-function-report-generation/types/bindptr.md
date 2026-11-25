@@ -37,6 +37,8 @@ struct VARDESC;
 } // namespace tag
 
 
+#include "types/builtins.h"
+
 namespace tag {
 // <recode-type id="type.pdb.named.783db0e3cf9a07f5e7b520f58b9a95012c27727d10a9ec8ff8e7465d1785178e">
 #ifndef RECODE_TYPE_DECL_63271c6aa47f9400

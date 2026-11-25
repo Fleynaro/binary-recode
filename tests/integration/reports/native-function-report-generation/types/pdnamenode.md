@@ -31,6 +31,8 @@ struct DName;
 struct pDNameNode;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.2a995b96b7f536fde3a83b1a84aca7ee90774c6b30d0ca071a99834085d3e339">
 #ifndef RECODE_TYPE_DECL_d1969614fe9c41c1
 #define RECODE_TYPE_DECL_d1969614fe9c41c1

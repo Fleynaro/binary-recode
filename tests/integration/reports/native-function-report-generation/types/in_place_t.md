@@ -26,6 +26,8 @@ struct in_place_t;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.ded8e49fc1beb02a94dc9facf11e24fc2232db7bc41a5d888a4b440b8cc8cb47">
 #ifndef RECODE_TYPE_DECL_f57b6ab4d1989c1d

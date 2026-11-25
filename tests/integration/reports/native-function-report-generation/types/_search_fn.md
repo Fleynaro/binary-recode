@@ -28,6 +28,8 @@ struct _Search_fn;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.78a4d0c1b36523a78fed69119078f38c010ee1be8150a69acac070b29a033be3">

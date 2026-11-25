@@ -28,6 +28,8 @@ struct _Not_quite_object;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 namespace ranges {
 // <recode-type id="type.pdb.named.1013f49438425cd4db02f7d0271269d99a644515ab590eac3b4d6b3939addf36">

@@ -37,6 +37,8 @@ struct multibyte_data;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 namespace locale {
 // <recode-type id="type.pdb.named.978785368e1d56a6595455f6031b651c44ce3d85f44a99e9335ccc22cfcb1b40">

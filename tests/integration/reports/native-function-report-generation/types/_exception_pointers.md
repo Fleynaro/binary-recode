@@ -33,6 +33,8 @@ struct _EXCEPTION_POINTERS;
 struct _EXCEPTION_RECORD;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.62fc25d82c1b9609ffa2b2e5adc569d11f9076f4278de5f157b9d656823c6c72">
 #ifndef RECODE_TYPE_DECL_923bfb435aa976f7
 #define RECODE_TYPE_DECL_923bfb435aa976f7

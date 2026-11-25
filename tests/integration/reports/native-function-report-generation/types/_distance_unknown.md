@@ -26,6 +26,8 @@ struct _Distance_unknown;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.e478740a5776e10db94710a21b3060304e1b9cefcddaaf98b0e242b834b7d063">
 #ifndef RECODE_TYPE_DECL_4c3f22fe188ec281

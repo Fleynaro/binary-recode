@@ -33,6 +33,8 @@ struct nested_exception;
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.e4f55487f3e176435f52f72206a603fb5efdaff1aae9b925b9ab77123ec0ba36">
 #ifndef RECODE_TYPE_DECL_21b76d6516076568
@@ -44,7 +46,7 @@ struct alignas(8) nested_exception {
 #if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
 #error ReCode could not recover a typed member with its required layout
 #endif
-    ::std::uint8_t _Exc[16]; // offset 8 | No comment
+    ::re::unknown_bytes<1U> _Exc[16]; // offset 8 | No comment
 };
 #pragma pack(pop)
 // </recode-type>

@@ -26,6 +26,8 @@ struct fast_encoded_nullptr_t;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 // <recode-type id="type.pdb.named.15e7b348567973fc915d021d3714bca4a0ecbdd74b6e8e0d2eed5917120e50c3">
 #ifndef RECODE_TYPE_DECL_95cc71a50aa3f119

@@ -37,6 +37,7 @@ enum class lock_id : ::std::int32_t;
 } // namespace acrt
 
 
+#include "types/builtins.h"
 #include "types/pdb/acrt/acrt.h"
 
 namespace acrt {

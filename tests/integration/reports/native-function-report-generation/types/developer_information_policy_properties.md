@@ -30,6 +30,8 @@ struct developer_information_policy_properties;
 } // namespace acrt
 
 
+#include "types/builtins.h"
+
 namespace acrt {
 namespace get_developer_information_policy {
 namespace __l2 {

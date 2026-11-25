@@ -24,6 +24,8 @@
 struct IEnumSTATSTG;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.b97acc974f3f52e30dcc3fd4b3bb8b9f85f820bbba6d0d5e9f555eb85690910e">
 #ifndef RECODE_TYPE_DECL_857afa5ad2849282
 #define RECODE_TYPE_DECL_857afa5ad2849282

@@ -30,6 +30,8 @@ struct windowing_model_policy_properties;
 } // namespace acrt
 
 
+#include "types/builtins.h"
+
 namespace acrt {
 namespace get_windowing_model_policy {
 namespace __l2 {

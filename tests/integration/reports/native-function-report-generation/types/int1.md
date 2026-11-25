@@ -22,6 +22,8 @@
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.int1">
 #ifndef RECODE_TYPE_DECL_7deeacc945e49be1
 #define RECODE_TYPE_DECL_7deeacc945e49be1

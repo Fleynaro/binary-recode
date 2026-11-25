@@ -37,6 +37,8 @@ struct _lambda_8d0ee55de4b1038c4002e0adecdf1839;
 } // namespace construct_ptd
 
 
+#include "types/builtins.h"
+
 namespace construct_ptd {
 namespace __l2 {
 // <recode-type id="type.pdb.named.581b8c848b2d07ea5b33d4919f5e2bfa6216570baf5a911feb4a1e01fcd5e1fa">

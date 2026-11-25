@@ -38,6 +38,8 @@ struct pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryBlockMap_ite
 } // namespace std_
 
 
+#include "types/builtins.h"
+
 namespace std_ {
 // <recode-type id="type.pdb.named.5403d127d2781cf5400e78fef2dc94f358cd9f0fcbffcf3360eb97cee199d7f5">
 #ifndef RECODE_TYPE_DECL_3c905edd6a70b67a
@@ -48,12 +50,12 @@ struct alignas(8) pair___FrameHandler3_TryBlockMap_iterator___FrameHandler3_TryB
 #if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
 #error ReCode could not recover a typed member with its required layout
 #endif
-    ::std::uint8_t first[16]; // offset 0 | No comment
+    ::re::unknown_bytes<1U> first[16]; // offset 0 | No comment
     
 #if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)
 #error ReCode could not recover a typed member with its required layout
 #endif
-    ::std::uint8_t second[16]; // offset 16 | No comment
+    ::re::unknown_bytes<1U> second[16]; // offset 16 | No comment
 };
 #pragma pack(pop)
 // </recode-type>

@@ -24,6 +24,8 @@
 struct ITypeComp;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.6d6ecf90552330f6abe0f97f32b36751890a7b8d79cdac4878fe542cb77c10b3">
 #ifndef RECODE_TYPE_DECL_6860c96e22e29fe1
 #define RECODE_TYPE_DECL_6860c96e22e29fe1

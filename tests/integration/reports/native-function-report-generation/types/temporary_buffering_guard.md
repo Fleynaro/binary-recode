@@ -40,6 +40,8 @@ struct cached_ptd_host_;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace acrt {
 namespace stdio {
 // <recode-type id="type.pdb.named.7f07b91e93f908911f8892e564569706056f1b3108e65da83190b0b494824190">

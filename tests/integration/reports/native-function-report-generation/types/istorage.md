@@ -24,6 +24,8 @@
 struct IStorage;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.633e66262301ec037d7dfd8ee06affc195331ef87e39a5cc871ba57d81a94761">
 #ifndef RECODE_TYPE_DECL_baa97f6b0f7b3991
 #define RECODE_TYPE_DECL_baa97f6b0f7b3991

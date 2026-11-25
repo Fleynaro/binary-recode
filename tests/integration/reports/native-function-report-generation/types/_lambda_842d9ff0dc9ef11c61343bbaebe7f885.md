@@ -37,6 +37,8 @@ struct _lambda_842d9ff0dc9ef11c61343bbaebe7f885;
 } // namespace acrt
 
 
+#include "types/builtins.h"
+
 namespace acrt {
 namespace lock_stream_and_call {
 namespace __l2 {

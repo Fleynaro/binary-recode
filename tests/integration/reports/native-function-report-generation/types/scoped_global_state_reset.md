@@ -28,6 +28,8 @@ struct scoped_global_state_reset;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 namespace state_management {
 // <recode-type id="type.pdb.named.2e5086fb9d67f44fffaa6cc333e3592feb9ebe9529ef832aee2d5e4009e5e1d8">

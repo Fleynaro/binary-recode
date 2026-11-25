@@ -552,7 +552,8 @@ private:
             return;
         }
         const bool retryable = result.error().code != core::DiagnosticCode::invalid_argument &&
-                               result.error().code != core::DiagnosticCode::unsupported;
+                               result.error().code != core::DiagnosticCode::unsupported &&
+                               result.error().code != core::DiagnosticCode::generation_failed;
         const auto exponent = std::min<std::uint32_t>(record.attempt_count > 0U ? record.attempt_count - 1U : 0U,
                                                        8U);
         const auto retry_delay = std::chrono::milliseconds{250} * (std::uint64_t{1} << exponent);
@@ -585,6 +586,30 @@ private:
         if (settlement_span) {
             settlement_span->attribute("recode.task_queue.elapsed_us", settlement_elapsed_us);
             settlement_span->result(failed ? "retry_scheduled" : "failed");
+        }
+        if (failed) {
+            const bool terminal_failure = !retryable || record.attempt_count >= maximum_attempts;
+            if (record.attempt_count == 1U || terminal_failure) {
+                if (failure_message.size() > 2048U)
+                    failure_message.resize(2048U);
+                telemetry::log_required(
+                    terminal_failure ? telemetry::Severity::error : telemetry::Severity::warning,
+                    "task_queue",
+                    terminal_failure ? "Durable task failed" : "Durable task failed; retry scheduled",
+                    std::array{telemetry::Field{"recode.task.id", record.task_id},
+                               telemetry::Field{"recode.task.queue", record.queue_name},
+                               telemetry::Field{"recode.task.kind", record.task_kind},
+                               telemetry::Field{"recode.task.function_id", record.function_identity},
+                               telemetry::Field{"recode.task.deduplication_key", record.deduplication_key},
+                               telemetry::Field{"recode.task.attempt", static_cast<std::int64_t>(record.attempt_count)},
+                               telemetry::Field{"recode.task.retryable", retryable},
+                               telemetry::Field{"recode.task.terminal_failure", terminal_failure},
+                               telemetry::Field{"recode.error.code",
+                                                std::string{core::diagnostic_code_name(result.error().code)}},
+                               telemetry::Field{"recode.error.message", failure_message}});
+            }
+        } else {
+            record_dispatch_error(failed.error(), "record a task handler failure");
         }
         ++failed_count;
         if (!failed)

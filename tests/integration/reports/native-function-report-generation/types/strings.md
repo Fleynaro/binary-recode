@@ -37,6 +37,8 @@ struct strings;
 } // namespace crt
 
 
+#include "types/builtins.h"
+
 namespace crt {
 namespace locale {
 // <recode-type id="type.pdb.named.67f0adcd0283d5a31741274b3703bd327f0c22568400c5afa8ba7aea3b490980">

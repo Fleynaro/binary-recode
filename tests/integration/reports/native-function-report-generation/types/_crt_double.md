@@ -30,6 +30,8 @@
 struct _CRT_DOUBLE_;
 
 
+#include "types/builtins.h"
+
 // <recode-type id="type.pdb.named.b52446df21314f43cd28f1610ef67e079f4c1c5951a23c7d14f22e30b6dc1bf0">
 #ifndef RECODE_TYPE_DECL_7af1cf9839cc20c5
 #define RECODE_TYPE_DECL_7af1cf9839cc20c5

@@ -291,7 +291,7 @@ TEST(MasmDataSectionMaterialization, RendersCStringAndUnicodeDataObjectsAsEscape
               std::string::npos);
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
     EXPECT_EQ(output->content.find("; [0] : uint1"), std::string::npos);
-    EXPECT_EQ(output->content.find("PUBLIC "), std::string::npos);
+    EXPECT_NE(output->content.find("PUBLIC recode_rdata_start\n"), std::string::npos);
     EXPECT_EQ(output->content.find("C string LABEL BYTE"), std::string::npos);
     EXPECT_EQ(output->content.find("Unicode string LABEL BYTE"), std::string::npos);
 }
