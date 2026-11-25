@@ -928,7 +928,9 @@ public:
                     return std::string{array_pointer->first} + " (*)[" + std::string{array_pointer->second} + "]";
                 if (const auto native = unresolved_source_type(current_id))
                     return std::string{native->base} + std::string(native->pointer_depth, '*');
-                return "std::uint8_t";
+                // An unresolved imported identity carries no evidence that its storage is an unsigned byte.
+                // Keep that uncertainty visible in generated source instead of inventing a scalar type.
+                return "::re::unknown_bytes<1U>";
             }
             if (!active.insert(type->id).second)
                 return qualified_name(*type, render_namespace, render_type_name);
@@ -1029,7 +1031,8 @@ public:
                     }
                     return result;
                 }
-                return append_declarator("std::uint8_t", current_declarator);
+                // Match source_spelling: unresolved imported identities must remain explicitly unknown.
+                return append_declarator("::re::unknown_bytes<1U>", current_declarator);
             }
             if (!active.insert(type->id).second)
                 return append_declarator(qualified_name(*type, render_namespace, render_type_name), current_declarator);

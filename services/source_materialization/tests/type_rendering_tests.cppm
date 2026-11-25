@@ -50,7 +50,7 @@ TEST(SourceMaterializationTypeRendering, PreservesUnmodeledNativePointerTypeSpel
               "engine::Opaque **value");
 
     // Stable unresolved catalog identities remain distinguishable from source-language type spellings.
-    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "std::uint8_t");
+    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "::re::unknown_bytes<1U>");
 }
 
 TEST(SourceMaterializationTypeRendering, PreservesRecoveredPointerToArrayDeclarators) {
@@ -61,8 +61,9 @@ TEST(SourceMaterializationTypeRendering, PreservesRecoveredPointerToArrayDeclara
               "undefined1 (*block)[32]");
     EXPECT_EQ(source::TypeRendering::source_declaration("example::Value*(*)[8]", "make(int4 size)", resolve),
               "example::Value* (*make(int4 size))[8]");
-    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing(*)[8]", resolve), "std::uint8_t");
-    EXPECT_EQ(source::TypeRendering::source_spelling("undefined1(*)[1048577]", resolve), "std::uint8_t");
+    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing(*)[8]", resolve), "::re::unknown_bytes<1U>");
+    EXPECT_EQ(source::TypeRendering::source_spelling("undefined1(*)[1048577]", resolve),
+              "::re::unknown_bytes<1U>");
 }
 
 /// Ensures parameters and abstract cast targets use the same source representation for recovered pointer types.
@@ -3746,10 +3747,10 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     EXPECT_NE(header.find("uint4 narrow; // offset 0 | No comment"), std::string::npos) << header;
     EXPECT_NE(header.find("alternative extent (synthetic)"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t void_storage[1];"), std::string::npos) << header;
-    EXPECT_NE(header.find("std::uint8_t unresolved_storage[1];"), std::string::npos) << header;
+    EXPECT_NE(header.find("::re::unknown_bytes<1U> unresolved_storage[1];"), std::string::npos) << header;
     EXPECT_EQ(header.find("void void_storage;"), std::string::npos) << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
-    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "std::uint8_t");
+    EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "::re::unknown_bytes<1U>");
 }
 
 /// Verifies overlap components combine disjoint recovered fields into one struct alternative and size-pad short branches.
