@@ -241,6 +241,7 @@ namespace recode::runtime::rpc::service {
         source::GeneratedHeaderManifest::reusable_global_header_manifest(std::filesystem::path(context_.project_state.descriptor.rootPath),
                                         project_id, current_source_version)
             .has_value();
+    std::optional<std::size_t> global_manifest_count_to_persist;
     /// Confirms a function file-pair marker still corresponds to two regular files on disk.
     const auto function_files_exist = [this, &generated_root, query](const auto& function) {
         std::error_code source_error;
@@ -634,7 +635,8 @@ namespace recode::runtime::rpc::service {
                        context_.source_state.materialized_function_ids.contains(function.key.entity.value());
             },
         .prepare_global_sources =
-            [this, query, project_metadata, global_files_are_current, generated_root, &span] {
+            [this, query, project_metadata, global_files_are_current, generated_root,
+             &global_manifest_count_to_persist, &span] {
                 if (global_files_are_current) {
                     std::vector<source::SourceTreeFile> files;
                     std::map<std::string, std::string, std::less<>> relative_paths_by_id;
@@ -642,7 +644,7 @@ namespace recode::runtime::rpc::service {
                     std::optional<std::string> after_path;
                     do {
                         const auto page =
-                            query->generated_source_file_page({.path_prefix = "globals/default",
+                            query->generated_source_file_page({.path_prefix = "globals/",
                                                                .after_path = after_path,
                                                                .limit = 100U,
                                                                .kind = core::GeneratedSourceFileKind::header});
@@ -705,13 +707,15 @@ namespace recode::runtime::rpc::service {
                         return files;
                     }
                     // A valid on-disk manifest can outlive an incomplete legacy ownership index. Fall through to
-                    // the bounded default-shard assignment path, which restores `globals/default.h` and keeps
-                    // any existing append-only shard memberships intact.
+                    // the bounded section/namespace assignment path, which restores the index and preserves
+                    // append-only shard memberships within each group.
                 }
                 // The source-tree request only renders cached analysis facts; missing functions belong to the
                 // queue.
                 auto symbols = collect_generated_global_symbols();
                 const auto global_aliases = merge_project_global_symbols(symbols, *project_metadata);
+                global_manifest_count_to_persist =
+                    symbols.size() >= global_aliases.size() ? symbols.size() - global_aliases.size() : 0U;
                 context_.source_state.repository.set_generated_global_symbols(symbols);
                 telemetry::Span global_header_span{"source.global_header.render", telemetry::current_operation_id(),
                                                    telemetry::SpanKind::internal, "source"};
@@ -796,6 +800,16 @@ namespace recode::runtime::rpc::service {
     const auto publish_elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - publish_started_at)
             .count();
+
+    if (global_manifest_count_to_persist.has_value()) {
+        const bool persisted_global_manifest = source::GeneratedHeaderManifest::persist_global_header_manifest(
+            generated_root.parent_path(), project_id, current_source_version, *global_manifest_count_to_persist);
+        span.attribute("recode.source.global_header.manifest_persisted", persisted_global_manifest);
+        if (!persisted_global_manifest)
+            telemetry::log(telemetry::Severity::warning, "source",
+                           "Generated global-header currentness marker could not be persisted after source-tree publication",
+                           std::array{telemetry::Field{"recode.project.id", project_id}});
+    }
 
     const auto published_generated_header_fingerprint = source::GeneratedHeaderManifest::generated_header_tree_fingerprint(
         generated_root, project_id, current_source_version, generated_files, types);

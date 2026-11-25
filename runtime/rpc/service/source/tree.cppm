@@ -270,6 +270,7 @@ public:
                                 {"absolutePath", source_path.generic_string()},
                                 {"kind", file.kind == core::GeneratedSourceFileKind::header ? "header"
                                                                                              : "implementation"},
+                                {"generateMasm", core::generated_source_file_generates_masm(file)},
                                 {"materialized", true},
                                 {"fileId", file.id},
                                 {"members", serialize_members(std::span<const core::GeneratedSourceFileMember>{
@@ -403,9 +404,9 @@ public:
         std::filesystem::create_directories(globals_root, error);
         if (error)
             throw RpcError{-32001, "Unable to create generated global source directory: " + error.message()};
-        constexpr std::array<std::string_view, 1> global_extensions{".h"};
         auto global_files = context.prepare_global_sources();
         std::set<std::string> active_global_paths;
+        std::set<std::string> active_global_definition_paths;
         std::set<std::string> unique_global_paths;
         for (const auto& file : global_files) {
             const auto& record = file.file;
@@ -416,15 +417,24 @@ public:
                 !unique_global_paths.emplace(record.relative_path).second)
                 throw RpcError{-32001, "Global source preparation returned an invalid or duplicate shard path"};
             active_global_paths.emplace(record.relative_path);
+            const bool has_global_declarations = std::ranges::any_of(record.members, [](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                       member.role == core::GeneratedSourceEntityRole::declaration;
+            });
+            if (has_global_declarations) {
+                const auto definition_path = core::generated_global_definition_relative_path(record.relative_path);
+                if (!definition_path.empty())
+                    active_global_definition_paths.emplace(definition_path.generic_string());
+            }
         }
         if (!active_global_paths.contains(GeneratedSourceRepository::global_header_relative_path().generic_string()))
             throw RpcError{-32001, "Global source preparation omitted the default global-header path"};
-        // Reconcile only reserved default-shard names. Custom headers in `globals/` are owned by generic file layout
-        // records and may share declarations with types/functions; directory-wide cleanup could delete those files.
-        std::filesystem::directory_iterator global_iterator{globals_root, error};
+        // Reconcile only reserved generated default-shard names. Other custom headers in `globals/` remain owned by
+        // generic source-file layouts and may share declarations with types/functions.
+        std::filesystem::recursive_directory_iterator global_iterator{globals_root, error};
         if (error)
             throw RpcError{-32001, "Unable to scan generated global shard directory: " + error.message()};
-        for (const std::filesystem::directory_iterator end; global_iterator != end;
+        for (const std::filesystem::recursive_directory_iterator end; global_iterator != end;
              global_iterator.increment(error)) {
             if (error)
                 throw RpcError{-32001, "Unable to scan generated global shard directory: " + error.message()};
@@ -432,14 +442,18 @@ public:
             const bool regular_file = global_iterator->is_regular_file(error);
             if (error)
                 throw RpcError{-32001, "Unable to inspect generated global source: " + path.string()};
-            if (!regular_file || std::ranges::find(global_extensions, path.extension().string()) ==
-                                     global_extensions.end())
+            if (!regular_file || (path.extension() != ".h" && path.extension() != ".cpp"))
                 continue;
             const auto relative_path = std::filesystem::relative(path, root, error).generic_string();
             if (error)
                 throw RpcError{-32001, "Unable to resolve generated global source path: " + path.string()};
-            if (!GeneratedSourceRepository::global_shard_index_from_path(relative_path, {}) ||
-                active_global_paths.contains(relative_path))
+            auto header_relative_path = relative_path;
+            const bool is_definition = path.extension() == ".cpp";
+            if (is_definition)
+                header_relative_path.replace(header_relative_path.size() - 4U, 4U, ".h");
+            if (!GeneratedSourceRepository::global_shard_index_from_path(header_relative_path, {}) ||
+                (is_definition ? active_global_definition_paths.contains(relative_path)
+                               : active_global_paths.contains(relative_path)))
                 continue;
             if (GeneratedSourceRepository::remove_generated_file(path))
                 removed_files.emplace_back(relative_path);
@@ -478,6 +492,7 @@ public:
             append_file(object({{"relativePath", record.relative_path},
                                 {"absolutePath", global_path.generic_string()},
                                 {"kind", "header"},
+                                {"generateMasm", false},
                                 {"materialized", true},
                                 {"fileId", record.id},
                                 {"members", serialize_members(record.members)},
@@ -503,6 +518,7 @@ public:
                     append_file(object({{"relativePath", definition_path.generic_string()},
                                         {"absolutePath", absolute_definition_path.generic_string()},
                                         {"kind", "implementation"},
+                                        {"generateMasm", true},
                                         {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
                                         {"fileId", definition_identity.id},
                                         {"members", serialize_members(definition_members)},
@@ -597,6 +613,7 @@ public:
             append_file(object({{"relativePath", relative_source.generic_string()},
                                 {"absolutePath", source_path.generic_string()},
                                 {"kind", "implementation"},
+                                {"generateMasm", true},
                                 {"materialized", files_materialized},
                                 {"fileId", context.function_source_file_id
                                                ? context.function_source_file_id(
@@ -612,6 +629,7 @@ public:
                 append_file(object({{"relativePath", relative_header.generic_string()},
                                     {"absolutePath", header_path.generic_string()},
                                     {"kind", "header"},
+                                    {"generateMasm", false},
                                     {"materialized", files_materialized},
                                     {"fileId", context.function_source_file_id
                                                    ? context.function_source_file_id(

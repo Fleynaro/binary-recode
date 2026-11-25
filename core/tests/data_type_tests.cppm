@@ -152,6 +152,30 @@ TEST(CoreGeneratedSourceTest, DeepNamespaceTypeHeaderPathsUseStableBoundedFallba
                                                          "long::namespace::identity"));
 }
 
+/// Verifies recovered global headers share namespace path rules beneath their PE section directories.
+TEST(CoreGeneratedSourceTest, GlobalHeaderPathsReuseNamespaceSanitationAndBoundedFallbacks) {
+    EXPECT_EQ(generated_source_global_header_relative_path(".data", "engine::Player", "default.h", "ns.player")
+                  .generic_string(),
+              "globals/data/engine/Player/default.h");
+    EXPECT_EQ(generated_source_global_header_relative_path(".pdata", "", "default_0001.h", "global")
+                  .generic_string(),
+              "globals/pdata/_global/default_0001.h");
+    EXPECT_EQ(generated_source_global_header_relative_path("", "", "default.h", "unmapped")
+                  .generic_string(),
+              "globals/_unmapped/_global/default.h");
+    std::vector<std::string> deep_namespace;
+    std::string namespace_name;
+    for (std::size_t index{}; index < 10U; ++index) {
+        if (!namespace_name.empty())
+            namespace_name += "::";
+        namespace_name += "NamespaceComponentLong_" + std::to_string(index);
+    }
+    const auto bounded = generated_source_global_header_relative_path(".data", namespace_name,
+                                                                      "default.h", "stable.namespace.id");
+    EXPECT_LE(bounded.generic_string().size(), 150U);
+    EXPECT_TRUE(bounded.generic_string().starts_with("globals/data/_nested_"));
+}
+
 /// Verifies global definitions are placed beside their declaration headers.
 TEST(CoreGeneratedSourceTest, GlobalDefinitionPathPairsDefaultAndCustomHeaders) {
     EXPECT_EQ(generated_global_definition_relative_path("globals/default.h").generic_string(),

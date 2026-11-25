@@ -1496,8 +1496,30 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_EQ(imported_type_header_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
             << "An imported Ghidra header must reuse the ReCode scalar alias without a duplicate: " << name;
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
+    std::ifstream global_umbrella_file{generated_root / "globals" / "default.h", std::ios::binary};
+    ASSERT_TRUE(global_umbrella_file.is_open());
+    const std::string global_umbrella_text{std::istreambuf_iterator<char>{global_umbrella_file},
+                                           std::istreambuf_iterator<char>{}};
+    global_umbrella_file.close();
+    EXPECT_NE(global_umbrella_text.find("#include \"globals/"), std::string::npos)
+        << "The root global header must include section/namespace declaration shards";
+    std::set<std::string> unique_global_umbrella_includes;
+    std::size_t global_umbrella_include_count{};
+    std::istringstream global_umbrella_lines{global_umbrella_text};
+    for (std::string line; std::getline(global_umbrella_lines, line);) {
+        if (!line.starts_with("#include \"globals/"))
+            continue;
+        ++global_umbrella_include_count;
+        EXPECT_TRUE(unique_global_umbrella_includes.insert(std::move(line)).second)
+            << "The global umbrella must include every nested declaration header once";
+    }
+    EXPECT_EQ(global_umbrella_include_count, unique_global_umbrella_includes.size());
+    EXPECT_EQ(global_umbrella_text.find("// <recode-global id=\""), std::string::npos)
+        << "The root global header is an include-only umbrella, not a declaration shard";
     std::string generated_global_text;
     std::size_t generated_global_shard_count{};
+    std::size_t nested_global_shard_count{};
+    std::set<std::string> global_sections;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "globals")) {
         if (!entry.is_regular_file() || entry.path().extension() != ".h")
             continue;
@@ -1507,9 +1529,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                      std::istreambuf_iterator<char>{});
         generated_global_text.push_back('\n');
         ++generated_global_shard_count;
+        const auto relative = std::filesystem::relative(entry.path(), generated_root / "globals");
+        if (std::distance(relative.begin(), relative.end()) >= 3) {
+            ++nested_global_shard_count;
+            global_sections.emplace(relative.begin()->string());
+        }
         generated_global_header.close();
     }
     EXPECT_GT(generated_global_shard_count, 0U);
+    EXPECT_GT(nested_global_shard_count, 0U)
+        << "The migrated globals must be materialized below PE-section and namespace folders";
+    EXPECT_FALSE(global_sections.empty()) << "Nested global declarations must retain their PE section folder";
     EXPECT_NE(generated_global_text.find("extern "), std::string::npos)
         << "Generated global headers declare storage that is defined in companion source files";
     EXPECT_NE(generated_global_text.find(canonical_uint4_name + " engine_state"), std::string::npos)
@@ -1592,7 +1622,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 13);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 14);
     const auto c_exit_declaration_position = generated_global_text.find("exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -3892,8 +3922,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << engine_state_search.stringify();
     const auto global_id = engine_state_global->at("id").string();
     EXPECT_TRUE(global_id.starts_with("Symbols:")) << global_id;
-    const auto global_file_layout =
-        reopened_service.handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+    const auto global_location = reopened_service.handle("global/get", object({{"globalId", global_id}}));
+    const auto global_file_layout = reopened_service.handle(
+        "source/file/get", object({{"relativePath", global_location.at("relativePath")}}));
     const auto global_mutation_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                        std::chrono::system_clock::now().time_since_epoch())
                                                        .count();
@@ -3913,7 +3944,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         return result.at("id").string() == global_id && result.at("name").string() == "migration_engine_state";
     })) << renamed_search.stringify();
     std::string mutated_global_headers;
-    for (const auto& entry : std::filesystem::directory_iterator(project_root / "recode" / "globals")) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(project_root / "recode" / "globals")) {
         if (!entry.is_regular_file() || entry.path().extension() != ".h")
             continue;
         const auto filename = entry.path().filename().string();

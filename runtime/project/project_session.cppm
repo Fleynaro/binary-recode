@@ -1423,6 +1423,26 @@ inline constexpr std::size_t maximum_decompile_all_source_file_page_size{1'000U}
 /// Limits one project-header coordinator page so task payloads and child-count queries stay bounded.
 inline constexpr std::size_t maximum_project_header_file_page_size{100U};
 
+/// Selects only generated global declaration shards and their root umbrella from the broad globals/ path index.
+[[nodiscard]] bool is_project_global_header_refresh_path(std::string_view relative_path) noexcept {
+    if (!relative_path.starts_with("globals/"))
+        return false;
+    const auto filename_start = relative_path.rfind('/') + 1U;
+    const auto filename = relative_path.substr(filename_start);
+    if (filename == "default.h")
+        return true;
+    constexpr std::string_view shard_prefix{"default_"};
+    constexpr std::string_view header_suffix{".h"};
+    if (!filename.starts_with(shard_prefix) || !filename.ends_with(header_suffix) ||
+        filename.size() <= shard_prefix.size() + header_suffix.size())
+        return false;
+    const auto index = filename.substr(shard_prefix.size(),
+                                       filename.size() - shard_prefix.size() - header_suffix.size());
+    return index.size() >= 4U && std::ranges::all_of(index, [](char value) {
+               return value >= '0' && value <= '9';
+           });
+}
+
 /// Identifies one shared project-header generation under the existing source-refresh coordinator.
 [[nodiscard]] std::string serialize_project_headers_parameters() {
     return R"({"scope":"project_headers"})";
@@ -6541,7 +6561,7 @@ private:
                         "Project-header refresh cannot pin the current generated-file catalog"));
                 const bool type_phase = state->phase == "types";
                 const auto page = query->generated_source_file_page(
-                    {.path_prefix = type_phase ? "types/" : "globals/default",
+                    {.path_prefix = type_phase ? "types/" : "globals/",
                      .after_path = state->path_cursor.empty()
                                        ? std::optional<std::string>{}
                                        : std::optional<std::string>{state->path_cursor},
@@ -6579,7 +6599,17 @@ private:
                 }
                 state->page_source_files.reserve(page->files.size());
                 for (const auto& file : page->files)
-                    state->page_source_files.emplace_back(file.id);
+                    if (type_phase || project_session_detail::is_project_global_header_refresh_path(file.relative_path))
+                        state->page_source_files.emplace_back(file.id);
+                if (state->page_source_files.empty()) {
+                    // A broad globals/ page can contain manual/source headers that the shared header task must
+                    // preserve. Advance its indexed cursor and let the next bounded page find generated shards.
+                    // If this was the last page, the following empty query performs the normal phase transition.
+                    state->path_cursor = page->next_after_path.value_or(std::string{});
+                    state->page_next_path_cursor.clear();
+                    span.result("unselected_global_headers_skipped");
+                    return yield(std::chrono::milliseconds{0});
+                }
                 state->page_next_path_cursor = page->next_after_path.value_or(std::string{});
                 state->page_has_more = page->has_more;
                 state->discovered_files += state->page_source_files.size();

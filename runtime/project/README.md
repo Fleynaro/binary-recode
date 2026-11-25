@@ -49,3 +49,14 @@ diagnostic. These choices preserve the canonical range and its artifact identity
 [`project_session.cppm`](project_session.cppm), the paired Ghidra reports in
 [`../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/`](../../tests/ghidra_analysis_oracle/data/report/analyzers_integration/),
 and the migration integration coverage in [`../rpc/tests/integration/backend_service_project_tests.cppm`](../rpc/tests/integration/backend_service_project_tests.cppm).
+
+Generated global declarations use the shared type namespace path policy below a sanitized PE-section folder, such as
+`recode/globals/data/<namespace>/default.h`; the root `globals/default.h` is an include-only umbrella. Each
+section/namespace group keeps stable 1,000-global shards (`default.h`, `default_0001.h`, and so on). The durable
+`project_headers` task reads `types/` and `globals/` through 100-path SQLite pages, selects the umbrella and generated
+numbered/default header names beneath section and namespace directories, and advances its cursor across other files
+without materializing the full catalog in RAM. An on-demand source-tree fallback persists the global currentness
+manifest after all selected global files are published. The migration and analysis integration tests verify the nested
+layout, umbrella, and manifest inventory.
+Development projects with the former flat global membership layout must be recreated or imported again through
+migration so the current generated-global manifest and physical source paths agree.

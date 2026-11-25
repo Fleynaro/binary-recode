@@ -576,7 +576,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
     }
 
     /// Versioned identity for the generated global-header cache manifest.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version{13};
+    static constexpr std::int64_t generated_global_header_manifest_schema_version{14};
 };
 
 } // namespace recode::runtime::rpc::service::source

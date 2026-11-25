@@ -507,11 +507,11 @@ public:
         return std::filesystem::path{"globals/default.h"};
     }
 
-    /// Maximum global declaration members in one default generated header shard.
+    /// Maximum global declaration members in one section/namespace generated header shard.
     static constexpr std::size_t default_global_file_member_limit{1000U};
 
-    /// Returns the stable path assigned to one append-only default global shard.
-    /// @param shard_index Zero selects the historical `globals/default.h` first shard.
+    /// Returns the historical root path used by the generated global index header.
+    /// @param shard_index Zero selects `globals/default.h`.
     /// @return A project-relative `.h` path whose index never depends on current symbol sorting.
     [[nodiscard]] static std::filesystem::path global_shard_relative_path(std::size_t shard_index) {
         if (shard_index == 0U)
@@ -622,8 +622,12 @@ public:
             normalized.erase(0U, absolute_prefix.size());
         if (!normalized.starts_with(global_prefix) || !normalized.ends_with(".h"))
             return std::nullopt;
-        const auto name = std::string_view{normalized}.substr(global_prefix.size(),
-                                                               normalized.size() - global_prefix.size() - 2U);
+        const std::filesystem::path relative{normalized};
+        if (relative.lexically_normal().generic_string() != normalized || relative.is_absolute() ||
+            relative.has_root_name() || relative.has_root_directory())
+            return std::nullopt;
+        const auto filename = relative.filename().generic_string();
+        const auto name = std::string_view{filename}.substr(0U, filename.size() - 2U);
         if (name == default_name)
             return 0U;
         if (!name.starts_with("default_") || name.size() <= std::string_view{"default_"}.size())
@@ -638,7 +642,8 @@ public:
 
     /// Matches the historical first generated global header.
     [[nodiscard]] static bool is_global_header_path(std::string_view path, std::string_view project_root) {
-        return global_shard_index_from_path(path, project_root) == std::optional<std::size_t>{0U};
+        auto normalized = generated_source_relative_path(std::string{path}, project_root);
+        return normalized && *normalized == global_header_relative_path().generic_string();
     }
 
     /// Finds and pins one cached artifact by its stable function-and-revision key.

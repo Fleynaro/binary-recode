@@ -472,6 +472,14 @@ TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices)
               std::optional<std::size_t>{0U});
     EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default_0027.h", ""),
               std::optional<std::size_t>{27U});
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "globals/pdata/engine/Player/default.h", ""),
+              std::optional<std::size_t>{0U});
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "globals/data/engine/Player/default_0027.h", ""),
+              std::optional<std::size_t>{27U});
+    EXPECT_FALSE(source::GeneratedSourceRepository::is_global_header_path(
+        "globals/pdata/engine/Player/default.h", ""));
     EXPECT_FALSE(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default.h.bak", ""));
 }
 

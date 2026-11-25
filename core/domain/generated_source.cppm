@@ -217,6 +217,28 @@ struct GeneratedTypeFunctionOwner final {
     return shortened;
 }
 
+/// Builds a section- and namespace-aligned header path for recovered globals.
+/// PE section names commonly include a leading dot; that marker is removed before the section becomes a directory.
+/// The same namespace sanitation and bounded-path policy used by generated type headers applies below that root.
+/// @param section_name PE section or mapped-region name containing the global.
+/// @param name_space Canonical C++ namespace of the global; empty selects `_global`.
+/// @param header_file_name Stable shard filename including its extension.
+/// @param stable_namespace_identity Stable namespace identity used by the bounded-path fallback.
+/// @return Portable path such as `globals/data/engine/Player/default.h`.
+[[nodiscard]] inline std::filesystem::path generated_source_global_header_relative_path(
+    std::string_view section_name, std::string_view name_space, std::string_view header_file_name,
+    std::string_view stable_namespace_identity) {
+    while (section_name.starts_with('.'))
+        section_name.remove_prefix(1U);
+    if (section_name.empty())
+        section_name = "_unmapped";
+    const auto section_component = generated_source_path_component(section_name);
+    const auto source_root = (std::filesystem::path{"globals"} / section_component).generic_string();
+    const auto namespace_components = generated_source_namespace_path(name_space);
+    return generated_source_type_header_relative_path(source_root, namespace_components, header_file_name,
+                                                      stable_namespace_identity);
+}
+
 /// Moves a function-definition declaration into the only generated type header that uses it, immediately before its
 /// owner. Shared signatures and signatures without an emitted owner keep their original file assignment and order.
 /// Empty headers remain in the namespace plan so import progress and planned file identities stay deterministic.
