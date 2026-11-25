@@ -405,21 +405,8 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
                   lowercase_drive_root + "/recode/types/pdb/Entity.h", project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
-    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(
-        lowercase_drive_root + "/recode/globals/default.h", project_root.generic_string()));
 #endif
 
-    const auto global_header =
-        project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();
-    EXPECT_EQ(source::GeneratedSourceRepository::global_header_relative_path().generic_string(), "globals/default.h");
-    EXPECT_TRUE(
-        source::GeneratedSourceRepository::is_global_header_path("globals/default.h", project_root.generic_string()));
-    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(global_header.generic_string(),
-                                                                         project_root.generic_string()));
-    auto windows_global_header = global_header.generic_string();
-    std::ranges::replace(windows_global_header, '/', '\\');
-    EXPECT_TRUE(
-        source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
     const auto type_header = project_root / "recode" / "types" / "pdb" / "Entity.h";
     EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(type_header.generic_string(),
                                                                            project_root.generic_string()),
@@ -464,11 +451,8 @@ TEST(RuntimeRpcGeneratedSourceRepository, UsesDllIdentityAsPerLibraryHeaderName)
 /// Verifies default global declarations use stable shard paths and normalized location lookup.
 TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices) {
     EXPECT_EQ(source::GeneratedSourceRepository::default_global_file_member_limit, 1000U);
-    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_relative_path(0U).generic_string(),
-              "globals/default.h");
-    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_relative_path(1U).generic_string(),
-              "globals/default_0001.h");
-    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("recode/globals/default.h", ""),
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "recode/globals/data/engine/Player/default.h", ""),
               std::optional<std::size_t>{0U});
     EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default_0027.h", ""),
               std::optional<std::size_t>{27U});
@@ -478,8 +462,9 @@ TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices)
     EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
                   "globals/data/engine/Player/default_0027.h", ""),
               std::optional<std::size_t>{27U});
-    EXPECT_FALSE(source::GeneratedSourceRepository::is_global_header_path(
-        "globals/pdata/engine/Player/default.h", ""));
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "globals/pdata/engine/Player/default.h", ""),
+              std::optional<std::size_t>{0U});
     EXPECT_FALSE(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default.h.bak", ""));
 }
 

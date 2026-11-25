@@ -1495,27 +1495,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                             "float4", "float8"})
         EXPECT_EQ(imported_type_header_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
             << "An imported Ghidra header must reuse the ReCode scalar alias without a duplicate: " << name;
-    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
-    std::ifstream global_umbrella_file{generated_root / "globals" / "default.h", std::ios::binary};
-    ASSERT_TRUE(global_umbrella_file.is_open());
-    const std::string global_umbrella_text{std::istreambuf_iterator<char>{global_umbrella_file},
-                                           std::istreambuf_iterator<char>{}};
-    global_umbrella_file.close();
-    EXPECT_NE(global_umbrella_text.find("#include \"globals/"), std::string::npos)
-        << "The root global header must include section/namespace declaration shards";
-    std::set<std::string> unique_global_umbrella_includes;
-    std::size_t global_umbrella_include_count{};
-    std::istringstream global_umbrella_lines{global_umbrella_text};
-    for (std::string line; std::getline(global_umbrella_lines, line);) {
-        if (!line.starts_with("#include \"globals/"))
-            continue;
-        ++global_umbrella_include_count;
-        EXPECT_TRUE(unique_global_umbrella_includes.insert(std::move(line)).second)
-            << "The global umbrella must include every nested declaration header once";
-    }
-    EXPECT_EQ(global_umbrella_include_count, unique_global_umbrella_includes.size());
-    EXPECT_EQ(global_umbrella_text.find("// <recode-global id=\""), std::string::npos)
-        << "The root global header is an include-only umbrella, not a declaration shard";
+    EXPECT_FALSE(std::filesystem::exists(generated_root / "globals" / "default.h"))
+        << "Globals are included from their declaration-owner files; no root umbrella is generated";
     std::string generated_global_text;
     std::size_t generated_global_shard_count{};
     std::size_t nested_global_shard_count{};
@@ -1622,7 +1603,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 14);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 15);
     const auto c_exit_declaration_position = generated_global_text.find("exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);

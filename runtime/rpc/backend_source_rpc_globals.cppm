@@ -436,20 +436,6 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     } while (after_path.has_value());
     std::ranges::sort(existing_headers, {}, &core::GeneratedSourceFile::relative_path);
 
-    for (const auto& file : existing_headers) {
-        const bool flat_root_shard =
-            file.relative_path == "globals/default.h" ||
-            (file.relative_path.starts_with("globals/default_") &&
-             file.relative_path.find('/', std::string_view{"globals/"}.size()) == std::string::npos);
-        if (flat_root_shard && std::ranges::any_of(file.members, [](const auto& member) {
-                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
-                       member.role == core::GeneratedSourceEntityRole::declaration;
-            }))
-            throw RpcError{-32001,
-                           "This development project uses the flat global-header layout. Create a new project or "
-                           "rerun migration to materialize globals with section and namespace folders."};
-    }
-
     // Older generated headers can outlive an evicted artifact. Rehydrate only their bounded member IDs, then
     // reconcile those layouts into the section/namespace groups below.
     std::map<std::string, GeneratedGlobalSymbol, std::less<>> recovered_global_symbols;
@@ -557,31 +543,11 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
 
     std::vector<core::GeneratedSourceFile> stale_layout_updates;
     std::vector<std::string> stale_layout_removals;
-    core::GeneratedSourceFile index_file;
-    bool index_file_changed{};
-    const auto index_path = GeneratedSourceRepository::global_header_relative_path().generic_string();
-    const auto existing_index = std::ranges::find(existing_headers, index_path,
-                                                  &core::GeneratedSourceFile::relative_path);
-    if (existing_index != existing_headers.end())
-        index_file = *existing_index;
-    else {
-        index_file.id = core::generated_source_file_identity(index_path).id;
-        index_file.relative_path = index_path;
-        index_file.kind = core::GeneratedSourceFileKind::header;
-        index_file_changed = true;
-    }
-    const auto original_index_members = index_file.members;
-    std::erase_if(index_file.members, [](const auto& member) {
-        return member.entity_kind == core::GeneratedSourceEntityKind::global &&
-               member.role == core::GeneratedSourceEntityRole::declaration;
-    });
-    index_file_changed = index_file_changed || index_file.members != original_index_members;
-
     for (const auto& [synthetic_index, file] : ownership->files_by_shard) {
         static_cast<void>(synthetic_index);
         const auto shard_index = GeneratedSourceRepository::global_shard_index_from_path(
             file.relative_path, context_.project_state.descriptor.rootPath);
-        if (!shard_index || file.relative_path == index_path)
+        if (!shard_index)
             continue;
         std::optional<GlobalGroupKey> selected_group;
         bool valid_group = !file.members.empty();
@@ -637,6 +603,39 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
                     member.role == core::GeneratedSourceEntityRole::declaration)
                     current_owners.try_emplace(member.entity_id, key, index);
 
+    // Keep user-moved globals in whichever generated file currently owns them. The common generated-source file
+    // index is authoritative for locations outside the default PE-section/namespace shard directories.
+    std::unordered_set<std::string> externally_owned_global_ids;
+    constexpr auto owner_page_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+    std::vector<core::GeneratedSourceFileMember> candidate_members;
+    candidate_members.reserve(owner_page_size);
+    const auto preserve_external_owners = [&](std::span<const core::GeneratedSourceFileMember> members) {
+        if (members.empty())
+            return;
+        const auto owners = query->generated_source_member_owners(
+            members);
+        if (!owners)
+            throw RpcError{-32001, "Unable to preserve moved global file owners: " + owners.error().message};
+        for (const auto& owner : *owners)
+            if (!GeneratedSourceRepository::global_shard_index_from_path(
+                    owner.relative_path, context_.project_state.descriptor.rootPath))
+                externally_owned_global_ids.emplace(owner.member.entity_id);
+    };
+    for (const auto& [key, group] : groups) {
+        static_cast<void>(key);
+        for (const auto* candidate : group.candidates) {
+            if (current_owners.contains(candidate->id))
+                continue;
+            candidate_members.push_back({core::GeneratedSourceEntityKind::global, candidate->id,
+                                          core::GeneratedSourceEntityRole::declaration});
+            if (candidate_members.size() == owner_page_size) {
+                preserve_external_owners(candidate_members);
+                candidate_members.clear();
+            }
+        }
+    }
+    preserve_external_owners(candidate_members);
+
     for (auto& [key, group] : groups) {
         std::map<std::size_t, std::size_t> counts;
         for (const auto& [index, file] : group.shards) {
@@ -659,7 +658,9 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
                 .is_alias = [&global_aliases](std::string_view id) {
                     return global_aliases.contains(std::string{id});
                 },
-                .has_indexed_owner = [&current_owners, &key](std::string_view id) {
+                .has_indexed_owner = [&current_owners, &externally_owned_global_ids, &key](std::string_view id) {
+                    if (externally_owned_global_ids.contains(std::string{id}))
+                        return true;
                     const auto owner = current_owners.find(id);
                     return owner != current_owners.end() && owner->second.first == key;
                 },
@@ -775,10 +776,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         }
     }
     std::ranges::sort(shard_paths);
-    index_file.order_mode = core::GeneratedSourceOrderMode::manual;
     std::vector<core::GeneratedSourceFile> files_to_persist;
-    if (index_file_changed)
-        files_to_persist.push_back(index_file);
     for (auto& [key, group] : groups) {
         static_cast<void>(key);
         for (const auto index : group.changed_shards)
@@ -787,30 +785,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     commit_file_batches(std::move(files_to_persist), {}, "section/namespace global shard assignments");
 
     std::vector<source::SourceTreeFile> result;
-    result.reserve(1U + shard_paths.size());
-    std::optional<core::SourceMaterializedFile> index_materialized;
-    if (materialize_outputs) {
-        core::SourceMaterializedFile output;
-        output.file_id = index_file.id;
-        output.source_identity = {index_file.id};
-        output.relative_path = index_path;
-        output.file_kind = core::GeneratedSourceFileKind::header;
-        output.generation = std::max<std::uint64_t>(1U, source_version());
-        output.project_revision = source_version();
-        output.readiness = core::SourceMaterializationReadiness::current;
-        output.dependency_coverage = core::SourceDependencyCoverage::complete;
-        output.content = source::GeneratedSourceTextBuilder::render_global_index_file(shard_paths);
-        for (const auto& [key, group] : groups) {
-            static_cast<void>(key);
-            for (const auto& [index, file] : group.shards) {
-                static_cast<void>(index);
-                output.included_source_files.emplace_back(file.id);
-            }
-        }
-        output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
-        index_materialized = std::move(output);
-    }
-    result.push_back({index_file, std::move(index_materialized), {}});
+    result.reserve(shard_paths.size());
     for (auto& [key, group] : groups) {
         static_cast<void>(key);
         for (const auto& [index, file] : group.shards) {
@@ -827,7 +802,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
             result.push_back({file, std::move(materialized), std::move(companions)});
         }
     }
-    std::ranges::sort(result.begin() + 1, result.end(), [](const auto& left, const auto& right) {
+    std::ranges::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
         return left.file.relative_path < right.file.relative_path;
     });
     return result;
@@ -2123,32 +2098,6 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             }
         }
 
-        if (file.relative_path == GeneratedSourceRepository::global_header_relative_path().generic_string()) {
-            std::optional<std::string> after_path;
-            do {
-                const auto page = query->generated_source_file_page({.path_prefix = "globals/",
-                                                                     .after_path = after_path,
-                                                                     .limit = 100U,
-                                                                     .kind = core::GeneratedSourceFileKind::header});
-                if (!page)
-                    throw RpcError{-32001, "Unable to resolve later global shards: " + page.error().message};
-                for (const auto& summary : page->files) {
-                    if (!GeneratedSourceRepository::global_shard_index_from_path(
-                            summary.relative_path, context_.project_state.descriptor.rootPath))
-                        continue;
-                    if (summary.relative_path == file.relative_path)
-                        continue;
-                    core::GeneratedSourceFile dependency;
-                    dependency.id = summary.id;
-                    dependency.relative_path = summary.relative_path;
-                    dependency.kind = core::GeneratedSourceFileKind::header;
-                    input.additional_include_file_ids.push_back(dependency.id);
-                    input.dependency_files.push_back(std::move(dependency));
-                }
-                after_path = page->next_after_path;
-            } while (after_path.has_value());
-        }
-
         apply_current_namespace_paths(input, query);
         prepare_span.attribute("recode.source.file.dependency_file_count",
                                static_cast<std::int64_t>(input.dependency_files.size()));
@@ -2840,36 +2789,6 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                                                                std::addressof(materialized),
                                                                queue_missing_function_artifacts, effective_metadata,
                                                                nullptr, std::addressof(companion_outputs)));
-    if (file.relative_path == source::GeneratedSourceRepository::global_header_relative_path().generic_string()) {
-        std::vector<std::string> later_shards;
-        std::vector<core::SourceFileIdentity> included_files;
-        std::optional<std::string> after_path;
-        do {
-            const auto page = query->generated_source_file_page({.path_prefix = "globals/",
-                                                                 .after_path = after_path,
-                                                                 .limit = 100U,
-                                                                 .kind = core::GeneratedSourceFileKind::header});
-            if (!page)
-                throw RpcError{-32001, "Unable to enumerate generated source headers: " + page.error().message};
-            for (const auto& summary : page->files)
-                if (source::GeneratedSourceRepository::global_shard_index_from_path(
-                        summary.relative_path, context_.project_state.descriptor.rootPath)) {
-                    later_shards.push_back(summary.relative_path);
-                    included_files.push_back({summary.id});
-                }
-            after_path = page->next_after_path;
-        } while (after_path.has_value());
-        std::erase_if(later_shards, [&](const std::string& path) {
-            return materialized.content.find("#include \"" + path + "\"") != std::string::npos;
-        });
-        if (!later_shards.empty()) {
-            materialized.content += "\n" + source::GeneratedSourceTextBuilder::render_global_index_file(later_shards);
-        }
-        for (auto& included : included_files)
-            if (std::ranges::find(materialized.included_source_files, included) ==
-                materialized.included_source_files.end())
-                materialized.included_source_files.push_back(std::move(included));
-    }
     materialized.content_digest = "sha256:" + core::sha256_digest_hex(materialized.content);
     publish_materialized_source_file(materialized);
     ArtifactChangeSet changes;

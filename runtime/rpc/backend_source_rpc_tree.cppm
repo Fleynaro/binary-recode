@@ -700,15 +700,12 @@ namespace recode::runtime::rpc::service {
                     std::ranges::sort(files, [](const auto& left, const auto& right) {
                         return left.file.relative_path < right.file.relative_path;
                     });
-                    if (all_files_exist && !files.empty() &&
-                        files.front().file.relative_path ==
-                            source::GeneratedSourceRepository::global_header_relative_path().generic_string()) {
+                    if (all_files_exist) {
                         span.attribute("recode.source.global_header.reused", true);
                         return files;
                     }
-                    // A valid on-disk manifest can outlive an incomplete legacy ownership index. Fall through to
-                    // the bounded section/namespace assignment path, which restores the index and preserves
-                    // append-only shard memberships within each group.
+                    // A valid on-disk manifest can outlive an incomplete ownership index. Fall through to the
+                    // bounded section/namespace assignment path, which restores shard memberships.
                 }
                 // The source-tree request only renders cached analysis facts; missing functions belong to the
                 // queue.

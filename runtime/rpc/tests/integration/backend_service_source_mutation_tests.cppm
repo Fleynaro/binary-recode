@@ -1138,8 +1138,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     const auto original_definition_path = global_before.at("definitionPath").string();
     ASSERT_FALSE(original_path.empty());
     ASSERT_FALSE(original_definition_path.empty());
-    const std::string moved_path{"globals/custom/engine_state.h"};
-    const std::string moved_definition_path{"globals/custom/engine_state.cpp"};
+    const std::string moved_path{"shared/globals/engine_state.h"};
     const auto location_params = [&](std::string_view path) {
         return object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "declaration"},
                        {"relativePath", std::string{path}}});
@@ -1163,6 +1162,9 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     const auto moved = service().handle("source/entity/location/set", location_params(moved_path));
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               moved_path) << moved.stringify();
+    static_cast<void>(service().handle("source/tree", object({})));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
+              moved_path) << "Source-tree regeneration must keep a user-moved global in its current owner file";
     const auto new_global_file = project_root_ / "recode" / std::filesystem::path{moved_path};
     const auto old_global_file = project_root_ / "recode" / std::filesystem::path{original_path};
     std::ifstream new_global_input{new_global_file, std::ios::binary};
@@ -1210,28 +1212,6 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         return file.is_string() && file.string() == function_file->at("relativePath").string();
     })) << moved.stringify();
 
-    const auto moved_definition = service().handle(
-        "source/entity/location/set",
-        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
-                {"relativePath", moved_definition_path}}));
-    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
-                  .at("definitionPath").string(),
-              moved_definition_path) << moved_definition.stringify();
-    const auto new_definition_file = project_root_ / "recode" / moved_definition_path;
-    std::ifstream new_definition_input{new_definition_file, std::ios::binary};
-    ASSERT_TRUE(new_definition_input) << new_definition_file.string();
-    const std::string new_definition_text{std::istreambuf_iterator<char>{new_definition_input},
-                                          std::istreambuf_iterator<char>{}};
-    EXPECT_NE(new_definition_text.find(global_marker), std::string::npos) << new_definition_text;
-    new_definition_input.close();
-
-    const auto restored_definition = service().handle(
-        "source/entity/location/set",
-        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
-                {"relativePath", original_definition_path}}));
-    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
-                  .at("definitionPath").string(),
-              original_definition_path) << restored_definition.stringify();
     const auto restored = service().handle("source/entity/location/set", location_params(original_path));
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               original_path);
@@ -1798,7 +1778,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         std::ifstream generated_source(referenced_file->at("absolutePath").string(), std::ios::binary);
         ASSERT_TRUE(generated_source) << "Unable to read generated source for " << function_name;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
-        EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos) << source;
+        EXPECT_NE(source.find("#include \"" + global_file->at("relativePath").string() + "\""), std::string::npos)
+            << source;
         EXPECT_NE(source.find(cleaned_renamed_global_name), std::string::npos) << source;
         EXPECT_EQ(source.find(original_name), std::string::npos) << source;
         const auto updated_map =

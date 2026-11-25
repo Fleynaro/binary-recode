@@ -501,24 +501,8 @@ public:
         return normalized;
     }
 
-    /// Returns the stable project-relative path of the generated global header.
-    /// @return Relative path shared by source-tree publication and source-map requests.
-    [[nodiscard]] static std::filesystem::path global_header_relative_path() {
-        return std::filesystem::path{"globals/default.h"};
-    }
-
     /// Maximum global declaration members in one section/namespace generated header shard.
     static constexpr std::size_t default_global_file_member_limit{1000U};
-
-    /// Returns the historical root path used by the generated global index header.
-    /// @param shard_index Zero selects `globals/default.h`.
-    /// @return A project-relative `.h` path whose index never depends on current symbol sorting.
-    [[nodiscard]] static std::filesystem::path global_shard_relative_path(std::size_t shard_index) {
-        if (shard_index == 0U)
-            return global_header_relative_path();
-        return std::filesystem::path{"globals"} /
-               ("default_" + std::format("{:04}", shard_index) + ".h");
-    }
 
     /// Returns the persisted source-version manifest that permits generated functions to be reused on startup.
     /// @return Relative hidden metadata path below `recode/`.
@@ -551,8 +535,6 @@ public:
                 return false;
             const auto& recorded_functions = manifest.at("functions").array();
             if (recorded_functions.size() != functions.size())
-                return false;
-            if (!std::filesystem::is_regular_file(generated_root / global_header_relative_path()))
                 return false;
             for (std::size_t index = 0U; index < functions.size(); ++index) {
                 const auto& function = functions[index];
@@ -638,12 +620,6 @@ public:
         if (error != std::errc{} || end != digits.data() + digits.size() || index == 0U)
             return std::nullopt;
         return index;
-    }
-
-    /// Matches the historical first generated global header.
-    [[nodiscard]] static bool is_global_header_path(std::string_view path, std::string_view project_root) {
-        auto normalized = generated_source_relative_path(std::string{path}, project_root);
-        return normalized && *normalized == global_header_relative_path().generic_string();
     }
 
     /// Finds and pins one cached artifact by its stable function-and-revision key.

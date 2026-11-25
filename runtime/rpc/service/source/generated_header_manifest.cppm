@@ -119,7 +119,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
     };
 
     /// Builds a bounded-memory inventory signature for previously published generated headers.
-    /// @param generated_root Project `recode/` directory containing `types/` and `globals/default.h`.
+    /// @param generated_root Project `recode/` directory containing generated `types/` and `globals/` files.
     /// @return Signature when the existing inventory is complete and readonly; otherwise no reusable inventory.
     [[nodiscard]] static std::optional<GeneratedHeaderInventorySignature>
     generated_header_inventory_signature(const std::filesystem::path& generated_root) {
@@ -196,8 +196,35 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                     return std::nullopt;
             }
         }
-        if (!add_file(generated_root / GeneratedSourceRepository::global_header_relative_path()))
+        const auto globals_root = generated_root / "globals";
+        const bool globals_exist = std::filesystem::exists(globals_root, directory_error);
+        if (directory_error)
             return std::nullopt;
+        if (globals_exist) {
+            if (!std::filesystem::is_directory(globals_root, directory_error) || directory_error)
+                return std::nullopt;
+            std::filesystem::recursive_directory_iterator iterator{
+                globals_root, std::filesystem::directory_options::skip_permission_denied, directory_error};
+            if (directory_error)
+                return std::nullopt;
+            const std::filesystem::recursive_directory_iterator end;
+            while (iterator != end) {
+                const auto path = iterator->path();
+                std::error_code status_error;
+                const auto status = iterator->symlink_status(status_error);
+                if (status_error)
+                    return std::nullopt;
+                if (std::filesystem::is_symlink(status)) {
+                    if (std::filesystem::is_directory(status))
+                        iterator.disable_recursion_pending();
+                } else if (std::filesystem::is_regular_file(status) && path.extension() == ".h" && !add_file(path)) {
+                    return std::nullopt;
+                }
+                iterator.increment(directory_error);
+                if (directory_error)
+                    return std::nullopt;
+            }
+        }
         return result;
     }
 
@@ -337,7 +364,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
             if (error)
                 return std::nullopt;
         }
-        if (error || generated_global_files.empty())
+        if (error)
             return std::nullopt;
         std::ranges::sort(generated_global_files);
         std::uint64_t fingerprint{14695981039346656037ULL};
@@ -367,18 +394,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
     reusable_global_header_manifest(const std::filesystem::path& project_root, std::string_view project_id,
                                     std::uint64_t source_version) {
         const auto marker_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
-        const auto header_path =
-            project_root / "recode" / GeneratedSourceRepository::global_header_relative_path();
         std::error_code error;
-        const auto header_status = std::filesystem::symlink_status(header_path, error);
-        if (error || std::filesystem::is_symlink(header_status) || !std::filesystem::is_regular_file(header_status))
-            return std::nullopt;
-        const auto header_size = std::filesystem::file_size(header_path, error);
-        if (error)
-            return std::nullopt;
-        const auto header_modified = std::filesystem::last_write_time(header_path, error);
-        if (error)
-            return std::nullopt;
         const auto inventory = generated_global_header_inventory_signature(project_root / "recode");
         if (!inventory)
             return std::nullopt;
@@ -398,8 +414,6 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
             const auto* stored_project = marker.find("projectId");
             const auto* stored_root = marker.find("projectRoot");
             const auto* stored_source_version = marker.find("sourceVersion");
-            const auto* stored_header_size = marker.find("headerSize");
-            const auto* stored_header_modified = marker.find("headerModified");
             const auto* stored_global_count = marker.find("globalCount");
             const auto* stored_inventory_fingerprint = marker.find("inventoryFingerprint");
             const auto* stored_file_count = marker.find("fileCount");
@@ -408,10 +422,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                 !stored_project->is_string() || stored_project->string() != project_id || stored_root == nullptr ||
                 !stored_root->is_string() || stored_root->string() != project_root.generic_string() ||
                 stored_source_version == nullptr || !stored_source_version->is_string() ||
-                stored_source_version->string() != std::to_string(source_version) || stored_header_size == nullptr ||
-                !stored_header_size->is_string() || stored_header_size->string() != std::to_string(header_size) ||
-                stored_header_modified == nullptr || !stored_header_modified->is_string() ||
-                stored_header_modified->string() != std::to_string(header_modified.time_since_epoch().count()) ||
+                stored_source_version->string() != std::to_string(source_version) ||
                 stored_global_count == nullptr || !stored_global_count->is_integer() ||
                 stored_global_count->integer() < 0 || stored_inventory_fingerprint == nullptr ||
                 !stored_inventory_fingerprint->is_string() ||
@@ -496,11 +507,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                                                       std::string_view project_id,
                                                       std::uint64_t latest_source_file_revision) {
         const auto marker_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
-        const auto header_path = project_root / "recode" / GeneratedSourceRepository::global_header_relative_path();
         std::error_code error;
-        const auto header_status = std::filesystem::symlink_status(header_path, error);
-        if (error || std::filesystem::is_symlink(header_status) || !std::filesystem::is_regular_file(header_status))
-            return std::nullopt;
         const auto marker_size = std::filesystem::file_size(marker_path, error);
         if (error || marker_size > 64U * 1024U)
             return std::nullopt;
@@ -545,15 +552,6 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                                                              std::string_view project_id, std::uint64_t source_version,
                                                              std::size_t global_count) {
         const auto marker_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
-        const auto header_path =
-            project_root / "recode" / GeneratedSourceRepository::global_header_relative_path();
-        std::error_code error;
-        const auto header_size = std::filesystem::file_size(header_path, error);
-        if (error)
-            return false;
-        const auto header_modified = std::filesystem::last_write_time(header_path, error);
-        if (error)
-            return false;
         const auto inventory = generated_global_header_inventory_signature(project_root / "recode");
         if (!inventory)
             return false;
@@ -561,8 +559,6 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
                                     {"projectId", std::string{project_id}},
                                     {"projectRoot", project_root.generic_string()},
                                     {"sourceVersion", std::to_string(source_version)},
-                                    {"headerSize", std::to_string(header_size)},
-                                    {"headerModified", std::to_string(header_modified.time_since_epoch().count())},
                                     {"inventoryFingerprint", std::to_string(inventory->first)},
                                     {"fileCount", static_cast<std::int64_t>(inventory->second)},
                                     {"globalCount", static_cast<std::int64_t>(global_count)}});
@@ -576,7 +572,7 @@ public:    /// Bumped whenever generated header rendering changes in a way that 
     }
 
     /// Versioned identity for the generated global-header cache manifest.
-    static constexpr std::int64_t generated_global_header_manifest_schema_version{14};
+    static constexpr std::int64_t generated_global_header_manifest_schema_version{15};
 };
 
 } // namespace recode::runtime::rpc::service::source

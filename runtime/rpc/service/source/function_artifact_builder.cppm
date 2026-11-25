@@ -2008,10 +2008,9 @@ public:
         std::set<std::string> global_headers;
         for (const auto& global : artifact.globals) {
             const auto published_header = context.global_file_path ? context.global_file_path(global) : std::nullopt;
-            global_headers.emplace(published_header.value_or("globals/default.h"));
+            if (published_header && !published_header->empty())
+                global_headers.emplace(*published_header);
         }
-        if (has_scoped_msvc_global)
-            global_headers.emplace("globals/default.h");
         source_request.global_header_paths.assign(global_headers.begin(), global_headers.end());
         source_request.maximum_source_bytes = 64U * 1024U * 1024U;
         source_request.maximum_output_bytes = 72U * 1024U * 1024U;

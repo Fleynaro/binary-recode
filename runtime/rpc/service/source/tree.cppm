@@ -427,8 +427,6 @@ public:
                     active_global_definition_paths.emplace(definition_path.generic_string());
             }
         }
-        if (!active_global_paths.contains(GeneratedSourceRepository::global_header_relative_path().generic_string()))
-            throw RpcError{-32001, "Global source preparation omitted the default global-header path"};
         // Reconcile only reserved generated default-shard names. Other custom headers in `globals/` remain owned by
         // generic source-file layouts and may share declarations with types/functions.
         std::filesystem::recursive_directory_iterator global_iterator{globals_root, error};
@@ -458,7 +456,6 @@ public:
             if (GeneratedSourceRepository::remove_generated_file(path))
                 removed_files.emplace_back(relative_path);
         }
-        bool default_global_file_reused{};
         for (std::size_t index = 0U; index < global_files.size(); ++index) {
             const auto& file = global_files[index];
             const auto& record = file.file;
@@ -468,9 +465,6 @@ public:
                 error.clear();
             if (error)
                 throw RpcError{-32001, "Unable to inspect generated global source: " + error.message()};
-            if (index == 0U && record.relative_path ==
-                                   GeneratedSourceRepository::global_header_relative_path().generic_string())
-                default_global_file_reused = context.global_files_are_current && existed;
             if (!context.global_files_are_current || !existed) {
                 if (!file.materialized)
                     throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
@@ -529,7 +523,6 @@ public:
         // A separate callback makes the dependency barrier explicit: global .cpp definitions must be durable
         // before address-backed MASM section artifacts are queued.
         context.global_sources_published(global_files);
-        span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);
         const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                  std::chrono::steady_clock::now() - global_stage_started_at)
                                                  .count();

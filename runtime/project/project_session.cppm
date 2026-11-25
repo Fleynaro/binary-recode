@@ -3545,7 +3545,7 @@ public:
 
     /// Registers the source-layer prerequisite that materializes shared headers before queued functions can include
     /// them.
-    /// @param publisher Backend source service that writes current type headers and `globals/default.h` from SQLite.
+    /// @param publisher Backend source service that writes current type and global declaration-owner headers.
     /// @post The initial decompilation pass cannot begin before this callback has completed successfully.
     void set_generated_project_headers_publisher(GeneratedProjectHeadersPublisher publisher) {
         std::scoped_lock lock{generated_source_task_publisher_mutex_};
