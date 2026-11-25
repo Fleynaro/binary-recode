@@ -397,6 +397,10 @@ private:
                 normalized_mnemonic = std::string{operation};
             }
         }
+        // Disassemblers commonly spell the one-byte breakpoint opcode as INT3; MASM accepts it as INT 3.
+        // Keeping the alias conversion here preserves the real instruction instead of emitting raw bytes.
+        if (normalized_mnemonic == "INT3")
+            return "INT 3";
         if (local_branch_target && instruction.branch_target &&
             (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
              is_conditional_branch(normalized_mnemonic)))

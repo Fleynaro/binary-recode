@@ -4,13 +4,33 @@ setlocal
 rem The dot prevents the quoted -S path from ending in a backslash, which CMD/CRT would treat as escaping the closing quote.
 set "BUILD_SOURCE=%~dp0."
 set "BUILD_BINARY=%~dp0.cmake-readonly-sources"
+set "MATERIALIZED_ROOT=%~dp0.."
+set "MASM_ENTRY_TEMPLATE=%MATERIALIZED_ROOT%\sdk\patch\recode_materialized_entry.asm"
+set "MASM_ENTRY_SOURCE=%MATERIALIZED_ROOT%\asm\recode_materialized_entry.asm"
+
+if not exist "%MASM_ENTRY_TEMPLATE%" (
+    echo ERROR: The read-only MASM fallback entry template is missing: "%MASM_ENTRY_TEMPLATE%"
+    exit /b 1
+)
+if not exist "%MATERIALIZED_ROOT%\asm" mkdir "%MATERIALIZED_ROOT%\asm"
+if not exist "%MASM_ENTRY_SOURCE%" (
+    copy /y "%MASM_ENTRY_TEMPLATE%" "%MASM_ENTRY_SOURCE%" >nul
+    if errorlevel 1 (
+        echo ERROR: Unable to stage the fallback entry under recode/asm.
+        exit /b 1
+    )
+)
+fc /b "%MASM_ENTRY_TEMPLATE%" "%MASM_ENTRY_SOURCE%" >nul
+if errorlevel 1 (
+    echo ERROR: Existing recode/asm/recode_materialized_entry.asm differs from the SDK fallback entry; it was not overwritten.
+    exit /b 1
+)
 
 cmake -S "%BUILD_SOURCE%" -B "%BUILD_BINARY%" -G "Visual Studio 18 2026" -A x64 -DRECODE_BUILD_READONLY_SOURCES_ONLY=ON
 if errorlevel 1 exit /b %errorlevel%
 
-cmake --build "%BUILD_BINARY%" --config Release --target ReCodeMaterializedSources ReCodeImportedApiFixture --parallel 4 -- /verbosity:quiet
+cmake --build "%BUILD_BINARY%" --config Release --target ReCodeMaterializedSources --parallel 4 -- /verbosity:quiet
 if errorlevel 1 exit /b %errorlevel%
 
 echo Built "%BUILD_SOURCE%\bin\ReCodeMaterializedSources.exe"
-echo Built "%BUILD_SOURCE%\bin\ReCodeImportedApiFixture.exe"
 exit /b 0

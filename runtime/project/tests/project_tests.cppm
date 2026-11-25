@@ -1722,14 +1722,14 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     const auto queued = session->enqueue_masm_data_section_generation(expected_revision);
     ASSERT_TRUE(queued.has_value()) << (queued ? "" : queued.error().message);
     EXPECT_EQ(*queued, expected_sections);
-    const auto lane = session->runtime_task_queue()->configuration("masm_data_sections");
+    const auto lane = session->runtime_task_queue()->configuration("masm_generation");
     ASSERT_TRUE(lane.has_value()) << (lane ? "" : lane.error().message);
     EXPECT_EQ(lane->concurrency_limit, 1U);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     std::vector<recode::runtime::task_queue::TaskPageRecord> tasks;
     while (std::chrono::steady_clock::now() < deadline) {
-        const auto page = session->runtime_task_queue()->list("masm_data_sections", 0, 500U);
+        const auto page = session->runtime_task_queue()->list("masm_generation", 0, 500U);
         ASSERT_TRUE(page.has_value()) << (page ? "" : page.error().message);
         tasks = *page;
         const auto complete = std::ranges::count_if(tasks, [](const auto& task) {

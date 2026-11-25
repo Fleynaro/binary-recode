@@ -569,7 +569,9 @@ public:
                                                                         : "READ WRITE ALIAS(\".data\") 'DATA'\n");
         if (!assembly.append(segment_name))
             return output_limit_error();
-        if (!assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n"))
+        // Function companions use this stable public anchor for image VAs whose Listing reference was not indexed.
+        if (!assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
+            !assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n"))
             return output_limit_error();
         std::size_t cursor{};
         auto symbol_position = symbols_at.begin();

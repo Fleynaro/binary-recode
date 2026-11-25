@@ -222,9 +222,11 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_DEFINITION_CANDIDATES CONFIGURE_DEP
     "${RECODE_MATERIALIZED_ROOT}/globals/*.cpp"
 )
 file(GLOB_RECURSE RECODE_MATERIALIZED_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/asm/*.asm"
     "${RECODE_MATERIALIZED_ROOT}/functions/*.asm"
     "${RECODE_MATERIALIZED_ROOT}/classes/*.asm"
     "${RECODE_MATERIALIZED_ROOT}/globals/*.asm"
+    "${RECODE_MATERIALIZED_ROOT}/types/*.asm"
 )
 file(GLOB RECODE_MATERIALIZED_AGGREGATE_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/functions.asm"
@@ -339,17 +341,45 @@ endif()
 message(STATUS
     "Selected ${RECODE_MATERIALIZED_FILE_COUNT} read-only .h/.cpp/.asm files for ${RECODE_MATERIALIZED_MODE} mode.")
 
-# Keep a declaration-only target available for explicit header checks while also making selected headers part of the
-# executable build so the default .exe command validates every header requested by the JSON settings.
-add_library(ReCodeMaterializedHeaders OBJECT
-    ${RECODE_MATERIALIZED_HEADER_SOURCES}
-)
-set_target_properties(ReCodeMaterializedHeaders PROPERTIES EXCLUDE_FROM_ALL TRUE)
-target_compile_features(ReCodeMaterializedHeaders PRIVATE cxx_std_23)
-target_compile_definitions(ReCodeMaterializedHeaders PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(ReCodeMaterializedHeaders PRIVATE /bigobj)
-target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALIZED_ROOT}")
-set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
+set(RECODE_MATERIALIZED_HAS_CXX_SOURCES FALSE)
+if(RECODE_MATERIALIZED_FUNCTION_SOURCES OR RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES OR
+    RECODE_MATERIALIZED_HEADER_SOURCES)
+    set(RECODE_MATERIALIZED_HAS_CXX_SOURCES TRUE)
+endif()
+set(RECODE_MATERIALIZED_ASM_ONLY FALSE)
+set(RECODE_MATERIALIZED_ENTRY_SOURCE "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp")
+if(RECODE_MATERIALIZED_ASM_SOURCES AND NOT RECODE_MATERIALIZED_HAS_CXX_SOURCES)
+    # An ASM-only selection still needs the same missing-main fallback as the mixed C++ target. The build script
+    # stages it under recode/asm so the manifest selects it with the other permitted assembly sources.
+    set(RECODE_MATERIALIZED_ASM_ONLY TRUE)
+    set(RECODE_MATERIALIZED_ENTRY_SOURCE "${RECODE_MATERIALIZED_ROOT}/asm/recode_materialized_entry.asm")
+    if(NOT EXISTS "${RECODE_MATERIALIZED_ENTRY_SOURCE}")
+        message(FATAL_ERROR "The MASM-only manifest build requires the staged recode/asm/recode_materialized_entry.asm fallback.")
+    endif()
+    if(NOT "${RECODE_MATERIALIZED_ENTRY_SOURCE}" IN_LIST RECODE_MATERIALIZED_ASM_SOURCES)
+        message(FATAL_ERROR "The MASM-only manifest must select recode/asm/recode_materialized_entry.asm; no implicit ASM sources are added.")
+    endif()
+    message(STATUS "Materialized source selection is MASM-only; the executable will compile no .h or .cpp files.")
+endif()
+set(RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES "${RECODE_MATERIALIZED_ENTRY_SOURCE}")
+if(RECODE_MATERIALIZED_ASM_ONLY)
+    # The MASM fallback is already present in the manifest-selected ASM source list.
+    set(RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES "")
+endif()
+
+# Header checks are optional and absent in MASM-only mode. Avoid creating an empty object library when the manifest
+# selects only implementations.
+if(RECODE_MATERIALIZED_HEADER_SOURCES)
+    add_library(ReCodeMaterializedHeaders OBJECT
+        ${RECODE_MATERIALIZED_HEADER_SOURCES}
+    )
+    set_target_properties(ReCodeMaterializedHeaders PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    target_compile_features(ReCodeMaterializedHeaders PRIVATE cxx_std_23)
+    target_compile_definitions(ReCodeMaterializedHeaders PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(ReCodeMaterializedHeaders PRIVATE /bigobj)
+    target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALIZED_ROOT}")
+    set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
+endif()
 
 # Global headers contain declarations; their generated definition translation units are compiled and linked once.
 if(RECODE_MATERIALIZED_ASM_SOURCES)
@@ -361,7 +391,7 @@ add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
     ${RECODE_MATERIALIZED_ASM_SOURCES}
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
-    "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
+    ${RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES}
 )
 add_executable(ReCodeImportedApiFixture "${CMAKE_CURRENT_LIST_DIR}/imported_api_compile_fixture.cpp")
 target_compile_features(ReCodeImportedApiFixture PRIVATE cxx_std_23)
@@ -401,10 +431,12 @@ if(RECODE_RUNNABLE_ENTRY_SOURCE)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
 endif()
-target_compile_features(ReCodeMaterializedSources PRIVATE cxx_std_23)
-target_compile_definitions(ReCodeMaterializedSources PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(ReCodeMaterializedSources PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
-target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
+if(RECODE_MATERIALIZED_HAS_CXX_SOURCES)
+    target_compile_features(ReCodeMaterializedSources PRIVATE cxx_std_23)
+    target_compile_definitions(ReCodeMaterializedSources PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(ReCodeMaterializedSources PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
+    target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
+endif()
 target_link_libraries(ReCodeMaterializedSources PRIVATE user32 ntdll)
 # Recovered functions can include implementations of CRT entry points from the original binary. A static CRT
 # would pull its own objects with the same strong symbols into this validation executable; use the DLL runtime for
@@ -413,7 +445,17 @@ target_link_libraries(ReCodeMaterializedSources PRIVATE user32 ntdll)
 # non-executed compile-validation image; normal source and header diagnostics remain errors.
 set_property(TARGET ReCodeMaterializedSources PROPERTY MSVC_RUNTIME_LIBRARY
     "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-target_link_options(ReCodeMaterializedSources PRIVATE /FORCE:MULTIPLE)
+if(RECODE_MATERIALIZED_ASM_ONLY)
+    # MASM objects do not carry the CRT default-library directive that a C++ object normally contributes. Select the
+    # target's dynamic CRT explicitly so its normal startup reaches a recovered main or the fallback shim. Duplicate
+    # definitions remain hard link errors in this mode; forcing an image would conceal real symbol conflicts.
+    target_link_options(ReCodeMaterializedSources PRIVATE
+        "$<$<CONFIG:Debug>:/DEFAULTLIB:MSVCRTD>"
+        "$<$<NOT:$<CONFIG:Debug>>:/DEFAULTLIB:MSVCRT>")
+else()
+    # Mixed read-only source builds may define CRT identities already provided by the selected dynamic runtime.
+    target_link_options(ReCodeMaterializedSources PRIVATE /FORCE:MULTIPLE)
+endif()
 set_property(TARGET ReCodeMaterializedSources PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
 # Recovered function TUs share native aliases and the generated IAT adapter through one MSVC precompiled header.
@@ -424,12 +466,18 @@ foreach(common_header "types/builtins.h" "types/ghidra/_root/typedefs.h")
         file(APPEND "${RECODE_MATERIALIZED_FUNCTION_PCH}" "#include \"${common_header}\"\n")
     endif()
 endforeach()
-target_precompile_headers(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_FUNCTION_PCH}")
-set_source_files_properties(${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
-    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(RECODE_MATERIALIZED_HAS_CXX_SOURCES)
+    target_precompile_headers(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_FUNCTION_PCH}")
+endif()
+if(RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES)
+    set_source_files_properties(${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 set_source_files_properties(${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-set_source_files_properties(${RECODE_MATERIALIZED_ASM_SOURCES} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(RECODE_MATERIALIZED_ASM_SOURCES)
+    set_source_files_properties(${RECODE_MATERIALIZED_ASM_SOURCES} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 set_target_properties(ReCodeMaterializedSources PROPERTIES
     OUTPUT_NAME ReCodeMaterializedSources
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"

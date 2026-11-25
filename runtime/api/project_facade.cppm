@@ -162,6 +162,11 @@ public:
         session_->set_generated_source_file_task_publisher(std::move(publisher));
     }
 
+    /// Registers the source-layer callback used after coordinated C++ publication to regenerate one MASM companion.
+    void set_generated_masm_companion_task_publisher(project::GeneratedMasmCompanionTaskPublisher publisher) {
+        session_->set_generated_masm_companion_task_publisher(std::move(publisher));
+    }
+
     /// Registers streaming publication for standalone MASM data-section regeneration tasks.
     void set_generated_masm_data_section_task_publisher(
         project::GeneratedMasmDataSectionTaskPublisher publisher) {

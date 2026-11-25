@@ -36,7 +36,15 @@ namespace recode::runtime::rpc::service {
 }
 
 [[nodiscard]] std::optional<core::FunctionSignature>
-BackendSourceRpcService::function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source, std::shared_ptr<const core::contracts::IProjectQuery> project_query, const SourceProjectMetadata* metadata, bool prefer_source_signature, bool has_hidden_return_parameter) const {
+BackendSourceRpcService::function_signature_for_source(
+    const core::FunctionSnapshot& function, std::string_view source,
+    std::shared_ptr<const core::contracts::IProjectQuery> project_query, const SourceProjectMetadata* metadata,
+    bool prefer_source_signature, bool has_hidden_return_parameter, std::string* declaration_name,
+    bool* declaration_has_c_linkage) const {
+    if (declaration_name != nullptr)
+        declaration_name->clear();
+    if (declaration_has_c_linkage != nullptr)
+        *declaration_has_c_linkage = false;
     const auto signature_has_weak_origin = [](const core::FunctionSignature& signature) {
         // Persisted source priority treats only user and imported/PDB signatures as authoritative. Any other
         // origin, including archive snapshots, can be a stale or partial prototype and may be repaired from the
@@ -137,6 +145,11 @@ BackendSourceRpcService::function_signature_for_source(const core::FunctionSnaps
         throw RpcError{-32000, "Unable to recover generated function signature: " + recovered.error().message};
     if (!recovered->has_value())
         return function.signature;
+
+    if (declaration_name != nullptr)
+        *declaration_name = recovered->value().declaration_name;
+    if (declaration_has_c_linkage != nullptr)
+        *declaration_has_c_linkage = recovered->value().c_linkage;
 
     auto recovered_signature = std::move(recovered->value().signature);
     if (may_recover_from_native_source && function.signature) {

@@ -301,6 +301,7 @@ public:
         std::size_t parentheses{};
         std::size_t brackets{};
         std::size_t braces{};
+        std::size_t template_arguments{};
         const auto append_segment = [&](std::size_t end) -> bool {
             const auto segment = trim_view(parameters.substr(segment_start, end - segment_start));
             if (segment.empty())
@@ -342,8 +343,15 @@ public:
                         return std::nullopt;
                     --braces;
                     break;
+                case '<':
+                    ++template_arguments;
+                    break;
+                case '>':
+                    if (template_arguments > 0U)
+                        --template_arguments;
+                    break;
                 case ',':
-                    if (parentheses == 0U && brackets == 0U && braces == 0U) {
+                    if (parentheses == 0U && brackets == 0U && braces == 0U && template_arguments == 0U) {
                         if (!append_segment(index))
                             return std::nullopt;
                         segment_start = index + 1U;
@@ -353,7 +361,8 @@ public:
                     break;
             }
         }
-        if (parentheses != 0U || brackets != 0U || braces != 0U || !append_segment(parameters.size()))
+        if (parentheses != 0U || brackets != 0U || braces != 0U || template_arguments != 0U ||
+            !append_segment(parameters.size()))
             return std::nullopt;
         return result;
     }

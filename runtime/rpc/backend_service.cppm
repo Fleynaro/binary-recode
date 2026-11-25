@@ -3079,9 +3079,13 @@ private:
         // Decompile tasks own artifacts; source bytes are published by one-file regeneration tasks.
         project_state_.facade->set_generated_source_file_task_publisher(
             [this](const auto& identity, auto revision, std::string_view fingerprint,
-                   auto source_cache_generation_id, std::stop_token stop) {
+                   auto source_cache_generation_id, bool defer_masm_companion, std::stop_token stop) {
                 return source_rpc_.regenerate_source_file(identity, revision, fingerprint,
-                                                          source_cache_generation_id, stop);
+                                                          source_cache_generation_id, defer_masm_companion, stop);
+            });
+        project_state_.facade->set_generated_masm_companion_task_publisher(
+            [this](const auto& identity, auto revision, std::string_view fingerprint, std::stop_token stop) {
+                return source_rpc_.regenerate_masm_companion(identity, revision, fingerprint, stop);
             });
         project_state_.facade->set_generated_masm_data_section_task_publisher(
             [this](const core::MemoryRegion& region, std::string_view artifact_name, auto revision,

@@ -654,7 +654,9 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     span.result("bounded_page_invalidated");
 }
 
-[[nodiscard]] core::Result<void> BackendSourceRpcService::regenerate_source_file(const core::SourceFileIdentity& identity, std::uint64_t requested_revision, std::string_view input_fingerprint, std::uint64_t source_cache_generation_id, std::stop_token stop) {
+[[nodiscard]] core::Result<void> BackendSourceRpcService::regenerate_source_file(
+    const core::SourceFileIdentity& identity, std::uint64_t requested_revision, std::string_view input_fingerprint,
+    std::uint64_t source_cache_generation_id, bool defer_masm_companion, std::stop_token stop) {
     telemetry::Span span{"source.file.task_regenerate", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
@@ -713,6 +715,7 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
             return {};
         }
         const ScopedSourceArtifactCacheGeneration cache_generation_scope{source_cache_generation_id};
+        const ScopedMasmCompanionDeferral masm_deferral_scope{defer_masm_companion};
         publish_current_generated_source_file(selected->value(), false, type_metadata.get());
         // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
         // Re-mark function members after the file and its dependency snapshot are both current; this also covers
@@ -745,6 +748,130 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
                                                   "Unable to regenerate the selected generated source file",
                                                   error.what());
         span.fail(diagnostic, "source_file_regeneration");
+        return std::unexpected(diagnostic);
+    }
+}
+
+[[nodiscard]] core::Result<void> BackendSourceRpcService::regenerate_masm_companion(
+    const core::SourceFileIdentity& identity, std::uint64_t requested_revision,
+    std::string_view input_fingerprint, std::stop_token stop) {
+    telemetry::Span span{"source.file.task_regenerate_masm", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
+    span.attribute("recode.source.file.input_fingerprint_bytes", static_cast<std::int64_t>(input_fingerprint.size()));
+    constexpr std::uintmax_t maximum_source_file_bytes{128U * 1024U * 1024U};
+    if (stop.stop_requested())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "MASM companion regeneration was cancelled before input capture"));
+    const auto facade = context_.project_state.facade;
+    if (!facade || identity.id.empty())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "MASM companion regeneration has no active project owner"));
+
+    std::shared_lock publication_lock{context_.source_publication_mutex};
+    const auto live_query = facade->query();
+    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    if (!query)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "MASM companion regeneration cannot pin the current project view"));
+    if (query->current_revision().value < requested_revision)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                 "MASM companion task revision is not visible yet"));
+    const auto initial = query->generated_source_file(identity.id);
+    if (!initial)
+        return std::unexpected(initial.error());
+    if (!initial->has_value()) {
+        span.result("obsolete_layout");
+        return {};
+    }
+    const auto& initial_layout = initial->value();
+    const std::filesystem::path initial_relative{initial_layout.relative_path};
+    if (initial_layout.kind != core::GeneratedSourceFileKind::implementation ||
+        initial_relative.extension() != ".cpp") {
+        span.result("not_an_implementation");
+        return {};
+    }
+    if (initial_relative.empty() || initial_relative.is_absolute() || initial_relative.has_root_name() ||
+        initial_relative.has_root_directory() ||
+        std::ranges::any_of(initial_relative, [](const auto& component) {
+            return component.empty() || component == "." || component == "..";
+        }) || initial_layout.relative_path.find('\\') != std::string::npos)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                 "MASM companion task resolved an unsafe generated source path"));
+
+    std::unique_lock path_publication_lock{source_file_publication_lock_for(initial_layout.relative_path)};
+    const auto latest_live_query = facade->query();
+    const auto latest_query = latest_live_query ? latest_live_query->pinned_snapshot() : nullptr;
+    if (!latest_query)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "MASM companion regeneration lost its current project view"));
+    if (latest_query->current_revision().value < requested_revision)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                 "MASM companion task revision is no longer visible"));
+    const auto selected = latest_query->generated_source_file(identity.id);
+    if (!selected)
+        return std::unexpected(selected.error());
+    if (!selected->has_value()) {
+        span.result("obsolete_layout");
+        return {};
+    }
+    if (selected->value().relative_path != initial_layout.relative_path ||
+        selected->value().kind != core::GeneratedSourceFileKind::implementation) {
+        return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                 "MASM companion file ownership changed before publication"));
+    }
+    if (stop.stop_requested())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "MASM companion regeneration was cancelled before source read"));
+
+    core::SourceMaterializedFile source_file;
+    source_file.file_id = selected->value().id;
+    source_file.source_identity = identity;
+    source_file.relative_path = selected->value().relative_path;
+    source_file.file_kind = selected->value().kind;
+    source_file.project_revision = latest_query->current_revision().value;
+    if (core::generated_source_file_generates_masm(selected->value())) {
+        const auto source_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                                 initial_relative;
+        std::error_code file_size_error;
+        const auto file_size = std::filesystem::file_size(source_path, file_size_error);
+        if (file_size_error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to inspect the current generated `.cpp` for MASM",
+                                                     file_size_error.message()));
+        if (file_size > maximum_source_file_bytes ||
+            file_size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Generated `.cpp` exceeds the 128 MiB MASM input bound"));
+        std::ifstream source{source_path, std::ios::binary};
+        if (!source)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open the current generated `.cpp` for MASM"));
+        source_file.content.resize(static_cast<std::size_t>(file_size));
+        if (!source_file.content.empty()) {
+            source.read(source_file.content.data(), static_cast<std::streamsize>(source_file.content.size()));
+            if (source.gcount() != static_cast<std::streamsize>(source_file.content.size()) || !source)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to read the current generated `.cpp` for MASM"));
+        }
+    }
+    if (stop.stop_requested())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "MASM companion regeneration was cancelled before materialization"));
+    try {
+        publish_masm_companion(source_file);
+        span.attribute("recode.source.file.content_bytes", static_cast<std::int64_t>(source_file.content.size()));
+        span.result("companion_published");
+        return {};
+    } catch (const RpcError& error) {
+        const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                   "Unable to regenerate the current MASM companion", error.what());
+        span.fail(diagnostic, "masm_companion_regeneration");
+        return std::unexpected(diagnostic);
+    } catch (const std::exception& error) {
+        const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
+                                                   "Unable to regenerate the current MASM companion", error.what());
+        span.fail(diagnostic, "masm_companion_regeneration");
         return std::unexpected(diagnostic);
     }
 }
@@ -988,7 +1115,8 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
     commit_span.result("committed");
     commit_span.end();
 
-    if (file.file_kind == core::GeneratedSourceFileKind::implementation && relative_path.extension() == ".cpp") {
+    if (file.file_kind == core::GeneratedSourceFileKind::implementation && relative_path.extension() == ".cpp" &&
+        !defer_masm_companion_for_source_publication_) {
         try {
             publish_masm_companion(file);
         } catch (const std::exception& error) {

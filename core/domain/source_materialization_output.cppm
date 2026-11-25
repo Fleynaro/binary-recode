@@ -188,6 +188,10 @@ struct SourceMaterializationFunctionSignatureRecovery final {
     FunctionSignature signature;
     /// Byte offset of the function name in the inspected source, useful for diagnostics and follow-up mapping.
     std::size_t declaration_name_offset{};
+    /// Exact source identifier used by the matched definition, which may differ from its stable project identity.
+    std::string declaration_name;
+    /// True when the definition's declaration uses C language linkage.
+    bool c_linkage{};
 };
 
 /// Canonical address-based declaration inventory and the stable aliases for duplicate identities.

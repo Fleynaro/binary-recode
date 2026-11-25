@@ -57,7 +57,8 @@ TEST(FunctionSignatureRecovery, ResolvesNativeAddressLabelsIndependentOfHexCase)
         {.source = "// int8 FUN_14000ABC0(int8 wrong) { }\n"
                    "int4 FUN_14000abc0(int8 value) { return 0; }",
          .function_name = "FUN_14000ABC0"});
-    ASSERT_TRUE(recovered && *recovered);
+    ASSERT_TRUE(recovered.has_value()) << (recovered.has_value() ? "" : recovered.error().message);
+    ASSERT_TRUE(recovered->has_value());
     EXPECT_EQ((*recovered)->signature.return_type.value(), "type.int4");
     ASSERT_EQ((*recovered)->signature.parameters.size(), 1U);
     EXPECT_EQ((*recovered)->signature.parameters.front().name, "value");
@@ -71,12 +72,45 @@ TEST(FunctionSignatureRecovery, ResolvesNativeAddressLabelsIndependentOfHexCase)
     }
 }
 
+TEST(FunctionSignatureRecovery, RecoversCLinkageDeclarationWithDifferentStableIdentity) {
+    SourceMaterializationService service;
+    const auto recovered = service.recover_function_signature(
+        {.source = "extern \"C\" int8 _malloc_base(uint8 param_1) { return 0; }",
+         .function_name = "FUN_140004CB0"});
+
+    ASSERT_TRUE(recovered.has_value()) << (recovered.has_value() ? "" : recovered.error().message);
+    ASSERT_TRUE(recovered->has_value());
+    EXPECT_EQ((*recovered)->declaration_name, "_malloc_base");
+    EXPECT_TRUE((*recovered)->c_linkage);
+    EXPECT_EQ((*recovered)->signature.return_type.value(), "type.int8");
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 1U);
+    EXPECT_EQ((*recovered)->signature.parameters.front().type.value(), "type.uint8");
+}
+
+TEST(FunctionSignatureRecovery, CanonicalizesGeneratedArrayWrapperPointers) {
+    SourceMaterializationService service;
+    const auto recovered = service.recover_function_signature(
+        {.source = "/* decompiler warning */\n"
+                   "::re::array<undefined1, 16U>* FUN_140005C80("
+                   "::re::array<undefined1, 16U>* param_1, uint1 param_2, uint8 param_3) { return param_1; }",
+         .function_name = "FUN_140005C80"});
+
+    ASSERT_TRUE(recovered.has_value()) << (recovered.has_value() ? "" : recovered.error().message);
+    ASSERT_TRUE(recovered->has_value());
+    EXPECT_EQ((*recovered)->signature.return_type.value(), "undefined1(*)[16]");
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 3U);
+    EXPECT_EQ((*recovered)->signature.parameters[0].type.value(), "undefined1(*)[16]");
+    EXPECT_EQ((*recovered)->signature.parameters[1].type.value(), "type.uint1");
+    EXPECT_EQ((*recovered)->signature.parameters[2].type.value(), "type.uint8");
+}
+
 TEST(FunctionSignatureRecovery, PreservesPointerToArrayReturnInsteadOfElementType) {
     SourceMaterializationService service;
     const auto recovered = service.recover_function_signature(
         {.source = "::undefined1 (*__fastcall select(int4 value))[32] { return 0; }",
          .function_name = "select"});
-    ASSERT_TRUE(recovered && *recovered);
+    ASSERT_TRUE(recovered.has_value()) << (recovered.has_value() ? "" : recovered.error().message);
+    ASSERT_TRUE(recovered->has_value());
     EXPECT_EQ((*recovered)->signature.return_type.value(), "::undefined1(*)[32]");
     ASSERT_EQ((*recovered)->signature.parameters.size(), 1U);
     EXPECT_EQ((*recovered)->signature.parameters[0].type.value(), "type.int4");

@@ -763,6 +763,59 @@ private:
                                                                         bool parameter_position,
                                                                         TypeEncodingContext* context = nullptr) {
         identity = trim(identity);
+        if (const auto open = identity.find('('); open != std::string_view::npos) {
+            const auto close = identity.find(')', open + 1U);
+            if (close != std::string_view::npos) {
+                auto pointer_operators = trim(identity.substr(open + 1U, close - open - 1U));
+                if (!pointer_operators.empty() &&
+                    std::ranges::all_of(pointer_operators, [](unsigned char character) { return character == '*'; })) {
+                    auto base = trim(identity.substr(0U, open));
+                    auto suffix = trim(identity.substr(close + 1U));
+                    bool base_const{};
+                    if (base.starts_with("const")) {
+                        base_const = true;
+                        base = trim(base.substr(5U));
+                    }
+                    std::vector<std::uint64_t> extents;
+                    while (!suffix.empty() && suffix.front() == '[') {
+                        const auto bracket_close = suffix.find(']');
+                        if (bracket_close == std::string_view::npos || extents.size() == 8U)
+                            return std::nullopt;
+                        const auto digits = suffix.substr(1U, bracket_close - 1U);
+                        std::uint64_t extent{};
+                        for (const auto digit : digits) {
+                            if (digit < '0' || digit > '9' || extent > (1'048'576U - 9U) / 10U)
+                                return std::nullopt;
+                            extent = extent * 10U + static_cast<std::uint64_t>(digit - '0');
+                        }
+                        if (extent == 0U || extent > 1'048'576U)
+                            return std::nullopt;
+                        extents.push_back(extent);
+                        suffix = trim(suffix.substr(bracket_close + 1U));
+                    }
+                    if (suffix.empty() && !extents.empty()) {
+                        const auto element = transient_type_code(base, false, context);
+                        const auto rank = array_dimension_code(extents.size());
+                        if (!element || !rank)
+                            return std::nullopt;
+                        std::string code{"Y"};
+                        code += *rank;
+                        for (const auto extent : extents) {
+                            const auto dimension = array_dimension_code(extent);
+                            if (!dimension)
+                                return std::nullopt;
+                            code += *dimension;
+                        }
+                        code += *element;
+                        std::string result;
+                        for (std::size_t pointer{}; pointer < pointer_operators.size(); ++pointer)
+                            result += pointer == 0U && base_const ? "PEB" : "PEA";
+                        result += code;
+                        return result;
+                    }
+                }
+            }
+        }
         std::size_t pointer_depth{};
         while (!identity.empty() && identity.back() == '*') {
             ++pointer_depth;
@@ -843,6 +896,28 @@ private:
         for (std::size_t index{}; index < pointer_depth; ++index)
             result += "PEA";
         result += base_code;
+        return result;
+    }
+
+    /// Encodes one positive MSVC array rank or extent using its short decimal or hexadecimal form.
+    [[nodiscard]] static std::optional<std::string> array_dimension_code(std::uint64_t value) {
+        if (value == 0U || value > 1'048'576U)
+            return std::nullopt;
+        if (value <= 10U)
+            return std::string(1U, static_cast<char>('0' + value - 1U));
+        std::array<char, 16U> digits{};
+        const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value, 16);
+        if (error != std::errc{})
+            return std::nullopt;
+        std::string result;
+        result.reserve(static_cast<std::size_t>(end - digits.data()) + 1U);
+        for (auto digit = digits.data(); digit != end; ++digit) {
+            const auto nibble = (*digit >= '0' && *digit <= '9')
+                                    ? static_cast<unsigned char>(*digit - '0')
+                                    : static_cast<unsigned char>(*digit - 'a' + 10);
+            result.push_back(static_cast<char>('A' + nibble));
+        }
+        result.push_back('@');
         return result;
     }
 };

@@ -185,11 +185,36 @@ public:
                                                              std::uint64_t requested_revision,
                                                              std::string_view input_fingerprint,
                                                              std::uint64_t source_cache_generation_id,
+                                                             bool defer_masm_companion,
                                                              std::stop_token stop);
+
+    /// Regenerates one `.cpp` file's MASM companion from its current stable managed source bytes.
+    [[nodiscard]] core::Result<void> regenerate_masm_companion(const core::SourceFileIdentity& identity,
+                                                                std::uint64_t requested_revision,
+                                                                std::string_view input_fingerprint,
+                                                                std::stop_token stop);
 
 private:
     /// Generation attached to the current file-task call chain; source workers have independent thread-local state.
     inline static thread_local std::uint64_t active_source_artifact_cache_generation_id_{};
+
+    /// Defers inline MASM publication for a bounded source-refresh file task until its coordinator barrier.
+    inline static thread_local bool defer_masm_companion_for_source_publication_{};
+
+    /// Restores the previous MASM publication mode after nested or consecutive source-file task execution.
+    class ScopedMasmCompanionDeferral final {
+    public:
+        explicit ScopedMasmCompanionDeferral(bool defer) noexcept
+            : previous_(std::exchange(defer_masm_companion_for_source_publication_, defer)) {}
+        ~ScopedMasmCompanionDeferral() {
+            defer_masm_companion_for_source_publication_ = previous_;
+        }
+        ScopedMasmCompanionDeferral(const ScopedMasmCompanionDeferral&) = delete;
+        ScopedMasmCompanionDeferral& operator=(const ScopedMasmCompanionDeferral&) = delete;
+
+    private:
+        bool previous_{};
+    };
 
     /// Restores the previous cache generation after nested or consecutive source-file task execution.
     class ScopedSourceArtifactCacheGeneration final {
@@ -936,7 +961,9 @@ public:
                                   std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
                                   const SourceProjectMetadata* metadata = nullptr,
                                   bool prefer_source_signature = false,
-                                  bool has_hidden_return_parameter = false) const;
+                                  bool has_hidden_return_parameter = false,
+                                  std::string* declaration_name = nullptr,
+                                  bool* declaration_has_c_linkage = nullptr) const;
     /// Selects source persisted in a native artifact or its newer generated presentation for bounded ABI recovery.
     /// @param envelope Parsed durable function artifact.
     /// @return Generated source retained by the envelope, preferring the RPC presentation when available.
