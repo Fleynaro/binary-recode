@@ -320,8 +320,16 @@ public:
                 return element + "[" + std::to_string(type->element_count) + "]";
             }
             auto name = !type->source_name.empty() ? type->source_name : type->name;
-            if (name.empty())
-                name = "unnamed";
+            const bool generated_placeholder = name.starts_with("ghidra_type_");
+            if (generated_placeholder && (type->kind == core::DataTypeKind::pointer ||
+                                           type->kind == core::DataTypeKind::typedef_type)) {
+                const auto target = self(self, type->element_type, depth + 1U);
+                if (type->kind == core::DataTypeKind::typedef_type)
+                    return target;
+                return (target == "unknown" ? std::string{"void"} : target) + "*";
+            }
+            if (name.empty() || generated_placeholder)
+                name = "unknown";
             if (!type->namespace_name.empty() && name.find("::") == std::string::npos)
                 name = type->namespace_name + "::" + name;
             return name;
@@ -447,7 +455,12 @@ public:
                     }
                 } else if (type->kind == core::DataTypeKind::array) {
                     const auto* element_type = layout_type(type->element_type);
-                    const auto element_size = element_type ? element_type->size : 0U;
+                    const auto element_size = element_type && element_type->size != 0U
+                                                  ? static_cast<std::uint64_t>(element_type->size)
+                                                  : (type->element_count != 0U && available_size != 0U &&
+                                                             available_size % type->element_count == 0U
+                                                         ? available_size / type->element_count
+                                                         : 0U);
                     const auto count =
                         element_size == 0U
                             ? 0U
@@ -704,8 +717,9 @@ public:
             }
             const auto* layout = layout_type(root.data_type_id);
             const auto display_type = type_name(type_name, root.data_type_id, 0U);
-            const auto aggregate_display_type =
-                !root.display_type_name.empty() ? root.display_type_name : display_type;
+            const auto aggregate_display_type = display_type == "unknown" && !root.display_type_name.empty()
+                                                    ? root.display_type_name
+                                                    : display_type;
             if (layout && (layout->kind == core::DataTypeKind::structure ||
                            layout->kind == core::DataTypeKind::union_type)) {
                 return assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union " : "; struct ") &&
@@ -773,8 +787,7 @@ public:
                                        layout->kind == core::DataTypeKind::union_type)) {
                             if (!assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union "
                                                                                                 : "; struct ") ||
-                                !assembly.append(
-                                    safe_comment(symbol->display_name.empty() ? display_type : symbol->display_name)) ||
+                                !assembly.append(safe_comment(display_type)) ||
                                 !append_size_comment() || !assembly.append('\n'))
                                 return output_limit_error();
                         } else if (layout && layout->kind == core::DataTypeKind::array) {

@@ -150,6 +150,56 @@ TEST(MasmDataSectionMaterialization, RendersNestedStructuresAndArraysWithTabsWit
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size() - 4U);
 }
 
+TEST(MasmDataSectionMaterialization, QualifiesTypesAndRecursivelyLaysOutPlaceholderPointerArrays) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041000U};
+    input.original_bytes.resize(16U);
+
+    core::DataTypeDescriptor character;
+    character.id = "char";
+    character.name = "char";
+    character.kind = core::DataTypeKind::signed_integer;
+    character.size = 1U;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "pointer.placeholder";
+    pointer.name = "ghidra_type_123";
+    pointer.source_name = pointer.name;
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = character.id;
+    // The source pointer descriptor omitted its target-width size. The array extent still determines its stride.
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "pointer.array";
+    pointer_array.name = "ghidra_type_124";
+    pointer_array.source_name = pointer_array.name;
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.element_type = pointer.id;
+    pointer_array.element_count = 2U;
+    // Keep the array's declared size unavailable to exercise inference from the containing field extent.
+    pointer_array.size = 0U;
+    core::DataTypeDescriptor containing;
+    containing.id = "acrt.time_data";
+    containing.name = "__crt_lc_time_data";
+    containing.source_name = containing.name;
+    containing.namespace_name = "acrt";
+    containing.kind = core::DataTypeKind::structure;
+    containing.size = 16U;
+    containing.fields = {{"time.days", "days", pointer_array.id, 0U, 16U}};
+    const std::array types{character, pointer, pointer_array, containing};
+    input.data_types = types;
+    input.data_objects.push_back({0U, 16U, containing.id, "__crt_lc_time_data"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; struct acrt::__crt_lc_time_data (16 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; + days : char*[2]\n\t\t; [0] : char*\n"
+                                   "\t\tDB 8 DUP (0h) ; Address: 0x140041000\n"
+                                   "\t\t; [1] : char*\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("ghidra_type_"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, RendersAnonymousTypedDataObjectsWithoutInventingLabels) {
     data_sections::Input input;
     input.section_name = "Headers";
@@ -192,7 +242,7 @@ TEST(MasmDataSectionMaterialization, RendersAnonymousTypedDataObjectsWithoutInve
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("; struct IMAGE_DOS_HEADER (16 bytes)\n\t; + e_magic : uint2\n"),
+    EXPECT_NE(output->content.find("; struct DOS::IMAGE::IMAGE_DOS_HEADER (16 bytes)\n\t; + e_magic : uint2\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("\t; + e_res : uint1[4]\n\t\t; [0] : uint1\n"), std::string::npos);
     EXPECT_NE(output->content.find("DB 4Dh,5Ah ; Address: 0x140000000\n"), std::string::npos);
@@ -371,7 +421,7 @@ TEST(MasmDataSectionMaterialization, UsesCxxStyleCommentsForStructsAndDistinguis
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("; struct snapshot::retarget_old (8 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; struct snapshot::SnapshotLinkNode (8 bytes)\n"), std::string::npos);
     EXPECT_NE(output->content.find("; function snapshot::tick : uint32_t()\n"), std::string::npos);
     EXPECT_EQ(output->content.find("Global/function"), std::string::npos);
 }
