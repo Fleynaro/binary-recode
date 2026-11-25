@@ -104,7 +104,7 @@ TEST(SourceMaterializationTypeRendering, SharesFixedByteArrayPointerSpellingAcro
     EXPECT_EQ(Builder::render_signature_type_declaration(pointer.id, {}, context, true),
               "::re::array<undefined1, 32U>*");
     EXPECT_EQ(Builder::render_signature_type_declaration(opaque_pointer.id, {}, context, true),
-              "std::uint8_t *");
+              "::re::unknown_bytes<1U> *");
     EXPECT_EQ(Builder::render_signature_type_declaration("undefined1(*)[32]", "select(int4 i)", context, true),
               "::re::array<undefined1, 32U>* select(int4 i)");
     EXPECT_EQ(Builder::render_signature_type_declaration("int4(*)[32]", "block", context, true),
@@ -124,6 +124,56 @@ TEST(SourceMaterializationTypeRendering, SharesFixedByteArrayPointerSpellingAcro
     EXPECT_NE(header.find(std::string{declaration} + ";"), std::string::npos) << header;
     EXPECT_EQ(Builder::render_function_definition(function, native, signature, context),
               std::string{declaration} + " { return block; }");
+}
+
+/// Uses an untyped C++ pointer for GZF pointers whose pointee is absent or opaque, preserving named builtin aliases.
+TEST(SourceMaterializationTypeRendering, RendersGzfOpaquePointersAsVoidPointers) {
+    core::DataTypeDescriptor undefined;
+    undefined.id = "ghidra.type.undefined";
+    undefined.name = "undefined";
+    undefined.kind = core::DataTypeKind::unknown;
+    undefined.size = 1U;
+    undefined.alignment = 1U;
+    undefined.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor opaque_pointer;
+    opaque_pointer.id = "ghidra.type.engine_callbacks";
+    opaque_pointer.kind = core::DataTypeKind::pointer;
+    opaque_pointer.element_type = undefined.id;
+    opaque_pointer.size = 8U;
+    opaque_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor wide_character;
+    wide_character.id = "ghidra.type.wchar16";
+    wide_character.name = "wchar16";
+    wide_character.kind = core::DataTypeKind::typedef_type;
+    wide_character.element_type = undefined.id;
+    wide_character.size = 2U;
+    wide_character.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor wide_character_pointer;
+    wide_character_pointer.id = "ghidra.type.wchar16_pointer";
+    wide_character_pointer.kind = core::DataTypeKind::pointer;
+    wide_character_pointer.element_type = wide_character.id;
+    wide_character_pointer.size = 8U;
+    wide_character_pointer.source_archive = "ghidra.gzf";
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {undefined.id, undefined}, {opaque_pointer.id, opaque_pointer}, {wide_character.id, wide_character},
+        {wide_character_pointer.id, wide_character_pointer},
+    };
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional<core::DataTypeDescriptor>{found->second};
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_spelling(opaque_pointer.id, resolve, {}, {}, 8U), "void_t*");
+    EXPECT_EQ(source::TypeRendering::source_declaration(opaque_pointer.id, "engine_callbacks", resolve, {}, {}, 8U),
+              "void_t* engine_callbacks");
+    EXPECT_EQ(source::TypeRendering::source_declaration(wide_character.id, "character", resolve),
+              "::wchar16 character");
+    EXPECT_EQ(source::TypeRendering::source_declaration(wide_character_pointer.id, "text", resolve, {}, {}, 8U),
+              "::wchar16 *text");
 }
 
 TEST(SourceMaterializationTypeRendering, FindsPointerTypesInNativePrototypeWithoutReadingTheBody) {
@@ -865,6 +915,28 @@ TEST(SourceMaterializationTypeRendering, DeclaresNativeUnknownWidthsAndUnambiguo
     EXPECT_NE(header.find("requires (::std::is_integral_v<Index>)\n"
                           "    [[nodiscard]] constexpr Element& operator[](Index index)"), std::string::npos);
     EXPECT_NE(header.find("constexpr const Element& operator[](Index index) const"), std::string::npos);
+}
+
+/// Makes the unknown-byte storage type name visible before builtin aliases use it.
+TEST(SourceMaterializationTypeRendering, DeclaresUnknownByteTemplateBeforeBuiltinAliases) {
+    core::DataTypeDescriptor undefined;
+    undefined.id = "type.undefined";
+    undefined.name = "undefined";
+    undefined.kind = core::DataTypeKind::unknown;
+    undefined.size = 1U;
+    undefined.alignment = 1U;
+
+    const std::array types{undefined};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(types, "types/builtins.h", {});
+    const auto forward_declaration = header.find("template <::std::size_t Width>\nstruct unknown_bytes;");
+    const auto alias = header.find("using undefined = ::re::unknown_bytes<1U>;");
+    const auto definition = header.find("struct unknown_bytes {");
+
+    ASSERT_NE(forward_declaration, std::string::npos) << header;
+    ASSERT_NE(alias, std::string::npos) << header;
+    ASSERT_NE(definition, std::string::npos) << header;
+    EXPECT_LT(forward_declaration, alias) << header;
+    EXPECT_LT(alias, definition) << header;
 }
 
 /// Keeps missing Ghidra floating-point primitive spellings available through the shared generated prelude.
@@ -2496,13 +2568,176 @@ TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundl
     const auto first_name = source::TypeRendering::source_name(first);
     const auto second_name = source::TypeRendering::source_name(second);
     EXPECT_EQ(first_header.find("#include \"types/second.h\""), std::string::npos) << first_header;
-    EXPECT_NE(first_header.find("std::uint8_t second[8]"), std::string::npos) << first_header;
+    EXPECT_NE(first_header.find("::re::unknown_bytes<1U> second[8]"), std::string::npos) << first_header;
     EXPECT_NE(first_header.find(first_name + " {"), std::string::npos) << first_header;
     EXPECT_EQ(first_header.find("// <recode-type id=\"type.cycle.second\">"), std::string::npos) << first_header;
     EXPECT_NE(second_header.find("#include \"types/first.h\""), std::string::npos) << second_header;
     EXPECT_NE(second_header.find(first_name + " first;"), std::string::npos) << second_header;
     EXPECT_NE(second_header.find(second_name + " {"), std::string::npos) << second_header;
     EXPECT_EQ(second_header.find("// <recode-type id=\"type.cycle.first\">"), std::string::npos) << second_header;
+}
+
+/// Keeps a by-value aggregate complete when its header cycle is entered through the reverse include order.
+TEST(SourceMaterializationTypeRendering, InlinesByValueTypesFromTheSameCyclicHeaderComponent) {
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.cycle.component.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+
+    core::DataTypeDescriptor record;
+    record.id = "type.cycle.component.record";
+    record.name = "Record";
+    record.kind = core::DataTypeKind::structure;
+    record.size = 4U;
+    record.alignment = 4U;
+    record.fields = {core::DataTypeField{.id = "field.cycle.component.record.value",
+                                         .name = "value",
+                                         .type_id = uint4.id,
+                                         .offset = 0U,
+                                         .length = 4U}};
+
+    core::DataTypeDescriptor owner;
+    owner.id = "type.cycle.component.owner";
+    owner.name = "Owner";
+    owner.kind = core::DataTypeKind::structure;
+    owner.size = 4U;
+    owner.alignment = 4U;
+    owner.fields = {core::DataTypeField{.id = "field.cycle.component.owner.record",
+                                        .name = "record",
+                                        .type_id = record.id,
+                                        .offset = 0U,
+                                        .length = 4U}};
+
+    const std::vector<core::DataTypeDescriptor> types{uint4, record, owner};
+    constexpr std::string_view record_path{"types/a_record.h"};
+    constexpr std::string_view owner_path{"types/z_owner.h"};
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("source-file.record", std::string{record_path}, {record.id}, 0U),
+        type_source_file("source-file.owner", std::string{owner_path}, {uint4.id, owner.id}, 0U),
+    };
+    const auto dependency_plan =
+        source::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(bindings, types);
+    ASSERT_TRUE(dependency_plan.omitted_dependencies.contains(std::string{record_path}));
+    EXPECT_TRUE(dependency_plan.omitted_dependencies.at(std::string{record_path}).contains(std::string{owner_path}));
+    ASSERT_TRUE(dependency_plan.cyclic_header_component_by_path.contains(std::string{record_path}));
+    ASSERT_TRUE(dependency_plan.cyclic_header_component_by_path.contains(std::string{owner_path}));
+    EXPECT_EQ(dependency_plan.cyclic_header_component_by_path.at(std::string{record_path}),
+              dependency_plan.cyclic_header_component_by_path.at(std::string{owner_path}));
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
+        .omitted_header_dependencies = dependency_plan.omitted_dependencies,
+        .cyclic_header_component_by_path = &dependency_plan.cyclic_header_component_by_path,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        std::span<const core::DataTypeDescriptor>{&owner, 1U}, owner_path, context);
+    EXPECT_NE(header.find("#include \"types/a_record.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("// <recode-type id=\"type.cycle.component.record\">"), std::string::npos) << header;
+    EXPECT_NE(header.find("Record record;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
+/// Keeps a recovered fixed array typed when a cyclic header edge hides its complete element aggregate.
+TEST(SourceMaterializationTypeRendering, InlinesOmittedByValueAggregateDependencies) {
+    core::DataTypeDescriptor uint8;
+    uint8.id = "type.uint8";
+    uint8.name = "uint8";
+    uint8.kind = core::DataTypeKind::unsigned_integer;
+    uint8.size = 1U;
+    uint8.alignment = 1U;
+
+    core::DataTypeDescriptor int8;
+    int8.id = "type.int8";
+    int8.name = "int8";
+    int8.kind = core::DataTypeKind::signed_integer;
+    int8.size = 1U;
+    int8.alignment = 1U;
+
+    core::DataTypeDescriptor m128a;
+    m128a.id = "ghidra.type.m128a";
+    m128a.name = "_M128A";
+    m128a.kind = core::DataTypeKind::structure;
+    m128a.size = 16U;
+    m128a.alignment = 8U;
+    m128a.fields = {
+        core::DataTypeField{.id = "field.m128a.low", .name = "Low", .type_id = uint8.id, .offset = 0U, .length = 8U},
+        core::DataTypeField{.id = "field.m128a.high", .name = "High", .type_id = int8.id, .offset = 8U, .length = 8U},
+    };
+
+    core::DataTypeDescriptor header_array;
+    header_array.id = "ghidra.type.array.m128a.2";
+    header_array.kind = core::DataTypeKind::array;
+    header_array.element_type = m128a.id;
+    header_array.element_count = 2U;
+    header_array.size = 32U;
+
+    core::DataTypeDescriptor legacy_array = header_array;
+    legacy_array.id = "ghidra.type.array.m128a.8";
+    legacy_array.element_count = 8U;
+    legacy_array.size = 128U;
+
+    core::DataTypeDescriptor context;
+    context.id = "ghidra.type.context";
+    context.name = "_CONTEXT_u_256_s_1";
+    context.namespace_name = "_CONTEXT";
+    context.kind = core::DataTypeKind::structure;
+    context.size = 160U;
+    context.alignment = 8U;
+    context.fields = {
+        core::DataTypeField{.id = "field.context.header", .name = "Header", .type_id = header_array.id,
+                            .offset = 0U, .length = 32U},
+        core::DataTypeField{.id = "field.context.legacy", .name = "Legacy", .type_id = legacy_array.id,
+                            .offset = 32U, .length = 128U},
+    };
+
+    const std::vector<core::DataTypeDescriptor> types{uint8, int8, m128a, header_array, legacy_array, context};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        return found == types.end() ? nullptr : std::addressof(*found);
+    };
+    constexpr std::string_view element_path{"types/ghidra/_global/part_000.h"};
+    constexpr std::string_view context_path{"types/ghidra/_CONTEXT/_CONTEXT.h"};
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("source-file.m128a", std::string{element_path}, {m128a.id}),
+        type_source_file("source-file.context", std::string{context_path}, {context.id}),
+    };
+    const source::GeneratedSourceTextContext render_context{
+        .generated_source_files = bindings,
+        .type_source_paths_by_id = source::GeneratedSourceTextBuilder::index_type_source_paths(bindings),
+        .omitted_header_dependencies = {{std::string{context_path}, {std::string{element_path}}}},
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array declarations{context};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, context_path, render_context);
+    EXPECT_NE(header.find("struct alignas(8) _M128A {"), std::string::npos) << header;
+    EXPECT_NE(header.find("_M128A Header[2];"), std::string::npos) << header;
+    EXPECT_NE(header.find("_M128A Legacy[8];"), std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+    EXPECT_EQ(header.find("Header[32]"), std::string::npos) << header;
+    EXPECT_EQ(header.find("Legacy[128]"), std::string::npos) << header;
 }
 
 TEST(SourceMaterializationTypeRendering, PreservesEmbeddedLayoutWhenBreakingAliasCycle) {
@@ -3665,6 +3900,290 @@ TEST(SourceMaterializationTypeRendering, InfersImportedWcharArraySizesFromTarget
     EXPECT_NE(unknown_abi_header.find("union {"), std::string::npos) << unknown_abi_header;
 }
 
+/// Keeps recovered element types visible for Ghidra's zero-length flexible-array members.
+TEST(SourceMaterializationTypeRendering, PreservesTypedFlexibleArrayMembers) {
+    core::DataTypeDescriptor int4;
+    int4.id = "type.flexible.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.alignment = 4U;
+    int4.signed_value = true;
+
+    core::DataTypeDescriptor flexible_array;
+    flexible_array.id = "type.flexible.array";
+    flexible_array.name = "FlexibleArray";
+    flexible_array.kind = core::DataTypeKind::array;
+    flexible_array.element_type = int4.id;
+    flexible_array.element_count = 0U;
+    flexible_array.size = 0U;
+
+    core::DataTypeDescriptor owner;
+    owner.id = "type.flexible.owner";
+    owner.name = "FlexibleOwner";
+    owner.kind = core::DataTypeKind::structure;
+    owner.size = 8U;
+    owner.alignment = 4U;
+    owner.fields = {core::DataTypeField{.id = "field.flexible.values",
+                                        .name = "values",
+                                        .type_id = flexible_array.id,
+                                        .offset = 4U,
+                                        .length = 0U}};
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {int4.id, int4}, {flexible_array.id, flexible_array}, {owner.id, owner}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::GeneratedSourceFile> bindings{
+        type_source_file("generated-source:flexible-array.h", "types/ghidra/FlexibleArray.h",
+                         {int4.id, flexible_array.id, owner.id}, 0U),
+    };
+    const source::GeneratedSourceTextContext context{
+        .generated_source_files = bindings,
+        .find_type = resolve,
+        .source_type_spelling =
+            [&resolve](std::string_view id) { return source::TypeRendering::source_spelling(id, resolve); },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array declarations{int4, flexible_array, owner};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/ghidra/FlexibleArray.h", context);
+    EXPECT_NE(header.find("using recode_flexible_array_pointer_0 = int4 (*);"), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 *recode_flexible_array_get_0()"), std::string::npos) << header;
+    EXPECT_NE(header.find("__declspec(property(get = recode_flexible_array_get_0)) recode_flexible_array_pointer_0 values;"),
+              std::string::npos)
+        << header;
+    EXPECT_NE(header.find("std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)"),
+              std::string::npos)
+        << header;
+    EXPECT_EQ(header.find("values[]"), std::string::npos) << header;
+    EXPECT_NE(header.find("static_assert(sizeof(FlexibleOwner) == 8"), std::string::npos) << header;
+    EXPECT_EQ(header.find("offsetof(FlexibleOwner, values)"), std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
+/// Preserves source pointer widths when a Ghidra pointer typedef is narrower than the target's native pointer.
+TEST(SourceMaterializationTypeRendering, PreservesNarrowTypedPointerStorage) {
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.relative.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+
+    core::DataTypeDescriptor target;
+    target.id = "type.relative.target";
+    target.name = "Target";
+    target.namespace_name = "RTTI";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 8U;
+    target.alignment = 4U;
+
+    core::DataTypeDescriptor first_pointer;
+    first_pointer.id = "type.relative.pointer1";
+    first_pointer.kind = core::DataTypeKind::pointer;
+    first_pointer.element_type = target.id;
+    first_pointer.size = 4U;
+    first_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor first_alias;
+    first_alias.id = "type.relative.alias1";
+    first_alias.name = "Target_32_relative";
+    first_alias.namespace_name = "RTTI";
+    first_alias.kind = core::DataTypeKind::typedef_type;
+    first_alias.element_type = first_pointer.id;
+    first_alias.size = 4U;
+    first_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor second_pointer;
+    second_pointer.id = "type.relative.pointer2";
+    second_pointer.kind = core::DataTypeKind::pointer;
+    second_pointer.element_type = first_alias.id;
+    second_pointer.size = 4U;
+    second_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor second_alias;
+    second_alias.id = "type.relative.alias2";
+    second_alias.name = "Target_32_relative_32_relative";
+    second_alias.namespace_name = "RTTI";
+    second_alias.kind = core::DataTypeKind::typedef_type;
+    second_alias.element_type = second_pointer.id;
+    second_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor owner;
+    owner.id = "type.relative.owner";
+    owner.name = "Hierarchy";
+    owner.kind = core::DataTypeKind::structure;
+    owner.size = 16U;
+    owner.alignment = 4U;
+    owner.fields = {
+        core::DataTypeField{.id = "field.relative.signature", .name = "signature", .type_id = uint4.id,
+                            .offset = 0U, .length = 4U},
+        core::DataTypeField{.id = "field.relative.attributes", .name = "attributes", .type_id = uint4.id,
+                            .offset = 4U, .length = 4U},
+        core::DataTypeField{.id = "field.relative.count", .name = "count", .type_id = uint4.id,
+                            .offset = 8U, .length = 4U},
+        core::DataTypeField{.id = "field.relative.array", .name = "pBaseClassArray", .type_id = second_alias.id,
+                            .offset = 12U, .length = 4U},
+    };
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {uint4.id, uint4}, {target.id, target}, {first_pointer.id, first_pointer}, {first_alias.id, first_alias},
+        {second_pointer.id, second_pointer}, {second_alias.id, second_alias}, {owner.id, owner}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    source::GeneratedSourceTextContext context;
+    context.target_pointer_size = 8U;
+    context.generated_source_files = {
+        type_source_file("generated-source:relative-pointers.h", "types/ghidra/Hierarchy.h",
+                         {uint4.id, target.id, first_pointer.id, first_alias.id, second_pointer.id, second_alias.id,
+                          owner.id})};
+    context.find_type = resolve;
+    context.source_type_spelling = [&resolve](std::string_view id) {
+        return source::TypeRendering::source_spelling(id, resolve, {}, {}, 8U);
+    };
+    context.source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+        return source::TypeRendering::source_declaration(id, std::move(declarator), resolve, {}, {}, 8U);
+    };
+
+    const std::array declarations{uint4, target, first_pointer, first_alias, second_pointer, second_alias, owner};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(
+        declarations, "types/ghidra/Hierarchy.h", context);
+
+    EXPECT_EQ(source::TypeRendering::source_object_size(second_alias.id, resolve, 8U, 2U), 4U);
+    EXPECT_NE(header.find("using Target_32_relative = ::re::pointer_storage<::RTTI::Target, 4U>;"),
+              std::string::npos) << header;
+    EXPECT_NE(header.find("using Target_32_relative_32_relative = "
+                          "::re::pointer_storage<::RTTI::Target_32_relative, 4U>;"),
+              std::string::npos) << header;
+    EXPECT_NE(header.find("::RTTI::Target_32_relative_32_relative pBaseClassArray;"),
+              std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
+/// Keeps a pointer member typed when its included alias header names an aggregate with an omitted definition header.
+TEST(SourceMaterializationTypeRendering, KeepsPointerThroughVisibleTypedefToCycleOmittedAggregate) {
+    constexpr std::string_view owner_path{"types/ghidra/_global/part_000.h"};
+    constexpr std::string_view alias_path{"types/ghidra/RTTI/RTTI.h"};
+    constexpr std::string_view pointee_path{"types/ghidra/_global/part_001.h"};
+    constexpr std::string_view inner_pointer_path{"types/ghidra/_global/part_002.h"};
+
+    core::DataTypeDescriptor target;
+    target.id = "type.relative.target";
+    target.name = "Target";
+    target.namespace_name = "RTTI";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 28U;
+    target.alignment = 4U;
+
+    core::DataTypeDescriptor base_alias;
+    base_alias.id = "type.relative.base_alias";
+    base_alias.name = "BaseClassDescriptor_";
+    base_alias.namespace_name = "RTTI";
+    base_alias.kind = core::DataTypeKind::typedef_type;
+    base_alias.element_type = target.id;
+    base_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor inner_pointer;
+    inner_pointer.id = "type.relative.pointer1";
+    inner_pointer.kind = core::DataTypeKind::pointer;
+    inner_pointer.element_type = base_alias.id;
+    inner_pointer.size = 4U;
+    inner_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor inner_alias;
+    inner_alias.id = "type.relative.alias1";
+    inner_alias.name = "BaseClassDescriptor_32_relative";
+    inner_alias.namespace_name = "RTTI";
+    inner_alias.kind = core::DataTypeKind::typedef_type;
+    inner_alias.element_type = inner_pointer.id;
+    inner_alias.size = 4U;
+    inner_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor outer_pointer;
+    outer_pointer.id = "type.relative.pointer2";
+    outer_pointer.kind = core::DataTypeKind::pointer;
+    outer_pointer.element_type = inner_alias.id;
+    outer_pointer.size = 4U;
+    outer_pointer.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor outer_alias;
+    outer_alias.id = "type.relative.alias2";
+    outer_alias.name = "BaseClassDescriptor_32_relative_32_relative";
+    outer_alias.namespace_name = "RTTI";
+    outer_alias.kind = core::DataTypeKind::typedef_type;
+    outer_alias.element_type = outer_pointer.id;
+    outer_alias.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+
+    core::DataTypeDescriptor owner;
+    owner.id = "type.relative.owner";
+    owner.name = "Hierarchy";
+    owner.kind = core::DataTypeKind::structure;
+    owner.size = 16U;
+    owner.alignment = 4U;
+    owner.fields = {
+        core::DataTypeField{.id = "field.relative.signature", .name = "signature", .type_id = uint4.id,
+                            .offset = 0U, .length = 4U},
+        core::DataTypeField{.id = "field.relative.attributes", .name = "attributes", .type_id = uint4.id,
+                            .offset = 4U, .length = 4U},
+        core::DataTypeField{.id = "field.relative.count", .name = "numBaseClasses", .type_id = uint4.id,
+                            .offset = 8U, .length = 4U},
+        core::DataTypeField{.id = "field.relative.array", .name = "pBaseClassArray", .type_id = outer_alias.id,
+                            .offset = 12U, .length = 4U},
+    };
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {target.id, target},       {base_alias.id, base_alias},   {inner_pointer.id, inner_pointer},
+        {inner_alias.id, inner_alias}, {outer_pointer.id, outer_pointer}, {outer_alias.id, outer_alias},
+        {uint4.id, uint4},         {owner.id, owner},
+    };
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+
+    source::GeneratedSourceTextContext context;
+    context.target_pointer_size = 8U;
+    context.generated_source_files = {
+        type_source_file("generated-source:owner.h", std::string{owner_path}, {outer_pointer.id, owner.id}),
+        type_source_file("generated-source:rtti.h", std::string{alias_path},
+                         {base_alias.id, inner_alias.id, outer_alias.id}),
+        type_source_file("generated-source:pointee.h", std::string{pointee_path}, {target.id}),
+        type_source_file("generated-source:pointer.h", std::string{inner_pointer_path}, {inner_pointer.id}),
+    };
+    context.omitted_header_dependencies.emplace(
+        std::string{owner_path}, std::unordered_set<std::string>{std::string{pointee_path}});
+    context.find_type = resolve;
+    context.source_type_spelling = [&resolve](std::string_view id) {
+        return source::TypeRendering::source_spelling(id, resolve, {}, {}, 8U);
+    };
+    context.source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+        return source::TypeRendering::source_declaration(id, std::move(declarator), resolve, {}, {}, 8U);
+    };
+
+    const std::array declarations{outer_pointer, uint4, owner};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_declarations(declarations, owner_path, context);
+
+    EXPECT_NE(header.find("#include \"types/ghidra/RTTI/RTTI.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("::RTTI::BaseClassDescriptor_32_relative_32_relative pBaseClassArray;"),
+              std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
 /// Verifies overlapping archived fields use union storage and unusable by-value types fall back to sized bytes.
 TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsAsCompilableStorage) {
     core::DataTypeDescriptor byte_type;
@@ -3746,7 +4265,7 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     EXPECT_NE(header.find("uint4 wide; // offset 0 | No comment"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 narrow; // offset 0 | No comment"), std::string::npos) << header;
     EXPECT_NE(header.find("alternative extent (synthetic)"), std::string::npos) << header;
-    EXPECT_NE(header.find("std::uint8_t void_storage[1];"), std::string::npos) << header;
+    EXPECT_NE(header.find("::re::unknown_bytes<1U> void_storage[1];"), std::string::npos) << header;
     EXPECT_NE(header.find("::re::unknown_bytes<1U> unresolved_storage[1];"), std::string::npos) << header;
     EXPECT_EQ(header.find("void void_storage;"), std::string::npos) << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;

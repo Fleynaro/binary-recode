@@ -643,6 +643,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         });
     ASSERT_TRUE(source_component_scan.has_value())
         << (source_component_scan ? "" : source_component_scan.error().message);
+
     EXPECT_EQ(source_player_padding_count, 4U)
         << "The source fixture must preserve the four physical PDB filler components in its engine layout";
     EXPECT_FALSE(source_union_type_ids.empty()) << "The checked-in archive must exercise Ghidra union records";
@@ -837,8 +838,36 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             return false;
         const auto entries = std::ranges::find(
             log.fields, "recode.migration.data_type_lookup_entries", &telemetry::Field::key);
+        const auto inferred_arrays = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_inferred_array_sizes", &telemetry::Field::key);
+        const auto unresolved_arrays = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_unresolved_array_sizes", &telemetry::Field::key);
+        const auto dynamic_instances_seen = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_dynamic_instances_seen", &telemetry::Field::key);
+        const auto dynamic_instances_resolved = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_dynamic_instances_resolved", &telemetry::Field::key);
+        const auto dynamic_instances_unresolved = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_dynamic_instances_unresolved", &telemetry::Field::key);
+        const auto dynamic_layout_conflicts = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_dynamic_layout_conflicts", &telemetry::Field::key);
         return entries != log.fields.end() && std::get_if<std::int64_t>(&entries->value) != nullptr &&
-               *std::get_if<std::int64_t>(&entries->value) >= 4'837;
+               *std::get_if<std::int64_t>(&entries->value) >= 4'837 &&
+               inferred_arrays != log.fields.end() && std::get_if<std::int64_t>(&inferred_arrays->value) != nullptr &&
+               *std::get_if<std::int64_t>(&inferred_arrays->value) > 0 &&
+               unresolved_arrays != log.fields.end() &&
+               std::get_if<std::int64_t>(&unresolved_arrays->value) != nullptr &&
+               dynamic_instances_seen != log.fields.end() &&
+               std::get_if<std::int64_t>(&dynamic_instances_seen->value) != nullptr &&
+               *std::get_if<std::int64_t>(&dynamic_instances_seen->value) == 1 &&
+               dynamic_instances_resolved != log.fields.end() &&
+               std::get_if<std::int64_t>(&dynamic_instances_resolved->value) != nullptr &&
+               *std::get_if<std::int64_t>(&dynamic_instances_resolved->value) == 1 &&
+               dynamic_instances_unresolved != log.fields.end() &&
+               std::get_if<std::int64_t>(&dynamic_instances_unresolved->value) != nullptr &&
+               *std::get_if<std::int64_t>(&dynamic_instances_unresolved->value) == 0 &&
+               dynamic_layout_conflicts != log.fields.end() &&
+               std::get_if<std::int64_t>(&dynamic_layout_conflicts->value) != nullptr &&
+               *std::get_if<std::int64_t>(&dynamic_layout_conflicts->value) == 0;
     }));
     const auto data_type_transform_log = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
         return log.message == "GZF datatype row transforms completed";
@@ -1123,6 +1152,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool known_fixture_string_found{};
     std::size_t typed_defined_data_count{};
     std::size_t sized_defined_data_count{};
+    bool rich_header_data_extent_found{};
     std::string known_string_record{"No string entity had the Ghidra address 0x14000c290"};
     bool image_header_bytes_found{};
     bool source_file_header_bytes_found{};
@@ -1293,6 +1323,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ++typed_defined_data_count;
             if (payload.value("byte_length", 0U) > 0U)
                 ++sized_defined_data_count;
+            rich_header_data_extent_found |= payload.value("address", std::string{}) == "0x140000080" &&
+                                             payload.value("byte_length", 0U) == 128U;
         } else if (entity.kind == "generated_source_file") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1445,12 +1477,140 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(counts["program"], 1U);
     EXPECT_EQ(counts["function"], 408U + synthesized_import_count);
     EXPECT_EQ(counts["symbol"], 4'828U);
-    EXPECT_EQ(counts["data_type"], 4'837U);
+    EXPECT_EQ(counts["data_type"], 4'842U);
     EXPECT_LT(counts["generated_source_file"], data_type_ids.size());
     EXPECT_EQ(counts["defined_data"], 3'179U);
     EXPECT_EQ(typed_defined_data_count, counts["defined_data"]);
     EXPECT_GT(sized_defined_data_count, 0U)
         << "Defined data must retain a bounded type-derived extent for address-backed Listing objects";
+
+    const auto context_model = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
+        return entry.second.value("name", std::string{}) == "_CONTEXT_u_256_s_1" &&
+               entry.second.value("kind", std::string{}) == "structure";
+    });
+    ASSERT_NE(context_model, data_type_models_by_id.end());
+    const auto find_field = [](const nlohmann::json& model, std::string_view field_name)
+        -> const nlohmann::json* {
+        if (!model.contains("fields") || !model.at("fields").is_array())
+            return nullptr;
+        const auto found = std::ranges::find_if(model.at("fields"), [&](const auto& field) {
+            return field.value("name", std::string{}) == field_name;
+        });
+        return found == model.at("fields").end() ? nullptr : &*found;
+    };
+    const auto verify_static_array_member = [&](std::string_view field_name, std::uint32_t count,
+                                                std::uint32_t expected_size) {
+        const auto* field = find_field(context_model->second, field_name);
+        ASSERT_NE(field, nullptr) << field_name;
+        const auto array_id = field->at("type_id").get<std::string>();
+        ASSERT_TRUE(data_type_models_by_id.contains(array_id)) << array_id;
+        const auto& array_type = data_type_models_by_id.at(array_id);
+        EXPECT_EQ(array_type.value("kind", std::string{}), "array") << array_type.dump();
+        EXPECT_EQ(array_type.value("element_count", 0U), count) << array_type.dump();
+        EXPECT_EQ(array_type.value("size", 0U), expected_size) << array_type.dump();
+        const auto element_id = array_type.value("element_type", std::string{});
+        ASSERT_TRUE(data_type_models_by_id.contains(element_id)) << array_type.dump();
+        const auto& element_type = data_type_models_by_id.at(element_id);
+        EXPECT_EQ(element_type.value("name", std::string{}), "_M128A") << element_type.dump();
+        EXPECT_EQ(element_type.value("size", 0U), 16U) << element_type.dump();
+    };
+    verify_static_array_member("Header", 2U, 32U);
+    verify_static_array_member("Legacy", 8U, 128U);
+
+    const auto rich_header_model = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
+        return entry.second.value("name", std::string{}) == "RICH_HEADER" &&
+               entry.second.value("namespace_name", std::string{}) == "IMAGE";
+    });
+    ASSERT_NE(rich_header_model, data_type_models_by_id.end());
+    const auto& rich_header = rich_header_model->second;
+    EXPECT_EQ(rich_header.value("kind", std::string{}), "structure") << rich_header.dump();
+    EXPECT_EQ(rich_header.value("size", 0U), 128U) << rich_header.dump();
+    EXPECT_EQ(rich_header.value("alignment", 0U), 4U) << rich_header.dump();
+    ASSERT_EQ(rich_header.at("fields").size(), 19U) << rich_header.dump();
+    const auto* rich_field0 = find_field(rich_header, "field0");
+    const auto* rich_pad2 = find_field(rich_header, "__pad2");
+    const auto* rich_product0 = find_field(rich_header, "product_00");
+    const auto* rich_product12 = find_field(rich_header, "product_12");
+    const auto* rich_signature = find_field(rich_header, "signature");
+    const auto* rich_mask = find_field(rich_header, "mask");
+    ASSERT_NE(rich_field0, nullptr) << rich_header.dump();
+    ASSERT_NE(rich_pad2, nullptr) << rich_header.dump();
+    ASSERT_NE(rich_product0, nullptr) << rich_header.dump();
+    ASSERT_NE(rich_product12, nullptr) << rich_header.dump();
+    ASSERT_NE(rich_signature, nullptr) << rich_header.dump();
+    ASSERT_NE(rich_mask, nullptr) << rich_header.dump();
+    EXPECT_EQ(rich_field0->value("offset", 0U), 0U);
+    EXPECT_EQ(rich_pad2->value("offset", 0U), 12U);
+    EXPECT_EQ(rich_product0->value("offset", 0U), 16U);
+    EXPECT_EQ(rich_product0->value("length", 0U), 8U);
+    const auto rich_record_type_id = std::string{"ghidra.dynamic.PERichTableDataType.MSRichRecord"};
+    EXPECT_EQ(rich_product0->value("type_id", std::string{}), rich_record_type_id);
+    ASSERT_TRUE(data_type_models_by_id.contains(rich_record_type_id)) << rich_header.dump();
+    const auto& rich_record_type = data_type_models_by_id.at(rich_record_type_id);
+    EXPECT_EQ(rich_record_type.value("name", std::string{}), "MSRichRecord") << rich_record_type.dump();
+    EXPECT_EQ(rich_record_type.value("namespace_name", std::string{}), "PE") << rich_record_type.dump();
+    EXPECT_EQ(rich_record_type.value("size", 0U), 8U) << rich_record_type.dump();
+    ASSERT_EQ(rich_record_type.at("fields").size(), 2U) << rich_record_type.dump();
+    const auto product_info_type_id =
+        std::string{"ghidra.dynamic.PERichTableDataType.ProductInfo"};
+    EXPECT_EQ(rich_record_type.at("fields")[0].value("name", std::string{}), "productInfo");
+    EXPECT_EQ(rich_record_type.at("fields")[0].value("type_id", std::string{}), product_info_type_id);
+    EXPECT_EQ(rich_record_type.at("fields")[1].value("name", std::string{}), "objectCount");
+    EXPECT_EQ(rich_record_type.at("fields")[1].value("type_id", std::string{}),
+              "ghidra.dynamic.PERichTableDataType.RichObjectCount");
+    ASSERT_TRUE(data_type_models_by_id.contains(product_info_type_id)) << rich_record_type.dump();
+    const auto& product_info_type = data_type_models_by_id.at(product_info_type_id);
+    ASSERT_EQ(product_info_type.at("fields").size(), 2U) << product_info_type.dump();
+    EXPECT_EQ(product_info_type.at("fields")[0].value("name", std::string{}), "product");
+    EXPECT_EQ(product_info_type.at("fields")[0].value("type_id", std::string{}),
+              "ghidra.dynamic.PERichTableDataType.MSProductID");
+    EXPECT_EQ(product_info_type.at("fields")[1].value("name", std::string{}), "buildNumber");
+    EXPECT_EQ(product_info_type.at("fields")[1].value("type_id", std::string{}),
+              "ghidra.dynamic.PERichTableDataType.MSProductBuildNumber");
+    EXPECT_EQ(rich_product12->value("offset", 0U), 112U);
+    EXPECT_EQ(rich_signature->value("offset", 0U), 120U);
+    EXPECT_EQ(rich_mask->value("offset", 0U), 124U);
+    EXPECT_TRUE(rich_header_data_extent_found)
+        << "The dynamic Data instance must inherit the recovered Rich header extent";
+
+    const auto image_base_offset = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
+        return entry.second.value("name", std::string{}) == "ImageBaseOffset32";
+    });
+    ASSERT_NE(image_base_offset, data_type_models_by_id.end());
+    EXPECT_EQ(image_base_offset->second.value("kind", std::string{}), "pointer")
+        << image_base_offset->second.dump();
+    EXPECT_EQ(image_base_offset->second.value("size", 0U), 4U) << image_base_offset->second.dump();
+    EXPECT_EQ(image_base_offset->second.value("element_type", std::string{}), "type.void")
+        << image_base_offset->second.dump();
+
+    std::size_t recovered_relative_pointer_field_count{};
+    std::size_t recovered_relative_pointer_count{};
+    for (const auto& [owner_id, owner] : data_type_models_by_id) {
+        if (owner.value("kind", std::string{}) != "structure")
+            continue;
+        const auto* base_class_array = find_field(owner, "pBaseClassArray");
+        if (base_class_array == nullptr)
+            continue;
+        ++recovered_relative_pointer_field_count;
+        auto relative_pointer_type_id = base_class_array->at("type_id").get<std::string>();
+        for (std::size_t depth{}; depth < 8U; ++depth) {
+            const auto type = data_type_models_by_id.find(relative_pointer_type_id);
+            ASSERT_NE(type, data_type_models_by_id.end()) << owner_id << " -> " << relative_pointer_type_id;
+            const auto kind = type->second.value("kind", std::string{});
+            if (kind != "pointer" && kind != "typedef")
+                break;
+            if (kind == "pointer") {
+                ++recovered_relative_pointer_count;
+            }
+            relative_pointer_type_id = type->second.value("element_type", std::string{});
+            ASSERT_FALSE(relative_pointer_type_id.empty()) << type->second.dump();
+        }
+    }
+    EXPECT_GT(recovered_relative_pointer_field_count, 0U)
+        << "Expected imported structure fields to retain the source relative-pointer chain";
+    EXPECT_GE(recovered_relative_pointer_count, 2U)
+        << "Expected imported relative-pointer members to retain their pointer type chain";
+
     EXPECT_EQ(counts["string"], 800U);
     EXPECT_GT(decoded_string_count, 0U);
     EXPECT_TRUE(known_fixture_string_found) << known_string_record;

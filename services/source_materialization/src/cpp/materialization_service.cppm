@@ -1494,11 +1494,25 @@ public:
             .builtin_user_operation_names = input.builtin_user_operation_names,
             .type_source_paths_by_id = type_source_paths,
             .omitted_header_dependencies = std::move(omitted_header_dependencies),
+            .cyclic_header_component_by_path = &dependency_plan.cyclic_header_component_by_path,
             .source_namespace_name = render_namespace,
             .find_type = find_type,
             .find_type_source_path = find_type_source_path,
         };
         const auto current_path = std::filesystem::path{input.file.relative_path}.generic_string();
+        std::vector<core::DataTypeDescriptor> current_owner_types;
+        current_owner_types.reserve(input.file.members.size());
+        for (const auto& member : input.file.members) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::data_type ||
+                member.role != core::GeneratedSourceEntityRole::declaration)
+                continue;
+            if (const auto* type = find_type(member.entity_id))
+                current_owner_types.push_back(*type);
+        }
+        const auto inlined_cycle_type_ids = GeneratedSourceTextBuilder::cycle_inline_type_ids(
+            current_owner_types, current_path, render_context);
+        const std::unordered_set<std::string> inlined_cycle_types(inlined_cycle_type_ids.begin(),
+                                                                  inlined_cycle_type_ids.end());
         const auto is_omitted_type_header = [&type_source_paths, &render_context,
                                              &current_path](const core::DataTypeDescriptor& type) {
             const auto path = type_source_paths.find(type.id);
@@ -1508,11 +1522,14 @@ public:
             return owner != render_context.omitted_header_dependencies.end() && owner->second.contains(path->second);
         };
         const TypeRendering::SourceTypeNameRenderer render_type_name =
-            [source_type_names, &is_omitted_type_header](const core::DataTypeDescriptor& type) {
+            [source_type_names, &is_omitted_type_header, &inlined_cycle_types](
+                const core::DataTypeDescriptor& type) {
                 if (type.kind == core::DataTypeKind::unknown && is_omitted_type_header(type) &&
-                    !TypeRendering::has_intrinsic_source_spelling(type)) {
+                    !TypeRendering::has_intrinsic_source_spelling(type) &&
+                    !inlined_cycle_types.contains(type.id)) {
                     // Unknown imported scalars use unsigned fixed-width aliases in their owner header. Reuse the
-                    // same underlying representation when cycle breaking removes that header's include edge.
+                    // same underlying representation when cycle breaking removes that header's include edge and
+                    // this declaration is not inlined beside a by-value field that needs its recovered alias.
                     const auto byte_width = std::clamp<std::uint64_t>(type.size, 1U, 8U);
                     return "::std::uint" + std::to_string(byte_width * 8U) + "_t";
                 }
@@ -1552,15 +1569,16 @@ public:
         render_context.source_type_name = render_type_name;
         render_context.source_type_spelling =
             [&find_rendered_type, &spelling_cache, render_namespace, render_type_name,
-             &resolve_omitted_aliases](std::string_view id) {
+             &resolve_omitted_aliases, target_pointer_size = render_context.target_pointer_size](std::string_view id) {
                 return TypeRendering::source_spelling(id, find_rendered_type, spelling_cache,
-                                                      render_namespace, render_type_name);
+                                                       render_namespace, render_type_name, target_pointer_size);
             };
         render_context.source_type_declaration =
             [&find_rendered_type, render_namespace, render_type_name,
-             &resolve_omitted_aliases](std::string_view id, std::string declarator) {
+             &resolve_omitted_aliases, target_pointer_size = render_context.target_pointer_size](
+                std::string_view id, std::string declarator) {
                 return TypeRendering::source_declaration(id, std::move(declarator), find_rendered_type,
-                                                         render_namespace, render_type_name);
+                                                          render_namespace, render_type_name, target_pointer_size);
             };
         render_context.find_type_source_path_by_source_name =
             [&source_name_types, &type_source_paths](std::string_view spelling) -> std::optional<std::string> {
@@ -2742,6 +2760,33 @@ private:
                 strip_namespace(body, name_space);
                 rendered_members.push_back({member, std::move(name_space), name, std::move(body), ordinal, ordinal});
             }
+        }
+        // Type rendering may inline complete by-value dependencies when a broken include cycle omits their header.
+        // Those declarations have stable type markers and must survive composition even though they are not members
+        // of the destination file's persisted membership list.
+        auto inline_type_ordinal = input.file.members.size();
+        for (const auto& [type_id, body_block] : type_block_by_id) {
+            if (selected_type_by_id.contains(type_id))
+                continue;
+            const auto type = types_by_id.find(type_id);
+            if (type == types_by_id.end())
+                continue;
+            auto body = body_block;
+            auto name_space = context.source_namespace_name
+                                  ? context.source_namespace_name(type->second->namespace_name)
+                                  : TypeRendering::source_namespace_name(type->second->namespace_name);
+            strip_namespace(body, name_space);
+            const auto type_order = type_order_by_id.find(type_id);
+            const auto type_suffix = type_suffix_by_id.find(type_id);
+            core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::data_type, type_id,
+                                                   core::GeneratedSourceEntityRole::declaration};
+            rendered_members.push_back({std::move(member), std::move(name_space),
+                                        TypeRendering::source_name(*type->second), std::move(body),
+                                        inline_type_ordinal++,
+                                        type_order == type_order_by_id.end() ? inline_type_ordinal
+                                                                            : type_order->second,
+                                        type_suffix == type_suffix_by_id.end() ? std::string{}
+                                                                              : type_suffix->second});
         }
         if (!result.native_refresh_entities.empty()) {
             result.diagnostics.push_back("One or more function declarations need a current native source artifact.");

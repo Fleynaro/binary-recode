@@ -589,7 +589,10 @@ public:
                                      std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache,
                                      telemetry::Span& span, std::size_t& batch_count, std::size_t& requested_count,
                                      std::size_t& result_count, std::size_t& fallback_lookup_count,
-                                     const SourceProjectMetadata* metadata = nullptr);
+                                     const SourceProjectMetadata* metadata = nullptr,
+                                     std::string_view owner_relative_path = {},
+                                     const std::unordered_map<std::string, std::unordered_set<std::string>>*
+                                         omitted_header_dependencies = nullptr);
 
     /// Renders one selected generic header from its indexed file record and bounded members.
     /// @param relative_path Exact project-relative path whose source map is being built.

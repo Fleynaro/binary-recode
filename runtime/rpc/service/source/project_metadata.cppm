@@ -133,6 +133,8 @@ struct SourceProjectMetadata final {
     std::unordered_map<std::string, std::string> host_safe_source_type_names_by_id;
     /// Sparse type-header include edges removed from the complete generated type graph to break cycles.
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
+    /// Cyclic type-header components used to prefetch complete by-value declarations regardless of include order.
+    std::unordered_map<std::string, std::size_t> cyclic_header_component_by_path;
     /// Per-space interval indices for resolving global p-code addresses without scanning every typed symbol.
     std::map<std::string, SourceGlobalSymbolIntervalIndex, std::less<>> global_symbol_intervals;
     /// Normalized source spelling to canonical type ID for recovering prototypes from native generated C text.
@@ -729,10 +731,20 @@ public:
                 metadata->estimated_bytes =
                     add_estimated_bytes(metadata->estimated_bytes, metadata->data_types[index].id.capacity() + 64U);
         metadata->host_safe_source_type_names_by_id = TypeRendering::index_source_type_names(metadata->data_types);
-        metadata->omitted_header_dependencies =
+        const auto dependency_plan =
             recode::services::source_materialization::GeneratedSourceTextBuilder::index_cyclic_type_dependencies(
-                metadata->generated_source_files, metadata->data_types)
-                .omitted_dependencies;
+                metadata->generated_source_files, metadata->data_types);
+        metadata->omitted_header_dependencies = dependency_plan.omitted_dependencies;
+        metadata->cyclic_header_component_by_path = dependency_plan.cyclic_header_component_by_path;
+        metadata->estimated_bytes = add_estimated_bytes(
+            metadata->estimated_bytes,
+            metadata->cyclic_header_component_by_path.bucket_count() * sizeof(void*) +
+                metadata->cyclic_header_component_by_path.size() *
+                    (sizeof(std::pair<const std::string, std::size_t>) + 48U));
+        for (const auto& [path, unused_component] : metadata->cyclic_header_component_by_path) {
+            static_cast<void>(unused_component);
+            metadata->estimated_bytes = add_estimated_bytes(metadata->estimated_bytes, path.capacity());
+        }
         for (const auto& [type_id, source_name] : metadata->host_safe_source_type_names_by_id)
             metadata->estimated_bytes =
                 add_estimated_bytes(metadata->estimated_bytes, type_id.capacity() + source_name.capacity() + 64U);
