@@ -364,27 +364,17 @@ public:
         return "FUN_" + address.str();
     }
 
-    /// Maximum default function directories exposed at one prefix before address-prefix grouping is enabled.
+    /// Maximum project function count before address-prefix grouping is enabled within each namespace.
     static constexpr std::size_t default_function_directory_member_limit{1000U};
 
-    /// Returns the leaf directory for one function under the default address-prefix tree.
+    /// Returns the leaf directory for one function beneath its sanitized namespace path.
     /// @param function Canonical function snapshot whose entry address determines the stable directory.
     /// @param function_count Number of functions considered by the default project layout.
-    /// @return A direct per-function directory for small projects, or grouped prefix directories for larger projects.
+    /// @return A namespace-relative per-function directory, with address-prefix groups for large projects.
     [[nodiscard]] static std::filesystem::path
     function_source_directory_relative_path(const recode::core::FunctionSnapshot& function,
                                             std::size_t function_count = 0U) {
-        const auto name = function_source_name(function);
-        auto directory = std::filesystem::path{"functions"};
-        if (function_count > default_function_directory_member_limit) {
-            const std::string_view address{name.data() + 4U, name.size() - 4U};
-            // Enable the address-prefix tree only when the flat function directory has crossed its fan-out limit.
-            // Each level adds two address digits; small projects keep their historical single-folder layout.
-            for (std::size_t length = 2U; length < address.size(); length += 2U)
-                directory /= "FUN_" + std::string{address.substr(0U, length)};
-        }
-        directory /= name;
-        return directory;
+        return function_source_relative_path(function, ".cpp", function_count).parent_path();
     }
 
     /// Returns the deterministic include spelling emitted by the function artifact renderer before layout overrides.
@@ -402,13 +392,32 @@ public:
     /// @param function Canonical function snapshot whose entry address determines the path.
     /// @param extension Generated suffix, normally `.cpp` or `.h`.
     /// @param function_count Number of functions considered by the default project layout.
-    /// @return Relative path whose tree stays flat up to the 1,000-function threshold.
+    /// @return Namespace-aligned relative path with bounded address-prefix sharding.
     [[nodiscard]] static std::filesystem::path
     function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension,
                                   std::size_t function_count = 0U) {
         const auto name = function_source_name(function);
-        return function_source_directory_relative_path(function, function_count) /
-               (name + std::string(extension));
+        std::filesystem::path suffix;
+        if (function_count > default_function_directory_member_limit) {
+            const std::string_view address{name.data() + 4U, name.size() - 4U};
+            // Keep the existing address-prefix fan-out policy, now rooted below the function namespace.
+            for (std::size_t length = 2U; length < address.size(); length += 2U)
+                suffix /= "FUN_" + std::string{address.substr(0U, length)};
+        }
+        suffix /= name;
+        // Resolve both source and header paths through the longer suffix so the pair always has one owner folder.
+        suffix /= name + ".cpp";
+        auto namespace_identity = function.namespace_id.empty()
+                                      ? (function.namespace_name.empty() ? std::string{"<global>"}
+                                                                        : function.namespace_name)
+                                      : function.namespace_id.value();
+        const auto namespace_components =
+            recode::core::generated_source_namespace_path(function.namespace_name);
+        auto path = recode::core::generated_source_namespaced_relative_path(
+            "functions", namespace_components, suffix, namespace_identity);
+        if (extension != ".cpp")
+            path.replace_extension(extension);
+        return path;
     }
 
     /// Returns the shared generated include path for one Ghidra imported-function library namespace.

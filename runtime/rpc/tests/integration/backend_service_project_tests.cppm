@@ -2586,8 +2586,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     constexpr std::string_view filter_id{"FUN_14000B840"};
     static_cast<void>(decompiler_get_when_ready(migration_service, filter_id));
     static_cast<void>(migration_service.handle("source/refreshEntity", object({{"entityId", std::string{filter_id}}})));
-    static_cast<void>(wait_for_function_source_files(migration_service, filter_id));
-    std::ifstream filter_header{generated_root / "functions/FUN_14000B840/FUN_14000B840.h", std::ios::binary};
+    const auto filter_source_tree = wait_for_function_source_files(migration_service, filter_id);
+    const auto filter_header_entry = std::ranges::find_if(
+        filter_source_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "header" &&
+                   source_file_has_member(file, "function", filter_id, "declaration");
+        });
+    ASSERT_NE(filter_header_entry, filter_source_tree.at("files").array().end())
+        << filter_source_tree.stringify();
+    std::ifstream filter_header{filter_header_entry->at("absolutePath").string(), std::ios::binary};
     ASSERT_TRUE(filter_header.is_open());
     const std::string filter_header_text{std::istreambuf_iterator<char>{filter_header},
                                          std::istreambuf_iterator<char>{}};
@@ -3353,7 +3360,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(runtime_database.has_value()) << (runtime_database ? "" : runtime_database.error().message);
     const std::array<std::string, 3U> vtable_dependency_parameters{
         imported.at("project").at("id").string(),
-        "generated-source:functions/FUN_140001ED0/FUN_140001ED0.cpp", vtable_global_id};
+        "generated-source:" + ped_constructor_implementation->at("relativePath").string(), vtable_global_id};
     const auto vtable_dependency = (*runtime_database)->scalar_u64(
         "SELECT COUNT(*) FROM source_file_dependencies WHERE project_id=? AND source_id=? "
         "AND edge_kind='entity' AND entity_kind='global_symbol' AND entity_id=?;",

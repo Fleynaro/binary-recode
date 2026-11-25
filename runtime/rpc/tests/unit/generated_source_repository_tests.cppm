@@ -373,26 +373,36 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     core::FunctionSnapshot function;
     function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0xABCDU};
     function.name = "renamed_display_name";
+    function.namespace_name = "engine::physics";
+    function.namespace_id = core::NamespaceId{"namespace.engine.physics"};
 
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_name(function), "FUN_ABCD");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string(),
-              "functions/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1000U).generic_string(),
-              "functions/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
-              "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path(
-        "C:\\project\\recode\\functions\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
-    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path("functions/FUN_ABCD/FUN_ABCD.h", function,
-                                                                              ".cpp"));
+        "C:\\project\\recode\\functions\\engine\\physics\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
+    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path(
+        "functions/engine/physics/FUN_ABCD/FUN_ABCD.h", function, ".cpp"));
     const auto project_root = std::filesystem::temp_directory_path() / "recode-source-path-check";
-    const auto function_path = project_root / "recode" / "functions" / "FUN_ABCD" / "FUN_ABCD.cpp";
+    const auto function_path = project_root / "recode" / "functions" / "engine" / "physics" / "FUN_ABCD" /
+                               "FUN_ABCD.cpp";
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
         function_path.generic_string(), project_root.generic_string()));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path_shape(
         "types/pdb/Entity.h", project_root.generic_string()));
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
-              "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+
+    auto global_function = function;
+    global_function.namespace_name.clear();
+    global_function.namespace_id = {};
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(
+                  global_function, ".cpp", 1000U).generic_string(),
+              "functions/_global/FUN_ABCD/FUN_ABCD.cpp");
 
 #if defined(_WIN32)
     // VS Code's file URI conversion can lowercase the drive letter while the project root keeps its original spelling.
@@ -401,7 +411,8 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     ASSERT_EQ(lowercase_drive_root[1], ':');
     lowercase_drive_root[0] = static_cast<char>(lowercase_drive_root[0] + ('a' - 'A'));
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
-        lowercase_drive_root + "/recode/functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp", project_root.generic_string()));
+        lowercase_drive_root + "/recode/functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp",
+        project_root.generic_string()));
     EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
                   lowercase_drive_root + "/recode/types/pdb/Entity.h", project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
