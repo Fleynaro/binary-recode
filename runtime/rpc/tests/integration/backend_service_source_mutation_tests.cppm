@@ -943,19 +943,18 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     const auto source_tree = wait_for_function_source_files(function_id);
     const auto& files = source_tree.at("files").array();
+    const auto global_id = global_id_for_export("engine_state");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
     });
     ASSERT_NE(function_file, files.end());
-    const auto global_file = std::ranges::find_if(files, [](const auto& file) {
+    const auto global_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "header" &&
-               source_file_has_member(file, "global", "declaration") &&
-               file.at("relativePath").string() == "globals/default.h";
+               source_file_has_member(file, "global", global_id, "declaration");
     });
     ASSERT_NE(global_file, files.end());
     const auto source_map = service().handle(
         "source/map", object({{"documentPath", function_file->at("absolutePath")}}));
-    const auto global_id = global_id_for_export("engine_state");
     const auto global = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
     });
@@ -971,7 +970,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
         object({{"symbolId", global_id}, {"typeId", "type.player_kind"}, {"targetKind", "global"}}));
     ASSERT_EQ(typed_global.at("entityId").string(), global_id);
     const auto global_file_layout =
-        service().handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+        service().handle("source/file/get", object({{"relativePath", global_file->at("relativePath")}}));
     static_cast<void>(wait_for_source_file_regeneration(service(), global_file_layout.at("fileId").string(),
                                                         typed_global_requested_unix_ms));
     const auto marker = "// <recode-global id=\"" + global_id + "\">";
@@ -1063,7 +1062,9 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     EXPECT_EQ(changed.at("entityId").string(), global_id);
     EXPECT_TRUE(changed.at("changedFiles").array().empty());
     EXPECT_TRUE(std::ranges::any_of(changed.at("invalidatedFiles").array(),
-                                    [](const auto& path) { return path.string() == "globals/default.h"; }));
+                                    [&](const auto& path) {
+                                        return path.string() == global_file->at("relativePath").string();
+                                    }));
     EXPECT_TRUE(changed.at("publicationPending").boolean());
     static_cast<void>(wait_for_source_file_regeneration(service(), global_file->at("fileId").string(),
                                                         changed_requested_unix_ms));
@@ -1137,8 +1138,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     const auto original_definition_path = global_before.at("definitionPath").string();
     ASSERT_FALSE(original_path.empty());
     ASSERT_FALSE(original_definition_path.empty());
-    const std::string moved_path{"globals/custom/engine_state.h"};
-    const std::string moved_definition_path{"globals/custom/engine_state.cpp"};
+    const std::string moved_path{"shared/globals/engine_state.h"};
     const auto location_params = [&](std::string_view path) {
         return object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "declaration"},
                        {"relativePath", std::string{path}}});
@@ -1162,6 +1162,9 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     const auto moved = service().handle("source/entity/location/set", location_params(moved_path));
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               moved_path) << moved.stringify();
+    static_cast<void>(service().handle("source/tree", object({})));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
+              moved_path) << "Source-tree regeneration must keep a user-moved global in its current owner file";
     const auto new_global_file = project_root_ / "recode" / std::filesystem::path{moved_path};
     const auto old_global_file = project_root_ / "recode" / std::filesystem::path{original_path};
     std::ifstream new_global_input{new_global_file, std::ios::binary};
@@ -1209,28 +1212,6 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         return file.is_string() && file.string() == function_file->at("relativePath").string();
     })) << moved.stringify();
 
-    const auto moved_definition = service().handle(
-        "source/entity/location/set",
-        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
-                {"relativePath", moved_definition_path}}));
-    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
-                  .at("definitionPath").string(),
-              moved_definition_path) << moved_definition.stringify();
-    const auto new_definition_file = project_root_ / "recode" / moved_definition_path;
-    std::ifstream new_definition_input{new_definition_file, std::ios::binary};
-    ASSERT_TRUE(new_definition_input) << new_definition_file.string();
-    const std::string new_definition_text{std::istreambuf_iterator<char>{new_definition_input},
-                                          std::istreambuf_iterator<char>{}};
-    EXPECT_NE(new_definition_text.find(global_marker), std::string::npos) << new_definition_text;
-    new_definition_input.close();
-
-    const auto restored_definition = service().handle(
-        "source/entity/location/set",
-        object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "definition"},
-                {"relativePath", original_definition_path}}));
-    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}}))
-                  .at("definitionPath").string(),
-              original_definition_path) << restored_definition.stringify();
     const auto restored = service().handle("source/entity/location/set", location_params(original_path));
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               original_path);
@@ -1520,8 +1501,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     bool has_function_use = false;
     for (const auto& reference : symbol_references.array()) {
         ASSERT_TRUE(reference.find("isDeclaration"));
-        if (reference.at("documentPath").string().ends_with("globals/default.h"))
-            has_global_declaration = reference.at("isDeclaration").boolean();
+        if (reference.at("isDeclaration").boolean())
+            has_global_declaration = true;
         if (reference.at("documentPath").string().ends_with(".cpp") && !reference.at("isDeclaration").boolean())
             has_function_use = true;
     }
@@ -1580,9 +1561,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_LT(player_kind_function_header_map_count, player_kind_function_artifact_count)
         << "Function headers that cannot reference the selected type should not be mapped";
     /// Selects the canonical shared header so this regression can inspect its declaration and rename update.
-    const auto global_file = std::ranges::find_if(files, [](const auto& file) {
-        return file.at("kind").string() == "header" && source_file_has_member(file, "global", "declaration") &&
-               file.at("relativePath").string() == "globals/default.h";
+    const auto global_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "global", global_id, "declaration");
     });
     ASSERT_NE(global_file, files.end());
     const auto source_dependents = service().handle(
@@ -1590,8 +1571,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         object({{"entityKind", "globalSymbol"},
                 {"entityId", global_dependency_id_for_export("engine_state")},
                 {"limit", std::int64_t{100}}}));
-    EXPECT_TRUE(std::ranges::any_of(source_dependents.at("sourceFiles").array(), [](const auto& file) {
-        return file.at("relativePath").string() == "globals/default.h";
+    EXPECT_TRUE(std::ranges::any_of(source_dependents.at("sourceFiles").array(), [&](const auto& file) {
+        return file.at("relativePath").string() == global_file->at("relativePath").string();
     })) << source_dependents.stringify();
     EXPECT_EQ(source_dependents.at("pendingSourceFiles").integer(), 0);
     std::ifstream initial_global_header(global_file->at("absolutePath").string(), std::ios::binary);
@@ -1646,7 +1627,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         << "Changing a global type must return after bounded mutation and queue admission";
     EXPECT_TRUE(type_changed.at("changedFiles").array().empty());
     EXPECT_TRUE(std::ranges::any_of(type_changed.at("invalidatedFiles").array(),
-                                    [](const auto& path) { return path.string() == "globals/default.h"; }));
+                                    [&](const auto& path) {
+                                        return path.string() == global_file->at("relativePath").string();
+                                    }));
     EXPECT_TRUE(type_changed.at("publicationPending").boolean());
     static_cast<void>(wait_for_source_file_regeneration(
         service(), global_file->at("fileId").string(), type_mutation_requested_unix_ms));
@@ -1702,7 +1685,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
               0U) << "A global rename must resolve its indexed identity before enumerating data types";
     EXPECT_TRUE(renamed.at("changedFiles").array().empty());
     EXPECT_TRUE(std::ranges::any_of(renamed.at("invalidatedFiles").array(),
-                                    [](const auto& path) { return path.string() == "globals/default.h"; }));
+                                    [&](const auto& path) {
+                                        return path.string() == global_file->at("relativePath").string();
+                                    }));
     EXPECT_TRUE(renamed.at("publicationPending").boolean());
     const auto renamed_global_search = service().handle(
         "search/global", object({{"query", cleaned_renamed_global_name}, {"filter", "globals"},
@@ -1793,7 +1778,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         std::ifstream generated_source(referenced_file->at("absolutePath").string(), std::ios::binary);
         ASSERT_TRUE(generated_source) << "Unable to read generated source for " << function_name;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
-        EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos) << source;
+        EXPECT_NE(source.find("#include \"" + global_file->at("relativePath").string() + "\""), std::string::npos)
+            << source;
         EXPECT_NE(source.find(cleaned_renamed_global_name), std::string::npos) << source;
         EXPECT_EQ(source.find(original_name), std::string::npos) << source;
         const auto updated_map =
@@ -1824,9 +1810,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     // Regenerate shared headers after restoration: the bounded symbol cache may have evicted an older
     // artifact-only global that still has a durable file membership. Source-tree publication must repair that
     // membership and collapse declaration aliases before materialization.
-    static_cast<void>(service().handle("source/tree", object({})));
-    const auto restored_global_layout =
-        service().handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+    const auto restored_tree = service().handle("source/tree", object({}));
+    const auto restored_global_file = std::ranges::find_if(
+        restored_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "header" &&
+                   source_file_has_member(file, "global", global_id, "declaration");
+        });
+    ASSERT_NE(restored_global_file, restored_tree.at("files").array().end());
+    const auto restored_global_layout = service().handle(
+        "source/file/get", object({{"relativePath", restored_global_file->at("relativePath")}}));
     std::set<std::pair<std::string, std::string>> global_member_roles;
     for (const auto& member : restored_global_layout.at("members").array()) {
         if (member.at("entityKind").string() != "global")
@@ -1870,8 +1862,15 @@ TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameAndSimpleRenamePreser
     EXPECT_EQ(global.at("name").string(), "engine_state");
     EXPECT_EQ(global.at("namespaceName").string(), "qualified_edit_test::globals");
 
-    const auto global_header_layout =
-        service().handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+    const auto renamed_tree = service().handle("source/tree", object({}));
+    const auto renamed_global_file = std::ranges::find_if(
+        renamed_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "header" &&
+                   source_file_has_member(file, "global", global_id, "declaration");
+        });
+    ASSERT_NE(renamed_global_file, renamed_tree.at("files").array().end());
+    const auto global_header_layout = service().handle(
+        "source/file/get", object({{"relativePath", renamed_global_file->at("relativePath")}}));
     const auto global_header_map = service().handle(
         "source/map", object({{"documentPath", global_header_layout.at("absolutePath").string()}}));
     const auto global_namespace = std::ranges::find_if(
@@ -1897,8 +1896,8 @@ TEST_F(BackendServiceIntegrationTest, QualifiedEntityRenameAndSimpleRenamePreser
                 {"newName", "renamed_globals"},
                 {"documentPath", global_header_layout.at("absolutePath")}}));
     EXPECT_EQ(renamed_namespace.at("entityId").string(), global_namespace->at("namespaceId").string());
-    EXPECT_TRUE(std::ranges::any_of(renamed_namespace.at("invalidatedFiles").array(), [](const auto& path) {
-        return path.string() == "globals/default.h";
+    EXPECT_TRUE(std::ranges::any_of(renamed_namespace.at("invalidatedFiles").array(), [&](const auto& path) {
+        return path.string() == renamed_global_file->at("relativePath").string();
     })) << renamed_namespace.stringify();
     const auto moved_global = service().handle("global/get", object({{"globalId", global_id}}));
     EXPECT_EQ(moved_global.at("namespaceName").string(), "qualified_edit_test::renamed_globals");

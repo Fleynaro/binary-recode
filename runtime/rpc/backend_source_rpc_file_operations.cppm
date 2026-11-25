@@ -1711,9 +1711,7 @@ BackendSourceRpcService::function_users_from_reference_targets(const std::shared
     const auto moved_member = move_generated_source_member(
         context_.project_state.facade, snapshot,
         std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode", member, relative_path,
-        core::GeneratedSourceFileKind::header,
-        current_owner && current_relative_path ==
-                             source::GeneratedSourceRepository::global_header_relative_path().generic_string());
+        core::GeneratedSourceFileKind::header, false);
     const bool moving = moved_member.changed;
     if (!moving) {
         ArtifactChangeSet unchanged;

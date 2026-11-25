@@ -2,11 +2,19 @@
 # function implementations and their generated test modules. It excludes patch_entry.cpp and runtime hook setup so
 # recorded invocations execute without target-process initialization or DLL injection.
 if(RECODE_BUILD_RUNTIME_PATCH_TESTS)
-    file(GLOB_RECURSE recode_snapshot_test_modules CONFIGURE_DEPENDS
-        "${RECODE_ROOT}/functions/*/build/tests/*.cppm"
+    file(GLOB_RECURSE recode_function_test_module_candidates CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+        "${RECODE_ROOT}/functions/*.cppm"
     )
+    set(recode_snapshot_test_modules)
+    foreach(test_module IN LISTS recode_function_test_module_candidates)
+        file(RELATIVE_PATH test_module_relative_path "${RECODE_ROOT}" "${test_module}")
+        file(TO_CMAKE_PATH "${test_module_relative_path}" test_module_relative_path)
+        if(test_module_relative_path MATCHES "(^|/)build/tests/[^/]+\\.cppm$")
+            list(APPEND recode_snapshot_test_modules "${test_module}")
+        endif()
+    endforeach()
     if(NOT recode_snapshot_test_modules)
-        message(FATAL_ERROR "No generated snapshot test modules were found under functions/*/build/tests/*.cppm. Use ReCode: Create tests first.")
+        message(FATAL_ERROR "No generated snapshot test modules were found under functions/**/build/tests/*.cppm. Use ReCode: Create tests first.")
     endif()
     find_package(GTest CONFIG REQUIRED)
     add_executable(ReCodePatchSnapshotTests ${recode_patch_sources})

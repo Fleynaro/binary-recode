@@ -373,26 +373,36 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     core::FunctionSnapshot function;
     function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0xABCDU};
     function.name = "renamed_display_name";
+    function.namespace_name = "engine::physics";
+    function.namespace_id = core::NamespaceId{"namespace.engine.physics"};
 
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_name(function), "FUN_ABCD");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string(),
-              "functions/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1000U).generic_string(),
-              "functions/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
-              "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path(
-        "C:\\project\\recode\\functions\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
-    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path("functions/FUN_ABCD/FUN_ABCD.h", function,
-                                                                              ".cpp"));
+        "C:\\project\\recode\\functions\\engine\\physics\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
+    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path(
+        "functions/engine/physics/FUN_ABCD/FUN_ABCD.h", function, ".cpp"));
     const auto project_root = std::filesystem::temp_directory_path() / "recode-source-path-check";
-    const auto function_path = project_root / "recode" / "functions" / "FUN_ABCD" / "FUN_ABCD.cpp";
+    const auto function_path = project_root / "recode" / "functions" / "engine" / "physics" / "FUN_ABCD" /
+                               "FUN_ABCD.cpp";
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
         function_path.generic_string(), project_root.generic_string()));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path_shape(
         "types/pdb/Entity.h", project_root.generic_string()));
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
-              "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+              "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+
+    auto global_function = function;
+    global_function.namespace_name.clear();
+    global_function.namespace_id = {};
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(
+                  global_function, ".cpp", 1000U).generic_string(),
+              "functions/_global/FUN_ABCD/FUN_ABCD.cpp");
 
 #if defined(_WIN32)
     // VS Code's file URI conversion can lowercase the drive letter while the project root keeps its original spelling.
@@ -401,25 +411,13 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     ASSERT_EQ(lowercase_drive_root[1], ':');
     lowercase_drive_root[0] = static_cast<char>(lowercase_drive_root[0] + ('a' - 'A'));
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
-        lowercase_drive_root + "/recode/functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp", project_root.generic_string()));
+        lowercase_drive_root + "/recode/functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp",
+        project_root.generic_string()));
     EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(
                   lowercase_drive_root + "/recode/types/pdb/Entity.h", project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
-    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(
-        lowercase_drive_root + "/recode/globals/default.h", project_root.generic_string()));
 #endif
 
-    const auto global_header =
-        project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();
-    EXPECT_EQ(source::GeneratedSourceRepository::global_header_relative_path().generic_string(), "globals/default.h");
-    EXPECT_TRUE(
-        source::GeneratedSourceRepository::is_global_header_path("globals/default.h", project_root.generic_string()));
-    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(global_header.generic_string(),
-                                                                         project_root.generic_string()));
-    auto windows_global_header = global_header.generic_string();
-    std::ranges::replace(windows_global_header, '/', '\\');
-    EXPECT_TRUE(
-        source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
     const auto type_header = project_root / "recode" / "types" / "pdb" / "Entity.h";
     EXPECT_EQ(source::GeneratedSourceRepository::generated_source_relative_path(type_header.generic_string(),
                                                                            project_root.generic_string()),
@@ -464,14 +462,20 @@ TEST(RuntimeRpcGeneratedSourceRepository, UsesDllIdentityAsPerLibraryHeaderName)
 /// Verifies default global declarations use stable shard paths and normalized location lookup.
 TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices) {
     EXPECT_EQ(source::GeneratedSourceRepository::default_global_file_member_limit, 1000U);
-    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_relative_path(0U).generic_string(),
-              "globals/default.h");
-    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_relative_path(1U).generic_string(),
-              "globals/default_0001.h");
-    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("recode/globals/default.h", ""),
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "recode/globals/data/engine/Player/default.h", ""),
               std::optional<std::size_t>{0U});
     EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default_0027.h", ""),
               std::optional<std::size_t>{27U});
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "globals/pdata/engine/Player/default.h", ""),
+              std::optional<std::size_t>{0U});
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "globals/data/engine/Player/default_0027.h", ""),
+              std::optional<std::size_t>{27U});
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path(
+                  "globals/pdata/engine/Player/default.h", ""),
+              std::optional<std::size_t>{0U});
     EXPECT_FALSE(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default.h.bak", ""));
 }
 

@@ -364,27 +364,17 @@ public:
         return "FUN_" + address.str();
     }
 
-    /// Maximum default function directories exposed at one prefix before address-prefix grouping is enabled.
+    /// Maximum project function count before address-prefix grouping is enabled within each namespace.
     static constexpr std::size_t default_function_directory_member_limit{1000U};
 
-    /// Returns the leaf directory for one function under the default address-prefix tree.
+    /// Returns the leaf directory for one function beneath its sanitized namespace path.
     /// @param function Canonical function snapshot whose entry address determines the stable directory.
     /// @param function_count Number of functions considered by the default project layout.
-    /// @return A direct per-function directory for small projects, or grouped prefix directories for larger projects.
+    /// @return A namespace-relative per-function directory, with address-prefix groups for large projects.
     [[nodiscard]] static std::filesystem::path
     function_source_directory_relative_path(const recode::core::FunctionSnapshot& function,
                                             std::size_t function_count = 0U) {
-        const auto name = function_source_name(function);
-        auto directory = std::filesystem::path{"functions"};
-        if (function_count > default_function_directory_member_limit) {
-            const std::string_view address{name.data() + 4U, name.size() - 4U};
-            // Enable the address-prefix tree only when the flat function directory has crossed its fan-out limit.
-            // Each level adds two address digits; small projects keep their historical single-folder layout.
-            for (std::size_t length = 2U; length < address.size(); length += 2U)
-                directory /= "FUN_" + std::string{address.substr(0U, length)};
-        }
-        directory /= name;
-        return directory;
+        return function_source_relative_path(function, ".cpp", function_count).parent_path();
     }
 
     /// Returns the deterministic include spelling emitted by the function artifact renderer before layout overrides.
@@ -402,13 +392,32 @@ public:
     /// @param function Canonical function snapshot whose entry address determines the path.
     /// @param extension Generated suffix, normally `.cpp` or `.h`.
     /// @param function_count Number of functions considered by the default project layout.
-    /// @return Relative path whose tree stays flat up to the 1,000-function threshold.
+    /// @return Namespace-aligned relative path with bounded address-prefix sharding.
     [[nodiscard]] static std::filesystem::path
     function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension,
                                   std::size_t function_count = 0U) {
         const auto name = function_source_name(function);
-        return function_source_directory_relative_path(function, function_count) /
-               (name + std::string(extension));
+        std::filesystem::path suffix;
+        if (function_count > default_function_directory_member_limit) {
+            const std::string_view address{name.data() + 4U, name.size() - 4U};
+            // Keep the existing address-prefix fan-out policy, now rooted below the function namespace.
+            for (std::size_t length = 2U; length < address.size(); length += 2U)
+                suffix /= "FUN_" + std::string{address.substr(0U, length)};
+        }
+        suffix /= name;
+        // Resolve both source and header paths through the longer suffix so the pair always has one owner folder.
+        suffix /= name + ".cpp";
+        auto namespace_identity = function.namespace_id.empty()
+                                      ? (function.namespace_name.empty() ? std::string{"<global>"}
+                                                                        : function.namespace_name)
+                                      : function.namespace_id.value();
+        const auto namespace_components =
+            recode::core::generated_source_namespace_path(function.namespace_name);
+        auto path = recode::core::generated_source_namespaced_relative_path(
+            "functions", namespace_components, suffix, namespace_identity);
+        if (extension != ".cpp")
+            path.replace_extension(extension);
+        return path;
     }
 
     /// Returns the shared generated include path for one Ghidra imported-function library namespace.
@@ -501,24 +510,8 @@ public:
         return normalized;
     }
 
-    /// Returns the stable project-relative path of the generated global header.
-    /// @return Relative path shared by source-tree publication and source-map requests.
-    [[nodiscard]] static std::filesystem::path global_header_relative_path() {
-        return std::filesystem::path{"globals/default.h"};
-    }
-
-    /// Maximum global declaration members in one default generated header shard.
+    /// Maximum global declaration members in one section/namespace generated header shard.
     static constexpr std::size_t default_global_file_member_limit{1000U};
-
-    /// Returns the stable path assigned to one append-only default global shard.
-    /// @param shard_index Zero selects the historical `globals/default.h` first shard.
-    /// @return A project-relative `.h` path whose index never depends on current symbol sorting.
-    [[nodiscard]] static std::filesystem::path global_shard_relative_path(std::size_t shard_index) {
-        if (shard_index == 0U)
-            return global_header_relative_path();
-        return std::filesystem::path{"globals"} /
-               ("default_" + std::format("{:04}", shard_index) + ".h");
-    }
 
     /// Returns the persisted source-version manifest that permits generated functions to be reused on startup.
     /// @return Relative hidden metadata path below `recode/`.
@@ -551,8 +544,6 @@ public:
                 return false;
             const auto& recorded_functions = manifest.at("functions").array();
             if (recorded_functions.size() != functions.size())
-                return false;
-            if (!std::filesystem::is_regular_file(generated_root / global_header_relative_path()))
                 return false;
             for (std::size_t index = 0U; index < functions.size(); ++index) {
                 const auto& function = functions[index];
@@ -622,8 +613,12 @@ public:
             normalized.erase(0U, absolute_prefix.size());
         if (!normalized.starts_with(global_prefix) || !normalized.ends_with(".h"))
             return std::nullopt;
-        const auto name = std::string_view{normalized}.substr(global_prefix.size(),
-                                                               normalized.size() - global_prefix.size() - 2U);
+        const std::filesystem::path relative{normalized};
+        if (relative.lexically_normal().generic_string() != normalized || relative.is_absolute() ||
+            relative.has_root_name() || relative.has_root_directory())
+            return std::nullopt;
+        const auto filename = relative.filename().generic_string();
+        const auto name = std::string_view{filename}.substr(0U, filename.size() - 2U);
         if (name == default_name)
             return 0U;
         if (!name.starts_with("default_") || name.size() <= std::string_view{"default_"}.size())
@@ -634,11 +629,6 @@ public:
         if (error != std::errc{} || end != digits.data() + digits.size() || index == 0U)
             return std::nullopt;
         return index;
-    }
-
-    /// Matches the historical first generated global header.
-    [[nodiscard]] static bool is_global_header_path(std::string_view path, std::string_view project_root) {
-        return global_shard_index_from_path(path, project_root) == std::optional<std::size_t>{0U};
     }
 
     /// Finds and pins one cached artifact by its stable function-and-revision key.

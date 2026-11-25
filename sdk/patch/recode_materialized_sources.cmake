@@ -240,7 +240,7 @@ set(RECODE_MATERIALIZED_FUNCTION_SOURCES)
 foreach(function_source IN LISTS RECODE_MATERIALIZED_FUNCTION_CANDIDATES)
     file(RELATIVE_PATH function_relative_path "${RECODE_MATERIALIZED_ROOT}" "${function_source}")
     file(TO_CMAKE_PATH "${function_relative_path}" function_relative_path)
-    # Edit Function copies live below functions/<FUN>/build and belong only to the separate Patch DLL target.
+    # Edit Function copies live below any namespace's functions/.../build tree and belong only to the Patch DLL target.
     if(NOT function_relative_path MATCHES "(^|/)build/")
         recode_materialized_is_selected("${function_relative_path}" FALSE source_selected)
         if(source_selected)

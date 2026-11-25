@@ -27,11 +27,19 @@ set(RECODE_PATCH_BUILD_TEST_RUNTIME "${RECODE_BUILD_RUNTIME_PATCH_TESTS}" CACHE 
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../sdk/patch" "${CMAKE_CURRENT_BINARY_DIR}/patch-sdk")
 
 set(RECODE_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
-file(GLOB_RECURSE recode_patch_sources CONFIGURE_DEPENDS
-    "${RECODE_ROOT}/functions/*/build/*.cpp"
+file(GLOB_RECURSE recode_function_cpp_sources CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_ROOT}/functions/*.cpp"
 )
+set(recode_patch_sources)
+foreach(function_source IN LISTS recode_function_cpp_sources)
+    file(RELATIVE_PATH function_relative_path "${RECODE_ROOT}" "${function_source}")
+    file(TO_CMAKE_PATH "${function_relative_path}" function_relative_path)
+    if(function_relative_path MATCHES "(^|/)build/[^/]+\\.cpp$")
+        list(APPEND recode_patch_sources "${function_source}")
+    endif()
+endforeach()
 if(NOT recode_patch_sources)
-    message(FATAL_ERROR "No editable runtime patch sources were found under functions/*/build/*.cpp. Use Edit Function first.")
+    message(FATAL_ERROR "No editable runtime patch sources were found under functions/**/build/*.cpp. Use Edit Function first.")
 endif()
 
 add_library(ReCodePatch SHARED ${recode_patch_sources} "${RECODE_ROOT}/sdk/patch/patch_entry.cpp")

@@ -181,25 +181,25 @@ struct GeneratedTypeFunctionOwner final {
     return components;
 }
 
-/// Bounds one namespace-aligned generated type header path before it reaches the filesystem.
+/// Bounds one namespace-aligned generated source path before it reaches the filesystem.
 /// Ordinary namespace hierarchies keep their readable directories. A hierarchy that exceeds the relative-path
-/// budget retains its leaf header name under a stable hashed namespace directory, while the C++ declaration keeps
-/// its original namespace. The limit includes the header filename, not only the directory prefix.
-/// @param source_root Relative generated-source root such as `types/ghidra` or `types/pdb`.
+/// budget retains its supplied suffix below a stable hashed namespace directory, while the C++ declaration keeps
+/// its original namespace. The limit includes the complete suffix path, not only the directory prefix.
+/// @param source_root Relative generated-source root such as `types/ghidra`, `types/pdb`, or `functions`.
 /// @param namespace_components Sanitized namespace components in source order.
-/// @param header_file_name Sanitized header filename including its extension.
+/// @param suffix Relative generated path after the namespace directories (a file or a bounded subdirectory/file path).
 /// @param stable_namespace_identity Stable source namespace/shard identity used for the fallback directory.
-/// @return A normalized relative header path no longer than the bounded-path policy.
+/// @return A normalized relative generated path no longer than the bounded-path policy.
 /// @throws std::length_error if even the short fallback cannot fit the configured path budget.
-[[nodiscard]] inline std::filesystem::path generated_source_type_header_relative_path(
+[[nodiscard]] inline std::filesystem::path generated_source_namespaced_relative_path(
     std::string_view source_root, std::span<const std::string> namespace_components,
-    std::string_view header_file_name, std::string_view stable_namespace_identity) {
+    const std::filesystem::path& suffix, std::string_view stable_namespace_identity) {
     // Leave room for a typical project root and the `recode` directory in a Windows MAX_PATH output path.
     constexpr std::size_t maximum_relative_header_path_bytes{150U};
     auto path = std::filesystem::path{source_root};
     for (const auto& component : namespace_components)
         path /= component;
-    path /= header_file_name;
+    path /= suffix;
     if (path.generic_string().size() <= maximum_relative_header_path_bytes)
         return path;
 
@@ -211,10 +211,46 @@ struct GeneratedTypeFunctionOwner final {
     std::array<char, 16U> digits{};
     const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), hash, 16);
     const auto hash_text = error == std::errc{} ? std::string{digits.data(), end} : std::string{"0000000000000000"};
-    auto shortened = std::filesystem::path{source_root} / ("_nested_" + hash_text) / header_file_name;
+    auto shortened = std::filesystem::path{source_root} / ("_nested_" + hash_text) / suffix;
     if (shortened.generic_string().size() > maximum_relative_header_path_bytes)
-        throw std::length_error{"Generated type header filename exceeds the bounded relative-path length"};
+        throw std::length_error{"Generated source suffix exceeds the bounded relative-path length"};
     return shortened;
+}
+
+/// Bounds one namespace-aligned generated type header path before it reaches the filesystem.
+/// @param source_root Relative generated-source root such as `types/ghidra` or `types/pdb`.
+/// @param namespace_components Sanitized namespace components in source order.
+/// @param header_file_name Header filename including its extension.
+/// @param stable_namespace_identity Stable source namespace/shard identity used for the fallback directory.
+/// @return A normalized relative header path no longer than the bounded-path policy.
+[[nodiscard]] inline std::filesystem::path generated_source_type_header_relative_path(
+    std::string_view source_root, std::span<const std::string> namespace_components,
+    std::string_view header_file_name, std::string_view stable_namespace_identity) {
+    return generated_source_namespaced_relative_path(source_root, namespace_components,
+                                                      std::filesystem::path{header_file_name},
+                                                      stable_namespace_identity);
+}
+
+/// Builds a section- and namespace-aligned header path for recovered globals.
+/// PE section names commonly include a leading dot; that marker is removed before the section becomes a directory.
+/// The same namespace sanitation and bounded-path policy used by generated type headers applies below that root.
+/// @param section_name PE section or mapped-region name containing the global.
+/// @param name_space Canonical C++ namespace of the global; empty selects `_global`.
+/// @param header_file_name Stable shard filename including its extension.
+/// @param stable_namespace_identity Stable namespace identity used by the bounded-path fallback.
+/// @return Portable path such as `globals/data/engine/Player/default.h`.
+[[nodiscard]] inline std::filesystem::path generated_source_global_header_relative_path(
+    std::string_view section_name, std::string_view name_space, std::string_view header_file_name,
+    std::string_view stable_namespace_identity) {
+    while (section_name.starts_with('.'))
+        section_name.remove_prefix(1U);
+    if (section_name.empty())
+        section_name = "_unmapped";
+    const auto section_component = generated_source_path_component(section_name);
+    const auto source_root = (std::filesystem::path{"globals"} / section_component).generic_string();
+    const auto namespace_components = generated_source_namespace_path(name_space);
+    return generated_source_type_header_relative_path(source_root, namespace_components, header_file_name,
+                                                      stable_namespace_identity);
 }
 
 /// Moves a function-definition declaration into the only generated type header that uses it, immediately before its

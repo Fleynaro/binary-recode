@@ -1495,47 +1495,26 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                             "float4", "float8"})
         EXPECT_EQ(imported_type_header_text.find(std::string{"using "} + name + "_1 ="), std::string::npos)
             << "An imported Ghidra header must reuse the ReCode scalar alias without a duplicate: " << name;
-    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
-    const auto generated_global_definitions = generated_root / "globals" / "default.cpp";
-    std::string global_file_inventory;
+    EXPECT_FALSE(std::filesystem::exists(generated_root / "globals" / "default.h"))
+        << "Globals are included from their declaration-owner files; no root umbrella is generated";
+    std::string generated_global_definitions_text;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "globals")) {
-        if (!entry.is_regular_file())
+        if (!entry.is_regular_file() || entry.path().extension() != ".cpp")
             continue;
-        global_file_inventory += entry.path().filename().string() + " (" +
-                                 std::to_string(entry.file_size()) + " bytes)\n";
+        std::ifstream generated_global_definitions_file{entry.path(), std::ios::binary};
+        ASSERT_TRUE(generated_global_definitions_file.is_open()) << entry.path().string();
+        generated_global_definitions_text.append(std::istreambuf_iterator<char>{generated_global_definitions_file},
+                                                 std::istreambuf_iterator<char>{});
+        generated_global_definitions_text.push_back('\n');
     }
-    const auto generated_global_header = generated_root / "globals" / "default.h";
-    std::ifstream generated_global_header_file{generated_global_header, std::ios::binary};
-    const std::string generated_global_header_text{
-        std::istreambuf_iterator<char>{generated_global_header_file}, std::istreambuf_iterator<char>{}};
-    generated_global_header_file.close();
-    std::size_t generated_global_declaration_count{};
-    for (std::size_t cursor{};
-         (cursor = generated_global_header_text.find("// <recode-global id=", cursor)) != std::string::npos;
-         cursor += 20U)
-        ++generated_global_declaration_count;
-    std::string global_definition_log_diagnostics;
-    for (const auto& log : migration_logs.logs())
-        if (log.component == "source" && log.message.find("global definition") != std::string::npos)
-            global_definition_log_diagnostics += "\n" + log.message;
-    ASSERT_TRUE(std::filesystem::is_regular_file(generated_global_definitions))
-        << "Initial migration header publication must publish the global definition source too. Files:\n"
-        << global_file_inventory << "Header bytes=" << generated_global_header_text.size() << ", marker count="
-        << generated_global_declaration_count << global_definition_log_diagnostics;
-    std::ifstream generated_global_definitions_file{generated_global_definitions, std::ios::binary};
-    ASSERT_TRUE(generated_global_definitions_file.is_open()) << generated_global_definitions.string();
-    const std::string generated_global_definitions_text{
-        std::istreambuf_iterator<char>{generated_global_definitions_file},
-        std::istreambuf_iterator<char>{}};
-    generated_global_definitions_file.close();
     EXPECT_NE(generated_global_definitions_text.find("// <recode-global id=\""), std::string::npos)
         << generated_global_definitions_text;
-    EXPECT_EQ(generated_global_header_text.find("__imp_"), std::string::npos)
-        << "PE import-address cells must not remain in generated global declarations";
     EXPECT_EQ(generated_global_definitions_text.find("__imp_"), std::string::npos)
         << "PE import-address cells must not acquire generated global definitions";
     std::string generated_global_text;
     std::size_t generated_global_shard_count{};
+    std::size_t nested_global_shard_count{};
+    std::set<std::string> global_sections;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "globals")) {
         if (!entry.is_regular_file() || entry.path().extension() != ".h")
             continue;
@@ -1545,9 +1524,19 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                      std::istreambuf_iterator<char>{});
         generated_global_text.push_back('\n');
         ++generated_global_shard_count;
+        const auto relative = std::filesystem::relative(entry.path(), generated_root / "globals");
+        if (std::distance(relative.begin(), relative.end()) >= 3) {
+            ++nested_global_shard_count;
+            global_sections.emplace(relative.begin()->string());
+        }
         generated_global_header.close();
     }
     EXPECT_GT(generated_global_shard_count, 0U);
+    EXPECT_EQ(generated_global_text.find("__imp_"), std::string::npos)
+        << "PE import-address cells must not remain in generated global declarations";
+    EXPECT_GT(nested_global_shard_count, 0U)
+        << "The migrated globals must be materialized below PE-section and namespace folders";
+    EXPECT_FALSE(global_sections.empty()) << "Nested global declarations must retain their PE section folder";
     EXPECT_NE(generated_global_text.find("extern "), std::string::npos)
         << "Generated global headers declare storage that is defined in companion source files";
     EXPECT_NE(generated_global_text.find(canonical_uint4_name + " engine_state"), std::string::npos)
@@ -1630,7 +1619,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 13);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 15);
     const auto c_exit_declaration_position = generated_global_text.find("exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -2611,8 +2600,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     constexpr std::string_view filter_id{"FUN_14000B840"};
     static_cast<void>(decompiler_get_when_ready(migration_service, filter_id));
     static_cast<void>(migration_service.handle("source/refreshEntity", object({{"entityId", std::string{filter_id}}})));
-    static_cast<void>(wait_for_function_source_files(migration_service, filter_id));
-    std::ifstream filter_header{generated_root / "functions/FUN_14000B840/FUN_14000B840.h", std::ios::binary};
+    const auto filter_source_tree = wait_for_function_source_files(migration_service, filter_id);
+    const auto filter_header_entry = std::ranges::find_if(
+        filter_source_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "header" &&
+                   source_file_has_member(file, "function", filter_id, "declaration");
+        });
+    ASSERT_NE(filter_header_entry, filter_source_tree.at("files").array().end())
+        << filter_source_tree.stringify();
+    std::ifstream filter_header{filter_header_entry->at("absolutePath").string(), std::ios::binary};
     ASSERT_TRUE(filter_header.is_open());
     const std::string filter_header_text{std::istreambuf_iterator<char>{filter_header},
                                          std::istreambuf_iterator<char>{}};
@@ -3378,7 +3374,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(runtime_database.has_value()) << (runtime_database ? "" : runtime_database.error().message);
     const std::array<std::string, 3U> vtable_dependency_parameters{
         imported.at("project").at("id").string(),
-        "generated-source:functions/FUN_140001ED0/FUN_140001ED0.cpp", vtable_global_id};
+        "generated-source:" + ped_constructor_implementation->at("relativePath").string(), vtable_global_id};
     const auto vtable_dependency = (*runtime_database)->scalar_u64(
         "SELECT COUNT(*) FROM source_file_dependencies WHERE project_id=? AND source_id=? "
         "AND edge_kind='entity' AND entity_kind='global_symbol' AND entity_id=?;",
@@ -3568,33 +3564,28 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         EXPECT_EQ(source_text.find("Compile-only fallback"), std::string::npos) << source_text;
         EXPECT_NE(source_text.find("(*"), std::string::npos) << source_text;
     }
-    const auto republish_requested_at = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::system_clock::now().time_since_epoch())
-                                            .count();
     const auto sparse_dispatch_republish = checked_migration_rpc(
         "sparse guarded-dispatch source republication", "taskQueue/enqueueFunctions",
         object({{"functionIds", sparse_dispatch_function_ids}, {"republishGeneratedSource", true}}));
     EXPECT_EQ(sparse_dispatch_republish.at("acceptedCount").integer(), 2);
-    constexpr std::array<std::uint64_t, 2U> sparse_dispatch_entry_addresses{0x14000B400U, 0x14000B420U};
     for (std::size_t index{}; index < no_code_function_ids.size(); ++index) {
-        core::FunctionSnapshot dispatch_function;
-        dispatch_function.key = core::FunctionKey{
-            core::EntityId{no_code_function_ids[index]},
-            core::Address{core::AddressSpaceId{"ram"}, sparse_dispatch_entry_addresses[index]}};
-        const auto implementation_path =
-            source::GeneratedSourceRepository::function_source_relative_path(dispatch_function, ".cpp");
-        const auto header_path =
-            source::GeneratedSourceRepository::function_source_relative_path(dispatch_function, ".h");
-        const auto implementation_layout =
-            wait_for_generated_source_file_layout(migration_service, implementation_path.generic_string());
-        const auto header_layout = wait_for_generated_source_file_layout(migration_service, header_path.generic_string());
-        static_cast<void>(wait_for_source_file_regeneration(
-            migration_service, implementation_layout.at("fileId").string(), republish_requested_at));
-        static_cast<void>(wait_for_source_file_regeneration(
-            migration_service, header_layout.at("fileId").string(), republish_requested_at));
-        EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / implementation_path))
-            << implementation_path;
-        EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / header_path)) << header_path;
+        const auto function_tree = wait_for_function_source_files(migration_service, no_code_function_ids[index]);
+        const auto implementation = std::ranges::find_if(
+            function_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "implementation" &&
+                       source_file_has_member(file, "function", no_code_function_ids[index], "definition");
+            });
+        ASSERT_NE(implementation, function_tree.at("files").array().end()) << function_tree.stringify();
+        const auto declaration = std::ranges::find_if(
+            function_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "header" &&
+                       source_file_has_member(file, "function", no_code_function_ids[index], "declaration");
+            });
+        ASSERT_NE(declaration, function_tree.at("files").array().end()) << function_tree.stringify();
+        EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / implementation->at("relativePath").string()))
+            << implementation->stringify();
+        EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / declaration->at("relativePath").string()))
+            << declaration->stringify();
     }
     // These three snapshots cover the imported switch table, a direct non-returning API call, and a no-return
     // routine with several imported calls; none may synthesize a missing-flow helper at a saved continuation.
@@ -3928,8 +3919,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << engine_state_search.stringify();
     const auto global_id = engine_state_global->at("id").string();
     EXPECT_TRUE(global_id.starts_with("Symbols:")) << global_id;
-    const auto global_file_layout =
-        reopened_service.handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+    const auto global_location = reopened_service.handle("global/get", object({{"globalId", global_id}}));
+    const auto global_file_layout = reopened_service.handle(
+        "source/file/get", object({{"relativePath", global_location.at("relativePath")}}));
     const auto global_mutation_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                        std::chrono::system_clock::now().time_since_epoch())
                                                        .count();
@@ -3949,7 +3941,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         return result.at("id").string() == global_id && result.at("name").string() == "migration_engine_state";
     })) << renamed_search.stringify();
     std::string mutated_global_headers;
-    for (const auto& entry : std::filesystem::directory_iterator(project_root / "recode" / "globals")) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(project_root / "recode" / "globals")) {
         if (!entry.is_regular_file() || entry.path().extension() != ".h")
             continue;
         const auto filename = entry.path().filename().string();

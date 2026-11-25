@@ -36,12 +36,6 @@ namespace telemetry = recode::observability::telemetry;
 TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentityAndReturnsExactNameRange) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
-    const auto global_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
-        return file.at("kind").string() == "header" &&
-               source_file_has_member(file, "global", "declaration") &&
-               file.at("relativePath").string() == "globals/default.h";
-    });
-    ASSERT_NE(global_file, tree.at("files").array().end());
     // Exercise the identity emitted by Global Search. Its row ID is the projected symbol identity used to open
     // source; `dependencyEntityId` is the address-based identity used by function references and overlays.
     const auto search = service().handle(
@@ -60,6 +54,11 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     ASSERT_NE(result, search.at("results").array().end()) << search.stringify();
     const auto global_id = result->at("id").string();
     ASSERT_FALSE(global_id.empty());
+    const auto global_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "global", global_id, "declaration");
+    });
+    ASSERT_NE(global_file, tree.at("files").array().end());
 
     telemetry::SpanCaptureScope captured;
     const auto mapped = service().handle(
@@ -153,15 +152,14 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
 TEST_F(BackendServiceIntegrationTest, GlobalHeaderSourceMapUsesOnePassMarkerAndTypeIndexes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     // Populate the bounded generated-artifact cache with a fixture function that references engine_state. The
-    // default.h inventory is intentionally lazy and can otherwise be empty in this test fixture.
+    // section/namespace header inventory is intentionally lazy and can otherwise be empty in this test fixture.
     const auto function_id = function_id_for_export("filler_engine_a");
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto tree = service().handle("source/tree", object({}));
     const auto global_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
         return file.at("kind").string() == "header" &&
-               source_file_has_member(file, "global", "declaration") &&
-               file.at("relativePath").string() == "globals/default.h";
+               source_file_has_member(file, "global", "declaration");
     });
     ASSERT_NE(global_file, tree.at("files").array().end());
 

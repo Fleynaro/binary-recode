@@ -651,10 +651,26 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << global_listing_entry->stringify();
 
     const auto generated_tree = pdb_test_handle(pdb_service, "source/tree", object({}));
-    const auto global_header = std::ranges::find_if(generated_tree.at("files").array(), [](const auto& file) {
-        return file.at("relativePath").string() == "globals/default.h";
+    const auto global_header = std::ranges::find_if(generated_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "header" &&
+               source_file_has_member(file, "global", pdb_only_global->at("id").string(), "declaration");
     });
     ASSERT_NE(global_header, generated_tree.at("files").array().end()) << generated_tree.stringify();
+    const std::filesystem::path global_header_relative_path{global_header->at("relativePath").string()};
+    EXPECT_EQ(global_header_relative_path.begin()->string(), "globals");
+    EXPECT_GE(std::distance(global_header_relative_path.begin(), global_header_relative_path.end()), 4)
+        << "Analysis globals must retain their PE section and namespace directory components";
+    std::size_t materialized_global_header_count{};
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(project_root / "recode" / "globals"))
+        if (entry.is_regular_file() && entry.path().extension() == ".h")
+            ++materialized_global_header_count;
+    std::ifstream global_manifest_file{project_root / ".recode" / "runtime" / "generated-global-header.json",
+                                       std::ios::binary};
+    ASSERT_TRUE(global_manifest_file.is_open());
+    const auto global_manifest = JsonValue::parse(
+        std::string{std::istreambuf_iterator<char>{global_manifest_file}, std::istreambuf_iterator<char>{}});
+    EXPECT_EQ(global_manifest.at("fileCount").integer(),
+              static_cast<std::int64_t>(materialized_global_header_count));
     const auto global_source_map = pdb_test_handle(pdb_service,
         "source/map", object({{"documentPath", global_header->at("absolutePath")},
                                {"globalId", pdb_only_global->at("id")}}));

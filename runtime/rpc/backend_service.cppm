@@ -1653,7 +1653,7 @@ private:
                                                 ? mapped_global_header_paths.at(global_id)
                                                 : std::string{};
                 if (global_relative_path.empty())
-                    global_relative_path = "globals/default.h";
+                    throw RpcError{-32001, "Unable to resolve the current declaration file for global " + global_id};
                 const auto global_header_path =
                     std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / global_relative_path;
                 std::ifstream global_header{global_header_path, std::ios::binary};
@@ -4472,7 +4472,7 @@ private:
                     const auto global = source_rpc_.global_get(object({{"globalId", std::string{global_id}}}));
                     auto relative_path = global.at("relativePath").string();
                     if (relative_path.empty())
-                        relative_path = "globals/default.h";
+                        throw RpcError{-32001, "The global has no current declaration-file owner: " + std::string{global_id}};
                     const auto document_path =
                         (std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / relative_path)
                             .generic_string();
@@ -5807,7 +5807,7 @@ private:
                 declaration_global_id = generated_global->id;
             // Typed imported globals can have no symbol-index row or generated-source catalog entry. Their Listing
             // row ID still preserves the source identity as "data.Symbols:<id>"; strip the row-kind prefix to get
-            // the canonical marker consumed by Global Search in globals/default.h.
+            // the canonical marker consumed by Global Search in its declaration-owner file.
             if (declaration_global_id.empty() && !symbol_name.empty()) {
                 if (const auto* listing_id = entry.find("id"); listing_id != nullptr && listing_id->is_string()) {
                     std::string_view global_id = listing_id->string();

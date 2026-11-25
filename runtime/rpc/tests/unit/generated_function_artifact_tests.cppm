@@ -1455,7 +1455,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, ResolvesInteriorGlobalReferenceToConta
         [global_address](const core::GeneratedGlobalSymbol& selected) -> std::optional<std::string> {
             EXPECT_EQ(selected.id, "Symbols:960");
             EXPECT_EQ(selected.address, global_address);
-            return "globals/default.h";
+            return "globals/data/engine/Player/default.h";
         }, {}, source::GeneratedFunctionArtifactBuildMode::complete, {}, {}, {}, {}, symbols,
         [global_address, &global](std::string_view space, std::uint64_t offset) -> const core::Symbol* {
             return space == "ram" && offset == global_address ? std::addressof(global) : nullptr;
@@ -1463,7 +1463,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, ResolvesInteriorGlobalReferenceToConta
 
     ASSERT_EQ(artifact.globals.size(), 1U);
     EXPECT_EQ(artifact.globals.front().id, "Symbols:960");
-    EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("#include \"globals/data/engine/Player/default.h\""), std::string::npos)
+        << artifact.source;
     EXPECT_NE(artifact.source.find("function_pointers_2[3]"), std::string::npos) << artifact.source;
 }
 
@@ -1554,11 +1555,12 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, QualifiesUnmarkedNamespacedConstantGlo
         [](const core::GeneratedGlobalSymbol& global) {
             EXPECT_EQ(global.id, "pdb-vftable");
             EXPECT_EQ(global.namespace_name, "engine::Asset");
-            return std::optional<std::string>{"globals/default.h"};
+            return std::optional<std::string>{"globals/data/engine/Asset/default.h"};
         }, {}, source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
 
     ASSERT_EQ(artifact.globals.size(), 1U);
-    EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("#include \"globals/data/engine/Asset/default.h\""), std::string::npos)
+        << artifact.source;
     EXPECT_NE(artifact.source.find("engine::Asset_::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("{ vftable = 0; }"), std::string::npos) << artifact.source;
 }
@@ -2147,7 +2149,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesScopedMsvcGlobalNames) {
         function, decompilation, {}, nullptr, {}, {}, {}, {}, {},
         source::GeneratedFunctionArtifactBuildMode::complete, render_namespace);
 
-    EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
     EXPECT_NE(artifact.source.find("engine::Asset_::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("engine::Asset::vftable"), std::string::npos) << artifact.source;
     EXPECT_EQ(artifact.source.find("engine::Asset::`vftable'"), std::string::npos) << artifact.source;
