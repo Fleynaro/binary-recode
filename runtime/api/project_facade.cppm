@@ -199,8 +199,9 @@ public:
     }
 
     /// Queues a constant-size request to refresh the initialized data-like section catalog in the background.
-    [[nodiscard]] core::Result<std::size_t> enqueue_masm_data_section_generation() {
-        return session_->enqueue_masm_data_section_inventory_refresh();
+    [[nodiscard]] core::Result<std::size_t>
+    enqueue_masm_data_section_generation(std::uint64_t source_overlay_revision = 0U) {
+        return session_->enqueue_masm_data_section_inventory_refresh(source_overlay_revision);
     }
 
     /// Reads the stable project-header coordinator row for task queue and source-tree lifecycle decisions.

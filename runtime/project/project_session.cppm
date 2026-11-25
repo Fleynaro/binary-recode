@@ -1304,6 +1304,7 @@ struct RegenerateSourceFileTask final {
 struct RegenerateMasmDataSectionTask final {
     recode::core::MemoryRegion region;
     std::string artifact_name;
+    std::uint64_t source_overlay_revision{};
 };
 
 /// Carries one renamed symbol address to the bounded background section-dependency fan-out task.
@@ -1312,7 +1313,9 @@ struct RefreshMasmDataSectionsForSymbolTask final {
 };
 
 /// Coalesces one broad section-catalog refresh request into the background MASM worker lane.
-struct RefreshMasmDataSectionInventoryTask final {};
+struct RefreshMasmDataSectionInventoryTask final {
+    std::uint64_t source_overlay_revision{};
+};
 
 /// Selects initialized mapped regions that can be reproduced as standalone MASM data segments.
 [[nodiscard]] bool is_masm_data_like_region(const recode::core::MemoryRegion& region) noexcept {
@@ -2025,19 +2028,22 @@ parse_regenerate_source_file_task(std::string_view payload) {
                                  {"contentObjectId", region.content_object_id},
                                  {"contentObjectNamespace", region.content_object_namespace},
                                  {"contentObjectSchemaVersion", region.content_object_schema_version},
-                                 {"contentObjectByteLength", region.content_object_byte_length}};
-    return "regenerate-masm-data-section-v1;" + payload.dump();
+                                 {"contentObjectByteLength", region.content_object_byte_length},
+                                 {"sourceOverlayRevision", task.source_overlay_revision}};
+    auto versioned_payload = payload;
+    versioned_payload["schemaVersion"] = 2;
+    return "regenerate-masm-data-section-v2;" + versioned_payload.dump();
 }
 
 /// Parses one versioned mapped-section identity after checking its address and object-store bounds.
 [[nodiscard]] std::optional<RegenerateMasmDataSectionTask>
 parse_regenerate_masm_data_section_task(std::string_view payload_text) {
-    constexpr std::string_view prefix{"regenerate-masm-data-section-v1;"};
+    constexpr std::string_view prefix{"regenerate-masm-data-section-v2;"};
     if (!payload_text.starts_with(prefix))
         return std::nullopt;
     const auto json = nlohmann::json::parse(payload_text.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 2 ||
         !json.contains("regionId") || !json["regionId"].is_string() || json["regionId"].get<std::string>().empty() ||
         !json.contains("name") || !json["name"].is_string() || json["name"].get<std::string>().empty() ||
         !json.contains("artifactName") || !json["artifactName"].is_string() ||
@@ -2048,7 +2054,8 @@ parse_regenerate_masm_data_section_task(std::string_view payload_text) {
         !json.contains("contentObjectId") || !json["contentObjectId"].is_string() ||
         !json.contains("contentObjectNamespace") || !json["contentObjectNamespace"].is_string() ||
         !json.contains("contentObjectSchemaVersion") || !json["contentObjectSchemaVersion"].is_number_unsigned() ||
-        !json.contains("contentObjectByteLength") || !json["contentObjectByteLength"].is_number_unsigned())
+        !json.contains("contentObjectByteLength") || !json["contentObjectByteLength"].is_number_unsigned() ||
+        !json.contains("sourceOverlayRevision") || !json["sourceOverlayRevision"].is_number_unsigned())
         return std::nullopt;
 
     const auto read_bool = [&json](std::string_view key) -> std::optional<bool> {
@@ -2087,7 +2094,8 @@ parse_regenerate_masm_data_section_task(std::string_view payload_text) {
     region.content_object_namespace = json["contentObjectNamespace"].get<std::string>();
     region.content_object_schema_version = schema;
     region.content_object_byte_length = byte_length;
-    return RegenerateMasmDataSectionTask{std::move(region), json["artifactName"].get<std::string>()};
+    return RegenerateMasmDataSectionTask{std::move(region), json["artifactName"].get<std::string>(),
+                                         json["sourceOverlayRevision"].get<std::uint64_t>()};
 }
 
 /// Creates a stable one-region task input; exact bytes are loaded on demand by the source-layer worker.
@@ -2098,6 +2106,7 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
     const auto resource = "masm-data-section-" + recode::core::sha256_digest_hex(task.region.id.value());
     const auto fingerprint = recode::core::sha256_digest_hex(
         "masm-data-section-input-v1;" + resource + ";" + std::to_string(project_revision) + ";" +
+        std::to_string(task.source_overlay_revision) + ";" +
         task.region.content_object_id + ";" + task.artifact_name + ";" +
         std::to_string(task.region.range.start.offset) + ";" +
         std::to_string(task.region.range.end.offset));
@@ -2175,24 +2184,27 @@ make_refresh_masm_data_sections_for_symbol_task_request(const RefreshMasmDataSec
 
 /// Creates the constant-size durable task that expands the bounded PE section catalog off the RPC path.
 [[nodiscard]] recode::runtime::task_queue::TaskRequest
-make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revision) {
+make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revision,
+                                                      std::uint64_t source_overlay_revision) {
     constexpr std::string_view identity{"masm-data-section-inventory"};
-    constexpr std::string_view payload{"refresh-masm-data-section-inventory-v1;{}"};
+    const auto payload = "refresh-masm-data-section-inventory-v2;" +
+                         nlohmann::json{{"schemaVersion", 2},
+                                        {"sourceOverlayRevision", source_overlay_revision}}.dump();
     const auto fingerprint = recode::core::sha256_digest_hex(
         "masm-data-section-inventory-input-v1;" + std::string{identity} + ";" +
-        std::to_string(project_revision));
+        std::to_string(project_revision) + ";" + std::to_string(source_overlay_revision));
     return {.queue_name = "masm_data_sections",
             .task_kind = "refresh_masm_data_section_inventory",
             .deduplication_key = std::string{identity},
             .function_identity = std::string{identity},
-            .payload_json = std::string{payload},
+            .payload_json = payload,
             .input_fingerprint = fingerprint,
             .requested_revision = project_revision,
             .priority = 40,
             .parameters_json = std::string{identity},
             .restart_if_terminal = true,
             .retry_failed_terminal_only = true,
-            .restart_payload_json = std::string{payload},
+            .restart_payload_json = payload,
             .task_name = "Refresh MASM data-section inventory"};
 }
 
@@ -3238,7 +3250,8 @@ public:
     /// It reads only the bounded mapped-region catalog and admits work in pages of at most 128 tasks; a dedicated
     /// single-worker dispatcher caps concurrent symbol vectors and staged output memory.
     [[nodiscard]] core::Result<std::size_t>
-    enqueue_masm_data_section_generation(std::uint64_t project_revision) {
+    enqueue_masm_data_section_generation(std::uint64_t project_revision,
+                                        std::uint64_t source_overlay_revision = 0U) {
         if (!projection_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "MASM data-section task runtime is unavailable"));
@@ -3256,12 +3269,14 @@ public:
         for (const auto& region : regions)
             if (project_session_detail::is_masm_data_like_region(region))
                 selected_region_ids.push_back(region.id.value());
-        return enqueue_masm_data_section_regions(regions, selected_region_ids, project_revision);
+        return enqueue_masm_data_section_regions(regions, selected_region_ids, project_revision,
+                                                 source_overlay_revision);
     }
 
     /// Queues one constant-size inventory refresh request; section enumeration and 128-row task admission happen on
     /// the background MASM worker instead of the source-tree RPC request path.
-    [[nodiscard]] core::Result<std::size_t> enqueue_masm_data_section_inventory_refresh() {
+    [[nodiscard]] core::Result<std::size_t>
+    enqueue_masm_data_section_inventory_refresh(std::uint64_t source_overlay_revision = 0U) {
         if (!task_queue_ || !masm_data_section_dispatcher_ || !projection_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "MASM data-section task runtime is unavailable"));
@@ -3277,7 +3292,7 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Cannot pin the MASM section inventory revision"));
         const auto request = project_session_detail::make_refresh_masm_data_section_inventory_task_request(
-            query->current_revision().value);
+            query->current_revision().value, source_overlay_revision);
         const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
         if (!enqueued)
             return std::unexpected(enqueued.error());
@@ -6415,13 +6430,6 @@ private:
         }
         generated_project_headers_failure_reported_.store(false, std::memory_order_release);
         generated_project_headers_published_.store(true, std::memory_order_release);
-        const auto masm_section_tasks = enqueue_masm_data_section_generation(state->completed_project_revision);
-        if (!masm_section_tasks) {
-            span.fail(masm_section_tasks.error(), "queue_masm_data_sections");
-            return std::unexpected(masm_section_tasks.error());
-        }
-        span.attribute("recode.task_queue.project_headers.masm_data_section_tasks",
-                       static_cast<std::int64_t>(*masm_section_tasks));
         span.attribute("recode.task_queue.project_headers.file_count",
                        static_cast<std::int64_t>(state->completed_files));
         span.result("completed");
@@ -6824,7 +6832,7 @@ private:
             return task_queue::TaskHandlerResult{"masm_data_section_superseded", false};
         }
         const auto current_task = project_session_detail::RegenerateMasmDataSectionTask{
-            current_region->value(), parsed->artifact_name};
+            current_region->value(), parsed->artifact_name, parsed->source_overlay_revision};
         const auto current_request = project_session_detail::make_regenerate_masm_data_section_task_request(
             current_task, live_query->current_revision().value);
         const auto published = publisher(current_region->value(), parsed->artifact_name,
@@ -6890,14 +6898,26 @@ private:
                                                      "MASM section inventory refresh stopped before enumeration"));
         if (task.queue_name != "masm_data_sections" ||
             task.task_kind != "refresh_masm_data_section_inventory" || task.function_identity != identity ||
-            task.parameters_json != identity || task.payload_json != "refresh-masm-data-section-inventory-v1;{}")
+            task.parameters_json != identity)
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "MASM section inventory task has an invalid identity or payload"));
+        constexpr std::string_view payload_prefix{"refresh-masm-data-section-inventory-v2;"};
+        if (!task.payload_json.starts_with(payload_prefix))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM section inventory task has an invalid payload version"));
+        const auto payload = nlohmann::json::parse(std::string_view{task.payload_json}.substr(payload_prefix.size()),
+                                                   nullptr, false);
+        if (payload.is_discarded() || !payload.is_object() || !payload.contains("schemaVersion") ||
+            !payload["schemaVersion"].is_number_integer() || payload["schemaVersion"].get<int>() != 2 ||
+            !payload.contains("sourceOverlayRevision") || !payload["sourceOverlayRevision"].is_number_unsigned())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "MASM section inventory task has an invalid overlay revision"));
         const auto query = projection_ ? projection_->pinned_snapshot() : nullptr;
         if (!query)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "MASM section inventory task cannot pin the project snapshot"));
-        const auto queued = enqueue_masm_data_section_generation(query->current_revision().value);
+        const auto queued = enqueue_masm_data_section_generation(
+            query->current_revision().value, payload["sourceOverlayRevision"].get<std::uint64_t>());
         if (!queued) {
             span.fail(queued.error(), "enqueue_masm_data_section_inventory");
             return std::unexpected(queued.error());
@@ -9039,7 +9059,7 @@ private:
     /// section catalog. The durable queue receives at most 128 rows per write transaction.
     [[nodiscard]] core::Result<std::size_t> enqueue_masm_data_section_regions(
         const std::vector<core::MemoryRegion>& regions, std::vector<std::string> selected_region_ids,
-        std::uint64_t project_revision) {
+        std::uint64_t project_revision, std::uint64_t source_overlay_revision = 0U) {
         if (!task_queue_ || !masm_data_section_dispatcher_ || !projection_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "MASM data-section task runtime is unavailable"));
@@ -9066,7 +9086,8 @@ private:
             if (!project_session_detail::is_masm_data_like_region(region) ||
                 !std::ranges::binary_search(selected_region_ids, region.id.value()))
                 continue;
-            auto task = project_session_detail::RegenerateMasmDataSectionTask{region, region.name};
+            auto task = project_session_detail::RegenerateMasmDataSectionTask{
+                region, region.name, source_overlay_revision};
             if (same_name_counts[region.name] > 1U)
                 task.artifact_name += "_rva_" + std::format("{:x}", region.range.start.offset);
             requests.push_back(project_session_detail::make_regenerate_masm_data_section_task_request(

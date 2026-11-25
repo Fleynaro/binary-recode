@@ -41,23 +41,31 @@ TEST_F(BackendServiceIntegrationTest, MaterializesStandaloneMasmDataSections) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     const auto asm_directory = project_root_ / "recode" / "asm";
     std::filesystem::path artifact_path;
+    std::string assembly;
     do {
         if (std::filesystem::is_directory(asm_directory)) {
             for (const auto& entry : std::filesystem::directory_iterator{asm_directory}) {
-                if (entry.is_regular_file() && entry.path().extension() == ".asm") {
+                if (entry.is_regular_file() && entry.path().filename() == "data.asm") {
                     artifact_path = entry.path();
-                    break;
+                    std::ifstream artifact{artifact_path, std::ios::binary};
+                    if (artifact)
+                        assembly.assign(std::istreambuf_iterator<char>{artifact},
+                                        std::istreambuf_iterator<char>{});
+                    if (assembly.find("engine_state") != std::string::npos)
+                        break;
                 }
             }
         }
-        if (!artifact_path.empty() || std::chrono::steady_clock::now() >= deadline)
+        if ((!artifact_path.empty() && assembly.find("engine_state") != std::string::npos) ||
+            std::chrono::steady_clock::now() >= deadline)
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     } while (true);
-    ASSERT_FALSE(artifact_path.empty()) << "Background source-tree generation published no standalone section artifact";
-    std::ifstream artifact{artifact_path, std::ios::binary};
-    ASSERT_TRUE(artifact) << artifact_path.string();
-    const std::string assembly{std::istreambuf_iterator<char>{artifact}, std::istreambuf_iterator<char>{}};
+    ASSERT_FALSE(artifact_path.empty()) << "Background source-tree generation published no data-section artifact";
+    ASSERT_NE(assembly.find("engine_state"), std::string::npos)
+        << "The finalized data-section artifact omitted the fixture global after global-source publication.\n"
+        << artifact_path.string() << "\n"
+        << assembly;
     EXPECT_NE(assembly.find("OPTION CASEMAP:NONE"), std::string::npos) << artifact_path.string();
     EXPECT_NE(assembly.find("END\n"), std::string::npos) << artifact_path.string();
     EXPECT_EQ(assembly.find("INCLUDE "), std::string::npos) << artifact_path.string();
