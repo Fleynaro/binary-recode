@@ -1101,6 +1101,14 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
                data.value == "GTA-like native analysis integration fixture";
     })) << "Analyzer string objects must remain visible to Listing when they have no catalog type ID";
 
+    const auto string_root_page = facade->query()->data_objects_in_range_page(
+        {string_address, string_address}, std::nullopt, 8U);
+    ASSERT_TRUE(string_root_page) << (string_root_page ? "" : string_root_page.error().message);
+    ASSERT_EQ(string_root_page->objects.size(), 1U);
+    EXPECT_TRUE(string_root_page->objects.front().string_value);
+    EXPECT_EQ(string_root_page->objects.front().value, "GTA-like native analysis integration fixture");
+    EXPECT_FALSE(string_root_page->has_more);
+
     const core::Address string_interior{core::AddressSpaceId{"ram"}, string_address.offset + 1U};
     const std::array covering_addresses{string_interior};
     const auto covering_data_objects = facade->query()->data_objects_covering_addresses(covering_addresses);
@@ -1692,8 +1700,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     const auto expected_revision = snapshot->current_revision().value;
     const auto regions = snapshot->memory_regions();
     const auto is_data_like = [](const core::MemoryRegion& region) {
-        return region.initialized && region.file_backed && !region.headers && region.permissions.readable &&
-               !region.permissions.executable;
+        return region.initialized && region.file_backed && region.permissions.readable && !region.permissions.executable;
     };
     const auto expected_sections = static_cast<std::size_t>(std::ranges::count_if(regions, is_data_like));
     ASSERT_GT(expected_sections, 0U) << "The PE fixture should contain initialized non-code sections";
