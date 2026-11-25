@@ -3597,6 +3597,89 @@ public:
         return rows;
     }
 
+    /// Reads one bounded page of selected DataObject roots starting inside the requested address range.
+    /// Production uses the selected-start SQLite index, then resolves each address through the same exact-root query
+    /// used by Listing so competing interpretations retain Listing's established precedence.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelDataObjectRangePage>
+    data_objects_in_range_page(core::AddressRange range, std::optional<core::Address> after_start,
+                               std::size_t limit) const override {
+        using Page = core::contracts::ProjectModelDataObjectRangePage;
+        if (range.start.space.empty() || range.start.space != range.end.space ||
+            range.start.offset > range.end.offset || limit == 0U ||
+            limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (after_start && (after_start->space != range.start.space || after_start->offset < range.start.offset ||
+                             after_start->offset > range.end.offset)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Selected data-object range page is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto address_page = (*entity_query)->data_object_start_addresses_page(range, after_start, limit);
+            if (!address_page) {
+                log_entity_query_failure("data_object_start_addresses_page", address_page.error());
+                return std::unexpected(address_page.error());
+            }
+            Page page;
+            page.next_cursor = address_page->next_cursor;
+            page.has_more = address_page->has_more;
+            if (address_page->addresses.empty())
+                return page;
+            auto events = (*entity_query)->data_objects_starting_at(address_page->addresses, true);
+            if (!events) {
+                log_entity_query_failure("data_objects_in_range_page_roots", events.error());
+                return std::unexpected(events.error());
+            }
+            page.objects.reserve(events->size());
+            for (const auto& event : *events) {
+                auto data = decode_entity_row<core::DataObject>(
+                    event, [](const auto& model) { return model.data_objects(); });
+                if (!data)
+                    return std::unexpected(data.error());
+                if (!range.contains(data->range.start) || data->selection != core::CandidateSelectionState::selected)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Selected data-object range page hydrated a root outside its indexed address range"));
+                page.objects.push_back(std::move(*data));
+            }
+            std::ranges::sort(page.objects, {}, [](const core::DataObject& data) { return data.range.start; });
+            return page;
+        }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned SQLite data-object range query is unavailable for the selected project revision"));
+
+        // The in-memory provider is retained for small deterministic tests; production uses the indexed page above.
+        std::vector<core::Address> addresses;
+        {
+            std::set<core::Address> selected_starts;
+            std::shared_lock lock(mutex_);
+            for (const auto& [id, data] : data_objects_) {
+                static_cast<void>(id);
+                if (data.selection == core::CandidateSelectionState::selected && range.contains(data.range.start) &&
+                    (!after_start || data.range.start > *after_start))
+                    selected_starts.emplace(data.range.start);
+            }
+            addresses.reserve(std::min(limit + 1U, selected_starts.size()));
+            for (const auto& address : selected_starts) {
+                addresses.push_back(address);
+                if (addresses.size() > limit)
+                    break;
+            }
+        }
+        Page page;
+        page.has_more = addresses.size() > limit;
+        if (page.has_more)
+            addresses.resize(limit);
+        if (!addresses.empty())
+            page.next_cursor = addresses.back();
+        auto roots = data_objects_starting_at(addresses, true);
+        if (!roots)
+            return std::unexpected(roots.error());
+        page.objects = std::move(*roots);
+        return page;
+    }
+
     /// Resolves selected data objects covering a bounded address page.
     /// @param addresses Distinct or repeated canonical addresses from one image and address-space page.
     /// @return Unique selected data objects whose inclusive extents cover requested addresses.

@@ -75,6 +75,18 @@ struct Symbol final {
     std::uint32_t data_size{};
 };
 
+/// One selected typed Listing root that has no generated C++ global definition.
+/// Its bytes remain part of the original section stream; this fact adds only comments and layout boundaries.
+struct DataObjectRoot final {
+    std::uint64_t offset{};
+    std::uint64_t data_size{};
+    std::string data_type_id;
+    std::string display_type_name;
+    bool string_value{};
+    bool unicode_string{};
+    std::string string_text;
+};
+
 /// One reference-proven relocation field in the original byte stream.
 struct Relocation final {
     std::uint64_t offset{};
@@ -110,6 +122,8 @@ struct Input final {
     std::size_t section_size{};
     std::vector<std::uint8_t> original_bytes;
     std::vector<Symbol> symbols;
+    /// Selected typed or string Listing roots that have no generated global label at their exact address.
+    std::vector<DataObjectRoot> data_objects;
     /// Pinned type closure borrowed for the duration of materialization; no descriptors are copied.
     std::span<const core::DataTypeDescriptor> data_types;
     std::vector<Relocation> relocations;
@@ -119,6 +133,7 @@ struct Input final {
     std::size_t maximum_section_bytes{64U * 1024U * 1024U};
     std::size_t maximum_output_bytes{256U * 1024U * 1024U};
     std::size_t maximum_symbols{131'072U};
+    std::size_t maximum_data_objects{131'072U};
     std::size_t maximum_relocations{262'144U};
     std::size_t maximum_import_slots{131'072U};
 };
@@ -197,7 +212,8 @@ public:
             section_size == 0U || section_size > input.maximum_section_bytes || !read_bytes || !write_text ||
             (!input.original_bytes.empty() && input.original_bytes.size() != section_size) ||
             input.maximum_output_bytes == 0U || (input.pointer_size != 4U && input.pointer_size != 8U) ||
-            input.symbols.size() > input.maximum_symbols || input.relocations.size() > input.maximum_relocations ||
+            input.symbols.size() > input.maximum_symbols || input.data_objects.size() > input.maximum_data_objects ||
+            input.relocations.size() > input.maximum_relocations ||
             input.import_slots.size() > input.maximum_import_slots ||
             section_size - 1U > std::numeric_limits<std::uint64_t>::max() - input.start.offset)
             return std::unexpected(
@@ -209,6 +225,7 @@ public:
         output.relative_path = "asm/" + safe_section + ".asm";
         const auto extent = static_cast<std::uint64_t>(section_size);
         std::map<std::uint64_t, std::vector<const Symbol*>> symbols_at;
+        std::map<std::uint64_t, std::vector<const DataObjectRoot*>> data_objects_at;
         std::map<std::string, std::uint64_t, std::less<>> defined_names;
         std::map<std::uint64_t, const Relocation*> relocations_at;
         std::map<std::uint64_t, const ImportSlot*> imports_at;
@@ -234,6 +251,22 @@ public:
             static_cast<void>(offset);
             std::ranges::sort(labels, {},
                               [](const Symbol* symbol) { return std::tie(symbol->link_name, symbol->display_name); });
+        }
+        for (const auto& data_object : input.data_objects) {
+            if (data_object.offset >= extent || (data_object.string_value && data_object.string_text.size() > 4096U))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "MASM data-object root has an invalid section offset or oversized string comment"));
+            data_objects_at[data_object.offset].push_back(std::addressof(data_object));
+        }
+        for (auto& [offset, roots] : data_objects_at) {
+            static_cast<void>(offset);
+            std::ranges::sort(roots, [](const DataObjectRoot* left, const DataObjectRoot* right) {
+                return std::tie(left->data_type_id, left->display_type_name, left->string_value,
+                                left->unicode_string, left->string_text, left->data_size) <
+                       std::tie(right->data_type_id, right->display_type_name, right->string_value,
+                                right->unicode_string, right->string_text, right->data_size);
+            });
         }
         std::vector<std::uint64_t> global_symbol_offsets;
         global_symbol_offsets.reserve(symbols_at.size());
@@ -267,6 +300,17 @@ public:
                 return resolved_type->size;
             return symbol.data_size;
         };
+        const auto data_object_declared_size = [&find_type, &layout_type, extent](const DataObjectRoot& root) {
+            if (root.string_value)
+                return std::min<std::uint64_t>(root.data_size, extent - root.offset);
+            const auto* declared_type = find_type(root.data_type_id);
+            if (declared_type && declared_type->size != 0U)
+                return std::min<std::uint64_t>(declared_type->size, extent - root.offset);
+            const auto* resolved_type = layout_type(root.data_type_id);
+            if (resolved_type && resolved_type->size != 0U)
+                return std::min<std::uint64_t>(resolved_type->size, extent - root.offset);
+            return std::min<std::uint64_t>(root.data_size, extent - root.offset);
+        };
         const auto type_name = [&find_type](const auto& self, std::string_view id, std::size_t depth) -> std::string {
             const auto* type = find_type(id);
             if (!type || depth >= 16U)
@@ -276,8 +320,16 @@ public:
                 return element + "[" + std::to_string(type->element_count) + "]";
             }
             auto name = !type->source_name.empty() ? type->source_name : type->name;
-            if (name.empty())
-                name = "unnamed";
+            const bool generated_placeholder = name.starts_with("ghidra_type_");
+            if (generated_placeholder && (type->kind == core::DataTypeKind::pointer ||
+                                           type->kind == core::DataTypeKind::typedef_type)) {
+                const auto target = self(self, type->element_type, depth + 1U);
+                if (type->kind == core::DataTypeKind::typedef_type)
+                    return target;
+                return (target == "unknown" ? std::string{"void"} : target) + "*";
+            }
+            if (name.empty() || generated_placeholder)
+                name = "unknown";
             if (!type->namespace_name.empty() && name.find("::") == std::string::npos)
                 name = type->namespace_name + "::" + name;
             return name;
@@ -299,35 +351,58 @@ public:
             std::string text;
         };
         std::map<std::uint64_t, std::vector<LayoutComment>> layout_comments_at;
+        struct LayoutRoot final {
+            std::uint64_t offset{};
+            std::uint64_t size{};
+            std::string_view data_type_id;
+        };
+        std::vector<LayoutRoot> layout_roots;
+        layout_roots.reserve(input.symbols.size() + input.data_objects.size());
+        for (const auto& symbol : input.symbols)
+            if (symbol.kind == SymbolKind::global && symbol.offset < extent && !symbol.data_type_id.empty())
+                layout_roots.push_back({symbol.offset, global_declared_size(symbol), symbol.data_type_id});
+        for (const auto& data_object : input.data_objects) {
+            const auto labels = symbols_at.find(data_object.offset);
+            if (labels != symbols_at.end() &&
+                std::ranges::any_of(labels->second,
+                                    [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; }))
+                continue;
+            // A string root already has a semantic value comment. Expanding its
+            // character array into one layout comment per byte obscures that
+            // value without adding useful structure information.
+            if (!data_object.string_value && !data_object.data_type_id.empty())
+                layout_roots.push_back(
+                    {data_object.offset, data_object_declared_size(data_object), data_object.data_type_id});
+        }
         constexpr std::size_t maximum_layout_comments_per_symbol{2048U};
         constexpr std::size_t maximum_layout_comments_per_section{131'072U};
         constexpr std::size_t maximum_array_elements_to_render{128U};
         constexpr std::size_t maximum_layout_depth{16U};
         std::size_t layout_comment_count{};
-        for (const auto& symbol : input.symbols) {
-            if (symbol.kind != SymbolKind::global || symbol.offset >= extent || symbol.data_type_id.empty())
+        for (const auto& root : layout_roots) {
+            if (root.offset >= extent || root.data_type_id.empty())
                 continue;
-            const auto* root_type = layout_type(symbol.data_type_id);
+            const auto* root_type = layout_type(root.data_type_id);
             if (!root_type ||
                 (root_type->kind != core::DataTypeKind::structure &&
                  root_type->kind != core::DataTypeKind::union_type && root_type->kind != core::DataTypeKind::array))
                 continue;
-            const auto available = extent - symbol.offset;
-            const auto declared_size = global_declared_size(symbol);
+            const auto available = extent - root.offset;
+            const auto declared_size = root.size;
             const auto root_size = std::min<std::uint64_t>(declared_size, available);
             if (root_size == 0U)
                 continue;
-            std::size_t symbol_layout_comment_count{};
+            std::size_t root_layout_comment_count{};
             const auto add_comment = [&](std::uint64_t offset, std::uint64_t size, std::size_t depth,
                                          std::string text) {
                 if (size == 0U || offset >= extent || depth > maximum_layout_depth ||
                     layout_comment_count >= maximum_layout_comments_per_section ||
-                    symbol_layout_comment_count >= maximum_layout_comments_per_symbol)
+                    root_layout_comment_count >= maximum_layout_comments_per_symbol)
                     return false;
                 const auto end = offset + std::min(size, extent - offset);
                 layout_comments_at[offset].push_back({end, depth, std::move(text)});
                 ++layout_comment_count;
-                ++symbol_layout_comment_count;
+                ++root_layout_comment_count;
                 return true;
             };
             bool truncated{};
@@ -340,7 +415,7 @@ public:
                 if (!type || !active_types.emplace(type->id).second)
                     return;
                 if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
-                    if (type->fields.size() > maximum_layout_comments_per_symbol - symbol_layout_comment_count) {
+                    if (type->fields.size() > maximum_layout_comments_per_symbol - root_layout_comment_count) {
                         const auto remaining_fields = type->fields.size();
                         if (add_comment(base, available_size, depth + 1U,
                                         "... " + std::to_string(remaining_fields) +
@@ -380,7 +455,12 @@ public:
                     }
                 } else if (type->kind == core::DataTypeKind::array) {
                     const auto* element_type = layout_type(type->element_type);
-                    const auto element_size = element_type ? element_type->size : 0U;
+                    const auto element_size = element_type && element_type->size != 0U
+                                                  ? static_cast<std::uint64_t>(element_type->size)
+                                                  : (type->element_count != 0U && available_size != 0U &&
+                                                             available_size % type->element_count == 0U
+                                                         ? available_size / type->element_count
+                                                         : 0U);
                     const auto count =
                         element_size == 0U
                             ? 0U
@@ -403,26 +483,26 @@ public:
                         const auto omitted_offset = base + count * element_size;
                         if (omitted_offset < base + available_size &&
                             layout_comment_count < maximum_layout_comments_per_section &&
-                            symbol_layout_comment_count < maximum_layout_comments_per_symbol) {
+                            root_layout_comment_count < maximum_layout_comments_per_symbol) {
                             layout_comments_at[omitted_offset].push_back(
                                 {base + available_size, depth + 1U,
                                  "... " + std::to_string(type->element_count - count) +
                                      " remaining array elements omitted"});
                             ++layout_comment_count;
-                            ++symbol_layout_comment_count;
+                            ++root_layout_comment_count;
                         }
                     }
                 }
                 active_types.erase(type->id);
             };
             std::unordered_set<std::string> active_types;
-            visit(visit, symbol.data_type_id, symbol.offset, root_size, 0U, active_types);
+            visit(visit, root.data_type_id, root.offset, root_size, 0U, active_types);
             if (truncated && layout_comment_count < maximum_layout_comments_per_section &&
-                symbol_layout_comment_count < maximum_layout_comments_per_symbol) {
-                layout_comments_at[symbol.offset + root_size].push_back(
-                    {symbol.offset + root_size, 1U, "... remaining layout annotations omitted"});
+                root_layout_comment_count < maximum_layout_comments_per_symbol) {
+                layout_comments_at[root.offset + root_size].push_back(
+                    {root.offset + root_size, 1U, "... remaining layout annotations omitted"});
                 ++layout_comment_count;
-                ++symbol_layout_comment_count;
+                ++root_layout_comment_count;
             }
         }
         if (layout_comment_count >= maximum_layout_comments_per_section)
@@ -437,7 +517,7 @@ public:
             });
         }
 
-        std::set<std::uint64_t> global_layout_ends;
+        std::set<std::uint64_t> typed_root_ends;
         for (const auto& [offset, labels] : symbols_at) {
             for (const auto* symbol : labels) {
                 if (symbol->kind != SymbolKind::global || offset >= extent)
@@ -446,8 +526,18 @@ public:
                 const auto effective_size = declared_size != 0U ? declared_size : inferred_global_span(offset);
                 const auto bounded_size = std::min<std::uint64_t>(effective_size, extent - offset);
                 if (bounded_size != 0U)
-                    global_layout_ends.emplace(offset + bounded_size);
+                    typed_root_ends.emplace(offset + bounded_size);
             }
+        }
+        for (const auto& data_object : input.data_objects) {
+            const auto labels = symbols_at.find(data_object.offset);
+            if (labels != symbols_at.end() &&
+                std::ranges::any_of(labels->second,
+                                    [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; }))
+                continue;
+            const auto bounded_size = data_object_declared_size(data_object);
+            if (bounded_size != 0U)
+                typed_root_ends.emplace(data_object.offset + bounded_size);
         }
 
         std::vector<const Relocation*> ordered_relocations;
@@ -579,7 +669,8 @@ public:
         auto relocation_position = relocations_at.begin();
         auto unresolved_reference_position = unresolved_references_at.begin();
         auto layout_position = layout_comments_at.begin();
-        auto global_layout_end_position = global_layout_ends.begin();
+        auto data_object_position = data_objects_at.begin();
+        auto typed_root_end_position = typed_root_ends.begin();
         std::vector<std::pair<std::uint64_t, std::size_t>> active_layout_ranges;
         std::array<std::uint8_t, 64U * 1024U> byte_window{};
         std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
@@ -617,18 +708,59 @@ public:
                 last_checked_offset = offset;
             return appended;
         };
+        const auto append_data_object_comment = [&](const DataObjectRoot& root) {
+            const auto display_size = data_object_declared_size(root);
+            if (root.string_value) {
+                if (!assembly.append(root.unicode_string ? "; Unicode string: \"" : "; C string: \"") ||
+                    !assembly.append(safe_string_comment(root.string_text)) || !assembly.append("\" (") ||
+                    !assembly.append_decimal(display_size) || !assembly.append(" bytes)\n"))
+                    return false;
+                return true;
+            }
+            const auto* layout = layout_type(root.data_type_id);
+            const auto display_type = type_name(type_name, root.data_type_id, 0U);
+            const auto aggregate_display_type = display_type == "unknown" && !root.display_type_name.empty()
+                                                    ? root.display_type_name
+                                                    : display_type;
+            if (layout && (layout->kind == core::DataTypeKind::structure ||
+                           layout->kind == core::DataTypeKind::union_type)) {
+                return assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union " : "; struct ") &&
+                       assembly.append(safe_comment(aggregate_display_type)) && assembly.append(" (") &&
+                       assembly.append_decimal(display_size) && assembly.append(" bytes)\n");
+            }
+            const auto& comment_type = root.data_type_id.empty() ? root.display_type_name : display_type;
+            return assembly.append("; ") && assembly.append(safe_comment(comment_type.empty() ? "typed data" : comment_type)) &&
+                   assembly.append(" (") && assembly.append_decimal(display_size) && assembly.append(" bytes)\n");
+        };
         bool separator_before_next_block{};
         while (cursor < section_size) {
             const auto offset = static_cast<std::uint64_t>(cursor);
             std::erase_if(active_layout_ranges, [offset](const auto& range) { return range.first <= offset; });
             const bool symbol_starts_here = symbol_position != symbols_at.end() && symbol_position->first == offset;
-            if (global_layout_end_position != global_layout_ends.end() && *global_layout_end_position == offset) {
+            if (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position == offset) {
                 if ((!last_checked_offset || *last_checked_offset != offset) && !append_offset_check(offset))
                     return output_limit_error();
                 if (!separator_before_next_block && !assembly.append('\n'))
                     return output_limit_error();
                 separator_before_next_block = true;
-                ++global_layout_end_position;
+                ++typed_root_end_position;
+            }
+            if (data_object_position != data_objects_at.end() && data_object_position->first == offset) {
+                const auto labels = symbols_at.find(offset);
+                const bool has_global_label =
+                    labels != symbols_at.end() &&
+                    std::ranges::any_of(labels->second,
+                                        [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; });
+                for (const auto* root : data_object_position->second) {
+                    if (has_global_label && !root->string_value)
+                        continue;
+                    if (!separator_before_next_block && offset != 0U && !assembly.append('\n'))
+                        return output_limit_error();
+                    if (!append_data_object_comment(*root))
+                        return output_limit_error();
+                    separator_before_next_block = false;
+                }
+                ++data_object_position;
             }
             if (symbol_starts_here) {
                 if (!separator_before_next_block && !assembly.append('\n'))
@@ -657,8 +789,7 @@ public:
                                        layout->kind == core::DataTypeKind::union_type)) {
                             if (!assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union "
                                                                                                 : "; struct ") ||
-                                !assembly.append(
-                                    safe_comment(symbol->display_name.empty() ? display_type : symbol->display_name)) ||
+                                !assembly.append(safe_comment(display_type)) ||
                                 !append_size_comment() || !assembly.append('\n'))
                                 return output_limit_error();
                         } else if (layout && layout->kind == core::DataTypeKind::array) {
@@ -793,8 +924,10 @@ public:
                 end = std::min(end, static_cast<std::size_t>(unresolved_reference_position->first));
             if (unresolved_reference_end.has_value())
                 end = std::min(end, static_cast<std::size_t>(*unresolved_reference_end));
-            if (global_layout_end_position != global_layout_ends.end())
-                end = std::min(end, static_cast<std::size_t>(*global_layout_end_position));
+            if (typed_root_end_position != typed_root_ends.end())
+                end = std::min(end, static_cast<std::size_t>(*typed_root_end_position));
+            if (data_object_position != data_objects_at.end())
+                end = std::min(end, static_cast<std::size_t>(data_object_position->first));
             if (layout_position != layout_comments_at.end())
                 end = std::min(end, static_cast<std::size_t>(layout_position->first));
             for (const auto& active_range : active_layout_ranges)
@@ -852,7 +985,7 @@ public:
             output.raw_byte_count += end - cursor;
             cursor = end;
         }
-        if (global_layout_end_position != global_layout_ends.end() && *global_layout_end_position == section_size) {
+        if (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position == section_size) {
             if ((!last_checked_offset || *last_checked_offset != section_size) && !append_offset_check(section_size))
                 return output_limit_error();
             if (!separator_before_next_block && !assembly.append('\n'))
@@ -991,6 +1124,37 @@ private:
             if (result.size() == 192U)
                 break;
             result.push_back(character);
+        }
+        return result;
+    }
+
+    [[nodiscard]] static std::string safe_string_comment(std::string_view value) {
+        constexpr std::size_t maximum_output{512U};
+        constexpr char hex_digits[]{"0123456789ABCDEF"};
+        std::string result;
+        result.reserve(std::min(value.size(), maximum_output));
+        for (const auto character : value) {
+            if (result.size() >= maximum_output)
+                break;
+            const auto byte = static_cast<unsigned char>(character);
+            if (character == '\\' || character == '"') {
+                result.push_back('\\');
+                result.push_back(character);
+            } else if (character == '\n') {
+                result.append("\\n");
+            } else if (character == '\r') {
+                result.append("\\r");
+            } else if (character == '\t') {
+                result.append("\\t");
+            } else if (byte < 0x20U || byte == 0x7FU) {
+                result.append("\\x");
+                result.push_back(hex_digits[byte >> 4U]);
+                result.push_back(hex_digits[byte & 0x0FU]);
+            } else {
+                result.push_back(character);
+            }
+            if (result.size() > maximum_output)
+                result.resize(maximum_output);
         }
         return result;
     }

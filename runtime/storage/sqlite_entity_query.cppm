@@ -118,6 +118,16 @@ struct SqliteEntityEventCursorPage final {
     std::vector<core::events::EventEnvelope> events;
 };
 
+/// Holds selected DataObject start addresses captured from one address-index range scan.
+struct SqliteDataObjectAddressPage final {
+    /// At most the requested number of distinct selected root addresses, in ascending order.
+    std::vector<core::Address> addresses;
+    /// Exclusive continuation address for the last returned root.
+    std::optional<core::Address> next_cursor;
+    /// True when the indexed query found another root after this page.
+    bool has_more{};
+};
+
 /// Carries one bounded globally ordered function page selected by the current entry index.
 struct SqliteEntityFunctionCursorPage final {
     /// Exclusive continuation key for the last verified function.
@@ -4632,6 +4642,76 @@ public:
         span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
         span.result("root_rows_loaded");
         return events;
+    }
+
+    /// Reads distinct selected DataObject root addresses from the selected-start SQLite index.
+    /// The caller hydrates this bounded address page through `data_objects_starting_at`, preserving Listing's exact
+    /// candidate precedence while keeping the range walk independent of unrelated data objects.
+    [[nodiscard]] core::Result<SqliteDataObjectAddressPage>
+    data_object_start_addresses_page(core::AddressRange range, std::optional<core::Address> after_start,
+                                     std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_object_start_addresses_page",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || !event_store_ || range.start.space.empty() || range.start.space != range.end.space ||
+            range.start.offset > range.end.offset || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size ||
+            (after_start && (after_start->space != range.start.space || after_start->offset < range.start.offset ||
+                             after_start->offset > range.end.offset))) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Data-object range cursor request is outside its supported bounds");
+            span.fail(error, "validate_request");
+            return std::unexpected(error);
+        }
+
+        std::string sql{
+            "SELECT DISTINCT start_key FROM data_objects INDEXED BY data_objects_selected_by_start "
+            "WHERE space=? AND selection=1 AND start_key BETWEEN ? AND ?"};
+        std::vector<std::string> parameters{range.start.space.name(), padded_decimal(range.start.offset),
+                                            padded_decimal(range.end.offset)};
+        if (after_start) {
+            sql += " AND start_key>?";
+            parameters.push_back(padded_decimal(after_start->offset));
+        }
+        sql += " ORDER BY start_key LIMIT ?;";
+        parameters.push_back(std::to_string(limit + 1U));
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "read_address_rows");
+            return std::unexpected(rows.error());
+        }
+
+        SqliteDataObjectAddressPage page;
+        page.has_more = rows->size() > limit;
+        const auto selected_count = std::min(limit, rows->size());
+        page.addresses.reserve(selected_count);
+        for (std::size_t index{}; index < selected_count; ++index) {
+            if ((*rows)[index].size() != 1U) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Data-object address index returned a malformed cursor row");
+                span.fail(error, "validate_address_row");
+                return std::unexpected(error);
+            }
+            const auto& key = (*rows)[index][0];
+            std::uint64_t offset{};
+            const auto parsed = std::from_chars(key.data(), key.data() + key.size(), offset);
+            if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Data-object address index contains a malformed address key");
+                span.fail(error, "parse_address_key");
+                return std::unexpected(error);
+            }
+            page.addresses.emplace_back(range.start.space, offset);
+        }
+        if (!page.addresses.empty())
+            page.next_cursor = page.addresses.back();
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(page.addresses.size()));
+        span.attribute("recode.storage.sqlite.page.has_more", page.has_more);
+        span.result(page.addresses.empty() ? "empty" : page.has_more ? "cursor_page_returned_more"
+                                                                      : "cursor_page_reached_end");
+        return page;
     }
 
     /// Resolves selected data objects that cover a bounded batch of addresses through the predecessor index.

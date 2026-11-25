@@ -10,8 +10,31 @@ namespace data_sections = recode::source_materialization::masm::data_sections;
 
 constexpr std::size_t maximum_masm_data_section_bytes{64U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_data_section_symbols{131'072U};
+constexpr std::size_t maximum_masm_data_section_data_objects{131'072U};
 constexpr std::size_t maximum_masm_data_section_references{262'144U};
 constexpr std::size_t maximum_masm_data_section_type_descriptors{16'384U};
+constexpr std::size_t maximum_masm_data_object_string_comment_bytes{512U};
+constexpr std::size_t maximum_masm_data_object_display_comment_bytes{192U};
+
+void truncate_masm_comment_text(std::string& value, std::size_t maximum_bytes) {
+    if (value.size() <= maximum_bytes)
+        return;
+    value.resize(maximum_bytes);
+    auto sequence_start = value.size();
+    while (sequence_start > 0U &&
+           (static_cast<unsigned char>(value[sequence_start - 1U]) & 0xC0U) == 0x80U)
+        --sequence_start;
+    if (sequence_start == 0U)
+        return;
+    const auto lead_index = sequence_start - 1U;
+    const auto lead = static_cast<unsigned char>(value[lead_index]);
+    const auto expected_bytes = lead >= 0xF0U && lead <= 0xF4U ? 4U
+                                : lead >= 0xE0U && lead <= 0xEFU ? 3U
+                                : lead >= 0xC2U && lead <= 0xDFU ? 2U
+                                                                  : 1U;
+    if (value.size() - lead_index < expected_bytes)
+        value.resize(lead_index);
+}
 
 [[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
     return value == "__security_cookie" || (!value.empty() && value.size() <= 240U && value.front() == '?' &&
@@ -81,7 +104,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     if (!current_region->has_value() || current_region->value().id != region.id ||
         current_region->value().range != region.range ||
         current_region->value().content_object_id != region.content_object_id || !region.initialized ||
-        !region.file_backed || region.headers || !region.permissions.readable || region.permissions.executable ||
+        !region.file_backed || !region.permissions.readable || region.permissions.executable ||
         region.range.start.space != region.range.end.space || region.range.start.offset > region.range.end.offset)
         return fail(core::Error::make(core::DiagnosticCode::conflict,
                                       "MASM data-section task no longer matches an initialized data-like region"),
@@ -106,6 +129,60 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     input.start = region.range.start;
     input.section_size = section_size;
     input.pointer_size = static_cast<std::uint8_t>(target_pointer_size());
+
+    telemetry::Span data_object_span{"source.masm_data_section.capture_data_objects", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+    constexpr std::size_t data_object_page_size{512U};
+    std::optional<core::Address> data_object_cursor;
+    for (;;) {
+        if (stop.stop_requested())
+            return fail(core::Error::make(core::DiagnosticCode::cancelled,
+                                          "MASM data-section DataObject capture was cancelled"),
+                        "capture_cancelled");
+        const auto page = query->data_objects_in_range_page(region.range, data_object_cursor, data_object_page_size);
+        if (!page)
+            return fail(page.error(), "capture_section_data_objects");
+        if (page->objects.size() > data_object_page_size || page->objects.size() >
+                maximum_masm_data_section_data_objects - input.data_objects.size())
+            return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                          "MASM data section exceeds its 131072-DataObject capture limit"),
+                        "bound_data_objects");
+        for (const auto& object : page->objects) {
+            if (object.selection != core::CandidateSelectionState::selected ||
+                object.range.start.space != region.range.start.space || object.range.end.space != region.range.start.space ||
+                object.range.start.offset < region.range.start.offset || object.range.start.offset > region.range.end.offset ||
+                object.range.end.offset < object.range.start.offset || object.range.end.offset > region.range.end.offset)
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "MASM DataObject page returned a root outside its selected section range"),
+                            "validate_data_object_page");
+            const auto byte_count = object.range.end.offset - object.range.start.offset + 1U;
+            data_sections::DataObjectRoot root;
+            root.offset = object.range.start.offset - region.range.start.offset;
+            root.data_size = byte_count;
+            if (object.type_state == core::FactState::present)
+                root.data_type_id = object.type.value();
+            root.string_value = object.string_value;
+            if (!object.string_value) {
+                root.display_type_name = object.display;
+                truncate_masm_comment_text(root.display_type_name, maximum_masm_data_object_display_comment_bytes);
+            }
+            root.string_text = object.value_state == core::FactState::present && !object.value.empty()
+                                   ? object.value
+                                   : object.display;
+            truncate_masm_comment_text(root.string_text, maximum_masm_data_object_string_comment_bytes);
+            input.data_objects.push_back(std::move(root));
+        }
+        data_object_span.attribute("recode.source.masm.section.data_object_count",
+                                   static_cast<std::int64_t>(input.data_objects.size()));
+        if (!page->has_more)
+            break;
+        if (!page->next_cursor || (data_object_cursor && *page->next_cursor <= *data_object_cursor))
+            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
+                                          "MASM DataObject range cursor did not advance"),
+                        "validate_data_object_cursor");
+        data_object_cursor = page->next_cursor;
+    }
+    data_object_span.result("captured_indexed_pages");
 
     telemetry::Span symbol_span{"source.masm_data_section.capture_symbols", telemetry::current_operation_id(),
                                 telemetry::SpanKind::internal, "source"};
@@ -362,6 +439,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         if (global_declarations.contains(id))
             add_type_id(global.type_id);
     }
+    for (const auto& root : input.data_objects)
+        add_type_id(root.data_type_id);
     for (const auto& [entry, prototype] : functions_by_entry) {
         if (prototype.external)
             continue;
@@ -436,6 +515,20 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     types.erase(std::unique(types.begin(), types.end(),
                             [](const auto& left, const auto& right) { return left.id == right.id; }),
                 types.end());
+    const auto type_name_for_data_object = [&types](std::string_view id) -> std::string_view {
+        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
+        if (found == types.end())
+            return {};
+        return !found->source_name.empty() ? std::string_view{found->source_name} : std::string_view{found->name};
+    };
+    for (auto& root : input.data_objects) {
+        const auto name = type_name_for_data_object(root.data_type_id);
+        if (source::TypeRendering::is_string_type_name(name) && (root.string_value || !root.string_text.empty())) {
+            root.string_value = true;
+            root.unicode_string = source::TypeRendering::is_unicode_string_type_name(name);
+            root.display_type_name.clear();
+        }
+    }
     input.data_types = types;
 
     const masm::MsvcNameMangler mangler;

@@ -1368,8 +1368,8 @@ struct RefreshMasmDataSectionInventoryTask final {
 
 /// Selects initialized mapped regions that can be reproduced as standalone MASM data segments.
 [[nodiscard]] bool is_masm_data_like_region(const recode::core::MemoryRegion& region) noexcept {
-    return region.initialized && region.file_backed && !region.headers && region.permissions.readable &&
-           !region.permissions.executable && region.range.start.space == region.range.end.space &&
+    return region.initialized && region.file_backed && region.permissions.readable && !region.permissions.executable &&
+           region.range.start.space == region.range.end.space &&
            region.range.start.offset <= region.range.end.offset && !region.name.empty();
 }
 

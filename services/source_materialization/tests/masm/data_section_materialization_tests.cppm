@@ -150,6 +150,152 @@ TEST(MasmDataSectionMaterialization, RendersNestedStructuresAndArraysWithTabsWit
     EXPECT_EQ(output->raw_byte_count, input.original_bytes.size() - 4U);
 }
 
+TEST(MasmDataSectionMaterialization, QualifiesTypesAndRecursivelyLaysOutPlaceholderPointerArrays) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041000U};
+    input.original_bytes.resize(16U);
+
+    core::DataTypeDescriptor character;
+    character.id = "char";
+    character.name = "char";
+    character.kind = core::DataTypeKind::signed_integer;
+    character.size = 1U;
+    core::DataTypeDescriptor pointer;
+    pointer.id = "pointer.placeholder";
+    pointer.name = "ghidra_type_123";
+    pointer.source_name = pointer.name;
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = character.id;
+    // The source pointer descriptor omitted its target-width size. The array extent still determines its stride.
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "pointer.array";
+    pointer_array.name = "ghidra_type_124";
+    pointer_array.source_name = pointer_array.name;
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.element_type = pointer.id;
+    pointer_array.element_count = 2U;
+    // Keep the array's declared size unavailable to exercise inference from the containing field extent.
+    pointer_array.size = 0U;
+    core::DataTypeDescriptor containing;
+    containing.id = "acrt.time_data";
+    containing.name = "__crt_lc_time_data";
+    containing.source_name = containing.name;
+    containing.namespace_name = "acrt";
+    containing.kind = core::DataTypeKind::structure;
+    containing.size = 16U;
+    containing.fields = {{"time.days", "days", pointer_array.id, 0U, 16U}};
+    const std::array types{character, pointer, pointer_array, containing};
+    input.data_types = types;
+    input.data_objects.push_back({0U, 16U, containing.id, "__crt_lc_time_data"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; struct acrt::__crt_lc_time_data (16 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; + days : char*[2]\n\t\t; [0] : char*\n"
+                                   "\t\tDB 8 DUP (0h) ; Address: 0x140041000\n"
+                                   "\t\t; [1] : char*\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("ghidra_type_"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, RendersAnonymousTypedDataObjectsWithoutInventingLabels) {
+    data_sections::Input input;
+    input.section_name = "Headers";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000000U};
+    input.original_bytes = {0x4DU, 0x5AU, 0x90U, 0x00U, 0x03U, 0x00U, 0x00U, 0x00U,
+                            0x00U, 0x00U, 0x00U, 0x00U, 0xFFU, 0xFFU, 0x00U, 0x00U,
+                            0xA5U, 0x5AU};
+
+    core::DataTypeDescriptor byte;
+    byte.id = "u8";
+    byte.name = "uint1";
+    byte.kind = core::DataTypeKind::unsigned_integer;
+    byte.size = 1U;
+    core::DataTypeDescriptor word;
+    word.id = "u16";
+    word.name = "uint2";
+    word.kind = core::DataTypeKind::unsigned_integer;
+    word.size = 2U;
+    core::DataTypeDescriptor reserved;
+    reserved.id = "u8x4";
+    reserved.name = "uint1[4]";
+    reserved.kind = core::DataTypeKind::array;
+    reserved.element_type = byte.id;
+    reserved.element_count = 4U;
+    reserved.size = 4U;
+    core::DataTypeDescriptor dos_header;
+    dos_header.id = "image_dos_header";
+    dos_header.name = "IMAGE_DOS_HEADER";
+    dos_header.source_name = "IMAGE_DOS_HEADER";
+    dos_header.namespace_name = "DOS::IMAGE";
+    dos_header.kind = core::DataTypeKind::structure;
+    dos_header.size = 16U;
+    dos_header.fields = {{"e_magic", "e_magic", word.id, 0U, 2U},
+                         {"e_res", "e_res", reserved.id, 12U, 4U}};
+    const std::array types{byte, word, reserved, dos_header};
+    input.data_types = types;
+    input.data_objects.push_back({0U, 16U, dos_header.id, "IMAGE_DOS_HEADER"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; struct DOS::IMAGE::IMAGE_DOS_HEADER (16 bytes)\n\t; + e_magic : uint2\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("\t; + e_res : uint1[4]\n\t\t; [0] : uint1\n"), std::string::npos);
+    EXPECT_NE(output->content.find("DB 4Dh,5Ah ; Address: 0x140000000\n"), std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_Headers_start, 10h\n\n"
+                                   "DB 0A5h,5Ah ; Address: 0x140000010\n"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC IMAGE_DOS_HEADER"), std::string::npos);
+    EXPECT_EQ(output->content.find("IMAGE_DOS_HEADER LABEL BYTE"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, RendersCStringAndUnicodeDataObjectsAsEscapedCommentsAndSeparateBlocks) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes = {0x11U, 0x22U, 0x41U, 0x22U, 0x0AU, 0x42U, 0xEAU, 0x96U, 0x00U, 0x00U, 0x99U};
+    input.data_objects.push_back({2U, 4U, {}, {}, true, false, "A\"\nB"});
+    input.data_objects.push_back({6U, 4U, {}, {}, true, true, "雪"});
+
+    core::DataTypeDescriptor byte_type;
+    byte_type.id = "uint1";
+    byte_type.name = "uint1";
+    byte_type.kind = core::DataTypeKind::unsigned_integer;
+    byte_type.size = 1U;
+    core::DataTypeDescriptor array_type;
+    array_type.id = "uint1[4]";
+    array_type.name = "uint1[4]";
+    array_type.kind = core::DataTypeKind::array;
+    array_type.element_type = byte_type.id;
+    array_type.element_count = 4U;
+    array_type.size = 4U;
+    const std::array types{byte_type, array_type};
+    input.data_types = types;
+    input.data_objects[0].data_type_id = array_type.id;
+    input.data_objects[1].data_type_id = array_type.id;    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DB 11h,22h ; Address: 0x140050000\n\n"
+                                   "; C string: \"A\\\"\\nB\" (4 bytes)\n"
+                                   "DB 41h,22h,0Ah,42h ; Address: 0x140050002\n"
+                                   "CHECK_OFFSET recode_rdata_start, 6h\n\n"
+                                   "; Unicode string: \"雪\" (4 bytes)\n"
+                                   "DB 0EAh,96h,0h,0h ; Address: 0x140050006\n"
+                                   "CHECK_OFFSET recode_rdata_start, 0Ah\n\n"
+                                   "DB 99h ; Address: 0x14005000A\n"),
+              std::string::npos);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    EXPECT_EQ(output->content.find("; [0] : uint1"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC "), std::string::npos);
+    EXPECT_EQ(output->content.find("C string LABEL BYTE"), std::string::npos);
+    EXPECT_EQ(output->content.find("Unicode string LABEL BYTE"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSectionBytes) {
     data_sections::Input input;
     input.section_name = ".data";
@@ -275,7 +421,7 @@ TEST(MasmDataSectionMaterialization, UsesCxxStyleCommentsForStructsAndDistinguis
     const auto output = data_sections::MaterializationService{}.materialize(input);
 
     ASSERT_TRUE(output) << output.error().message;
-    EXPECT_NE(output->content.find("; struct snapshot::retarget_old (8 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; struct snapshot::SnapshotLinkNode (8 bytes)\n"), std::string::npos);
     EXPECT_NE(output->content.find("; function snapshot::tick : uint32_t()\n"), std::string::npos);
     EXPECT_EQ(output->content.find("Global/function"), std::string::npos);
 }

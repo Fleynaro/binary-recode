@@ -439,6 +439,17 @@ struct ProjectModelAddressCursor final {
     bool operator==(const ProjectModelAddressCursor&) const = default;
 };
 
+/// Holds one bounded page of selected data-object root addresses in an inclusive range.
+/// The address cursor lets consumers retrieve only roots belonging to one mapped region.
+struct ProjectModelDataObjectRangePage final {
+    /// Selected roots whose start addresses occur in the requested range, in ascending address order.
+    std::vector<DataObject> objects;
+    /// Exclusive continuation address for the next page; absent when no roots were returned.
+    std::optional<Address> next_cursor;
+    /// True when another selected root starts after this page in the requested range.
+    bool has_more{};
+};
+
 /// Requests a keyset page from one address-ordered current-entity index without counting the remaining project rows.
 struct ProjectModelAddressCursorPageRequest final {
     /// Current row family selected by this request.
@@ -2500,6 +2511,22 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot resolve data-object roots by a bounded address batch"));
+    }
+
+    /// Reads one keyset page of selected DataObject roots starting in an inclusive address range.
+    /// @param range Inclusive single-address-space interval to query.
+    /// @param after_start Exclusive root-address cursor; absent to start at the beginning of the range.
+    /// @param limit Maximum distinct roots returned, capped at the shared project-model page limit.
+    /// @return Selected roots ordered by address and a bounded continuation cursor.
+    /// @note File-backed providers seek through the selected-data start index and hydrate only the returned roots.
+    [[nodiscard]] virtual Result<ProjectModelDataObjectRangePage>
+    data_objects_in_range_page(AddressRange range, std::optional<Address> after_start, std::size_t limit) const {
+        static_cast<void>(range);
+        static_cast<void>(after_start);
+        static_cast<void>(limit);
+        return std::unexpected(core::Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot page selected data-object roots by address range"));
     }
 
     /// Resolves selected data objects covering any address in one bounded page.
