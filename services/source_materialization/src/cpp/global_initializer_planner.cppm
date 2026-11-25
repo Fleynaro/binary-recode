@@ -280,6 +280,16 @@ public:
             const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, 16);
             return error == std::errc{} ? std::string{buffer.data(), end} : std::string{"0"};
         };
+        const auto byte_storage_initializer = [&](std::size_t offset, std::size_t width) {
+            std::string initializer{"{{"};
+            for (std::size_t index{}; index < width; ++index) {
+                if (index != 0U)
+                    initializer += ", ";
+                initializer += "::std::byte{0x" + hexadecimal_literal(snapshot.bytes[offset + index]) + "}";
+            }
+            initializer += "}}";
+            return initializer;
+        };
         const auto escape_string_literal = [](std::string_view value) {
             std::string escaped;
             escaped.reserve(value.size());
@@ -452,6 +462,7 @@ public:
                     add_diagnostic(output, "Pointer type " + type.id + " is wider than 64 bits");
                     return std::nullopt;
                 }
+                const bool is_pointer_storage = pointer_width != snapshot.pointer_size;
                 const auto raw_value = read_unsigned(offset, pointer_width);
                 if (!raw_value)
                     return std::nullopt;
@@ -464,11 +475,15 @@ public:
                     if (target != pointer_targets.end())
                         add_diagnostic(output, "Pointer bytes are null but reference evidence names a target at offset " +
                                                    std::to_string(offset));
-                    return std::string{"nullptr"};
+                    return is_pointer_storage ? byte_storage_initializer(offset, pointer_width)
+                                              : std::string{"nullptr"};
                 }
                 if (target == pointer_targets.end()) {
-                    add_diagnostic(output, "Non-null pointer at offset " + std::to_string(offset) +
-                                               " in global " + global.id + " has no resolved project target");
+                    if (!is_pointer_storage)
+                        add_diagnostic(output, "Non-null pointer at offset " + std::to_string(offset) +
+                                                   " in global " + global.id + " has no resolved project target");
+                    if (is_pointer_storage)
+                        return byte_storage_initializer(offset, pointer_width);
                     const auto spelling = type_name(type.id);
                     return "reinterpret_cast<" + spelling + ">(std::uintptr_t{0x" +
                            hexadecimal_literal(*raw_value) + "ULL})";
@@ -492,6 +507,8 @@ public:
                                    (*raw_value != *adjusted_target && !matches_image_relative_target))) {
                     add_diagnostic(output, "Pointer bytes and reference destination disagree at offset " +
                                                std::to_string(offset) + " in global " + global.id);
+                    if (is_pointer_storage)
+                        return byte_storage_initializer(offset, pointer_width);
                     return "reinterpret_cast<" + type_name(type.id) + ">(std::uintptr_t{0x" +
                            hexadecimal_literal(*raw_value) + "ULL})";
                 }
@@ -502,6 +519,10 @@ public:
                     declaration_headers.emplace(resolved.declaration_header_path);
                 if (!resolved.target_id.empty())
                     dependency_entities.emplace(resolved.target_kind, resolved.target_id);
+                // Width-mismatched pointers render as layout-only pointer_storage wrappers. Preserve the
+                // reference's source dependency above, but initialize the wrapper with the captured encoding.
+                if (is_pointer_storage)
+                    return byte_storage_initializer(offset, pointer_width);
                 const auto expression = resolved.target_expression.starts_with("::")
                                             ? resolved.target_expression
                                             : "::" + resolved.target_expression;

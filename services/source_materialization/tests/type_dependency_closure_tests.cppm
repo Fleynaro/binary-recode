@@ -159,6 +159,50 @@ TEST(TypeDependencyClosure, FollowsMemberTypesForReferencedNonOwnerUnions) {
     EXPECT_EQ(cache.at("int8")->size, 8U);
 }
 
+/// Expands only selected inlined aggregates so their recovered member types survive bounded header materialization.
+TEST(TypeDependencyClosure, FollowsMemberTypesForExplicitlyExpandedNonOwnerStructures) {
+    std::unordered_map<std::string, core::DataTypeDescriptor> catalog;
+    catalog.emplace("owner", core::DataTypeDescriptor{
+                                  .id = "owner",
+                                  .kind = core::DataTypeKind::structure,
+                                  .fields = {{.id = "owner.aggregate", .name = "Header",
+                                              .type_id = "omitted_aggregate"}},
+                              });
+    catalog.emplace("omitted_aggregate", core::DataTypeDescriptor{
+                                               .id = "omitted_aggregate",
+                                               .kind = core::DataTypeKind::structure,
+                                               .fields = {{.id = "aggregate.field", .name = "Low",
+                                                           .type_id = "field_alias"}},
+                                           });
+    catalog.emplace("field_alias", core::DataTypeDescriptor{.id = "field_alias",
+                                                               .kind = core::DataTypeKind::typedef_type,
+                                                               .element_type = "field_scalar"});
+    catalog.emplace("field_scalar", core::DataTypeDescriptor{.id = "field_scalar",
+                                                                .kind = core::DataTypeKind::unsigned_integer,
+                                                                .size = 8U});
+
+    const std::unordered_set<std::string> owners{"owner"};
+    const std::unordered_set<std::string> expanded_aggregates{"omitted_aggregate"};
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    const auto result = TypeDependencyClosure::resolve(
+        owners, {"owner"}, cache,
+        [&catalog](std::span<const std::string> ids) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            std::vector<core::DataTypeDescriptor> selected;
+            for (const auto& id : ids)
+                if (const auto found = catalog.find(id); found != catalog.end())
+                    selected.push_back(found->second);
+            return selected;
+        },
+        [](std::string_view) -> std::optional<core::DataTypeDescriptor> { return std::nullopt; },
+        expanded_aggregates);
+
+    ASSERT_TRUE(result.has_value());
+    for (const auto* id : {"owner", "omitted_aggregate", "field_alias", "field_scalar"})
+        ASSERT_TRUE(cache.contains(id)) << id;
+    ASSERT_TRUE(cache.at("field_scalar").has_value());
+    EXPECT_EQ(cache.at("field_scalar")->size, 8U);
+}
+
 TEST(TypeDependencyClosure, UsesSingleLookupOnlyWhenBatchLookupIsUnsupported) {
     const auto descriptor = core::DataTypeDescriptor{.id = "selected"};
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;

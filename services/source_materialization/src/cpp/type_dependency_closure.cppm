@@ -37,7 +37,8 @@ public:
     [[nodiscard]] static core::Result<TypeDependencyClosureStats>
     resolve(const std::unordered_set<std::string>& owner_type_ids, std::vector<std::string> pending_type_ids,
             std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache,
-            const BatchLookup& batch_lookup, const SingleLookup& single_lookup) {
+            const BatchLookup& batch_lookup, const SingleLookup& single_lookup,
+            const std::unordered_set<std::string>& expand_aggregate_field_type_ids = {}) {
         constexpr std::size_t maximum_type_dependency_closure{50'000U};
         constexpr std::size_t batch_size{core::contracts::maximum_project_model_type_descriptor_lookup_count};
         if (!batch_lookup)
@@ -71,6 +72,7 @@ public:
             // the unique scalar member when native C text casts an integer into a recovered union). Structure
             // bodies remain owner-only to avoid recursively loading unrelated aggregate layouts.
             if (owner_type_ids.contains(std::string{type_id}) ||
+                expand_aggregate_field_type_ids.contains(std::string{type_id}) ||
                 descriptor.kind == core::DataTypeKind::union_type) {
                 if (!enqueue_type(descriptor.element_type))
                     return false;

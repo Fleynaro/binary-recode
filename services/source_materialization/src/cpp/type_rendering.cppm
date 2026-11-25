@@ -894,9 +894,11 @@ public:
     template <typename Resolver>
     [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver,
                                                      const SourceNamespaceNameRenderer& render_namespace = {},
-                                                     const SourceTypeNameRenderer& render_type_name = {}) {
+                                                     const SourceTypeNameRenderer& render_type_name = {},
+                                                     std::uint32_t target_pointer_size = 0U) {
         std::map<std::string, std::string, std::less<>> resolved_spellings;
-        return source_spelling(id, resolver, resolved_spellings, render_namespace, render_type_name);
+        return source_spelling(id, resolver, resolved_spellings, render_namespace, render_type_name,
+                               target_pointer_size);
     }
 
     /// Resolves a type spelling while reusing wrapper results across a batch of related type identities.
@@ -913,7 +915,8 @@ public:
     [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver,
                                                      SpellingCache& resolved_spellings,
                                                      const SourceNamespaceNameRenderer& render_namespace = {},
-                                                     const SourceTypeNameRenderer& render_type_name = {}) {
+                                                     const SourceTypeNameRenderer& render_type_name = {},
+                                                     std::uint32_t target_pointer_size = 0U) {
         std::set<std::string> active;
         using ResolvedType = std::remove_cvref_t<decltype(resolver(std::string_view{}))>;
         std::map<std::string, ResolvedType, std::less<>> resolved_types;
@@ -944,13 +947,24 @@ public:
             if (!active.insert(type->id).second)
                 return qualified_name(*type, render_namespace, render_type_name);
             std::string result;
-            if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
-                *type->source_archive == "ghidra.gzf") {
+            if (type->kind == core::DataTypeKind::pointer && type->size != 0U && target_pointer_size != 0U &&
+                type->size != target_pointer_size) {
+                const auto target = resolve_type(type->element_type);
+                const auto target_name = target ? qualified_name(*target, render_namespace, render_type_name) : "void_t";
+                result = "::re::pointer_storage<" + target_name + ", " + std::to_string(type->size) + "U>";
+            } else if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
+                       *type->source_archive == "ghidra.gzf") {
                 auto target = resolve_type(type->element_type);
                 if (target && target->kind == core::DataTypeKind::function_definition && target->source_archive &&
                     *target->source_archive == "ghidra.gzf")
                     // A GZF function definition is a function type; only its explicit pointer wrapper adds `*`.
                     result = qualified_name(*target, render_namespace, render_type_name) + "*";
+                else if ((!target && !is_ghidra_null_type_identity(type->element_type)) ||
+                         (target && target->kind == core::DataTypeKind::unknown &&
+                          !has_intrinsic_source_spelling(*target)))
+                    // A pointer to an absent or opaque GZF element has no recoverable pointee contract. Keep the
+                    // pointer usable without inventing an object type; named typedefs such as wchar16 are retained.
+                    result = "void_t*";
                 else if (const auto aggregate_target =
                              forward_declarable_aggregate_target(type->element_type, resolve_type))
                     // A pointer can name a forward-declared aggregate directly when its typedef alias appears later.
@@ -995,7 +1009,8 @@ public:
     [[nodiscard]] static std::string source_declaration(std::string_view id, std::string declarator,
                                                         const Resolver& resolver,
                                                         const SourceNamespaceNameRenderer& render_namespace = {},
-                                                        const SourceTypeNameRenderer& render_type_name = {}) {
+                                                         const SourceTypeNameRenderer& render_type_name = {},
+                                                         std::uint32_t target_pointer_size = 0U) {
         std::set<std::string> active;
         const auto append_declarator = [](std::string base, std::string_view current_declarator) {
             if (current_declarator.empty())
@@ -1049,6 +1064,25 @@ public:
             std::string result;
             if (type->kind == core::DataTypeKind::pointer) {
                 const auto target = resolver(type->element_type);
+                if (type->size != 0U && target_pointer_size != 0U && type->size != target_pointer_size) {
+                    const auto target_name = target ? qualified_name(*target, render_namespace, render_type_name)
+                                                    : "void_t";
+                    result = append_declarator(
+                        "::re::pointer_storage<" + target_name + ", " + std::to_string(type->size) + "U>",
+                        current_declarator);
+                    active.erase(type->id);
+                    return result;
+                }
+                if (type->source_archive && *type->source_archive == "ghidra.gzf" &&
+                    ((!target && !is_ghidra_null_type_identity(type->element_type)) ||
+                     (target && target->kind == core::DataTypeKind::unknown &&
+                      !has_intrinsic_source_spelling(*target)))) {
+                    // A pointer to an absent or opaque GZF element has no recoverable pointee contract. Keep the
+                    // pointer usable without inventing an object type; named typedefs such as wchar16 are retained.
+                    result = append_declarator("void_t*", current_declarator);
+                    active.erase(type->id);
+                    return result;
+                }
                 // Parentheses are needed because array binding has higher precedence than pointer binding.
                 if (target && target->kind == core::DataTypeKind::function_definition &&
                     (!target->source_archive || *target->source_archive != "ghidra.gzf")) {
@@ -1205,10 +1239,10 @@ public:
             else {
                 switch (type->kind) {
                     case core::DataTypeKind::pointer:
-                        if (target_pointer_size != 0U)
-                            result = target_pointer_size;
-                        else if (type->size != 0U)
+                        if (type->size != 0U)
                             result = type->size;
+                        else if (target_pointer_size != 0U)
+                            result = target_pointer_size;
                         break;
                     case core::DataTypeKind::array:
                         if (type->element_count != 0U) {

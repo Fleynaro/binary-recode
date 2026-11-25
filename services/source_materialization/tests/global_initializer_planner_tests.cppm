@@ -199,6 +199,43 @@ TEST(GlobalInitializerPlanner, RetainsNarrowPointerStorageWidthForImageRelativeS
     EXPECT_EQ(slots.front().storage_width, 4U);
 }
 
+TEST(GlobalInitializerPlanner, InitializesNarrowPointerStorageFromCapturedBytes) {
+    core::DataTypeDescriptor target;
+    target.id = "type.target";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 8U;
+
+    core::DataTypeDescriptor image_relative_pointer;
+    image_relative_pointer.id = "type.image_relative_pointer";
+    image_relative_pointer.kind = core::DataTypeKind::pointer;
+    image_relative_pointer.element_type = target.id;
+    image_relative_pointer.size = 4U;
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "global.relative_pointer";
+    global.type_id = image_relative_pointer.id;
+    global.space = "ram";
+    global.address = 0x1000U;
+    global.size = 4U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {0x10U, 0x20U, 0x30U, 0x40U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+
+    const std::array types{target, image_relative_pointer};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [](std::string_view id) {
+        if (id == "type.image_relative_pointer")
+            return std::string{"::re::pointer_storage<::Target, 4U>"};
+        return std::string{"::Target"};
+    });
+
+    ASSERT_TRUE(plan.complete) << "diagnostic count: " << plan.diagnostics.size();
+    EXPECT_EQ(plan.expression,
+              "{{::std::byte{0x10}, ::std::byte{0x20}, ::std::byte{0x30}, ::std::byte{0x40}}}");
+}
+
 TEST(GlobalInitializerPlanner, RecursesIntoStructureFieldsAndResolvesFunctionPointerArrays) {
     core::DataTypeDescriptor integer;
     integer.id = "type.u32";

@@ -29,6 +29,8 @@ struct GeneratedSourceTextContext final {
     std::shared_ptr<const core::NamespacePathMappingIndex> namespace_path_mappings;
     /// Cross-header dependencies omitted to break include cycles, keyed by owning header then dependency header.
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
+    /// Cyclic generated headers grouped by a stable component identity for include-order-safe inline definitions.
+    const std::unordered_map<std::string, std::size_t>* cyclic_header_component_by_path{};
     /// Maps only exact namespace/type collisions using the current project's indexed type-name lookup.
     std::function<std::string(std::string_view)> source_namespace_name;
     /// Resolves a recovered type name after stable project-wide collision suffixes have been assigned.
@@ -52,6 +54,8 @@ struct GeneratedSourceTextContext final {
 struct GeneratedTypeDependencyPlan final {
     /// Real dependency edges omitted to give each cyclic component a deterministic acyclic include order.
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_dependencies;
+    /// Header-to-component map for cyclic strongly connected components.
+    std::unordered_map<std::string, std::size_t> cyclic_header_component_by_path;
 };
 
 /// Produces deterministic C++ text for file members, including type declarations and global declarations.
@@ -93,9 +97,122 @@ public:
         });
     }
 
+    /// Finds declarations that a generated header must inline to keep by-value layouts valid across include cycles.
+    /// The walk follows only dependencies reachable by value from selected owners and preserves cycle exclusions.
+    /// Callers use this bounded set to fetch member descriptors for inline aggregates without expanding every
+    /// referenced structure in the project.
+    [[nodiscard]] static std::vector<std::string>
+    cycle_inline_type_ids(std::span<const core::DataTypeDescriptor> owner_types, std::string_view relative_path,
+                          const GeneratedSourceTextContext& context) {
+        const auto current_path = std::filesystem::path{relative_path}.generic_string();
+        const auto dependency_is_omitted = [&](std::string_view dependency_path) {
+            const auto owner = context.omitted_header_dependencies.find(current_path);
+            return owner != context.omitted_header_dependencies.end() &&
+                   owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
+        };
+        const auto dependency_is_in_cyclic_component = [&](std::string_view dependency_path) {
+            if (context.cyclic_header_component_by_path == nullptr)
+                return false;
+            const auto owner = context.cyclic_header_component_by_path->find(current_path);
+            const auto dependency = context.cyclic_header_component_by_path->find(
+                std::filesystem::path{dependency_path}.generic_string());
+            return owner != context.cyclic_header_component_by_path->end() &&
+                   dependency != context.cyclic_header_component_by_path->end() && owner->second == dependency->second;
+        };
+        std::set<std::string> local_type_ids;
+        for (const auto& type : owner_types)
+            local_type_ids.emplace(type.id);
+        std::vector<std::string> active_inline_dependencies;
+        std::set<std::string> cyclic_inline_dependencies;
+        std::set<std::string> cycle_inline_dependency_ids;
+        std::vector<std::string> cycle_inline_dependency_order;
+        const auto add_inline_cycle_dependency = [&](const auto& self, std::string_view id,
+                                                     bool inspect_dependency_closure) -> void {
+            const auto* dependency = context.find_type ? context.find_type(id) : nullptr;
+            if (dependency == nullptr)
+                return;
+            if (dependency->kind == core::DataTypeKind::pointer)
+                return;
+            if (dependency->kind == core::DataTypeKind::array) {
+                // The element type still has to be declared for a zero-length flexible-array member.
+                self(self, dependency->element_type, inspect_dependency_closure);
+                return;
+            }
+            const bool aggregate = dependency->kind == core::DataTypeKind::structure ||
+                                   dependency->kind == core::DataTypeKind::union_type;
+            const bool declarable = aggregate || dependency->kind == core::DataTypeKind::enumeration ||
+                                    dependency->kind == core::DataTypeKind::typedef_type ||
+                                    dependency->kind == core::DataTypeKind::unknown ||
+                                    dependency->kind == core::DataTypeKind::boolean ||
+                                    dependency->kind == core::DataTypeKind::signed_integer ||
+                                    dependency->kind == core::DataTypeKind::unsigned_integer ||
+                                    dependency->kind == core::DataTypeKind::floating_point;
+            if (!declarable)
+                return;
+            const auto active = std::ranges::find(active_inline_dependencies, dependency->id);
+            if (active != active_inline_dependencies.end()) {
+                cyclic_inline_dependencies.insert(active, active_inline_dependencies.end());
+                return;
+            }
+            const auto path = type_source_path(context, dependency->id);
+            if (!path)
+                return;
+            const bool omitted = dependency_is_omitted(*path);
+            const bool cyclic_dependency = dependency_is_in_cyclic_component(*path);
+            // A pointer typedef can be expanded at its use site without the pointee definition. Keeping a
+            // second local declaration for that alias prevents the renderer from using the available forward
+            // declaration directly and can make the field depend on a declaration that is not needed by value.
+            const auto is_pointer_alias = [&] {
+                if (dependency->kind != core::DataTypeKind::typedef_type)
+                    return false;
+                std::set<std::string> visited;
+                auto target_id = dependency->element_type;
+                while (!target_id.empty() && visited.emplace(target_id).second) {
+                    const auto* target = context.find_type ? context.find_type(target_id) : nullptr;
+                    if (!target)
+                        return false;
+                    if (target->kind == core::DataTypeKind::pointer)
+                        return true;
+                    if (target->kind != core::DataTypeKind::typedef_type)
+                        return false;
+                    target_id = target->element_type;
+                }
+                return false;
+            }();
+            const bool is_inline_candidate = (omitted || cyclic_dependency) && !is_pointer_alias &&
+                                             !local_type_ids.contains(dependency->id);
+            if (!inspect_dependency_closure && !omitted && !cyclic_dependency)
+                return;
+            active_inline_dependencies.push_back(dependency->id);
+            if (aggregate)
+                for (const auto& field : dependency->fields)
+                    if (field.bit_size == 0U)
+                        self(self, field.type_id, true);
+            else if (dependency->kind == core::DataTypeKind::typedef_type && !dependency->element_type.empty())
+                self(self, dependency->element_type, true);
+            active_inline_dependencies.pop_back();
+            if (is_inline_candidate && cycle_inline_dependency_ids.emplace(dependency->id).second)
+                cycle_inline_dependency_order.push_back(dependency->id);
+        };
+        for (const auto& type : owner_types) {
+            active_inline_dependencies.push_back(type.id);
+            for (const auto& field : type.fields)
+                if (field.bit_size == 0U)
+                    add_inline_cycle_dependency(add_inline_cycle_dependency, field.type_id, false);
+            active_inline_dependencies.pop_back();
+        }
+
+        std::vector<std::string> result;
+        result.reserve(cycle_inline_dependency_order.size());
+        for (const auto& dependency_id : cycle_inline_dependency_order)
+            if (!cyclic_inline_dependencies.contains(dependency_id) && !local_type_ids.contains(dependency_id))
+                result.push_back(dependency_id);
+        return result;
+    }
+
     /// Finds a deterministic subset of real cross-header edges to omit so every generated type include graph is a DAG.
-    /// Only selected edges inside cyclic components are omitted; fields that require their definitions are rendered as
-    /// layout-preserving byte storage. The plan retains O(headers + dependency edges) data, including for large cycles.
+    /// Only selected edges inside cyclic components are omitted; by-value members retain their recovered types by
+    /// inlining the needed declarations. The plan retains O(headers + dependency edges) data, including for large cycles.
     /// @param files Generic physical file records for the generated project headers.
     /// @param types The selected type closure represented by those bindings.
     /// @return Owning header to dependency headers whose includes would close a cycle.
@@ -365,11 +482,13 @@ public:
         // Include dependencies ordered before their users. Prefer complete definitions for embedded fields
         // over includes used for declarations, which can often use a forward declaration or expand an alias.
         for (std::size_t owner{}; owner < dependencies.size(); ++owner)
-            if (component_by_file[owner] != file_paths.size())
+            if (component_by_file[owner] != file_paths.size()) {
+                plan.cyclic_header_component_by_path.emplace(file_paths[owner], component_by_file[owner]);
                 for (const auto target : dependencies[owner])
                     if (component_by_file[target] == component_by_file[owner] &&
                         order_in_component[target] > order_in_component[owner])
                         plan.omitted_dependencies[file_paths[owner]].emplace(file_paths[target]);
+            }
         return plan;
     }
 
@@ -419,6 +538,22 @@ public:
             return owner != context.omitted_header_dependencies.end() &&
                    owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
         };
+        // A file-level include cycle can hide a perfectly representable aggregate that another generated header
+        // needs by value. Keep that dependency's real descriptor local to this header so the member keeps its
+        // recovered type and layout. Its normal declaration remains in its owning header under the same identity
+        // guard, so either include order defines it only once in a translation unit.
+        std::vector<core::DataTypeDescriptor> inline_cycle_dependencies;
+        std::set<std::string> local_type_ids;
+        for (const auto& type : types)
+            local_type_ids.emplace(type.id);
+        for (const auto& dependency_id : cycle_inline_type_ids(types, relative_path, context)) {
+            if (!local_type_ids.emplace(dependency_id).second)
+                continue;
+            const auto* dependency = context.find_type ? context.find_type(dependency_id) : nullptr;
+            if (dependency != nullptr)
+                inline_cycle_dependencies.push_back(*dependency);
+        }
+
         const auto resolve_imported_signature_typedef = [&](std::string_view id) {
             return callback_signature_dependency(id, context.find_type);
         };
@@ -529,7 +664,7 @@ public:
                     add_dependency(type->element_type, by_value);
             }
         };
-        for (const auto& type : types) {
+        const auto add_type_dependencies = [&](const core::DataTypeDescriptor& type) {
             // Pointer and array descriptors have no standalone declaration in the generated header. Their target
             // dependencies are collected from actual use sites (fields and signatures) by add_dependency(); treating
             // every top-level pointer wrapper as a by-value declaration creates spurious cross-header includes.
@@ -556,10 +691,16 @@ public:
                 for (const auto& parameter : type.function_signature->parameters)
                     add_dependency(resolve_imported_signature_typedef(parameter.type_id), false);
             }
-        }
+        };
+        for (const auto& type : types)
+            add_type_dependencies(type);
+        for (const auto& type : inline_cycle_dependencies)
+            add_type_dependencies(type);
 
         std::map<std::string, const core::DataTypeDescriptor*> declarations_by_id;
         for (const auto& type : types)
+            declarations_by_id.emplace(type.id, &type);
+        for (const auto& type : inline_cycle_dependencies)
             declarations_by_id.emplace(type.id, &type);
         const auto declaration_available = [&](std::string_view type_id) {
             if (declarations_by_id.contains(std::string{type_id}))
@@ -626,8 +767,10 @@ public:
             ordered_types.push_back(&type);
         };
         std::vector<const core::DataTypeDescriptor*> stable_input_order;
-        stable_input_order.reserve(types.size());
+        stable_input_order.reserve(types.size() + inline_cycle_dependencies.size());
         for (const auto& type : types)
+            stable_input_order.push_back(&type);
+        for (const auto& type : inline_cycle_dependencies)
             stable_input_order.push_back(&type);
         const bool globally_group_types_by_namespace =
             file_layout != nullptr && file_layout->order_mode == core::GeneratedSourceOrderMode::automatic &&
@@ -724,6 +867,8 @@ public:
         else
             // Unknown imported datatype references render through this shared special storage type.
             result += "#include \"types/builtins.h\"\n";
+        if (relative_path == "types/builtins.h")
+            result += "\nnamespace re {\ntemplate <::std::size_t Width>\nstruct unknown_bytes;\n} // namespace re\n";
         result += "// Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.\n";
         // These declarations let independently generated headers refer to one another through pointers without
         // requiring a complete object layout at include time.
@@ -984,7 +1129,9 @@ public:
                     };
                     bool layout_assertions_valid = true;
                     /// Detects field types that cannot have an object member in C++, including direct `void` and
-                    /// flexible arrays. Pointers remain valid even when their pointee is incomplete.
+                    /// arrays whose element type cannot be expressed. A zero-length array with a recoverable
+                    /// element type uses the target compiler's flexible-array extension. Pointers remain valid
+                    /// even when their pointee is incomplete.
                     const auto invalid_by_value_type = [&](const auto& self, std::string_view id,
                                                            std::set<std::string>& active) -> bool {
                         const auto* field_type = context.find_type(id);
@@ -996,7 +1143,15 @@ public:
                             const auto* target = context.find_type(field_type->element_type);
                             if (target && target->kind == core::DataTypeKind::array)
                                 invalid = self(self, target->id, active);
-                            else if (target && target->kind == core::DataTypeKind::typedef_type) {
+                            else if (target && target->kind == core::DataTypeKind::typedef_type &&
+                                     declaration_available(target->id)) {
+                                // A visible typedef can name a pointer whose aggregate pointee is intentionally
+                                // incomplete here because its definition header was omitted to break a cycle.
+                                // Requiring the aggregate's owning header below incorrectly turns that valid
+                                // pointer member into byte storage even when the included typedef header provides
+                                // the declaration needed to name it.
+                                invalid = false;
+                            } else if (target && target->kind == core::DataTypeKind::typedef_type) {
                                 // An omitted header may hide typedef names in the pointee chain while the
                                 // canonical aggregate itself is forward-declared in this header. A pointer may
                                 // name that incomplete aggregate regardless of where its full definition appears.
@@ -1023,14 +1178,13 @@ public:
                                               !declaration_available(canonical_target->id);
                                 else if (canonical_target->kind == core::DataTypeKind::function_definition)
                                     invalid = !declaration_available(canonical_target->id);
-                            }
-                            else if (target && target->kind == core::DataTypeKind::unknown)
+                            } else if (target && target->kind == core::DataTypeKind::unknown)
                                 invalid = !TypeRendering::has_intrinsic_source_spelling(*target) &&
                                           !declaration_available(target->id);
                             else if (target && target->kind == core::DataTypeKind::function_definition)
                                 invalid = !declaration_available(target->id);
                         } else if (field_type->kind == core::DataTypeKind::array)
-                            invalid = field_type->element_count == 0U || self(self, field_type->element_type, active);
+                            invalid = self(self, field_type->element_type, active);
                         else if (field_type->kind == core::DataTypeKind::typedef_type)
                             // An imported alias can be unavailable here because its header edge was removed to
                             // break a cycle. Its target may still be directly expressible (notably a pointer to a
@@ -1042,8 +1196,10 @@ public:
                             const auto local_definition = local_definition_order.find(field_type->id);
                             invalid = !has_declaration || (local_definition != local_definition_order.end() &&
                                                            local_definition->second >= current_definition_order);
-                        } else if (field_type->kind == core::DataTypeKind::unknown ||
-                                   field_type->kind == core::DataTypeKind::function_definition)
+                        } else if (field_type->kind == core::DataTypeKind::unknown)
+                            invalid = !has_declaration &&
+                                      !TypeRendering::has_intrinsic_source_spelling(*field_type);
+                        else if (field_type->kind == core::DataTypeKind::function_definition)
                             invalid = !has_declaration;
                         else
                             invalid = field_type->kind == core::DataTypeKind::void_type;
@@ -1076,7 +1232,7 @@ public:
                                                field_type->size == 4U || field_type->size == 8U;
                                     break;
                                 case core::DataTypeKind::pointer:
-                                    reliable = context.target_pointer_size != 0U;
+                                    reliable = field_type->size != 0U || context.target_pointer_size != 0U;
                                     break;
                                 case core::DataTypeKind::array:
                                 case core::DataTypeKind::typedef_type:
@@ -1099,6 +1255,27 @@ public:
                         bool natural_size_is_reliable{};
                         std::optional<std::uint32_t> natural_size;
                     };
+                    const auto flexible_array_element_type = [&context](std::string_view type_id)
+                        -> std::optional<std::string> {
+                        std::set<std::string> visited;
+                        auto current_id = std::string{type_id};
+                        while (visited.emplace(current_id).second) {
+                            const auto* current = context.find_type ? context.find_type(current_id) : nullptr;
+                            if (current == nullptr)
+                                return std::nullopt;
+                            if (current->kind == core::DataTypeKind::array)
+                                return current->element_count == 0U && !current->element_type.empty()
+                                           ? std::optional<std::string>{current->element_type}
+                                           : std::nullopt;
+                            if (current->kind != core::DataTypeKind::typedef_type || current->element_type.empty())
+                                return std::nullopt;
+                            current_id = current->element_type;
+                        }
+                        return std::nullopt;
+                    };
+                    const auto is_zero_length_array_type = [&flexible_array_element_type](std::string_view type_id) {
+                        return flexible_array_element_type(type_id).has_value();
+                    };
                     std::unordered_map<const core::DataTypeField*, EmittedMemberLayout> member_layouts;
                     member_layouts.reserve(ordered_fields.size());
                     for (const auto* field : ordered_fields) {
@@ -1117,6 +1294,35 @@ public:
                         }
                         member_layouts.emplace(field, std::move(layout));
                     }
+                    const auto emit_flexible_array_member = [&](const core::DataTypeField* field,
+                                                                std::string_view indent) {
+                        const auto element_type_id = flexible_array_element_type(field->type_id);
+                        if (!element_type_id)
+                            return false;
+                        const auto field_name = emitted_field_name(field);
+                        const auto suffix = std::to_string(field->ordinal);
+                        const auto pointer_alias = "recode_flexible_array_pointer_" + suffix;
+                        const auto getter_name = "recode_flexible_array_get_" + suffix;
+                        const auto pointer_type = context.source_type_declaration(*element_type_id, "(*)");
+                        const auto getter_declaration =
+                            context.source_type_declaration(*element_type_id, "*" + getter_name + "()");
+                        const auto field_comment = field->comment.empty() ? "No comment" : comment(field->comment);
+                        result += std::string{indent} + "using " + pointer_alias + " = " + pointer_type + ";\n";
+                        result += std::string{indent} + getter_declaration + " {\n";
+                        result += std::string{indent} + "    return reinterpret_cast<" + pointer_alias +
+                                  ">(reinterpret_cast<::std::byte*>(this) + " + std::to_string(field->offset) +
+                                  "U);\n";
+                        result += std::string{indent} + "}\n";
+                        result += std::string{indent} + "#if defined(_MSC_VER)\n";
+                        result += std::string{indent} + "__declspec(property(get = " + getter_name + ")) " +
+                                  pointer_alias + " " + field_name + "; // offset " +
+                                  std::to_string(field->offset) + " | " + field_comment + "\n";
+                        result += std::string{indent} + "#else\n";
+                        result += std::string{indent} + pointer_alias + " " + field_name + "() { return " + getter_name +
+                                  "(); } // offset " + std::to_string(field->offset) + " | " + field_comment + "\n";
+                        result += std::string{indent} + "#endif\n";
+                        return true;
+                    };
                     const auto member_declaration = [&](const core::DataTypeField* field) {
                         const auto& layout = member_layouts.at(field);
                         const auto declaration_type_id = [&] {
@@ -1151,13 +1357,14 @@ public:
                                 dependency->kind != core::DataTypeKind::enumeration)
                                 return false;
                             const auto dependency_path = type_source_path(context, dependency->id);
-                            return dependency_path && dependency_is_omitted(*dependency_path);
+                            return dependency_path && dependency_is_omitted(*dependency_path) &&
+                                   !declarations_by_id.contains(dependency->id);
                         };
                         std::set<std::string> visited_types;
                         const bool omitted_by_value_dependency =
                             requires_byte_storage(requires_byte_storage, field->type_id, visited_types);
                         const bool invalid_type = layout.invalid_type || omitted_by_value_dependency;
-                        if (field->length == 0U)
+                        if (field->length == 0U && !is_zero_length_array_type(field->type_id))
                             layout_assertions_valid = false;
                         const auto& natural_size = layout.natural_size;
                         const auto& field_name = emitted_field_name(field);
@@ -1186,6 +1393,8 @@ public:
                     };
                     const auto emit_member_storage = [&](const core::DataTypeField* field, std::string_view indent,
                                                          bool extent_mismatch_uses_following_gap = false) {
+                        if (emit_flexible_array_member(field, indent))
+                            return;
                         const auto declaration = member_declaration(field);
                         const auto& layout = member_layouts.at(field);
                         const bool invalid_type = layout.invalid_type;
@@ -1312,8 +1521,15 @@ public:
 
                     std::uint64_t cursor = 0U;
                     std::size_t index = 0U;
+                    const auto member_storage_extent = [&](const core::DataTypeField* field) {
+                        const auto layout = member_layouts.find(field);
+                        if (field->length == 0U && layout != member_layouts.end() && !layout->second.invalid_type &&
+                            is_zero_length_array_type(field->type_id))
+                            return std::uint64_t{0U};
+                        return std::max<std::uint64_t>(1U, field->length);
+                    };
                     const auto component_field_extent = [&](const core::DataTypeField* field) {
-                        auto extent = std::max<std::uint64_t>(1U, field->length);
+                        auto extent = member_storage_extent(field);
                         if (field->bit_size == 0U && field->length != 0U) {
                             const auto& layout = member_layouts.at(field);
                             if (!layout.invalid_type && layout.natural_size && layout.natural_size_is_reliable)
@@ -1325,7 +1541,7 @@ public:
                         const auto& layout = member_layouts.at(field);
                         if (layout.natural_size && layout.natural_size_is_reliable)
                             return static_cast<std::uint64_t>(*layout.natural_size);
-                        return std::max<std::uint64_t>(1U, field->length);
+                        return member_storage_extent(field);
                     };
                     while (index < ordered_fields.size()) {
                         const auto component_start = static_cast<std::uint64_t>(ordered_fields[index]->offset);
@@ -1525,7 +1741,7 @@ public:
                             result += "static_assert(alignof(" + type_name + ") == " + std::to_string(type.alignment) +
                                       ", \"ReCode type alignment mismatch: " + type_name + "\");\n";
                         for (const auto& field : type.fields)
-                            if (field.bit_size == 0)
+                            if (field.bit_size == 0 && !is_zero_length_array_type(field.type_id))
                                 result +=
                                     "static_assert(offsetof(" + type_name + ", " +
                                     emitted_field_name(std::addressof(field)) + ") == " + std::to_string(field.offset) +
@@ -1877,6 +2093,12 @@ public:
                       "            bits |= static_cast<::std::uint64_t>(bytes[index]) << (index * 8U);\n"
                       "        return bits;\n"
                       "    }\n"
+                      "};\n"
+                      "// Stores a source pointer whose encoded width differs from the target's native pointer width.\n"
+                      "template <typename Pointee, ::std::size_t Width>\n"
+                      "struct alignas((Width != 0U && (Width & (Width - 1U)) == 0U) ? Width : 1U) pointer_storage {\n"
+                      "    static_assert(Width > 0U);\n"
+                      "    ::std::byte bytes[Width];\n"
                       "};\n"
                       "// Layout-compatible wrapper for assignable vector-valued decompiler byte arrays.\n"
                       "template <typename Element, ::std::size_t Extent>\n"

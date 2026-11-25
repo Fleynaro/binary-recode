@@ -593,6 +593,191 @@ TEST(SourceMaterializationService, RendersTypeDeclarationsInGenericFileWithStabl
     EXPECT_EQ(field->referenced_type_id, "type.i32");
 }
 
+/// Keeps a recovered by-value dependency in the final header when cycle breaking inlines its declaration.
+TEST(SourceMaterializationService, PreservesInlinedOmittedAggregateDeclarationDuringComposition) {
+    core::DataTypeDescriptor uint64;
+    uint64.id = "type.inline.uint64";
+    uint64.name = "uint64";
+    uint64.kind = core::DataTypeKind::unsigned_integer;
+    uint64.size = 8U;
+    uint64.alignment = 8U;
+
+    core::DataTypeDescriptor int64;
+    int64.id = "type.inline.int64";
+    int64.name = "int64";
+    int64.kind = core::DataTypeKind::signed_integer;
+    int64.size = 8U;
+    int64.alignment = 8U;
+
+    core::DataTypeDescriptor vector128;
+    vector128.id = "type.inline.vector128";
+    vector128.name = "_M128A";
+    vector128.kind = core::DataTypeKind::structure;
+    vector128.size = 16U;
+    vector128.alignment = 8U;
+    vector128.fields = {
+        core::DataTypeField{.id = "field.inline.vector128.low", .name = "Low", .type_id = uint64.id,
+                            .offset = 0U, .length = 8U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.inline.vector128.high", .name = "High", .type_id = int64.id,
+                            .offset = 8U, .length = 8U, .ordinal = 1U},
+    };
+
+    core::DataTypeDescriptor vector_array;
+    vector_array.id = "type.inline.vector128.array2";
+    vector_array.kind = core::DataTypeKind::array;
+    vector_array.element_type = vector128.id;
+    vector_array.element_count = 2U;
+    vector_array.size = 32U;
+
+    core::DataTypeDescriptor context;
+    context.id = "type.inline.context";
+    context.name = "_CONTEXT_u_256_s_1";
+    context.namespace_name = "_CONTEXT";
+    context.kind = core::DataTypeKind::structure;
+    context.size = 32U;
+    context.alignment = 8U;
+    context.fields = {core::DataTypeField{.id = "field.inline.context.header", .name = "Header",
+                                          .type_id = vector_array.id, .offset = 0U, .length = 32U,
+                                          .ordinal = 0U}};
+
+    constexpr std::string_view context_path{"types/ghidra/_CONTEXT/_CONTEXT.h"};
+    constexpr std::string_view vector_path{"types/ghidra/_global/part_000.h"};
+    const std::array context_ids{context.id};
+    const std::array vector_ids{vector128.id};
+    const std::array primitive_ids{uint64.id, int64.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.inline-omitted-aggregate";
+    input.project_revision = 5U;
+    input.file_generation = 2U;
+    input.file = type_source_file("types.inline.context", std::string{context_path}, context_ids);
+    input.types = {uint64, int64, vector128, vector_array, context};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.inline.vector", std::string{vector_path}, vector_ids),
+        type_source_file("types.inline.primitives", "types/builtins.h", primitive_ids),
+    };
+    input.omitted_header_dependencies[std::string{context_path}].emplace(vector_path);
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_EQ(header.find("#include \"types/ghidra/_global/part_000.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("// <recode-type id=\"type.inline.vector128\">"), std::string::npos) << header;
+    EXPECT_NE(header.find("struct alignas(8) _M128A {"), std::string::npos) << header;
+    EXPECT_NE(header.find("_M128A Header[2];"), std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
+/// Keeps a named opaque scalar alias when a cycle forces its owning header include to be omitted.
+TEST(SourceMaterializationService, PreservesInlinedOmittedUnknownScalarDeclarationDuringComposition) {
+    core::DataTypeDescriptor offset32;
+    offset32.id = "type.inline.offset32";
+    offset32.name = "ImageBaseOffset32";
+    offset32.kind = core::DataTypeKind::unknown;
+    offset32.size = 4U;
+    offset32.alignment = 4U;
+    offset32.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor unwind_map_entry;
+    unwind_map_entry.id = "type.inline.unwind_map_entry";
+    unwind_map_entry.name = "UnwindMapEntry";
+    unwind_map_entry.kind = core::DataTypeKind::structure;
+    unwind_map_entry.size = 4U;
+    unwind_map_entry.alignment = 4U;
+    unwind_map_entry.fields = {core::DataTypeField{.id = "field.inline.unwind_map_entry.action",
+                                                    .name = "action",
+                                                    .type_id = offset32.id,
+                                                    .offset = 0U,
+                                                    .length = 4U,
+                                                    .ordinal = 0U}};
+
+    constexpr std::string_view owner_path{"types/ghidra/_global/part_000.h"};
+    constexpr std::string_view offset_path{"types/ghidra/_global/part_001.h"};
+    const std::array owner_ids{unwind_map_entry.id};
+    const std::array offset_ids{offset32.id};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.inline-omitted-unknown-scalar";
+    input.project_revision = 6U;
+    input.file_generation = 3U;
+    input.file = type_source_file("types.inline.unwind-map", std::string{owner_path}, owner_ids);
+    input.types = {offset32, unwind_map_entry};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.inline.offset", std::string{offset_path}, offset_ids),
+    };
+    input.omitted_header_dependencies[std::string{owner_path}].emplace(offset_path);
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("using ImageBaseOffset32 = ::re::unknown_bytes<4U>;"), std::string::npos) << header;
+    EXPECT_NE(header.find("ImageBaseOffset32 action;"), std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes<1U> action[4]"), std::string::npos) << header;
+}
+
+/// Uses Ghidra's intrinsic wchar_t spelling for fixed-width character arrays instead of opaque bytes.
+TEST(SourceMaterializationService, RendersIntrinsicWideCharacterArrayWithItsRecoveredElementType) {
+    core::DataTypeDescriptor wchar;
+    wchar.id = "type.inline.wchar_t";
+    wchar.name = "wchar_t_";
+    wchar.source_name = "wchar_t";
+    wchar.kind = core::DataTypeKind::unknown;
+    wchar.size = 2U;
+    wchar.alignment = 2U;
+    wchar.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor wchar_array;
+    wchar_array.id = "type.inline.wchar_t.array64";
+    wchar_array.kind = core::DataTypeKind::array;
+    wchar_array.element_type = wchar.id;
+    wchar_array.element_count = 64U;
+    wchar_array.size = 128U;
+    wchar_array.alignment = 2U;
+
+    core::DataTypeDescriptor locale_strings;
+    locale_strings.id = "type.inline.locale_strings";
+    locale_strings.name = "strings";
+    locale_strings.namespace_name = "crt::locale";
+    locale_strings.kind = core::DataTypeKind::structure;
+    locale_strings.size = 128U;
+    locale_strings.alignment = 2U;
+    locale_strings.fields = {core::DataTypeField{.id = "field.inline.locale_strings.language",
+                                                  .name = "szLanguage",
+                                                  .type_id = wchar_array.id,
+                                                  .offset = 0U,
+                                                  .length = 128U,
+                                                  .ordinal = 0U}};
+
+    const std::array owner_ids{locale_strings.id};
+    const std::array<std::string, 0> no_builtin_members{};
+    core::SourceMaterializationInput input;
+    input.project_id = "project.intrinsic-wide-character-array";
+    input.project_revision = 7U;
+    input.file_generation = 4U;
+    input.target_wchar_size = 2U;
+    input.file = type_source_file("types.inline.locale", "types/ghidra/crt/locale/locale.h", owner_ids);
+    input.types = {wchar, wchar_array, locale_strings};
+    input.generated_source_files = {
+        input.file,
+        type_source_file("types.inline.builtins", "types/builtins.h", no_builtin_members),
+    };
+
+    const service::SourceMaterializationService renderer;
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& header = result->files.front().content;
+    EXPECT_NE(header.find("wchar_t szLanguage[64];"), std::string::npos) << header;
+    EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
 /// Keeps imported unknown scalar parameters valid when cycle breaking omits their owning type header.
 TEST(SourceMaterializationService, UsesFixedWidthSpellingForUnknownScalarWhenItsHeaderIsOmitted) {
     core::DataTypeDescriptor void_type;
@@ -2670,6 +2855,7 @@ TEST(SourceMaterializationService, ImageRelativeGlobalPointerUsesTheResolvedGene
     // The target is x64, but this RTTI pointer slot stores a 32-bit image-relative RVA.
     pointer.size = 4U;
     input.types = {integer, pointer};
+    input.target_pointer_size = 8U;
     input.file.id = "globals.default";
     input.file.relative_path = "globals/default.h";
     input.file.kind = core::GeneratedSourceFileKind::header;
@@ -2711,7 +2897,9 @@ TEST(SourceMaterializationService, ImageRelativeGlobalPointerUsesTheResolvedGene
     ASSERT_NE(definition, result->files.end());
     EXPECT_NE(definition->content.find("#include \"globals/game.h\""), std::string::npos)
         << definition->content;
-    EXPECT_NE(definition->content.find("static_cast<uint32_t*>(&::game::counter)"), std::string::npos)
+    EXPECT_NE(definition->content.find(
+                  "{{::std::byte{0x0}, ::std::byte{0x20}, ::std::byte{0x0}, ::std::byte{0x0}}}"),
+              std::string::npos)
         << definition->content;
     EXPECT_EQ(definition->content.find("Pointer bytes and reference destination disagree"), std::string::npos)
         << definition->content;

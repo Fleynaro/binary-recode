@@ -274,9 +274,57 @@ void BackendSourceRpcService::prefetch_type_descriptor_closure(
     const std::unordered_set<std::string>& owner_type_ids, std::vector<std::string> pending_type_ids,
     std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache, telemetry::Span& span,
     std::size_t& batch_count, std::size_t& requested_count, std::size_t& result_count,
-    std::size_t& fallback_lookup_count, const SourceProjectMetadata* metadata) {
+    std::size_t& fallback_lookup_count, const SourceProjectMetadata* metadata, std::string_view owner_relative_path,
+    const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies) {
     if (!query || pending_type_ids.empty())
         return;
+    std::unordered_set<std::string> expanded_aggregate_type_ids;
+    if (metadata != nullptr && metadata->all_data_types_loaded && !owner_relative_path.empty()) {
+        const auto owner_path = std::filesystem::path{owner_relative_path}.generic_string();
+        const auto& omitted_dependencies = omitted_header_dependencies != nullptr
+                                               ? *omitted_header_dependencies
+                                               : metadata->omitted_header_dependencies;
+        const auto omitted_owner = omitted_dependencies.find(owner_path);
+        if (omitted_owner != omitted_dependencies.end() ||
+            metadata->cyclic_header_component_by_path.contains(owner_path)) {
+            source::GeneratedSourceTextContext text_context;
+            if (omitted_owner != omitted_dependencies.end())
+                text_context.omitted_header_dependencies.emplace(owner_path, omitted_owner->second);
+            text_context.cyclic_header_component_by_path = &metadata->cyclic_header_component_by_path;
+            text_context.find_type = [metadata](std::string_view type_id)
+                -> const core::DataTypeDescriptor* {
+                const auto found = metadata->type_indices.find(type_id);
+                return found == metadata->type_indices.end() || found->second >= metadata->data_types.size()
+                           ? nullptr
+                           : std::addressof(metadata->data_types[found->second]);
+            };
+            text_context.find_type_source_path = [metadata](std::string_view type_id)
+                -> std::optional<std::string> {
+                const auto owner = metadata->generated_source_file_indices_by_type.find(type_id);
+                return owner == metadata->generated_source_file_indices_by_type.end() ||
+                               owner->second >= metadata->generated_source_files.size()
+                           ? std::nullopt
+                           : std::optional<std::string>{
+                                 metadata->generated_source_files[owner->second].relative_path};
+            };
+            std::vector<core::DataTypeDescriptor> owner_types;
+            owner_types.reserve(owner_type_ids.size());
+            for (const auto& type_id : owner_type_ids)
+                if (const auto* descriptor = text_context.find_type(type_id))
+                    owner_types.push_back(*descriptor);
+            const auto inline_type_ids =
+                source::GeneratedSourceTextBuilder::cycle_inline_type_ids(owner_types, owner_relative_path,
+                                                                           text_context);
+            for (const auto& type_id : inline_type_ids) {
+                const auto* descriptor = text_context.find_type(type_id);
+                if (descriptor != nullptr && (descriptor->kind == core::DataTypeKind::structure ||
+                                              descriptor->kind == core::DataTypeKind::union_type))
+                    expanded_aggregate_type_ids.emplace(type_id);
+            }
+        }
+    }
+    span.attribute("recode.source.type_dependency.inline_aggregate_count",
+                   static_cast<std::int64_t>(expanded_aggregate_type_ids.size()));
     const auto result = TypeDependencyClosure::resolve(
         owner_type_ids, std::move(pending_type_ids), cache,
         [query, metadata](std::span<const std::string> ids) {
@@ -298,7 +346,8 @@ void BackendSourceRpcService::prefetch_type_descriptor_closure(
             if (found == metadata->type_indices.end() || found->second >= metadata->data_types.size())
                 return std::nullopt;
             return metadata->data_types[found->second];
-        });
+        },
+        expanded_aggregate_type_ids);
     if (!result) {
         const auto& error = result.error();
         if (error.code != core::DiagnosticCode::invalid_argument)
@@ -887,7 +936,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         std::size_t result_count{};
         std::size_t fallback_lookup_count{};
         prefetch_type_descriptor_closure(query, owner_type_ids, pending_type_ids, type_cache, dependency_span,
-                                         batch_count, requested_count, result_count, fallback_lookup_count, metadata);
+                                         batch_count, requested_count, result_count, fallback_lookup_count, metadata,
+                                         file.relative_path, std::addressof(input.omitted_header_dependencies));
         dependency_span.attribute("recode.source.type_dependency.requested_count",
                                   static_cast<std::int64_t>(requested_count));
         dependency_span.attribute("recode.source.type_dependency.result_count",
