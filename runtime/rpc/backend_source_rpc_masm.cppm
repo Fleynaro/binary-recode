@@ -19,83 +19,6 @@ constexpr std::size_t maximum_masm_read_only_data_bytes_per_file{16U * 1024U * 1
 constexpr std::size_t maximum_masm_read_only_data_range_bytes{64U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_file_bytes{128U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
-constexpr std::size_t maximum_absolute_memory_operands_per_instruction{4U};
-constexpr std::size_t maximum_absolute_memory_targets_per_file{8'192U};
-
-/// Parses one standalone hexadecimal address literal from an x64 memory-operand expression.
-/// @param expression Text between the decoded instruction's square brackets.
-/// @return The address only when the whole expression is a single hexadecimal literal.
-[[nodiscard]] std::optional<std::uint64_t> absolute_memory_operand_address(std::string_view expression) noexcept {
-    const auto first = expression.find_first_not_of(" \t");
-    if (first == std::string_view::npos)
-        return std::nullopt;
-    expression.remove_prefix(first);
-    const auto last = expression.find_last_not_of(" \t");
-    expression = expression.substr(0U, last + 1U);
-
-    if (expression.size() >= 2U && expression[0] == '0' &&
-        (expression[1] == 'x' || expression[1] == 'X')) {
-        expression.remove_prefix(2U);
-    } else if (!expression.empty() && (expression.back() == 'h' || expression.back() == 'H')) {
-        expression.remove_suffix(1U);
-    } else {
-        return std::nullopt;
-    }
-    if (expression.empty() || !std::ranges::all_of(expression, [](unsigned char character) {
-            return std::isxdigit(character) != 0;
-        }))
-        return std::nullopt;
-
-    std::uint64_t address{};
-    const auto [end, error] = std::from_chars(expression.data(), expression.data() + expression.size(), address, 16);
-    return error == std::errc{} && end == expression.data() + expression.size()
-               ? std::optional<std::uint64_t>{address}
-               : std::nullopt;
-}
-
-/// Finds only standalone absolute VAs in decoded square-bracket operands, leaving registers and expressions alone.
-/// @param assembly Decoded instruction text, including its mnemonic when available.
-/// @param preferred_image_base Lower bound for addresses belonging to the loaded image.
-/// @return At most four distinct candidates; each is later accepted only if a mapped section contains it.
-[[nodiscard]] std::vector<std::uint64_t> absolute_memory_operand_addresses(std::string_view assembly,
-                                                                            std::uint64_t preferred_image_base) {
-    std::vector<std::uint64_t> addresses;
-    const auto comment = assembly.find_first_of(";#");
-    if (comment != std::string_view::npos)
-        assembly = assembly.substr(0U, comment);
-    auto cursor = assembly.find('[');
-    std::size_t inspected_operands{};
-    while (cursor != std::string_view::npos &&
-           inspected_operands < maximum_absolute_memory_operands_per_instruction) {
-        ++inspected_operands;
-        const auto end = assembly.find(']', cursor + 1U);
-        if (end == std::string_view::npos)
-            break;
-        if (const auto address = absolute_memory_operand_address(assembly.substr(cursor + 1U, end - cursor - 1U));
-            address && *address >= preferred_image_base)
-            addresses.push_back(*address);
-        cursor = assembly.find('[', end + 1U);
-    }
-    std::ranges::sort(addresses);
-    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-    return addresses;
-}
-
-/// Checks a decoded instruction's first token without copying or normalizing its operand text.
-/// @param assembly Decoded instruction text.
-/// @param expected Mnemonic to compare using ASCII case-insensitive matching.
-/// @return True when the first non-whitespace token exactly matches the requested mnemonic.
-[[nodiscard]] bool has_masm_mnemonic(std::string_view assembly, std::string_view expected) noexcept {
-    const auto first = assembly.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos)
-        return false;
-    assembly.remove_prefix(first);
-    const auto end = assembly.find_first_of(" \t\r\n");
-    const auto mnemonic = assembly.substr(0U, end);
-    return std::ranges::equal(mnemonic, expected, [](unsigned char left, unsigned char right) {
-        return std::toupper(left) == std::toupper(right);
-    });
-}
 
 [[nodiscard]] std::string local_masm_function_name(const core::Address& address,
                                                     std::string_view database_name = {}) {
@@ -524,8 +447,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     input.preferred_image_base = context_.query_state.preferred_image_base;
     std::unordered_map<std::string, std::string> link_names_by_entity;
     std::map<core::Address, std::vector<core::Reference>> references_by_address;
-    std::vector<std::pair<core::Address, core::Address>> absolute_memory_operand_targets;
-    std::vector<core::Address> absolute_lea_target_addresses;
     std::vector<core::Address> reference_addresses;
     std::map<core::Address, std::vector<std::pair<std::size_t, std::size_t>>> instruction_locations;
     std::size_t instruction_count{};
@@ -600,14 +521,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     }
                     if (instruction.flow.target && function.body.contains(*instruction.flow.target))
                         converted.branch_target = instruction.flow.target;
-                    const auto absolute_targets = absolute_memory_operand_addresses(
-                        converted.assembly, input.preferred_image_base);
-                    for (const auto target : absolute_targets) {
-                        absolute_memory_operand_targets.emplace_back(
-                            instruction.key.address, core::Address{instruction.key.address.space, target});
-                        if (has_masm_mnemonic(converted.assembly, "LEA"))
-                            absolute_lea_target_addresses.emplace_back(instruction.key.address.space, target);
-                    }
                     const auto converted_index = masm_function.instructions.size();
                     instruction_locations[instruction.key.address].emplace_back(function_index, converted_index);
                     reference_addresses.push_back(instruction.key.address);
@@ -827,63 +740,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         }
     }
 
-    // Absolute LEA operands can name code addresses omitted from the reference projection. Resolve exact function
-    // entries first, then query indexed body ownership only for interior addresses; the selected C++ identity is
-    // later passed through the same declaration/signature mangler used by every other MASM function reference.
-    std::ranges::sort(absolute_lea_target_addresses);
-    absolute_lea_target_addresses.erase(
-        std::unique(absolute_lea_target_addresses.begin(), absolute_lea_target_addresses.end()),
-        absolute_lea_target_addresses.end());
-    if (absolute_memory_operand_targets.size() > maximum_absolute_memory_targets_per_file)
-        throw RpcError{-32001, "MASM file exceeds its 8192-absolute-memory-target working-set bound."};
-    std::map<core::AddressSpaceId, std::vector<core::Address>> absolute_lea_addresses_by_space;
-    for (const auto& address : absolute_lea_target_addresses)
-        if (!function_ids_by_reference_address.contains(address))
-            absolute_lea_addresses_by_space[address.space].push_back(address);
-    std::map<core::AddressSpaceId, std::vector<core::Address>> unresolved_absolute_lea_addresses_by_space;
-    for (const auto& [space, addresses] : absolute_lea_addresses_by_space) {
-        auto& unresolved = unresolved_absolute_lea_addresses_by_space[space];
-        for (std::size_t offset{}; offset < addresses.size();
-             offset += core::contracts::maximum_function_prototype_lookup_batch_size) {
-            const auto count = std::min(core::contracts::maximum_function_prototype_lookup_batch_size,
-                                        addresses.size() - offset);
-            const auto selected = query->function_prototypes_at(
-                std::span<const core::Address>{addresses}.subspan(offset, count));
-            if (!selected)
-                throw RpcError{-32001, "Unable to resolve absolute MASM code-address entries: " +
-                                           selected.error().message};
-            for (const auto& function : *selected) {
-                function_ids_by_reference_address.emplace(function.entry, function.identity.value());
-                function_entries_by_reference_address.emplace(function.entry, function.entry);
-                reference_target_ids.push_back(function.identity.value());
-            }
-            for (const auto& address : std::span<const core::Address>{addresses}.subspan(offset, count))
-                if (!function_ids_by_reference_address.contains(address))
-                    unresolved.push_back(address);
-        }
-    }
-    for (const auto& [space, addresses] : unresolved_absolute_lea_addresses_by_space) {
-        static_cast<void>(space);
-        for (std::size_t offset{}; offset < addresses.size();
-             offset += core::contracts::maximum_listing_query_page_size) {
-            const auto count = std::min(core::contracts::maximum_listing_query_page_size,
-                                        addresses.size() - offset);
-            const auto batch = std::span<const core::Address>{addresses}.subspan(offset, count);
-            const auto selected = query->function_candidates_containing_batch(batch);
-            if (!selected)
-                throw RpcError{-32001, "Unable to resolve absolute MASM code-address owners: " +
-                                           selected.error().message};
-            for (const auto& match : *selected) {
-                if (match.address_index >= batch.size() ||
-                    !match.function.body.contains(batch[match.address_index]))
-                    throw RpcError{-32001, "Absolute MASM code-address ownership returned an invalid match."};
-                const auto& target = batch[match.address_index];
-                function_ids_by_reference_address.emplace(target, match.function.key.entity.value());
-                function_entries_by_reference_address.emplace(target, match.function.key.entry);
-                reference_target_ids.push_back(match.function.key.entity.value());
-            }
-        }
-    }
     std::ranges::sort(reference_target_ids);
     reference_target_ids.erase(std::unique(reference_target_ids.begin(), reference_target_ids.end()),
                                reference_target_ids.end());
@@ -1120,12 +976,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     // into this object and receive private labels; no symbol from the preceding C++ global is borrowed for them.
     std::map<core::AddressSpaceId, std::vector<core::Address>> target_addresses_by_space;
     std::vector<core::Address> memory_region_candidate_addresses = reference_target_addresses;
-    memory_region_candidate_addresses.reserve(memory_region_candidate_addresses.size() +
-                                               absolute_memory_operand_targets.size());
-    for (const auto& [source_address, target_address] : absolute_memory_operand_targets) {
-        static_cast<void>(source_address);
-        memory_region_candidate_addresses.push_back(target_address);
-    }
     std::ranges::sort(memory_region_candidate_addresses);
     memory_region_candidate_addresses.erase(
         std::unique(memory_region_candidate_addresses.begin(), memory_region_candidate_addresses.end()),
@@ -1320,108 +1170,6 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 for (const auto& [function_index, instruction_index] : instruction->second)
                     input.functions[function_index].instructions[instruction_index].references.push_back(converted);
         }
-    }
-
-    // A decoded absolute VA can be absent from the reference projection even though its initialized image section
-    // is materialized as an assembly object. Resolve only bracket literals proven to lie in such a section, then
-    // make the section-start symbol and exact offset visible to MASM's linker.
-    std::ranges::sort(absolute_memory_operand_targets);
-    absolute_memory_operand_targets.erase(
-        std::unique(absolute_memory_operand_targets.begin(), absolute_memory_operand_targets.end()),
-        absolute_memory_operand_targets.end());
-    for (const auto& [source_address, target_address] : absolute_memory_operand_targets) {
-        const auto instruction = instruction_locations.find(source_address);
-        const auto existing_references = references_by_address.find(source_address);
-        if (instruction == instruction_locations.end() ||
-            (existing_references != references_by_address.end() &&
-             std::ranges::any_of(existing_references->second, [&](const core::Reference& reference) {
-                 return reference.target == target_address;
-             })))
-            continue;
-
-        const bool image_base_lea = input.preferred_image_base != 0U &&
-            target_address.offset == input.preferred_image_base &&
-            std::ranges::any_of(instruction->second, [&](const auto& location) {
-                const auto& assembly = input.functions[location.first].instructions[location.second].assembly;
-                return has_masm_mnemonic(assembly, "LEA");
-            });
-        if (image_base_lea) {
-            masm::ResolvedReference converted;
-            converted.target = target_address;
-            converted.kind = masm::ReferenceKind::global;
-            converted.link_name = "__ImageBase";
-            converted.display_name = "image base";
-            for (const auto& [function_index, instruction_index] : instruction->second)
-                input.functions[function_index].instructions[instruction_index].references.push_back(converted);
-            continue;
-        }
-
-        // Relocate absolute LEA targets that fall in generated code through the actual function identity. This
-        // also preserves interior code addresses as a byte addend on the same emitted, MSVC-mangled definition.
-        if (const auto function_id = function_ids_by_reference_address.find(target_address);
-            function_id != function_ids_by_reference_address.end()) {
-            const auto function_link = link_names_by_entity.find(function_id->second);
-            const auto function_entry = function_entries_by_reference_address.find(target_address);
-            if (function_link != link_names_by_entity.end() &&
-                function_entry != function_entries_by_reference_address.end() &&
-                function_entry->second.space == target_address.space &&
-                function_entry->second.offset <= target_address.offset) {
-                masm::ResolvedReference converted;
-                converted.target = target_address;
-                converted.kind = instruction_locations.contains(target_address)
-                                     ? masm::ReferenceKind::local_label
-                                     : masm::ReferenceKind::function;
-                converted.link_name = function_link->second;
-                if (const auto display = readable_reference_names_by_id.find(function_id->second);
-                    display != readable_reference_names_by_id.end())
-                    converted.display_name = display->second;
-                if (converted.kind == masm::ReferenceKind::function)
-                    converted.addend = target_address.offset - function_entry->second.offset;
-                for (const auto& [function_index, instruction_index] : instruction->second)
-                    input.functions[function_index].instructions[instruction_index].references.push_back(converted);
-                continue;
-            }
-        }
-
-        // Executable bytes can contain an address that has no generated function owner, such as alignment padding
-        // or an unanalyzed entry. Preserve that image address through the linker-provided base plus its RVA.
-        const auto absolute_target_region = target_memory_regions.find(target_address);
-        const bool absolute_lea = std::ranges::any_of(instruction->second, [&](const auto& location) {
-            const auto& assembly = input.functions[location.first].instructions[location.second].assembly;
-            return has_masm_mnemonic(assembly, "LEA");
-        });
-        if (absolute_lea && input.preferred_image_base != 0U &&
-            target_address.offset >= input.preferred_image_base &&
-            absolute_target_region != target_memory_regions.end() && absolute_target_region->second.initialized &&
-            absolute_target_region->second.file_backed && !absolute_target_region->second.headers &&
-            absolute_target_region->second.permissions.executable &&
-            absolute_target_region->second.range.contains(target_address)) {
-            masm::ResolvedReference converted;
-            converted.target = target_address;
-            converted.kind = masm::ReferenceKind::global;
-            converted.link_name = "__ImageBase";
-            converted.display_name = "image-relative code address";
-            converted.addend = target_address.offset - input.preferred_image_base;
-            for (const auto& [function_index, instruction_index] : instruction->second)
-                input.functions[function_index].instructions[instruction_index].references.push_back(converted);
-            continue;
-        }
-
-        const auto region = target_memory_regions.find(target_address);
-        if (region == target_memory_regions.end() || region->second.name.empty() ||
-            region->second.name.size() > 128U || !region->second.initialized || !region->second.file_backed ||
-            region->second.headers || !region->second.permissions.readable || region->second.permissions.executable ||
-            !region->second.range.contains(target_address))
-            continue;
-
-        masm::ResolvedReference converted;
-        converted.target = target_address;
-        converted.kind = masm::ReferenceKind::global;
-        converted.link_name = "recode_" + data_sections::safe_section_file_stem(region->second.name) + "_start";
-        converted.addend = target_address.offset - region->second.range.start.offset;
-        converted.display_name = region->second.name + "+" + std::format("{:x}", converted.addend);
-        for (const auto& [function_index, instruction_index] : instruction->second)
-            input.functions[function_index].instructions[instruction_index].references.push_back(converted);
     }
 
     std::set<core::Address> emitted_jump_table_addresses;
