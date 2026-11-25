@@ -443,7 +443,8 @@ public:
                 if (symbol->kind != SymbolKind::global || offset >= extent)
                     continue;
                 const auto declared_size = global_declared_size(*symbol);
-                const auto bounded_size = std::min<std::uint64_t>(declared_size, extent - offset);
+                const auto effective_size = declared_size != 0U ? declared_size : inferred_global_span(offset);
+                const auto bounded_size = std::min<std::uint64_t>(effective_size, extent - offset);
                 if (bounded_size != 0U)
                     global_layout_ends.emplace(offset + bounded_size);
             }
@@ -643,7 +644,7 @@ public:
                         const auto inferred_span = declared_size == 0U ? inferred_global_span(offset) : 0U;
                         const bool inferred_size = inferred_span != 0U;
                         const auto display_size = inferred_size ? inferred_span : declared_size;
-                        defer_offset_check = display_size != 0U && !inferred_size;
+                        defer_offset_check = display_size != 0U;
                         const auto append_size_comment = [&assembly, display_size, inferred_size]() {
                             if (display_size == 0U)
                                 return true;

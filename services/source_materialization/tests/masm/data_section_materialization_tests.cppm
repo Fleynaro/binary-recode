@@ -223,8 +223,11 @@ TEST(MasmDataSectionMaterialization, ShowsInferredSpanForGlobalWithoutRecoveredS
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_NE(output->content.find("; DialogResource Rsrc_Dialog_c9_409 (12 bytes, inferred to next global label)\n"),
               std::string::npos);
-    EXPECT_NE(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\n"
+    EXPECT_NE(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\nDB "), std::string::npos);
+    EXPECT_EQ(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\n"
                                    "CHECK_OFFSET recode_rsrc_start, 0h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 0Ch\n\nPUBLIC ?next_resource@@3PAEA\n"),
               std::string::npos);
     EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 10h\n"), std::string::npos);
 }
