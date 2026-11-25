@@ -1,0 +1,931 @@
+// Module purpose: Covers deterministic, compileability-first MASM rendering from bounded analysis snapshots.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.masm_materialization;
+
+import recode.core;
+import recode.source_materialization.masm;
+import recode.source_materialization.msvc_name_mangler;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace masm = recode::source_materialization::masm;
+
+namespace {
+
+[[nodiscard]] masm::Input mixed_input() {
+    masm::Input input;
+    input.implementation_relative_path = "functions/alpha/alpha.cpp";
+    masm::Function function;
+    function.entity_id = "fn.alpha";
+    function.display_name = "alpha";
+    function.msvc_link_name = "?alpha@@YAHXZ";
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions.push_back(
+        {entry, {0xB8U, 0x2AU, 0x00U, 0x00U, 0x00U}, "MOV EAX, 2Ah", std::nullopt, {}});
+    function.instructions.push_back(
+        {core::Address{entry.space, 0x140001005U}, {0x74U, 0xF9U}, "JZ 140001000h", entry, {}});
+    function.instructions.push_back(
+        {core::Address{entry.space, 0x140001007U}, {0xE8U, 0x00U, 0x00U, 0x00U, 0x00U}, "CALL 140001100h",
+         std::nullopt,
+         {{core::Address{entry.space, 0x140001100U}, masm::ReferenceKind::function, "ns::beta", "?beta@@YAXXZ"}}});
+    function.instructions.push_back(
+        {core::Address{entry.space, 0x14000100CU}, {0x8BU, 0x0DU, 0x00U, 0x00U, 0x00U, 0x00U},
+         "MOV ECX, DWORD PTR [140003000h]", std::nullopt,
+         {{core::Address{entry.space, 0x140003000U}, masm::ReferenceKind::global, "ns::g_health", "?g_health@@3HA"}}});
+    function.instructions.push_back(
+        {core::Address{entry.space, 0x140001012U}, {0xC3U}, "RET", std::nullopt, {}});
+    input.functions.push_back(std::move(function));
+
+    return input;
+}
+
+TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) {
+    const auto output = masm::MaterializationService{}.materialize(mixed_input());
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relative_path, "functions/alpha/alpha.asm");
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->instruction_count, 5U);
+    EXPECT_NE(output->content.find("PUBLIC ?alpha@@YAHXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC"), std::string::npos);
+    EXPECT_NE(output->content.find("L_ram_140001000:"), std::string::npos);
+    EXPECT_EQ(output->content.find("branch target"), std::string::npos);
+    EXPECT_EQ(output->content.find("unresolved reference"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?g_health@@3HA:BYTE"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC ?g_health@@3HA"), std::string::npos);
+    EXPECT_EQ(output->content.find("?g_health@@3HA LABEL BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
+    EXPECT_NE(output->content.find("RET\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; ns::g_health\nMOV ECX, DWORD PTR [?g_health@@3HA]\n\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("=> ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_EQ(output->content.find("=> ?g_health@@3HA"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?beta@@YAXXZ:PROC\nEXTERN ?g_health@@3HA:BYTE\n\n\n\n; Generated MASM companion"),
+              std::string::npos);
+    const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
+    const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
+    ASSERT_NE(function_begin, std::string::npos);
+    ASSERT_NE(function_end, std::string::npos);
+    EXPECT_EQ(output->content.substr(function_begin, function_end - function_begin).find("DB "),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsACompilableEmptyCompanionForGlobalOnlyCppFiles) {
+    masm::Input input;
+    input.implementation_relative_path = "globals/default.cpp";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relative_path, "globals/default.asm");
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find(".code\n"), std::string::npos);
+    EXPECT_NE(output->content.find("END\n"), std::string::npos);
+    EXPECT_EQ(output->content.find(".data"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsReadOnlyFallbackBytesAndReplacesReferenceWithLocalLabel) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[3U];
+    instruction.assembly = "MOVDQA XMM0, XMMWORD PTR [140003020h]";
+    instruction.references = {{core::Address{instruction.address.space, 0x140003020U},
+                               masm::ReferenceKind::local_data, "__xmm_fixture_constant",
+                               "L_rdata_ram_140003020"}};
+    input.read_only_data.push_back({core::Address{instruction.address.space, 0x140003020U},
+                                    "L_rdata_ram_140003020",
+                                    {0x29U, 0x00U, 0x00U, 0x00U, 0x17U, 0x00U, 0x00U, 0x00U,
+                                     0x07U, 0x00U, 0x00U, 0x00U, 0x09U, 0x00U, 0x00U, 0x00U},
+                                    16U});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOVDQA XMM0, XMMWORD PTR [L_rdata_ram_140003020]"), std::string::npos);
+    EXPECT_NE(output->content.find("recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("L_rdata_ram_140003020 LABEL BYTE\nDB 29h,00h,00h,00h,17h,00h,00h,00h,"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN L_rdata_ram_140003020"), std::string::npos);
+    EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
+}
+
+TEST(MasmMaterialization, UsesImageRelativeLocalReadOnlyLabelForImageBaseIndexedOperand) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& anchor = input.functions.front().instructions.front();
+    anchor.bytes = {0x4CU, 0x8DU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U};
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back({core::Address{anchor.address.space, 0x140000000U},
+                                 masm::ReferenceKind::global, "image base", ""});
+    auto& indexed = input.functions.front().instructions[1U];
+    indexed.bytes = {0x4CU, 0x8BU, 0x84U, 0xF8U, 0x20U, 0x30U, 0x00U, 0x00U};
+    indexed.assembly = "MOV RAX, QWORD PTR [R8 + R13*8h + 3020h]";
+    indexed.references = {{core::Address{indexed.address.space, 0x140003020U},
+                           masm::ReferenceKind::local_data, "__xmm_fixture_constant",
+                           "L_rdata_ram_140003020"}};
+    input.read_only_data.push_back({core::Address{indexed.address.space, 0x140003020U},
+                                    "L_rdata_ram_140003020", {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}, 8U});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOV RAX, QWORD PTR [R8 + R13*8h + IMAGEREL L_rdata_ram_140003020]"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("R13*8h + 3020h"), std::string::npos);
+}
+
+TEST(MasmMaterialization, RelocatesReferencedImageBaseAndGlobalInteriorWithoutChangingInstructionCount) {
+    auto image_base_input = mixed_input();
+    image_base_input.preferred_image_base = 0x140000000U;
+    auto& anchor = image_base_input.functions.front().instructions.front();
+    anchor.bytes = {0x4CU, 0x8DU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U};
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back(
+        {core::Address{anchor.address.space, 0x140000000U}, masm::ReferenceKind::global, "image base", ""});
+
+    auto& interior = image_base_input.functions.front().instructions[3U];
+    interior.assembly = "MOV ECX, DWORD PTR [140003002h]";
+    interior.references.front().target = core::Address{interior.address.space, 0x140003002U};
+    interior.references.front().addend = 2U;
+    const auto output = masm::MaterializationService{}.materialize(image_base_input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->instruction_count, 5U);
+    EXPECT_NE(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("LEA R8, [__ImageBase]"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA + 2h]"), std::string::npos);
+}
+
+TEST(MasmMaterialization, NeverUsesImageBaseRvaForReferencedGlobalWithoutAUsableLinkerName) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/unnamed_data.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function function;
+    function.entity_id = "fn.unnamed_data";
+    function.display_name = "unnamed_data";
+    function.msvc_link_name = "?unnamed_data@@YAHXZ";
+    const core::Address instruction_address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions.push_back(
+        {instruction_address, {0x8BU, 0x04U, 0x25U, 0U, 0U, 0U, 0U},
+         "MOV EAX, DWORD PTR [140003000h]", std::nullopt,
+         {{core::Address{instruction_address.space, 0x140003000U}, masm::ReferenceKind::global,
+           "unresolved image data", ""}}});
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_FALSE(output->compile_ready);
+    EXPECT_EQ(output->instruction_count, 1U);
+    EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN __ImageBase:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV EAX, DWORD PTR [140003000h]"), std::string::npos);
+    EXPECT_FALSE(output->diagnostics.empty());
+}
+
+TEST(MasmMaterialization, RelocatesImageBaseIndexedGlobalDisplacementWithImageRel) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    auto& anchor = function.instructions.front();
+    anchor.bytes = {0x4CU, 0x8DU, 0x05U, 0x00U, 0x00U, 0x00U, 0x00U};
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back(
+        {core::Address{anchor.address.space, 0x140000000U}, masm::ReferenceKind::global, "image base", ""});
+
+    auto& indexed = function.instructions[1U];
+    indexed.assembly = "MOV RAX, QWORD PTR [R8 + R13*8h + 3000h]";
+    indexed.references.push_back(
+        {core::Address{indexed.address.space, 0x140003000U}, masm::ReferenceKind::global,
+         "ns::g_health", "?g_health@@3HA"});
+    input.jump_tables.push_back(
+        {core::Address{indexed.address.space, 0x140003000U},
+         {function.instructions[2U].address, function.instructions[4U].address}});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("MOV RAX, QWORD PTR [R8 + R13*8h + IMAGEREL _recode_jt_ram_140003000]"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DD IMAGEREL L_ram_140001007"), std::string::npos);
+    EXPECT_NE(output->content.find("DD IMAGEREL L_ram_140001012"), std::string::npos);
+    const auto scoped_table = output->content.find("_recode_jt_ram_140003000 LABEL DWORD");
+    const auto procedure_end = output->content.find("?alpha@@YAHXZ ENDP");
+    ASSERT_NE(scoped_table, std::string::npos);
+    ASSERT_NE(procedure_end, std::string::npos);
+    EXPECT_LT(output->content.rfind(".const", scoped_table), procedure_end);
+    EXPECT_LT(scoped_table, procedure_end);
+}
+
+TEST(MasmMaterialization, HashesLongMsvcNamesWithoutLinkerAliases) {
+    auto input = mixed_input();
+    auto long_definition = std::string{"?"} + std::string(300U, 'd') + "@@YAXXZ";
+    auto long_reference = std::string{"?"} + std::string(300U, 'r') + "@@YAXXZ";
+    input.functions.front().msvc_link_name = long_definition;
+    input.functions.front().instructions[2U].references.front().link_name = long_reference;
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    const auto public_position = output->content.find("PUBLIC recode_masm_");
+    ASSERT_NE(public_position, std::string::npos);
+    const auto public_end = output->content.find('\n', public_position);
+    const auto definition_alias = output->content.substr(public_position + 7U, public_end - public_position - 7U);
+    EXPECT_LE(definition_alias.size(), 32U);
+    EXPECT_EQ(output->content.find("PUBLIC " + long_definition), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN recode_masm_"), std::string::npos);
+    EXPECT_NE(output->content.find("CALL recode_masm_"), std::string::npos);
+    EXPECT_EQ(output->content.find(".drectve SEGMENT INFO"), std::string::npos);
+    EXPECT_EQ(output->content.find("alternatename"), std::string::npos);
+}
+
+TEST(MasmMaterialization, WritesEachReferenceAnnotationOnItsOwnBoundedLine) {
+    auto input = mixed_input();
+    auto& references = input.functions.front().instructions[2U].references;
+    for (std::uint64_t index{1U}; index <= 24U; ++index) {
+        references.push_back({core::Address{core::AddressSpaceId{"ram"}, 0x140002000U + index},
+                              masm::ReferenceKind::function, "external_target", "?external_target@@YAXXZ"});
+    }
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    std::size_t maximum_line_length{};
+    std::size_t begin{};
+    while (begin < output->content.size()) {
+        const auto end = output->content.find('\n', begin);
+        maximum_line_length = std::max(maximum_line_length,
+            (end == std::string::npos ? output->content.size() : end) - begin);
+        if (end == std::string::npos)
+            break;
+        begin = end + 1U;
+    }
+    EXPECT_LE(maximum_line_length, 512U);
+    EXPECT_NE(output->content.find("; external_target\n; ns::beta\nCALL ?beta@@YAXXZ\n\n"), std::string::npos);
+}
+
+/// A computed call may have both a static analysis flow edge and a real memory operand. Only the pointer
+/// backing the operand should appear in COFF, and its indirect call must not turn into a direct call.
+TEST(MasmMaterialization, DeclaresOnlyReferencesUsedByActualOperands) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[2U];
+    instruction.assembly = "CALL QWORD PTR [0x140001ABC]";
+    instruction.references.push_back({core::Address{instruction.address.space, 0x140001ABCU},
+                                      masm::ReferenceKind::global, "callback", "?callback@@3P6AXXZEA"});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("CALL QWORD PTR [?callback@@3P6AXXZEA]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN ?callback@@3P6AXXZEA:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("; ns::beta\nCALL QWORD PTR [?callback@@3P6AXXZEA]\n\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ"), std::string::npos);
+}
+
+TEST(MasmMaterialization, KeepsBranchesOutsideTheCapturedFunctionAsNumericOperands) {
+    auto input = mixed_input();
+    const core::Address external_target{core::AddressSpaceId{"ram"}, 0x140002000U};
+    input.functions.front().instructions[1U].branch_target = external_target;
+    input.functions.front().instructions[1U].assembly = "JZ 140002000h";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->content.find("JZ L_ram_140002000"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ 140002000h"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsListingMnemonicsAndConvertsListingNumericSyntax) {
+    auto input = mixed_input();
+    input.functions.front().instructions[0U].assembly = "MOV qword ptr [RSP + 0xf8], RBX";
+    input.functions.front().instructions[0U].bytes = {0x48U, 0x89U, 0x5CU, 0x24U, 0x08U};
+    input.functions.front().instructions[1U].assembly = "JZ 0x140001000";
+    input.functions.front().instructions[2U].assembly = "CALL 0x140001100";
+    input.functions.front().instructions[3U].assembly = "MOV ECX, DWORD PTR [0x140003000]";
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("MOV qword ptr [RSP + 0F8h], RBX"), std::string::npos);
+    EXPECT_NE(output->content.find("JZ L_ram_140001000"), std::string::npos);
+    EXPECT_NE(output->content.find("CALL ?beta@@YAXXZ"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV ECX, DWORD PTR [?g_health@@3HA]"), std::string::npos);
+    EXPECT_EQ(output->content.find("; MOV qword ptr"), std::string::npos);
+}
+
+TEST(MasmMaterialization, KeepsSyntheticFunctionStubsLocalToTheAssemblyUnit) {
+    auto input = mixed_input();
+    constexpr std::string_view stub_link_name{"?__recode_local_function_ram_140002000@@YAXXZ"};
+    masm::Function stub;
+    stub.entity_id = "masm.local.function.ram:140002000";
+    stub.display_name = "unresolved target";
+    stub.msvc_link_name = stub_link_name;
+    stub.public_definition = false;
+    stub.instructions = {{core::Address{core::AddressSpaceId{"ram"}, 0x140002000U}, {0xC3U}, "RET",
+                          std::nullopt, {}}};
+    input.functions.push_back(stub);
+
+    const auto unused_output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(unused_output) << unused_output.error().message;
+    EXPECT_EQ(unused_output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE"),
+              std::string::npos);
+    EXPECT_EQ(unused_output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"),
+              std::string::npos);
+
+    auto& caller = input.functions.front();
+    const core::Address target{core::AddressSpaceId{"ram"}, 0x140002000U};
+    caller.instructions.push_back({core::Address{target.space, 0x140001013U}, {0xE8U, 0U, 0U, 0U, 0U},
+                                   "CALL 140002000h", std::nullopt,
+                                   {{target, masm::ReferenceKind::function, "unresolved target",
+                                     std::string{stub_link_name}}}});
+    const auto used_output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(used_output) << used_output.error().message;
+    EXPECT_NE(used_output->content.find("CALL ?__recode_local_function_ram_140002000@@YAXXZ"),
+              std::string::npos);
+    EXPECT_NE(used_output->content.find("?__recode_local_function_ram_140002000@@YAXXZ PROC PRIVATE\n"),
+              std::string::npos);
+    EXPECT_EQ(used_output->content.find("PUBLIC ?__recode_local_function_ram_140002000@@YAXXZ"),
+              std::string::npos);
+    EXPECT_EQ(used_output->content.find("__recode_local_data"), std::string::npos);
+}
+
+TEST(MasmMaterialization, ConvertsGhidraLockAndRepeatMnemonicSuffixesToMasmPrefixes) {
+    auto input = mixed_input();
+    input.functions.front().instructions = {
+        {core::Address{core::AddressSpaceId{"ram"}, 0x140001000U}, {0xF0U, 0xFFU, 0x00U},
+         "INC.LOCK DWORD PTR [RAX]", std::nullopt, {}},
+        {core::Address{core::AddressSpaceId{"ram"}, 0x140001003U}, {0xF3U, 0xA4U}, "MOVSB.REP", std::nullopt, {}},
+        {core::Address{core::AddressSpaceId{"ram"}, 0x140001005U}, {0xF3U, 0xAAU}, "STOSB.REP RDI", std::nullopt,
+         {}}};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("LOCK INC DWORD PTR [RAX]"), std::string::npos);
+    EXPECT_NE(output->content.find("REP MOVSB"), std::string::npos);
+    EXPECT_NE(output->content.find("REP STOSB\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("REP STOSB RDI"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsAnExplicitNopForAnInstructionWithoutDecodedListingText) {
+    auto input = mixed_input();
+    input.functions.front().instructions[0U].assembly.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("L_ram_140001000:\nNOP\n\n"), std::string::npos);
+    EXPECT_FALSE(output->diagnostics.empty());
+    const auto function_begin = output->content.find("?alpha@@YAHXZ PROC\n");
+    const auto function_end = output->content.find("?alpha@@YAHXZ ENDP\n", function_begin);
+    ASSERT_NE(function_begin, std::string::npos);
+    ASSERT_NE(function_end, std::string::npos);
+    EXPECT_EQ(output->content.substr(function_begin, function_end - function_begin).find("DB "),
+              std::string::npos);
+}
+
+TEST(MasmMaterialization, EmitsCompileabilityStubForAnEmptyCapturedBody) {
+    auto input = mixed_input();
+    input.functions.front().instructions.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("?alpha@@YAHXZ PROC\nRET\n?alpha@@YAHXZ ENDP"), std::string::npos);
+    EXPECT_EQ(output->instruction_count, 1U);
+}
+
+TEST(MasmMaterialization, RejectsMissingDecoratedFunctionIdentity) {
+    auto input = mixed_input();
+    input.functions.front().msvc_link_name.clear();
+    EXPECT_FALSE(masm::MaterializationService{}.materialize(input));
+}
+
+TEST(MasmMaterialization, MarksUnresolvedReferencesWithoutDiscardingTheCapturedBody) {
+    auto input = mixed_input();
+    input.functions.front().instructions[2U].references.front().link_name.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_FALSE(output->compile_ready);
+    ASSERT_FALSE(output->diagnostics.empty());
+    EXPECT_NE(output->content.find("MOV EAX, 2Ah"), std::string::npos);
+}
+
+TEST(MasmMaterialization, DoesNotInventDataForUnresolvedReferenceBesideStackOperand) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/stack_store.cpp";
+    masm::Function function;
+    function.entity_id = "fn.stack_store";
+    function.display_name = "stack_store";
+    function.msvc_link_name = "?stack_store@@YAXXZ";
+    const core::Address instruction_address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions.push_back(
+        {instruction_address, {0xC7U, 0x44U, 0x24U, 0x38U, 0x08U, 0U, 0U, 0U},
+         "MOV dword ptr [RSP + 38h], 8h", std::nullopt,
+         {{core::Address{instruction_address.space, 0x140003000U}, masm::ReferenceKind::global,
+           "", ""}}});
+    input.functions.push_back(std::move(function));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("MOV dword ptr [RSP + 38h], 8h"), std::string::npos);
+    EXPECT_EQ(output->content.find(".data"), std::string::npos);
+    EXPECT_EQ(output->content.find("__recode_local_data"), std::string::npos);
+}
+
+TEST(MasmMaterialization, EnforcesPerFileOutputBudget) {
+    auto input = mixed_input();
+    input.maximum_output_bytes = 16U;
+    const auto output = masm::MaterializationService{}.materialize(input);
+    EXPECT_FALSE(output);
+    EXPECT_EQ(output.error().code, core::DiagnosticCode::resource_unavailable);
+}
+
+TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellings) {
+    std::vector<core::DataTypeDescriptor> types;
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+    types.push_back(void_type);
+    core::DataTypeDescriptor int_type;
+    int_type.id = "type.int4";
+    int_type.name = "int";
+    int_type.kind = core::DataTypeKind::signed_integer;
+    int_type.size = 4U;
+    int_type.signed_value = true;
+    types.push_back(int_type);
+    core::DataTypeDescriptor int_pointer;
+    int_pointer.id = "type.int4.pointer";
+    int_pointer.name = "int*";
+    int_pointer.kind = core::DataTypeKind::pointer;
+    int_pointer.size = 8U;
+    int_pointer.element_type = "type.int4";
+    types.push_back(int_pointer);
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.int4"};
+    signature.parameters.push_back({"value", core::DataTypeId{"type.int4"}});
+    const auto free_function = masm::MsvcNameMangler{}.function("n::one", &signature, types);
+    ASSERT_TRUE(free_function) << free_function.error().message;
+    EXPECT_EQ(*free_function, "?one@n@@YAHH@Z");
+
+    core::FunctionSignature recovered_transient_signature;
+    recovered_transient_signature.return_type = core::DataTypeId{"type.void"};
+    recovered_transient_signature.parameters.push_back(
+        {"value", core::DataTypeId{"undefined8*"}});
+    const auto transient_pointer =
+        masm::MsvcNameMangler{}.function("n::pointer", &recovered_transient_signature, types);
+    ASSERT_TRUE(transient_pointer) << transient_pointer.error().message;
+    EXPECT_EQ(*transient_pointer, "?pointer@n@@YAXPEA_K@Z");
+
+    core::FunctionSignature recovered_unsigned_long_pointer;
+    recovered_unsigned_long_pointer.return_type = core::DataTypeId{"ulong*"};
+    const auto doserrno = masm::MsvcNameMangler{}.function(
+        "__doserrno", &recovered_unsigned_long_pointer, types);
+    ASSERT_TRUE(doserrno) << doserrno.error().message;
+    EXPECT_EQ(*doserrno, "?__doserrno@@YAPEAKXZ");
+
+    signature.parameters.front().type = core::DataTypeId{"type.int4.pointer"};
+    const auto pointer_function = masm::MsvcNameMangler{}.function("n::ptr", &signature, types);
+    ASSERT_TRUE(pointer_function) << pointer_function.error().message;
+    EXPECT_EQ(*pointer_function, "?ptr@n@@YAHPEAH@Z");
+
+    signature.parameters.clear();
+    signature.this_call = true;
+    const auto method = masm::MsvcNameMangler{}.function("n::S::method", &signature, types);
+    ASSERT_TRUE(method) << method.error().message;
+    EXPECT_EQ(*method, "?method@S@n@@YAHXZ");
+
+    const auto global = masm::MsvcNameMangler{}.global("n::g", "type.int4", types);
+    ASSERT_TRUE(global) << global.error().message;
+    EXPECT_EQ(*global, "?g@n@@3HA");
+    EXPECT_FALSE(masm::MsvcNameMangler{}.function("n::unknown", nullptr, types));
+}
+
+TEST(MsvcNameMangler, PreservesGhidraWindowsUnsignedLongForCxxGlobalLinkage) {
+    core::DataTypeDescriptor type;
+    type.id = "ghidra:uint4:ulong";
+    type.name = "uint4";
+    type.source_name = "ulong";
+    type.kind = core::DataTypeKind::unsigned_integer;
+    type.size = 4U;
+    type.source_archive = "ghidra.gzf";
+
+    const std::array types{type};
+    const auto name = masm::MsvcNameMangler{}.global("MoveSmallXmm", type.id, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?MoveSmallXmm@@3KA");
+}
+
+TEST(MsvcNameMangler, EncodesPointerToTypedefFunctionAsMSVCFunctionPointer) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+    core::DataTypeDescriptor integer_type;
+    integer_type.id = "type.int4";
+    integer_type.name = "int";
+    integer_type.kind = core::DataTypeKind::signed_integer;
+    integer_type.size = 4U;
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "type.void.pointer";
+    void_pointer.name = "void*";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = void_type.id;
+
+    core::DataTypeFunctionSignature comparator_signature;
+    comparator_signature.return_type = integer_type.id;
+    core::DataTypeParameter left_parameter;
+    left_parameter.name = "left";
+    left_parameter.type_id = void_pointer.id;
+    comparator_signature.parameters.push_back(std::move(left_parameter));
+    core::DataTypeParameter right_parameter;
+    right_parameter.name = "right";
+    right_parameter.type_id = void_pointer.id;
+    comparator_signature.parameters.push_back(std::move(right_parameter));
+    core::DataTypeDescriptor comparator_function;
+    comparator_function.id = "type.comparator.function";
+    comparator_function.name = "__cdecl_int_void_ptr_void_ptr";
+    // Some imported descriptors retain the callable payload even when their generic kind is unavailable.
+    comparator_function.kind = core::DataTypeKind::unknown;
+    comparator_function.function_signature = std::move(comparator_signature);
+    core::DataTypeDescriptor comparator_alias;
+    comparator_alias.id = "type.comparator.alias";
+    comparator_alias.name = "comparator";
+    comparator_alias.kind = core::DataTypeKind::typedef_type;
+    comparator_alias.element_type = comparator_function.id;
+    core::DataTypeDescriptor comparator_pointer;
+    comparator_pointer.id = "type.comparator.pointer";
+    comparator_pointer.name = "comparator*";
+    comparator_pointer.kind = core::DataTypeKind::pointer;
+    comparator_pointer.element_type = comparator_function.id;
+
+    const std::array types{void_type, integer_type, void_pointer, comparator_function, comparator_alias,
+                           comparator_pointer};
+    core::FunctionSignature qsort_signature;
+    qsort_signature.return_type = core::DataTypeId{void_type.id};
+    qsort_signature.parameters.push_back({"base", core::DataTypeId{void_pointer.id}});
+    qsort_signature.parameters.push_back({"count", core::DataTypeId{"uint8"}});
+    qsort_signature.parameters.push_back({"width", core::DataTypeId{"uint8"}});
+    qsort_signature.parameters.push_back({"compare", core::DataTypeId{comparator_pointer.id}});
+
+    const auto name = masm::MsvcNameMangler{}.function("qsort", &qsort_signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?qsort@@YAXPEAX_K1P6AH00@Z@Z");
+}
+
+TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) {
+    core::DataTypeDescriptor wchar_type;
+    wchar_type.id = "ghidra:wchar_t";
+    wchar_type.name = "wchar_t_";
+    wchar_type.source_name = "wchar_t_";
+    wchar_type.kind = core::DataTypeKind::unsigned_integer;
+    wchar_type.size = 2U;
+    wchar_type.source_archive = "ghidra.gzf";
+
+    core::DataTypeDescriptor array_type;
+    array_type.id = "ghidra:wchar_t[1]";
+    array_type.name = "wchar_t_[1]";
+    array_type.kind = core::DataTypeKind::array;
+    array_type.size = 2U;
+    array_type.element_type = wchar_type.id;
+
+    const std::array types{wchar_type, array_type};
+    const auto name = masm::MsvcNameMangler{}.global("acrt::wide_c_locale_string", array_type.id, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?wide_c_locale_string@acrt@@3PA_WA");
+    const auto declaration_name = masm::MsvcNameMangler{}.global(
+        "acrt::wide_c_locale_string", "missing-type", types,
+        "extern wchar_t wide_c_locale_string[1];\n");
+    ASSERT_TRUE(declaration_name) << declaration_name.error().message;
+    EXPECT_EQ(*declaration_name, "?wide_c_locale_string@acrt@@3PA_WA");
+
+    const auto declaration_overrides_recovered_width = masm::MsvcNameMangler{}.global(
+        "wide_c_locale_string", array_type.id, types, "extern wchar_t wide_c_locale_string[1];\n");
+    ASSERT_TRUE(declaration_overrides_recovered_width) << declaration_overrides_recovered_width.error().message;
+    EXPECT_EQ(*declaration_overrides_recovered_width, "?wide_c_locale_string@@3PA_WA");
+
+    auto incorrectly_recovered_wchar = wchar_type;
+    incorrectly_recovered_wchar.id = "ghidra:unknown-unsigned-16";
+    incorrectly_recovered_wchar.name = "uint2";
+    incorrectly_recovered_wchar.source_name = "uint2";
+    auto incorrectly_recovered_array = array_type;
+    incorrectly_recovered_array.id = "ghidra:unknown-unsigned-16[1]";
+    incorrectly_recovered_array.element_type = incorrectly_recovered_wchar.id;
+    const std::array inaccurate_types{incorrectly_recovered_wchar, incorrectly_recovered_array};
+    const auto declaration_overrides_inaccurate_type = masm::MsvcNameMangler{}.global(
+        "wide_c_locale_string", incorrectly_recovered_array.id, inaccurate_types,
+        "extern wchar_t wide_c_locale_string[1];\n");
+    ASSERT_TRUE(declaration_overrides_inaccurate_type) << declaration_overrides_inaccurate_type.error().message;
+    EXPECT_EQ(*declaration_overrides_inaccurate_type, "?wide_c_locale_string@@3PA_WA");
+}
+
+/// The emitted definition and annotation both contain the variable's short name. The ABI must be derived
+/// from the declarator only, and the new namespace fragment must be spelled out rather than self-referenced.
+TEST(MsvcNameMangler, ParsesNamespacedEnumGlobalWhenTypeAndVariableNamesMatch) {
+    core::DataTypeDescriptor enum_type;
+    enum_type.id = "crt.app_type";
+    enum_type.name = "app_type";
+    enum_type.namespace_name = "crt";
+    enum_type.kind = core::DataTypeKind::enumeration;
+    enum_type.size = 4U;
+
+    const std::array types{enum_type};
+    const auto name = masm::MsvcNameMangler{}.global(
+        "acrt::app_type", enum_type.id, types, "::crt::app_type app_type; // acrt::app_type\n");
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?app_type@acrt@@3W40crt@@A");
+}
+
+TEST(MsvcNameMangler, ReusesFunctionScopesForNamespacedAggregateParameters) {
+    std::vector<core::DataTypeDescriptor> types;
+    const auto add_type = [&types](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size = 0U, std::string element_type = {},
+                                   std::string name_space = {}) -> auto& {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.namespace_name = std::move(name_space);
+        type.kind = kind;
+        type.size = size;
+        type.element_type = std::move(element_type);
+        types.push_back(std::move(type));
+        return types.back();
+    };
+    add_type("void", "void", core::DataTypeKind::void_type);
+    add_type("u32", "uint4", core::DataTypeKind::unsigned_integer, 4U);
+    add_type("i8", "int1", core::DataTypeKind::signed_integer, 1U);
+    add_type("void_ptr", "void_t*", core::DataTypeKind::pointer, 8U, "void");
+    add_type("i8_ptr", "int1*", core::DataTypeKind::pointer, 8U, "i8");
+    add_type("asset", "Asset_", core::DataTypeKind::structure, 8U, {}, "engine");
+    add_type("asset_ptr", "Asset_*", core::DataTypeKind::pointer, 8U, "asset");
+    add_type("script_asset", "ScriptAsset_", core::DataTypeKind::structure, 8U, {}, "engine");
+    add_type("script_asset_ptr", "ScriptAsset_*", core::DataTypeKind::pointer, 8U, "script_asset");
+    add_type("texture_asset", "TextureAsset_", core::DataTypeKind::structure, 8U, {}, "engine");
+    add_type("texture_asset_ptr", "TextureAsset_*", core::DataTypeKind::pointer, 8U, "texture_asset");
+    add_type("std_exception", "exception_", core::DataTypeKind::structure, 8U, {}, "std");
+    add_type("std_exception_ptr", "exception_*", core::DataTypeKind::pointer, 8U, "std_exception");
+    add_type("bad_exception", "exception_", core::DataTypeKind::structure, 8U, {}, "std::bad");
+    add_type("bad_exception_ptr", "exception_*", core::DataTypeKind::pointer, 8U, "bad_exception");
+    add_type("type_info", "info_", core::DataTypeKind::structure, 8U, {}, "type");
+    add_type("type_info_ptr", "info_*", core::DataTypeKind::pointer, 8U, "type_info");
+
+    const auto function_name = [&](std::string_view qualified_name, std::string return_type,
+                                   std::initializer_list<std::string_view> parameter_types) {
+        core::FunctionSignature signature;
+        signature.return_type = core::DataTypeId{std::move(return_type)};
+        for (const auto type : parameter_types)
+            signature.parameters.push_back({"param", core::DataTypeId{std::string(type)}});
+        return masm::MsvcNameMangler{}.function(qualified_name, &signature, types);
+    };
+
+    const auto asset_size = function_name("engine::Asset::size", "u32", {"asset_ptr"});
+    ASSERT_TRUE(asset_size) << asset_size.error().message;
+    EXPECT_EQ(*asset_size, "?size@Asset@engine@@YAIPEAUAsset_@2@@Z");
+
+    const auto texture_size = function_name("engine::TextureAsset::size", "u32", {"texture_asset_ptr"});
+    ASSERT_TRUE(texture_size) << texture_size.error().message;
+    EXPECT_EQ(*texture_size, "?size@TextureAsset@engine@@YAIPEAUTextureAsset_@2@@Z");
+
+    const auto bad_exception_destructor = function_name(
+        "std_::bad::exception::scalar_deleting_destructor", "void_ptr", {"bad_exception_ptr", "u32"});
+    ASSERT_TRUE(bad_exception_destructor) << bad_exception_destructor.error().message;
+    EXPECT_EQ(*bad_exception_destructor,
+              "?scalar_deleting_destructor@exception@bad@std_@@YAPEAXPEAUexception_@23@I@Z");
+
+    const auto exception_what = function_name("std_::exception::what", "i8_ptr", {"std_exception_ptr"});
+    ASSERT_TRUE(exception_what) << exception_what.error().message;
+    EXPECT_EQ(*exception_what, "?what@exception@std_@@YAPEACPEAUexception_@2@@Z");
+
+    const auto info_destructor = function_name(
+        "type::info::scalar_deleting_destructor", "void_ptr", {"type_info_ptr", "u32"});
+    ASSERT_TRUE(info_destructor) << info_destructor.error().message;
+    EXPECT_EQ(*info_destructor, "?scalar_deleting_destructor@info@type@@YAPEAXPEAUinfo_@2@I@Z");
+}
+
+TEST(MsvcNameMangler, EncodesTransientAggregateNamesAgainstFunctionScopes) {
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"uint4"};
+    signature.parameters = {{"this_", core::DataTypeId{"engine::Asset_*"}}};
+    const auto asset_size = masm::MsvcNameMangler{}.function("engine::Asset::size", &signature, {});
+    ASSERT_TRUE(asset_size) << asset_size.error().message;
+    EXPECT_EQ(*asset_size, "?size@Asset@engine@@YAIPEAUAsset_@2@@Z");
+
+    core::FunctionSignature exception_what;
+    exception_what.return_type = core::DataTypeId{"int1*"};
+    exception_what.parameters = {{"this_", core::DataTypeId{"std_::exception_*"}}};
+    const auto decorated = masm::MsvcNameMangler{}.function("std_::exception::what", &exception_what, {});
+    ASSERT_TRUE(decorated) << decorated.error().message;
+    EXPECT_EQ(*decorated, "?what@exception@std_@@YAPEACPEAUexception_@2@@Z");
+}
+
+TEST(MsvcNameMangler, MatchesMSVCNestedFunctionPointerAndGlobalArrayDecorations) {
+    std::vector<core::DataTypeDescriptor> types;
+    const auto add_type = [&types](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size = 0U, std::string element_type = {}) -> auto& {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.element_type = std::move(element_type);
+        types.push_back(std::move(type));
+        return types.back();
+    };
+
+    add_type("void", "void", core::DataTypeKind::void_type);
+    add_type("int", "int", core::DataTypeKind::signed_integer, 4U);
+    add_type("u8", "unsigned char", core::DataTypeKind::unsigned_integer, 1U);
+    add_type("u64", "unsigned long long", core::DataTypeKind::unsigned_integer, 8U);
+    add_type("void_ptr", "void*", core::DataTypeKind::pointer, 8U, "void");
+    auto& void_function = add_type("void_function", "VoidFn", core::DataTypeKind::function_definition);
+    void_function.function_signature = core::DataTypeFunctionSignature{.return_type = "void"};
+    add_type("void_function_ptr", "VoidFn*", core::DataTypeKind::pointer, 8U, "void_function");
+    add_type("void_function_ptr_ptr", "VoidFn**", core::DataTypeKind::pointer, 8U, "void_function_ptr");
+    auto& comparator = add_type("comparator", "Comparator", core::DataTypeKind::function_definition);
+    comparator.function_signature = core::DataTypeFunctionSignature{
+        .return_type = "int",
+        .parameters = {{.type_id = "void_ptr"}, {.type_id = "void_ptr"}},
+        .calling_convention = "cdecl"};
+    add_type("comparator_ptr", "Comparator*", core::DataTypeKind::pointer, 8U, "comparator");
+    auto& handler = add_type("handler", "Handler", core::DataTypeKind::function_definition);
+    handler.function_signature = core::DataTypeFunctionSignature{
+        .return_type = "int", .parameters = {{.type_id = "u64"}}, .calling_convention = "cdecl"};
+    add_type("handler_ptr", "Handler*", core::DataTypeKind::pointer, 8U, "handler");
+
+    core::FunctionSignature qsort;
+    qsort.return_type = core::DataTypeId{"void"};
+    qsort.parameters = {{"base", core::DataTypeId{"void_ptr"}},
+                        {"width", core::DataTypeId{"u8"}},
+                        {"count", core::DataTypeId{"u8"}},
+                        {"compare", core::DataTypeId{"comparator_ptr"}}};
+    const auto qsort_name = masm::MsvcNameMangler{}.function("qsort", &qsort, types);
+    ASSERT_TRUE(qsort_name) << qsort_name.error().message;
+    EXPECT_EQ(*qsort_name, "?qsort@@YAXPEAXEEP6AH00@Z@Z");
+
+    core::FunctionSignature initterm;
+    initterm.return_type = core::DataTypeId{"void"};
+    initterm.parameters = {{"first", core::DataTypeId{"void_function_ptr_ptr"}},
+                           {"last", core::DataTypeId{"void_function_ptr_ptr"}}};
+    const auto initterm_name = masm::MsvcNameMangler{}.function("_initterm", &initterm, types);
+    ASSERT_TRUE(initterm_name) << initterm_name.error().message;
+    EXPECT_EQ(*initterm_name, "?_initterm@@YAXPEAP6AXXZ0@Z");
+
+    core::FunctionSignature handler_result;
+    handler_result.return_type = core::DataTypeId{"handler_ptr"};
+    const auto handler_name = masm::MsvcNameMangler{}.function("_query_new_handler", &handler_result, types);
+    ASSERT_TRUE(handler_name) << handler_name.error().message;
+    EXPECT_EQ(*handler_name, "?_query_new_handler@@YAP6AH_K@ZXZ");
+
+    const auto byte_array = masm::MsvcNameMangler{}.global(
+        "Rsrc_Menu_12d_409", "unknown", types, "uint1 Rsrc_Menu_12d_409[1] = {};\n");
+    ASSERT_TRUE(byte_array) << byte_array.error().message;
+    EXPECT_EQ(*byte_array, "?Rsrc_Menu_12d_409@@3PAEA");
+
+    const auto integer_pointer = masm::MsvcNameMangler{}.global(
+        "n::p", "unknown", types, "int* p = nullptr;\n");
+    ASSERT_TRUE(integer_pointer) << integer_pointer.error().message;
+    EXPECT_EQ(*integer_pointer, "?p@n@@3PEAHEA");
+
+    const auto standard_byte_pointer = masm::MsvcNameMangler{}.global(
+        "engine_callbacks", "unknown", types,
+        "std::uint8_t *engine_callbacks = reinterpret_cast<std::uint8_t*>(0);\n");
+    ASSERT_TRUE(standard_byte_pointer) << standard_byte_pointer.error().message;
+    EXPECT_EQ(*standard_byte_pointer, "?engine_callbacks@@3PEAEEA");
+
+    const auto empty_string = masm::MsvcNameMangler{}.global(
+        "Rsrc_StringTable_7_409", "unknown", types,
+        "const char Rsrc_StringTable_7_409[] = \"\";\n");
+    ASSERT_TRUE(empty_string) << empty_string.error().message;
+    EXPECT_EQ(*empty_string, "?Rsrc_StringTable_7_409@@3QBDB");
+
+    const auto large_byte_array = masm::MsvcNameMangler{}.global(
+        "_mbctypes", "unknown", types, "uint1 _mbctypes[1][257] = {};\n");
+    ASSERT_TRUE(large_byte_array) << large_byte_array.error().message;
+    EXPECT_EQ(*large_byte_array, "?_mbctypes@@3PAY0BAB@EA");
+}
+
+// These aggregate return and parameter forms were compiled for x86_64-pc-windows-msvc to verify that
+// return qualifiers, aggregate-name substitutions, and complete parameter substitutions stay independent.
+TEST(MsvcNameMangler, EncodesAggregateReturnsAndCompleteParameterBackReferences) {
+    std::vector<core::DataTypeDescriptor> types;
+    // This builder keeps all referenced type identities explicit so the test isolates encoding, not type recovery.
+    const auto add_type = [&types](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size = 0U, std::string element_type = {}) -> auto& {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.element_type = std::move(element_type);
+        types.push_back(std::move(type));
+        return types.back();
+    };
+    add_type("record", "S", core::DataTypeKind::structure, 4U);
+    add_type("record_ptr", "S*", core::DataTypeKind::pointer, 8U, "record");
+
+    core::FunctionSignature aggregate_value;
+    aggregate_value.return_type = core::DataTypeId{"record"};
+    aggregate_value.parameters = {{"first", core::DataTypeId{"record"}},
+                                  {"second", core::DataTypeId{"record"}}};
+    const auto value_name = masm::MsvcNameMangler{}.function("value_two", &aggregate_value, types);
+    ASSERT_TRUE(value_name) << value_name.error().message;
+    EXPECT_EQ(*value_name, "?value_two@@YA?AUS@@U1@0@Z");
+
+    core::FunctionSignature aggregate_pointers;
+    aggregate_pointers.return_type = core::DataTypeId{"record"};
+    aggregate_pointers.parameters = {{"first", core::DataTypeId{"record_ptr"}},
+                                     {"second", core::DataTypeId{"record_ptr"}}};
+    const auto pointer_name = masm::MsvcNameMangler{}.function("returns_and_args", &aggregate_pointers, types);
+    ASSERT_TRUE(pointer_name) << pointer_name.error().message;
+    EXPECT_EQ(*pointer_name, "?returns_and_args@@YA?AUS@@PEAU1@0@Z");
+
+    core::FunctionSignature pointer_return;
+    pointer_return.return_type = core::DataTypeId{"record_ptr"};
+    pointer_return.parameters = {{"first", core::DataTypeId{"record_ptr"}},
+                                 {"second", core::DataTypeId{"record_ptr"}}};
+    const auto pointer_return_name = masm::MsvcNameMangler{}.function("pointer_two", &pointer_return, types);
+    ASSERT_TRUE(pointer_return_name) << pointer_return_name.error().message;
+    EXPECT_EQ(*pointer_return_name, "?pointer_two@@YAPEAUS@@PEAU1@0@Z");
+}
+
+// The nested callback signature reuses aggregate pointers already seen by the outer function, as MSVC's
+// parameter substitution stream spans the entire decorated function type rather than restarting recursively.
+TEST(MsvcNameMangler, SharesParameterBackReferencesWithNestedFunctionPointerArguments) {
+    std::vector<core::DataTypeDescriptor> types;
+    // This builder creates the outer and nested signature types with stable, deliberately repeated identities.
+    const auto add_type = [&types](std::string id, std::string name, core::DataTypeKind kind,
+                                   std::uint32_t size = 0U, std::string element_type = {}) -> auto& {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.kind = kind;
+        type.size = size;
+        type.element_type = std::move(element_type);
+        types.push_back(std::move(type));
+        return types.back();
+    };
+    add_type("void", "void", core::DataTypeKind::void_type);
+    add_type("int", "int", core::DataTypeKind::signed_integer, 4U);
+    add_type("record", "S", core::DataTypeKind::structure, 4U);
+    add_type("record_ptr", "S*", core::DataTypeKind::pointer, 8U, "record");
+    add_type("other_record", "T", core::DataTypeKind::structure, 4U);
+    add_type("other_record_ptr", "T*", core::DataTypeKind::pointer, 8U, "other_record");
+
+    core::DataTypeDescriptor callback_type;
+    callback_type.id = "callback";
+    callback_type.name = "Callback";
+    callback_type.kind = core::DataTypeKind::function_definition;
+    callback_type.function_signature = core::DataTypeFunctionSignature{
+        .return_type = "int",
+        .parameters = {{.type_id = "record_ptr"}, {.type_id = "record_ptr"}},
+        .calling_convention = "cdecl"};
+    types.push_back(callback_type);
+    add_type("callback_ptr", "Callback*", core::DataTypeKind::pointer, 8U, "callback");
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void"};
+    signature.parameters = {{"first", core::DataTypeId{"record_ptr"}},
+                            {"second", core::DataTypeId{"other_record_ptr"}},
+                            {"callback", core::DataTypeId{"callback_ptr"}}};
+    const auto name = masm::MsvcNameMangler{}.function("nested", &signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?nested@@YAXPEAUS@@PEAUT@@P6AH00@Z@Z");
+}
+
+// The declaration is the compiler-facing spelling for this definition, while the canonical descriptor remains
+// authoritative for its aggregate kind; preferring the archive's shorter name would identify a different symbol.
+TEST(MsvcNameMangler, UsesEmittedAggregateSpellingForGlobalsWithoutChangingCanonicalTag) {
+    core::DataTypeDescriptor state_type;
+    state_type.id = "crt.mbstatet";
+    state_type.name = "_Mbstatet";
+    state_type.kind = core::DataTypeKind::structure;
+    state_type.size = 16U;
+    const std::array types{state_type};
+
+    const auto name = masm::MsvcNameMangler{}.global(
+        "internal_pst", state_type.id, types, "extern struct _Mbstatet_ internal_pst;\n");
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?internal_pst@@3U_Mbstatet_@@A");
+}
+
+} // namespace
+} // namespace recode::services::source_materialization::tests

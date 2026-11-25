@@ -52,7 +52,7 @@ inline constexpr std::uint32_t namespace_created{1U};
 /// Active schema for renaming a namespace by its project-owned stable identity.
 inline constexpr std::uint32_t namespace_renamed{1U};
 /// Active schema for generated-source file membership and file-owned layout snapshots.
-inline constexpr std::uint32_t generated_source_file_state_changed{1U};
+inline constexpr std::uint32_t generated_source_file_state_changed{2U};
 /// Active schema for generated-source file removal tombstones.
 inline constexpr std::uint32_t generated_source_file_removed{1U};
 /// Active schema for one generated-source membership assignment or order-key update.

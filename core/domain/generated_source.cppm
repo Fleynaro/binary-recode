@@ -44,6 +44,9 @@ struct GeneratedSourceFile final {
     std::string sort_key{"name"};
     /// Whether namespaces are rendered in contiguous grouped blocks.
     bool group_by_namespace{};
+    /// Whether an implementation file has a generated MASM companion. Unset follows the per-kind default:
+    /// enabled for `.cpp` and disabled for `.h`.
+    std::optional<bool> generate_masm;
     /// Explicit order of namespace blocks when present; unlisted namespaces use lexical order.
     std::vector<std::string> namespace_order;
     /// Membership and manual order for all entity families sharing this physical file.
@@ -57,6 +60,11 @@ struct GeneratedSourceFile final {
 /// @return The generic path-based identity used by generated-source layouts.
 [[nodiscard]] inline SourceFileIdentity generated_source_file_identity(std::string_view relative_path) {
     return {"generated-source:" + std::string{relative_path}};
+}
+
+/// Resolves the default MASM-companion setting for one generated source file.
+[[nodiscard]] inline bool generated_source_file_generates_masm(const GeneratedSourceFile& file) noexcept {
+    return file.generate_masm.value_or(file.kind == GeneratedSourceFileKind::implementation);
 }
 
 /// Maps one global declaration header to its default implementation path.
@@ -370,6 +378,8 @@ generated_source_entity_role_from_name(std::string_view name) noexcept {
     if ((file.kind == GeneratedSourceFileKind::header && !header_extension) ||
         (file.kind == GeneratedSourceFileKind::implementation && !implementation_extension))
         return "Generated-source file extension does not match its header or implementation role";
+    if (file.kind == GeneratedSourceFileKind::header && generated_source_file_generates_masm(file))
+        return "Generated headers cannot enable MASM companion generation";
     if (file.sort_key != "name")
         return "Generated-source automatic sort key is unsupported";
     std::set<GeneratedSourceFileMember> members;

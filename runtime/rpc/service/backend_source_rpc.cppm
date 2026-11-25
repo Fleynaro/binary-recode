@@ -24,6 +24,9 @@ import recode.runtime.rpc.service.source.mapping;
 import recode.runtime.rpc.service.source.mutations;
 import recode.runtime.rpc.service.source.project_metadata;
 import recode.services.source_materialization.generated_source_layout_scanner;
+import recode.source_materialization.masm;
+import recode.source_materialization.masm.data_sections;
+import recode.source_materialization.msvc_name_mangler;
 import recode.services.source_materialization.type_dependency_closure;
 import recode.services.source_materialization.global_source_map_builder;
 import recode.services.source_materialization.global_symbol_policy;
@@ -241,6 +244,10 @@ private:
     /// @throws RpcError when the owner, path, disk write, pending transition, or SQLite commit is invalid.
     void publish_materialized_source_file(const core::SourceMaterializedFile& file) const;
 
+    /// Regenerates or removes the adjacent MASM fallback for one just-published implementation file.
+    /// Query and working-set bounds are scoped to the indexed members of that `.cpp` file.
+    void publish_masm_companion(const core::SourceMaterializedFile& source_file) const;
+
     /// Removes one stale file generation without deleting a path that still has a current owner.
     /// @param identity Typed owner whose projection row no longer exists.
     /// @param span Telemetry span receiving the terminal removal result.
@@ -285,6 +292,13 @@ private:
                                    std::filesystem::path& source_relative,
                                    std::filesystem::path& header_relative,
                                    const std::shared_ptr<const core::contracts::IProjectQuery>& query) const;
+
+    /// Reads declarations for selected generated globals or functions through their indexed source-file owners.
+    /// The implementation is shared by function MASM companions and standalone data-section MASM generation.
+    [[nodiscard]] std::map<std::string, std::string, std::less<>>
+    generated_masm_declarations(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                std::string_view project_root, std::span<const std::string> ids,
+                                core::GeneratedSourceEntityKind kind) const;
 
     /// Converts a required JSON string member to a stable invalid-parameter diagnostic.
     /// @param value JSON object from which the required string field is read.
@@ -433,6 +447,14 @@ public:
 
     /// Persists currentness manifests after every shared header was generated through a durable file task.
     [[nodiscard]] core::Result<void> finalize_queued_project_headers(std::uint64_t expected_project_revision);
+
+    /// Streams one initialized non-code region into its standalone MASM section artifact.
+    /// Reads only the selected region's bytes and indexed symbols/references from one pinned project revision.
+    [[nodiscard]] core::Result<void> regenerate_masm_data_section(const core::MemoryRegion& region,
+                                                                  std::string_view artifact_name,
+                                                                  std::uint64_t requested_revision,
+                                                                  std::string_view input_fingerprint,
+                                                                  std::stop_token stop);
 
     /// Returns a bounded source-tree summary without enumerating model entities for large projects.
     /// @param type_count Exact count of canonical data-type records used to bound initial source inventory work.

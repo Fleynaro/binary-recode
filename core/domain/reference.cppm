@@ -166,6 +166,26 @@ struct ReferencePage final {
     bool total_count_is_exact{true};
 };
 
+/// Stable keyset cursor for scanning references whose source lies in an address range.
+struct ReferenceRangeCursor final {
+    /// Source address of the last row returned by the preceding page.
+    Address source;
+    /// Projection event sequence of the last row returned.
+    std::uint64_t order_sequence{};
+    /// Payload-row order within the projection event.
+    std::uint64_t order_index{};
+    /// Stable row identity used as the final tie breaker.
+    EntityId entity_id;
+};
+
+/// One bounded forward page from an address-range reference scan.
+struct ReferenceRangePage final {
+    /// Returned reference rows in source address and event order.
+    std::vector<Reference> references;
+    /// Cursor for the next indexed page, absent when this page reaches the end.
+    std::optional<ReferenceRangeCursor> next_cursor;
+};
+
 /// Resolves legacy data-plus-access rows to their precise Ghidra-compatible data reference kind.
 /// @param reference Complete reference carrying both kind and optional access-direction evidence.
 /// @return Read, write, or read/write for generic data rows with access evidence; otherwise the stored kind.

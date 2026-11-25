@@ -53,6 +53,27 @@ if(EXISTS "${RECODE_MATERIALIZED_CONFIG}")
             if(NOT rule_action MATCHES "^(include|exclude)$")
                 message(FATAL_ERROR "Unsupported materialized path action '${rule_action}'; use include or exclude.")
             endif()
+            string(JSON rule_extensions_type ERROR_VARIABLE rule_extensions_error
+                TYPE "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} extensions)
+            if(rule_extensions_error STREQUAL "NOTFOUND")
+                if(NOT rule_extensions_type STREQUAL "ARRAY")
+                    message(FATAL_ERROR "A pathRules extensions property must be an array.")
+                endif()
+                string(JSON rule_extensions_count LENGTH "${RECODE_MATERIALIZED_CONFIG_JSON}"
+                    pathRules ${rule_index} extensions)
+                if(rule_extensions_count LESS 1 OR rule_extensions_count GREATER 3)
+                    message(FATAL_ERROR "A pathRules extensions array must contain one to three supported extensions.")
+                endif()
+                math(EXPR last_extension_index "${rule_extensions_count} - 1")
+                foreach(extension_index RANGE 0 ${last_extension_index})
+                    string(JSON rule_extension ERROR_VARIABLE rule_extension_error
+                        GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} extensions ${extension_index})
+                    if(NOT rule_extension_error STREQUAL "NOTFOUND" OR
+                        NOT rule_extension MATCHES "^\\.(h|cpp|asm)$")
+                        message(FATAL_ERROR "pathRules extensions support only .h, .cpp, and .asm.")
+                    endif()
+                endforeach()
+            endif()
             file(TO_CMAKE_PATH "${rule_path}" normalized_rule_path)
             if(normalized_rule_path STREQUAL "" OR IS_ABSOLUTE "${normalized_rule_path}" OR
                 normalized_rule_path MATCHES "^[A-Za-z]:" OR
@@ -79,11 +100,30 @@ function(recode_materialized_rule_action relative_path default_action output_act
     # The most specific matching rule wins; later rules win only when they target the same path depth.
     set(best_depth -1)
     set(chosen_action "${default_action}")
+    get_filename_component(candidate_extension "${relative_path}" EXT)
     if(RECODE_MATERIALIZED_RULE_COUNT GREATER 0)
         math(EXPR last_rule_index "${RECODE_MATERIALIZED_RULE_COUNT} - 1")
         foreach(rule_index RANGE 0 ${last_rule_index})
             string(JSON rule_path GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} path)
             string(JSON rule_action GET "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} action)
+            string(JSON rule_extensions_type ERROR_VARIABLE rule_extensions_error
+                TYPE "${RECODE_MATERIALIZED_CONFIG_JSON}" pathRules ${rule_index} extensions)
+            if(rule_extensions_error STREQUAL "NOTFOUND")
+                string(JSON rule_extensions_count LENGTH "${RECODE_MATERIALIZED_CONFIG_JSON}"
+                    pathRules ${rule_index} extensions)
+                set(extension_matches FALSE)
+                math(EXPR last_extension_index "${rule_extensions_count} - 1")
+                foreach(extension_index RANGE 0 ${last_extension_index})
+                    string(JSON rule_extension GET "${RECODE_MATERIALIZED_CONFIG_JSON}"
+                        pathRules ${rule_index} extensions ${extension_index})
+                    if(rule_extension STREQUAL candidate_extension)
+                        set(extension_matches TRUE)
+                    endif()
+                endforeach()
+                if(NOT extension_matches)
+                    continue()
+                endif()
+            endif()
             file(TO_CMAKE_PATH "${rule_path}" normalized_rule_path)
             string(LENGTH "${normalized_rule_path}" rule_length)
             string(LENGTH "${relative_path}" candidate_length)
@@ -118,7 +158,10 @@ endfunction()
 function(recode_materialized_is_selected relative_path is_type_header output_selected)
     # The types mode is a hard boundary: path rules may filter types but cannot pull function or global files in.
     set(selected FALSE)
-    if(RECODE_MATERIALIZED_MODE STREQUAL "all")
+    if(relative_path MATCHES "\\.asm$")
+        # MASM variants are opt-in. Selecting one suppresses its same-base C++ counterpart below.
+        set(selected FALSE)
+    elseif(RECODE_MATERIALIZED_MODE STREQUAL "all")
         set(selected TRUE)
     elseif(RECODE_MATERIALIZED_MODE STREQUAL "types")
         if(is_type_header)
@@ -178,6 +221,15 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES CONFIGURE_DEPENDS
 file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_DEFINITION_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/globals/*.cpp"
 )
+file(GLOB_RECURSE RECODE_MATERIALIZED_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/functions/*.asm"
+    "${RECODE_MATERIALIZED_ROOT}/classes/*.asm"
+    "${RECODE_MATERIALIZED_ROOT}/globals/*.asm"
+)
+file(GLOB RECODE_MATERIALIZED_AGGREGATE_ASM_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/functions.asm"
+)
+list(APPEND RECODE_MATERIALIZED_ASM_CANDIDATES ${RECODE_MATERIALIZED_AGGREGATE_ASM_CANDIDATES})
 
 set(RECODE_MATERIALIZED_FUNCTION_SOURCES)
 foreach(function_source IN LISTS RECODE_MATERIALIZED_FUNCTION_CANDIDATES)
@@ -200,6 +252,23 @@ foreach(global_definition_source IN LISTS RECODE_MATERIALIZED_GLOBAL_DEFINITION_
         recode_materialized_is_selected("${global_definition_relative_path}" FALSE source_selected)
         if(source_selected)
             list(APPEND RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES "${global_definition_source}")
+        endif()
+    endif()
+endforeach()
+
+set(RECODE_MATERIALIZED_ASM_SOURCES)
+foreach(asm_source IN LISTS RECODE_MATERIALIZED_ASM_CANDIDATES)
+    file(RELATIVE_PATH asm_relative_path "${RECODE_MATERIALIZED_ROOT}" "${asm_source}")
+    file(TO_CMAKE_PATH "${asm_relative_path}" asm_relative_path)
+    if(NOT asm_relative_path MATCHES "(^|/)build/")
+        recode_materialized_is_selected("${asm_relative_path}" FALSE asm_selected)
+        if(asm_selected)
+            list(APPEND RECODE_MATERIALIZED_ASM_SOURCES "${asm_source}")
+            string(REGEX REPLACE "\\.asm$" ".cpp" cpp_relative_path "${asm_relative_path}")
+            set(cpp_sibling "${RECODE_MATERIALIZED_ROOT}/${cpp_relative_path}")
+            # The .asm and same-base .cpp are alternate definitions of one physical implementation file.
+            list(REMOVE_ITEM RECODE_MATERIALIZED_FUNCTION_SOURCES "${cpp_sibling}")
+            list(REMOVE_ITEM RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES "${cpp_sibling}")
         endif()
     endif()
 endforeach()
@@ -257,17 +326,18 @@ set(RECODE_MATERIALIZED_FILE_COUNT 0)
 foreach(selected_sources
     RECODE_MATERIALIZED_FUNCTION_SOURCES
     RECODE_MATERIALIZED_HEADER_SOURCES
+    RECODE_MATERIALIZED_ASM_SOURCES
 )
     list(LENGTH ${selected_sources} selected_source_count)
     math(EXPR RECODE_MATERIALIZED_FILE_COUNT
         "${RECODE_MATERIALIZED_FILE_COUNT} + ${selected_source_count}")
 endforeach()
 if(RECODE_MATERIALIZED_FILE_COUNT EQUAL 0)
-    message(FATAL_ERROR "The configured materialized-source selection contains no read-only .h or .cpp files.")
+    message(FATAL_ERROR "The configured materialized-source selection contains no read-only .h, .cpp, or .asm files.")
 endif()
 
 message(STATUS
-    "Selected ${RECODE_MATERIALIZED_FILE_COUNT} read-only source/header files for ${RECODE_MATERIALIZED_MODE} mode.")
+    "Selected ${RECODE_MATERIALIZED_FILE_COUNT} read-only .h/.cpp/.asm files for ${RECODE_MATERIALIZED_MODE} mode.")
 
 # Keep a declaration-only target available for explicit header checks while also making selected headers part of the
 # executable build so the default .exe command validates every header requested by the JSON settings.
@@ -282,9 +352,14 @@ target_include_directories(ReCodeMaterializedHeaders PRIVATE "${RECODE_MATERIALI
 set_property(TARGET ReCodeMaterializedHeaders PROPERTY CXX_SCAN_FOR_MODULES OFF)
 
 # Global headers contain declarations; their generated definition translation units are compiled and linked once.
+if(RECODE_MATERIALIZED_ASM_SOURCES)
+    enable_language(ASM_MASM)
+endif()
+
 add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
     ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
+    ${RECODE_MATERIALIZED_ASM_SOURCES}
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp"
 )
@@ -312,6 +387,7 @@ if(RECODE_RUNNABLE_ENTRY_SOURCE)
     add_executable(ReCodeRunnableSources EXCLUDE_FROM_ALL
         ${RECODE_MATERIALIZED_FUNCTION_SOURCES}
         ${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
+        ${RECODE_MATERIALIZED_ASM_SOURCES}
         ${RECODE_MATERIALIZED_HEADER_SOURCES}
         "${RECODE_RUNNABLE_ENTRY_SOURCE}")
     target_compile_features(ReCodeRunnableSources PRIVATE cxx_std_23)
@@ -327,7 +403,7 @@ if(RECODE_RUNNABLE_ENTRY_SOURCE)
 endif()
 target_compile_features(ReCodeMaterializedSources PRIVATE cxx_std_23)
 target_compile_definitions(ReCodeMaterializedSources PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(ReCodeMaterializedSources PRIVATE /bigobj)
+target_compile_options(ReCodeMaterializedSources PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
 target_include_directories(ReCodeMaterializedSources PRIVATE "${RECODE_MATERIALIZED_ROOT}")
 target_link_libraries(ReCodeMaterializedSources PRIVATE user32 ntdll)
 # Recovered functions can include implementations of CRT entry points from the original binary. A static CRT
@@ -353,6 +429,7 @@ set_source_files_properties(${RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES}
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(${RECODE_MATERIALIZED_HEADER_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/recode_materialized_entry.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(${RECODE_MATERIALIZED_ASM_SOURCES} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_target_properties(ReCodeMaterializedSources PROPERTIES
     OUTPUT_NAME ReCodeMaterializedSources
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"

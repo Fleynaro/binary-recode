@@ -98,6 +98,7 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
         "source/file/get", object({{"relativePath", std::string{shared_path}}}));
     EXPECT_EQ(shared_file.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
     EXPECT_EQ(shared_file.at("kind").string(), "header");
+    EXPECT_FALSE(shared_file.at("generateMasm").boolean());
     EXPECT_TRUE(source_file_has_member(shared_file, "type", "type.rpc.shared-header", "declaration"))
         << shared_file.stringify();
     EXPECT_TRUE(source_file_has_member(shared_file, "function", function_id, "declaration"))
@@ -117,6 +118,7 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
         "source/file/get", object({{"relativePath", definition_path}}));
     EXPECT_EQ(default_definition.at("fileId").string(), "generated-source:" + definition_path);
     EXPECT_EQ(default_definition.at("kind").string(), "implementation");
+    EXPECT_TRUE(default_definition.at("generateMasm").boolean());
     EXPECT_TRUE(source_file_has_member(default_definition, "global", global_id, "definition"))
         << default_definition.stringify();
     const auto default_definition_map = service().handle(
@@ -158,6 +160,7 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
         << mixed_file.stringify();
     EXPECT_TRUE(source_file_has_member(mixed_file, "function", function_id, "definition"))
         << mixed_file.stringify();
+    ASSERT_TRUE(mixed_file.at("generateMasm").boolean()) << mixed_file.stringify();
     std::ifstream mixed_source{project_root_ / "recode" / mixed_path, std::ios::binary};
     ASSERT_TRUE(mixed_source) << mixed_path;
     const std::string mixed_text{std::istreambuf_iterator<char>{mixed_source},
@@ -172,6 +175,48 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
     EXPECT_TRUE(std::ranges::any_of(mapped_definition.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
     })) << mapped_definition.stringify();
+
+}
+
+TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCompanion) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("overloaded_sum");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto tree = wait_for_function_source_files(function_id);
+    const auto implementation = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "implementation" &&
+               source_file_has_member(file, "function", function_id, "definition");
+    });
+    ASSERT_NE(implementation, tree.at("files").array().end()) << tree.stringify();
+    const auto mixed_path = implementation->at("relativePath").string();
+    const auto layout = service().handle("source/file/get", object({{"relativePath", mixed_path}}));
+    ASSERT_TRUE(layout.at("generateMasm").boolean()) << layout.stringify();
+
+    auto masm_path = std::filesystem::path{mixed_path};
+    masm_path.replace_extension(".asm");
+    const auto masm_file_path = project_root_ / "recode" / masm_path;
+    std::ifstream masm_source{masm_file_path, std::ios::binary};
+    ASSERT_TRUE(masm_source) << masm_file_path.string();
+    const std::string masm_text{std::istreambuf_iterator<char>{masm_source},
+                                std::istreambuf_iterator<char>{}};
+    masm_source.close();
+    EXPECT_NE(masm_text.find("OPTION CASEMAP:NONE"), std::string::npos) << masm_text;
+    EXPECT_NE(masm_text.find(".code"), std::string::npos) << masm_text;
+
+    const auto disabled = service().handle(
+        "source/file/layout/set",
+        object({{"fileId", layout.at("fileId")}, {"generateMasm", false}}));
+    const auto disabled_layout = service().handle("source/file/get", object({{"fileId", layout.at("fileId")}}));
+    EXPECT_FALSE(disabled_layout.at("generateMasm").boolean()) << disabled_layout.stringify();
+    EXPECT_TRUE(std::ranges::any_of(disabled.at("removedFiles").array(), [&](const auto& path) {
+        return path.string() == masm_path.generic_string();
+    })) << disabled.stringify();
+    EXPECT_FALSE(std::filesystem::exists(masm_file_path));
+
+    static_cast<void>(service().handle(
+        "source/file/layout/set",
+        object({{"fileId", layout.at("fileId")}, {"generateMasm", true}})));
+    EXPECT_TRUE(std::filesystem::exists(masm_file_path)) << masm_file_path.string();
 }
 
 TEST_F(BackendServiceIntegrationTest, GenericSourceFileLookupRequiresOneStoredFileRecord) {

@@ -2782,6 +2782,7 @@ private:
         source_state_.generation_worker_running = false;
         source_state_.generation_project_id.clear();
         source_state_.generation_errors.clear();
+        source_state_.masm_generation_warning_count.store(0U, std::memory_order_relaxed);
         source_state_.generation_completed_functions = 0U;
         source_state_.generation_total_functions = 0U;
         if (source_generation_worker_.joinable()) {
@@ -3081,6 +3082,11 @@ private:
                    auto source_cache_generation_id, std::stop_token stop) {
                 return source_rpc_.regenerate_source_file(identity, revision, fingerprint,
                                                           source_cache_generation_id, stop);
+            });
+        project_state_.facade->set_generated_masm_data_section_task_publisher(
+            [this](const core::MemoryRegion& region, std::string_view artifact_name, auto revision,
+                   std::string_view fingerprint, std::stop_token stop) {
+                return source_rpc_.regenerate_masm_data_section(region, artifact_name, revision, fingerprint, stop);
             });
         project_state_.facade->set_generated_source_function_layout_preparer(
             [this](std::span<const core::FunctionSnapshot> functions, core::Revision expected_revision) {

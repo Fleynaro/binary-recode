@@ -544,12 +544,13 @@ public:
                     pointer_expression = "reinterpret_cast<" + spelling + ">(" + mutable_address + ")";
                 } else if (resolved.target_is_array) {
                     const auto object_expression = resolved.target_pointer_to_array ? "&" + expression : expression;
+                    const auto byte_pointer = "reinterpret_cast<const std::uint8_t*>(" + object_expression + ")";
+                    const auto mutable_byte_pointer = "const_cast<std::uint8_t*>(" + byte_pointer + ")";
                     if (resolved.interior_offset == 0) {
-                        pointer_expression = "reinterpret_cast<" + spelling + ">(" + object_expression + ")";
+                        pointer_expression = "reinterpret_cast<" + spelling + ">(" + mutable_byte_pointer + ")";
                     } else {
-                        const auto byte_pointer = "reinterpret_cast<std::uint8_t*>(" + object_expression + ")";
-                        pointer_expression = "reinterpret_cast<" + spelling + ">(" + byte_pointer + " + " +
-                                            std::to_string(resolved.interior_offset) + ")";
+                        pointer_expression = "reinterpret_cast<" + spelling + ">(const_cast<std::uint8_t*>(" +
+                                            byte_pointer + " + " + std::to_string(resolved.interior_offset) + "))";
                     }
                 } else if (resolved.interior_offset == 0) {
                     pointer_expression = "static_cast<" + spelling + ">(&" + expression + ")";

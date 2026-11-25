@@ -346,11 +346,15 @@ TEST(GlobalInitializerPlanner, DistinguishesArrayDecayFromPointersToArrayObjects
 
     const auto element = plan_pointer("global.element_pointer", "type.u32_pointer", false);
     EXPECT_TRUE(element.complete);
-    EXPECT_EQ(element.expression, "reinterpret_cast<std::uint32_t*>(::numbers)");
+    EXPECT_EQ(element.expression,
+              "reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>("
+              "reinterpret_cast<const std::uint8_t*>(::numbers)))");
 
     const auto whole_array = plan_pointer("global.array_pointer", "type.u32_pair_pointer", true);
     EXPECT_TRUE(whole_array.complete);
-    EXPECT_EQ(whole_array.expression, "reinterpret_cast<std::uint32_t (*)[2]>(&::numbers)");
+    EXPECT_EQ(whole_array.expression,
+              "reinterpret_cast<std::uint32_t (*)[2]>(const_cast<std::uint8_t*>("
+              "reinterpret_cast<const std::uint8_t*>(&::numbers)))");
 }
 
 TEST(GlobalInitializerPlanner, ResolvesPointersToConstStringStorageWithoutTakingTheArrayAddress) {

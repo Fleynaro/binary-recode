@@ -1089,6 +1089,121 @@ public:
         }
     }
 
+    /// Publishes a large generated file from a stream without retaining a second complete text copy in memory.
+    /// The producer should write bounded chunks (the MASM renderer uses a 64 KiB sink) and may throw to abort;
+    /// an aborted producer leaves the current destination untouched and removes its temporary file.
+    /// @param path Destination path whose parent directories are created as needed.
+    /// @param produce Writes the candidate file to the provided binary output stream.
+    /// @param error Receives filesystem errors from directory, compare, and publication operations.
+    /// @param timing_span Optional span receiving write and publication timings.
+    /// @throws RpcError when the temporary file cannot be written, compared, published, or made read-only.
+    static void write_generated_stream(const std::filesystem::path& path,
+                                       const std::function<void(std::ostream&)>& produce,
+                                       std::error_code& error, telemetry::Span* timing_span = nullptr) {
+        if (!produce)
+            throw RpcError{-32001, "Generated source stream producer is empty."};
+        const auto started_at = std::chrono::steady_clock::now();
+        const auto elapsed_us = [started_at] {
+            return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started_at)
+                .count();
+        };
+        const std::scoped_lock publication_lock{generated_file_publication_mutex(path)};
+        error.clear();
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error)
+            throw RpcError{-32001, "Unable to create generated source directory: " + error.message()};
+
+        const auto temporary = path.string() + ".tmp";
+        bool owns_temporary{};
+        const auto cleanup_temporary = [&] {
+            if (!owns_temporary)
+                return;
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary, cleanup_error);
+            owns_temporary = false;
+        };
+        try {
+            {
+                std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+                if (!output)
+                    throw RpcError{-32001, "Unable to write generated source: " + path.string()};
+                owns_temporary = true;
+                produce(output);
+                output.flush();
+                output.close();
+                if (!output)
+                    throw RpcError{-32001, "Unable to write generated source: " + path.string()};
+            }
+
+            const bool destination_exists = std::filesystem::exists(path, error);
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+            if (destination_exists && generated_files_match(path, temporary, error)) {
+                if (error)
+                    throw RpcError{-32001, "Unable to compare generated source: " + path.string()};
+                cleanup_temporary();
+                const auto permissions = std::filesystem::status(path, error).permissions();
+                if (error)
+                    throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+                constexpr auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                                          std::filesystem::perms::others_write;
+                if ((permissions & writable) != std::filesystem::perms::none) {
+                    make_generated_readonly(path, error);
+                    if (error)
+                        throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
+                }
+                if (timing_span) {
+                    timing_span->attribute("recode.source.file.write.existing_file_unchanged", true);
+                    timing_span->attribute("recode.source.file.write.total_us", elapsed_us());
+                }
+                return;
+            }
+            if (error)
+                throw RpcError{-32001, "Unable to compare generated source: " + path.string()};
+
+            if (destination_exists) {
+                make_generated_writable(path, error);
+                if (error)
+                    throw RpcError{-32001, "Unable to make generated source writable: " + path.string()};
+            }
+            std::filesystem::rename(temporary, path, error);
+            if (error) {
+                constexpr std::array retry_delays{std::chrono::milliseconds{25}, std::chrono::milliseconds{75},
+                                                  std::chrono::milliseconds{175}};
+                for (const auto delay : retry_delays) {
+                    std::error_code remove_error;
+                    static_cast<void>(std::filesystem::remove(path, remove_error));
+                    if (remove_error && remove_error != std::errc::no_such_file_or_directory) {
+                        error = remove_error;
+                        if (remove_error != std::errc::permission_denied &&
+                            remove_error != std::errc::device_or_resource_busy &&
+                            remove_error != std::errc::resource_unavailable_try_again)
+                            break;
+                        std::this_thread::sleep_for(delay);
+                        continue;
+                    }
+                    std::filesystem::rename(temporary, path, error);
+                    if (!error)
+                        break;
+                    std::this_thread::sleep_for(delay);
+                }
+            }
+            if (error)
+                throw RpcError{-32001, "Unable to publish generated source: " + path.string() + " (" +
+                                           error.message() + ")"};
+            make_generated_readonly(path, error);
+            if (error)
+                throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
+            if (timing_span) {
+                timing_span->attribute("recode.source.file.write.existing_file_unchanged", false);
+                timing_span->attribute("recode.source.file.write.total_us", elapsed_us());
+            }
+        } catch (...) {
+            cleanup_temporary();
+            throw;
+        }
+    }
+
     /// Adds the owner write permission before replacing or removing a generated file.
     /// @param path Existing generated file or directory to make writable.
     /// @param error Receives the operating system permission error, if any.
@@ -1176,7 +1291,15 @@ public:
                     const auto relative = std::filesystem::relative(path, generated_root, error).generic_string();
                     if (error)
                         throw RpcError{-32001, "Unable to resolve generated source path: " + path.string()};
-                    if (!active_paths.contains(relative) && remove_generated_file(path))
+                    bool active = active_paths.contains(relative);
+                    if (!active && path.extension() == ".asm") {
+                        auto companion_source = std::filesystem::path{relative};
+                        companion_source.replace_extension(".cpp");
+                        // The per-file layout publisher removes disabled companions. During tree reconciliation, a
+                        // live C++ owner keeps its adjacent MASM path active without a second project-sized path set.
+                        active = active_paths.contains(companion_source.generic_string());
+                    }
+                    if (!active && remove_generated_file(path))
                         removed_paths.push_back(relative);
                 }
             }
@@ -1291,6 +1414,41 @@ private:
         if (input.bad()) {
             error = std::make_error_code(std::errc::io_error);
             return false;
+        }
+        return true;
+    }
+
+    /// Compares two generated files with fixed memory so a streamed candidate can skip unnecessary replacement.
+    [[nodiscard]] static bool generated_files_match(const std::filesystem::path& left,
+                                                    const std::filesystem::path& right,
+                                                    std::error_code& error) {
+        error.clear();
+        const auto left_size = std::filesystem::file_size(left, error);
+        if (error)
+            return false;
+        const auto right_size = std::filesystem::file_size(right, error);
+        if (error || left_size != right_size)
+            return false;
+        std::ifstream left_input(left, std::ios::binary);
+        std::ifstream right_input(right, std::ios::binary);
+        if (!left_input || !right_input) {
+            error = std::make_error_code(std::errc::io_error);
+            return false;
+        }
+        std::array<char, 64U * 1024U> left_buffer{};
+        std::array<char, 64U * 1024U> right_buffer{};
+        std::uintmax_t remaining = left_size;
+        while (remaining != 0U) {
+            const auto chunk_size = static_cast<std::streamsize>(std::min<std::uintmax_t>(remaining, left_buffer.size()));
+            left_input.read(left_buffer.data(), chunk_size);
+            right_input.read(right_buffer.data(), chunk_size);
+            if (left_input.gcount() != chunk_size || right_input.gcount() != chunk_size) {
+                error = std::make_error_code(std::errc::io_error);
+                return false;
+            }
+            if (!std::equal(left_buffer.begin(), left_buffer.begin() + chunk_size, right_buffer.begin()))
+                return false;
+            remaining -= static_cast<std::uintmax_t>(chunk_size);
         }
         return true;
     }

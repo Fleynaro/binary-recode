@@ -345,8 +345,23 @@ protected:
                                              status.stringify());
             }
         }
-        if (status.at("status").string() != "completed")
-            throw std::runtime_error("Project-wide decompilation did not complete: " + status.stringify());
+        if (status.at("status").string() != "completed") {
+            const auto runs = backend.handle("taskQueue/runs",
+                                             object({{"taskId", task_id}, {"limit", std::int64_t{20}}}));
+            const auto tasks = backend.handle("taskQueue/list",
+                                              object({{"taskKind", "source_refresh"}, {"status", "all"},
+                                                      {"limit", std::int64_t{100}}}));
+            const auto file_tasks = backend.handle("taskQueue/list",
+                                                   object({{"taskKind", "regenerate_source_file"},
+                                                           {"status", "all"}, {"limit", std::int64_t{100}}}));
+            JsonValue::Array file_errors;
+            for (const auto& file_task : file_tasks.at("tasks").array())
+                if (file_task.find("lastError") != nullptr)
+                    file_errors.push_back(file_task);
+            throw std::runtime_error("Project-wide decompilation did not complete: " + status.stringify() +
+                                     "; runs=" + runs.stringify() + "; taskHistory=" + tasks.stringify() +
+                                     "; sourceFileErrors=" + JsonValue{std::move(file_errors)}.stringify());
+        }
         return backend.handle("source/tree", object({{"backgroundGeneration", true}}));
     }
 

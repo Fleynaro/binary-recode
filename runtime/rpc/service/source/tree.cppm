@@ -113,6 +113,8 @@ struct SourceTreeContext final {
     std::function<bool(const core::FunctionSnapshot&)> function_files_materialized;
     /// Refreshes the derived global-symbol cache and returns bounded global header shards.
     std::function<std::vector<SourceTreeFile>()> prepare_global_sources;
+    /// Queues address-resolved artifacts after all global headers and definitions have been published.
+    std::function<void(std::span<const SourceTreeFile>)> global_sources_published;
 };
 
 /// Publishes the generated source tree, removes stale files, and serializes its stable editor-facing inventory.
@@ -158,8 +160,8 @@ public:
             }
         } outcome_guard{span, failure_stage};
         if (!context.render_header_file || !context.render_implementation_file || !context.publish_source_file ||
-            !context.function_artifact_available ||
-            !context.function_files_materialized || !context.prepare_global_sources)
+            !context.function_artifact_available || !context.function_files_materialized ||
+            !context.prepare_global_sources || !context.global_sources_published)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
         const auto root = context.project_root / "recode";
@@ -508,6 +510,9 @@ public:
                 }
             }
         }
+        // A separate callback makes the dependency barrier explicit: global .cpp definitions must be durable
+        // before address-backed MASM section artifacts are queued.
+        context.global_sources_published(global_files);
         span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);
         const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                  std::chrono::steady_clock::now() - global_stage_started_at)
@@ -529,7 +534,7 @@ public:
             if (!paths.second.empty())
                 active_function_paths.insert(paths.second);
         }
-        constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
+        constexpr std::array<std::string_view, 3> function_extensions{".cpp", ".h", ".asm"};
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
         const auto function_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "function_files";

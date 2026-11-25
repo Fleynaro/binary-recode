@@ -69,6 +69,8 @@ target_sources(recode_runtime_rpc PUBLIC
         backend_source_rpc_structure.cppm
         backend_source_rpc_globals.cppm
         backend_source_rpc_publication.cppm
+        backend_source_rpc_masm.cppm
+        backend_source_rpc_masm_data_sections.cppm
         backend_source_rpc_project_catalog.cppm
         backend_source_rpc_function_artifacts.cppm
         backend_source_rpc_mapping.cppm

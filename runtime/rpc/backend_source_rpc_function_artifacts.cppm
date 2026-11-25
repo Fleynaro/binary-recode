@@ -2441,6 +2441,29 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
             throw RpcError{-32001, "Generated global definition layout produced no source."};
         publish_materialized_source_file(materialized);
         mark_function_file_members_materialized(file);
+        // This is the durable publication point for a standalone globals .cpp. Queue a section refresh only after
+        // its source overlay is on disk; the SQLite project revision may be unchanged during first materialization.
+        std::uint64_t overlay_revision{14695981039346656037ULL};
+        const auto mix_text = [&overlay_revision](std::string_view value) {
+            for (const unsigned char byte : value) {
+                overlay_revision ^= byte;
+                overlay_revision *= 1099511628211ULL;
+            }
+            overlay_revision ^= 0xFFU;
+            overlay_revision *= 1099511628211ULL;
+        };
+        mix_text(file.relative_path);
+        mix_text(std::to_string(file.revision));
+        for (const auto& member : file.members)
+            if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                member.role == core::GeneratedSourceEntityRole::definition)
+                mix_text(member.entity_id);
+        if (context_.project_state.facade) {
+            const auto queued = context_.project_state.facade->enqueue_masm_data_section_generation(overlay_revision);
+            if (!queued)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                          "queue_masm_data_sections_after_global_definition", queued.error());
+        }
         return;
     }
     if (file.kind == core::GeneratedSourceFileKind::implementation && !single_function_replacement) {

@@ -3562,10 +3562,11 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     // These three snapshots cover the imported switch table, a direct non-returning API call, and a no-return
     // routine with several imported calls; none may synthesize a missing-flow helper at a saved continuation.
+    const auto invoke_callback_id =
+        find_migrated_function_at("invoke_callback", "0x140001290", "migration-invoke-callback-search");
     const auto invoke_callback = checked_migration_rpc(
         "invoke_callback decompilation", "decompiler/get",
-        object({{"functionId", find_migrated_function_at("invoke_callback", "0x140001290",
-                                                            "migration-invoke-callback-search")}}));
+        object({{"functionId", invoke_callback_id}}));
     const auto& invoke_callback_source = invoke_callback.at("source").string();
     EXPECT_EQ(invoke_callback_source.find("halt_missing"), std::string::npos) << invoke_callback_source;
     EXPECT_NE(invoke_callback_source.find("switch"), std::string::npos) << invoke_callback_source;
@@ -3573,6 +3574,31 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(invoke_callback_source.find("case 3:") != std::string::npos ||
                 invoke_callback_source.find("default:") != std::string::npos)
         << invoke_callback_source;
+
+    // The target is also the exact start of engine_callbacks. Its pointer type currently has no stored byte size,
+    // so this guards the rule that exact global starts resolve by identity without requiring an interior extent.
+    static_cast<void>(migration_service.handle("source/refreshEntity", object({{"entityId", invoke_callback_id}})));
+    const auto invoke_callback_tree = wait_for_function_source_files(migration_service, invoke_callback_id);
+    const auto invoke_callback_implementation = std::ranges::find_if(
+        invoke_callback_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "implementation" &&
+                   source_file_has_member(file, "function", invoke_callback_id, "definition");
+        });
+    ASSERT_NE(invoke_callback_implementation, invoke_callback_tree.at("files").array().end())
+        << invoke_callback_tree.stringify();
+    auto invoke_callback_assembly_path =
+        std::filesystem::path{invoke_callback_implementation->at("absolutePath").string()};
+    invoke_callback_assembly_path.replace_extension(".asm");
+    std::ifstream invoke_callback_assembly_file{invoke_callback_assembly_path, std::ios::binary};
+    ASSERT_TRUE(invoke_callback_assembly_file.is_open()) << invoke_callback_assembly_path.string();
+    const std::string invoke_callback_assembly{std::istreambuf_iterator<char>{invoke_callback_assembly_file},
+                                               std::istreambuf_iterator<char>{}};
+    EXPECT_NE(invoke_callback_assembly.find("EXTERN ?engine_callbacks@@3PEAEEA:BYTE"), std::string::npos)
+        << invoke_callback_assembly;
+    EXPECT_NE(invoke_callback_assembly.find("LEA RCX, [?engine_callbacks@@3PEAEEA]"), std::string::npos)
+        << invoke_callback_assembly;
+    EXPECT_EQ(invoke_callback_assembly.find("__ImageBase + 13a00h"), std::string::npos)
+        << invoke_callback_assembly;
 
     const auto shutdown_engine = checked_migration_rpc(
         "shutdown_engine decompilation", "decompiler/get",

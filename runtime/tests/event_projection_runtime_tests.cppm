@@ -839,6 +839,79 @@ TEST(RuntimeInfrastructureTest, ListingXrefPreviewStopsAfterTruncationProbe) {
     EXPECT_TRUE((*pages)[1U].total_count_is_exact);
 }
 
+/// Verifies data-section reference capture pages only source rows in the requested indexed address interval.
+TEST(RuntimeInfrastructureTest, SqliteReferenceRangePagesUseTheSourceAddressIndex) {
+    const auto directory = temporary_project_path("masm-section-reference-range-page");
+    const auto database_path = directory / "projection.sqlite";
+    const auto connection_result = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(connection_result) << (connection_result ? "" : connection_result.error().message);
+    auto& connection = **connection_result;
+    ASSERT_TRUE(storage::create_analyzer_reference_projection_schema(connection));
+    ASSERT_TRUE(connection.execute("BEGIN;"));
+
+    constexpr std::uint64_t start{0x140020000ULL};
+    constexpr std::uint64_t end{0x1400200FFULL};
+    constexpr std::array source_offsets{0x14001FFF0ULL, 0x140020000ULL, 0x140020000ULL, 0x140020020ULL,
+                                        0x140020040ULL, 0x140020060ULL, 0x140020100ULL};
+    std::vector<storage::ListingFlowReferenceInput> references;
+    references.reserve(source_offsets.size());
+    for (std::size_t index{}; index < source_offsets.size(); ++index)
+        references.push_back(storage::ListingFlowReferenceInput{
+            .source_space = "ram",
+            .source_address = source_offsets[index],
+            .flow_kind = core::FlowKind::branch,
+            .target = core::Address{core::AddressSpaceId{"ram"}, 0x140030000ULL + index * 0x10ULL}});
+    const auto persisted = storage::persist_listing_flow_reference_batch(connection, references, "fixture", 1U);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    ASSERT_TRUE(connection.execute("COMMIT;"));
+
+    const auto plan = connection.query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM references_projection AS r INDEXED BY "
+        "references_projection_source_key WHERE r.source_space_id=1 AND r.source_address_key BETWEEN "
+        "X'0000000140020000' AND X'00000001400200FF' AND "
+        "(r.source_address_key,r.order_sequence,r.order_index,r.entity_id) > "
+        "(X'0000000140020000',1,0,'range-cursor') ORDER BY r.source_address_key,r.order_sequence,"
+        "r.order_index,r.entity_id LIMIT 3;");
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().message);
+    std::string plan_text;
+    for (const auto& row : *plan)
+        if (!row.empty())
+            plan_text += row.back() + "\n";
+    EXPECT_TRUE(std::ranges::any_of(*plan, [](const auto& row) {
+        return !row.empty() &&
+               row.back().find("SEARCH r USING COVERING INDEX references_projection_source_key") !=
+                   std::string::npos;
+    })) << plan_text;
+    EXPECT_FALSE(std::ranges::any_of(*plan, [](const auto& row) {
+        return !row.empty() && row.back().starts_with("SCAN r ");
+    }));
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader) << (reader ? "" : reader.error().message);
+    storage::SqliteReferenceQuery reference_query{*reader};
+    const core::AddressRange range{core::Address{core::AddressSpaceId{"ram"}, start},
+                                   core::Address{core::AddressSpaceId{"ram"}, end}};
+    const auto page = reference_query.page_from_range(range, std::nullopt, 2U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    ASSERT_EQ(page->references.size(), 2U);
+    EXPECT_EQ(page->references[0U].source.offset, 0x140020000ULL);
+    EXPECT_EQ(page->references[1U].source.offset, 0x140020000ULL);
+    ASSERT_TRUE(page->next_cursor);
+
+    const auto next_page = reference_query.page_from_range(range, page->next_cursor, 2U);
+    ASSERT_TRUE(next_page) << (next_page ? "" : next_page.error().message);
+    ASSERT_EQ(next_page->references.size(), 2U);
+    EXPECT_EQ(next_page->references[0U].source.offset, 0x140020020ULL);
+    EXPECT_EQ(next_page->references[1U].source.offset, 0x140020040ULL);
+    ASSERT_TRUE(next_page->next_cursor);
+
+    const auto final_page = reference_query.page_from_range(range, next_page->next_cursor, 2U);
+    ASSERT_TRUE(final_page) << (final_page ? "" : final_page.error().message);
+    ASSERT_EQ(final_page->references.size(), 1U);
+    EXPECT_EQ(final_page->references.front().source.offset, 0x140020060ULL);
+    EXPECT_FALSE(final_page->next_cursor);
+}
+
 /// Verifies edge queries filter high-fan-in data references in SQLite before ranking control-flow rows.
 TEST(RuntimeInfrastructureTest, SqliteControlFlowReferencePagesExcludeDataRowsBeforeRanking) {
     const auto directory = temporary_project_path("listing-control-flow-reference-filter");
@@ -3736,6 +3809,61 @@ TEST(RuntimeInfrastructureTest, SqliteAddressScopedSymbolHydrationUsesBoundedEve
         EXPECT_EQ(read_count(read_spans[0]),
                   static_cast<std::int64_t>(core::contracts::maximum_event_read_batch_event_count));
         EXPECT_EQ(read_count(read_spans[1]), 4);
+    }
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Confirms address ownership skips labels without a C++ definition and permits interior offsets beyond object size.
+TEST(RuntimeInfrastructureTest, SqliteNearestGeneratedGlobalLookupUsesIdentityAndIndexedAddressOrder) {
+    const auto directory = temporary_project_path("sqlite-nearest-generated-global");
+    {
+        const core::ProjectId project{"sqlite-nearest-generated-global-project"};
+        const core::CorrelationId correlation{"sqlite-nearest-generated-global-correlation"};
+        auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+        ASSERT_TRUE(log) << (log ? "" : log.error().message);
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+        core::Symbol owner;
+        owner.id = core::EntityId{"global.owner"};
+        owner.name = "engine_state";
+        owner.kind = core::SymbolKind::data;
+        owner.source = core::SymbolSource::analysis;
+        owner.address = core::Address{core::AddressSpaceId{"ram"}, 0x140010000U};
+        core::Symbol closer_label;
+        closer_label.id = core::EntityId{"label.not_global"};
+        closer_label.name = "__xmm_import_label";
+        closer_label.kind = core::SymbolKind::data;
+        closer_label.source = core::SymbolSource::import;
+        closer_label.address = core::Address{core::AddressSpaceId{"ram"}, 0x140010100U};
+        core::GeneratedSourceFile source_file;
+        source_file.id = "globals/default.cpp";
+        source_file.relative_path = "globals/default.cpp";
+        source_file.kind = core::GeneratedSourceFileKind::implementation;
+        source_file.revision = 1U;
+        source_file.members = {{core::GeneratedSourceEntityKind::global, owner.id.value(),
+                                core::GeneratedSourceEntityRole::definition}};
+        const std::array drafts{
+            core::events::symbol_state_changed(project, owner, correlation),
+            core::events::symbol_state_changed(project, closer_label, correlation),
+            core::events::generated_source_file_state_changed(project, source_file, correlation, true)};
+        const auto committed = coordinator.commit(project, drafts);
+        ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
+        const auto snapshot = projection->pinned_snapshot();
+        ASSERT_NE(snapshot, nullptr);
+        const std::array targets{core::Address{core::AddressSpaceId{"ram"}, 0x140010500U}};
+        const auto selected = snapshot->nearest_generated_global_symbols_at_or_before(targets);
+        ASSERT_TRUE(selected) << (selected ? "" : selected.error().message);
+        ASSERT_EQ(selected->size(), 1U);
+        EXPECT_EQ(selected->front().id, owner.id);
+        ASSERT_TRUE(selected->front().address);
+        EXPECT_EQ(selected->front().address->offset, 0x140010000U);
     }
     std::error_code error;
     std::filesystem::remove_all(directory, error);

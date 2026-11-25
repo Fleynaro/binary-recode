@@ -3,26 +3,29 @@ target_sources(recode_source_materialization PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
     FILES
-        src/generated_global_symbol.cppm
-        src/type_rendering.cppm
-        src/text_builder.cppm
-        src/source_text_rewriter.cppm
-        src/structure_method_planner.cppm
-        src/source_map_builder.cppm
-        src/function_source_map_builder.cppm
-        src/function_signature_recovery.cppm
-        src/generated_source_layout_scanner.cppm
-        src/type_dependency_closure.cppm
-        src/global_symbol_merger.cppm
-        src/global_symbol_resolver.cppm
-        src/global_symbol_policy.cppm
-        src/global_shard_ownership.cppm
-        src/global_shard_planner.cppm
-        src/global_source_map_builder.cppm
-        src/global_initializer_planner.cppm
-        src/high_pcode_projector.cppm
-        src/materialization_service.cppm
-        src/source_materialization.cppm
+        src/cpp/generated_global_symbol.cppm
+        src/cpp/type_rendering.cppm
+        src/cpp/text_builder.cppm
+        src/cpp/source_text_rewriter.cppm
+        src/cpp/structure_method_planner.cppm
+        src/cpp/source_map_builder.cppm
+        src/cpp/function_source_map_builder.cppm
+        src/cpp/function_signature_recovery.cppm
+        src/cpp/generated_source_layout_scanner.cppm
+        src/cpp/type_dependency_closure.cppm
+        src/cpp/global_symbol_merger.cppm
+        src/cpp/global_symbol_resolver.cppm
+        src/cpp/global_symbol_policy.cppm
+        src/cpp/global_shard_ownership.cppm
+        src/cpp/global_shard_planner.cppm
+        src/cpp/global_source_map_builder.cppm
+        src/cpp/global_initializer_planner.cppm
+        src/cpp/high_pcode_projector.cppm
+        src/cpp/materialization_service.cppm
+        src/cpp/source_materialization.cppm
+        src/masm/masm_materialization.cppm
+        src/masm/data_section_materialization.cppm
+        src/masm/msvc_name_mangler.cppm
 )
 add_library(ReCode::SourceMaterialization ALIAS recode_source_materialization)
 target_link_libraries(recode_source_materialization PUBLIC ReCode::Core)
@@ -51,6 +54,8 @@ if(BUILD_TESTING)
               tests/global_shard_planner_tests.cppm
               tests/global_initializer_planner_tests.cppm
               tests/materialization_service_tests.cppm
+              tests/masm/masm_materialization_tests.cppm
+              tests/masm/data_section_materialization_tests.cppm
     )
     target_link_libraries(source_materialization_tests PRIVATE
         ReCode::SourceMaterialization

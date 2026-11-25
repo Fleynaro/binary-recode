@@ -342,6 +342,19 @@ public:
             [&](const SqliteReferenceQuery& reader) { return reader.page("source", source, offset, limit); });
     }
 
+    /// Reads one bounded keyset page of references starting inside an inclusive address range.
+    /// @param range Inclusive address interval, typically one initialized image section.
+    /// @param after Optional last-row cursor returned from the preceding page.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Bounded rows and a next-page cursor, or the first validation, SQL, or decoding error.
+    [[nodiscard]] core::Result<core::ReferenceRangePage>
+    page_from_range(const core::AddressRange& range, std::optional<core::ReferenceRangeCursor> after,
+                    std::size_t limit) const {
+        return with_reader([&](const SqliteReferenceQuery& reader) {
+            return reader.page_from_range_internal(range, after, limit);
+        });
+    }
+
     /// Reads a bounded target-indexed page in event sequence and event payload order.
     /// @param target Exact target address whose incoming rows are requested.
     /// @param offset Zero-based offset within the matching reference set.
@@ -403,6 +416,83 @@ public:
     }
 
 private:
+    /// Reads an address-range page after an opaque event-order cursor without rescanning prior pages.
+    [[nodiscard]] core::Result<core::ReferenceRangePage>
+    page_from_range_internal(const core::AddressRange& range,
+                             const std::optional<core::ReferenceRangeCursor>& after,
+                             std::size_t limit) const {
+        constexpr std::size_t maximum_page_size{8192U};
+        if (range.start.space.empty() || range.start.space != range.end.space ||
+            range.end.offset < range.start.offset || limit == 0U || limit > maximum_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Reference range page requires a valid range and 1 through 8,192 rows"));
+        if (after && (after->source.space != range.start.space || after->source.offset < range.start.offset ||
+                      after->source.offset > range.end.offset || after->entity_id.value().empty()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Reference range cursor is outside the requested address range"));
+        const auto space_id = lookup_reference_address_space_id(*connection_, range.start.space.name());
+        if (!space_id)
+            return std::unexpected(space_id.error());
+        if (!*space_id)
+            return core::ReferenceRangePage{};
+
+        std::vector<SqliteParameter> values{
+            **space_id,
+            packed_reference_address_key(range.start.offset),
+            packed_reference_address_key(range.end.offset),
+            std::to_string(std::to_underlying(core::ReferenceKind::fallthrough))};
+        std::string cursor_predicate;
+        if (after) {
+            cursor_predicate =
+                "AND (r.source_address_key,r.order_sequence,r.order_index,r.entity_id) > "
+                "(?,CAST(? AS INTEGER),CAST(? AS INTEGER),?) ";
+            values.push_back(packed_reference_address_key(after->source.offset));
+            values.push_back(std::to_string(after->order_sequence));
+            values.push_back(std::to_string(after->order_index));
+            values.push_back(after->entity_id.value());
+        }
+        values.push_back(std::to_string(limit + 1U));
+        const auto rows = connection_->query_parameter_rows(
+            "SELECT " + std::string{reference_query_detail::reference_columns()} +
+                ",r.order_sequence,r.order_index "
+                " FROM references_projection AS r INDEXED BY references_projection_source_key "
+                "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+                "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
+                "WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id FROM reference_scope_heads AS h WHERE "
+                "h.producer_id=r.producer_id AND h.resource_scope=r.resource_scope)) AND r.source_space_id=? "
+                "AND r.source_address_key BETWEEN ? AND ? AND (r.kind<>? OR r.origin='user_defined') " +
+                cursor_predicate +
+                "ORDER BY r.source_address_key,r.order_sequence,r.order_index,r.entity_id LIMIT ?;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        core::ReferenceRangePage result;
+        const bool has_more = rows->size() > limit;
+        const auto selected_size = std::min(rows->size(), limit);
+        result.references.reserve(selected_size);
+        for (std::size_t index{}; index < selected_size; ++index) {
+            const auto& row = (*rows)[index];
+            if (row.size() < 31U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "SQLite reference range page returned an invalid row shape"));
+            auto decoded = reference_query_detail::decode_reference(row);
+            if (!decoded)
+                return std::unexpected(decoded.error());
+            result.references.push_back(std::move(*decoded));
+        }
+        if (has_more) {
+            const auto& last_row = (*rows)[selected_size - 1U];
+            const auto order_sequence = reference_query_detail::parse_unsigned(last_row[29U], "event sequence");
+            const auto order_index = reference_query_detail::parse_unsigned(last_row[30U], "event row order");
+            if (!order_sequence || !order_index)
+                return std::unexpected(!order_sequence ? order_sequence.error() : order_index.error());
+            const auto& last_reference = result.references.back();
+            result.next_cursor = core::ReferenceRangeCursor{last_reference.source, *order_sequence, *order_index,
+                                                            last_reference.id};
+        }
+        return result;
+    }
+
     /// Runs one logical lookup on an isolated live reader or an already-pinned immutable snapshot.
     /// @param operation Query operation that consumes the reader only for the duration of this call.
     /// @return Query result, or a connection, checkpoint, or transaction diagnostic.

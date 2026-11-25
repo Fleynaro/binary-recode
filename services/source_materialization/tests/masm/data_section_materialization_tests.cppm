@@ -1,0 +1,611 @@
+// Module purpose: Covers bounded, deterministic MASM rendering for complete original data-like sections.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.masm_data_sections;
+
+import recode.core;
+import recode.source_materialization.masm.data_sections;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace data_sections = recode::source_materialization::masm::data_sections;
+
+TEST(MasmDataSectionMaterialization, MatchesReferenceFieldsUsingTheirEncodedWidth) {
+    constexpr std::uint64_t image_base{0x140000000U};
+    constexpr std::uint64_t target{0x140019000U};
+    const std::array<std::uint8_t, 8U> directory_entry{0x00U, 0x90U, 0x01U, 0x00U, 0x34U, 0x12U, 0x00U, 0x00U};
+
+    const auto encoding = data_sections::match_reference_field_encoding(directory_entry, target, image_base, 8U);
+
+    ASSERT_TRUE(encoding.has_value());
+    EXPECT_EQ(encoding->width, 4U);
+    EXPECT_EQ(encoding->encoding, data_sections::RelocationEncoding::image_relative);
+    EXPECT_FALSE(data_sections::match_reference_field_encoding(directory_entry, target, image_base + 1U, 8U));
+}
+
+TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerBytesAgree) {
+    constexpr std::uint64_t image_base{0x140000000U};
+    constexpr std::uint64_t target{0x140019000U};
+    const std::array<std::uint8_t, 8U> pointer_bytes{0x00U, 0x90U, 0x01U, 0x40U, 0x01U, 0x00U, 0x00U, 0x00U};
+
+    const auto encoding = data_sections::match_reference_field_encoding(pointer_bytes, target, image_base, 8U);
+
+    ASSERT_TRUE(encoding.has_value());
+    EXPECT_EQ(encoding->width, 8U);
+    EXPECT_EQ(encoding->encoding, data_sections::RelocationEncoding::pointer);
+    EXPECT_FALSE(
+        data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target, image_base, 8U));
+}
+
+TEST(MasmDataSectionMaterialization, OverlaysGlobalLabelsOnOriginalBytesWithoutChangingLayout) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140020000U};
+    input.original_bytes = {0x11U, 0x22U, 0x33U, 0x44U, 0x01U, 0x00U, 0x00U, 0x00U};
+    input.symbols.push_back({4U, "?g_first@@3HA", data_sections::SymbolKind::global, "g_first"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relative_path, "asm/data.asm");
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_NE(output->content.find("READ WRITE ALIAS(\".data\") 'DATA'"), std::string::npos);
+    EXPECT_NE(output->content.find(
+                  "\n\nPUBLIC ?g_first@@3HA\n; global g_first (type unavailable)\n?g_first@@3HA LABEL BYTE\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 11h,22h,33h,44h ; Address: 0x140020000\n"), std::string::npos);
+    EXPECT_NE(output->content.find("?g_first@@3HA LABEL BYTE\n"
+                                   "CHECK_OFFSET recode_data_start, 4h\nDB 1h,0h,0h,0h ; Address: 0x140020004\n"
+                                   "CHECK_OFFSET recode_data_start, 8h\nrecode_data_end LABEL BYTE\n"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("#include"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, EmitsAssemblyTimeChecksForSymbolsStorageAndSectionExtent) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140025000U};
+    input.original_bytes = {0x11U, 0x22U, 0x33U, 0x44U, 0x01U, 0x00U, 0x00U, 0x00U};
+    input.symbols.push_back({4U, "?g_checked@@3HA", data_sections::SymbolKind::global, "g_checked"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("CHECK_OFFSET MACRO base_label, expected_offset\n"
+                                   "    .ERRNZ (($ - base_label) - expected_offset)\n"
+                                   "ENDM\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("recode_data_start LABEL BYTE\n"
+                                   "DB 11h,22h,33h,44h ; Address: 0x140025000\n"
+                                   "\n"
+                                   "PUBLIC ?g_checked@@3HA\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("?g_checked@@3HA LABEL BYTE\n"
+                                   "CHECK_OFFSET recode_data_start, 4h\n"
+                                   "DB 1h,0h,0h,0h ; Address: 0x140025004\n"
+                                   "CHECK_OFFSET recode_data_start, 8h\n"
+                                   "recode_data_end LABEL BYTE\n"),
+              std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, RendersNestedStructuresAndArraysWithTabsWithoutMovingStorage) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040000U};
+    input.original_bytes.resize(24U);
+    for (std::size_t index{}; index < input.original_bytes.size(); ++index)
+        input.original_bytes[index] = static_cast<std::uint8_t>(index + 1U);
+
+    core::DataTypeDescriptor scalar;
+    scalar.id = "u32";
+    scalar.name = "uint32_t";
+    scalar.kind = core::DataTypeKind::unsigned_integer;
+    scalar.size = 4U;
+    core::DataTypeDescriptor coordinates;
+    coordinates.id = "coordinates";
+    coordinates.name = "coordinates";
+    coordinates.kind = core::DataTypeKind::array;
+    coordinates.element_type = scalar.id;
+    coordinates.element_count = 2U;
+    coordinates.size = 8U;
+    core::DataTypeDescriptor row;
+    row.id = "row";
+    row.name = "Row";
+    row.kind = core::DataTypeKind::structure;
+    row.size = 12U;
+    row.fields = {{"row.id", "id", scalar.id, 0U, 4U}, {"row.coordinates", "coordinates", coordinates.id, 4U, 8U}};
+    core::DataTypeDescriptor rows;
+    rows.id = "rows";
+    rows.name = "Rows";
+    rows.kind = core::DataTypeKind::array;
+    rows.element_type = row.id;
+    rows.element_count = 2U;
+    rows.size = 24U;
+    const std::array types{scalar, coordinates, row, rows};
+    input.data_types = types;
+    input.symbols.push_back(
+        {0U, "?g_rows@@3URows@@A", data_sections::SymbolKind::global, "g_rows", rows.id, rows.size});
+    input.relocations.push_back({4U, 4U, data_sections::RelocationEncoding::image_relative, "?callback@@YAXXZ",
+                                 data_sections::SymbolKind::function, "callback", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; Row g_rows[2] (24 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("\t; [0] : Row\n\t\t; + id : uint32_t\n"), std::string::npos);
+    EXPECT_NE(output->content.find("\t\t; + coordinates : uint32_t[2]\n\t\t\t; [0] : uint32_t\n"), std::string::npos);
+    EXPECT_EQ(output->content.find(": unknown"), std::string::npos);
+    EXPECT_NE(output->content.find("?g_rows@@3URows@@A LABEL BYTE\n\t; [0] : Row\n"), std::string::npos);
+    EXPECT_NE(output->content.find("\t\t\t; [0] : uint32_t\n\t\t\t; Reference: callback\n"
+                                   "\t\t\tDD IMAGEREL ?callback@@YAXXZ ; Address: 0x140040004\n"
+                                   "\t\t\tCHECK_OFFSET recode_rdata_start, 8h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rdata_start, 18h\n\nrecode_rdata_end LABEL BYTE\n"),
+              std::string::npos);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size() - 4U);
+}
+
+TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSectionBytes) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040100U};
+    input.original_bytes = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    core::DataTypeDescriptor scalar;
+    scalar.id = "u32";
+    scalar.name = "uint32_t";
+    scalar.kind = core::DataTypeKind::unsigned_integer;
+    scalar.size = 4U;
+    input.data_types = std::span{&scalar, 1U};
+    input.symbols.push_back({0U, "?g_value@@3KA", data_sections::SymbolKind::global, "g_value", scalar.id, 8U});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("recode_data_start LABEL BYTE\n\nPUBLIC ?g_value@@3KA\n"), std::string::npos);
+    EXPECT_NE(output->content.find("?g_value@@3KA LABEL BYTE\nDB 1h,2h,3h,4h ; Address: 0x140040100\n"
+                                   "CHECK_OFFSET recode_data_start, 4h\n\n"
+                                   "DB 5h,6h,7h,8h ; Address: 0x140040104\n"),
+              std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, UsesDeclaredTypedefSizeInGlobalLabelComment) {
+    data_sections::Input input;
+    input.section_name = ".rsrc";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041200U};
+    input.original_bytes.resize(16U, 0U);
+
+    core::DataTypeDescriptor base;
+    base.id = "resource_payload";
+    base.name = "ResourcePayloadBase";
+    base.kind = core::DataTypeKind::unknown;
+
+    core::DataTypeDescriptor resource;
+    resource.id = "dialog_resource";
+    resource.name = "DialogResource";
+    resource.kind = core::DataTypeKind::typedef_type;
+    resource.element_type = base.id;
+    resource.size = 12U;
+    const std::array types{base, resource};
+    input.data_types = types;
+    input.symbols.push_back({0U, "?Rsrc_Dialog_c9_409@@3PAEA", data_sections::SymbolKind::global,
+                             "Rsrc_Dialog_c9_409", resource.id});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; DialogResource Rsrc_Dialog_c9_409 (12 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\nDB "), std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 0Ch\n\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, ShowsInferredSpanForGlobalWithoutRecoveredSize) {
+    data_sections::Input input;
+    input.section_name = ".rsrc";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041300U};
+    input.original_bytes.resize(16U, 0U);
+
+    core::DataTypeDescriptor resource;
+    resource.id = "dialog_resource";
+    resource.name = "DialogResource";
+    resource.kind = core::DataTypeKind::unknown;
+    input.data_types = std::span{&resource, 1U};
+    input.symbols.push_back({0U, "?Rsrc_Dialog_c9_409@@3PAEA", data_sections::SymbolKind::global,
+                             "Rsrc_Dialog_c9_409", resource.id});
+    input.symbols.push_back({12U, "?next_resource@@3PAEA", data_sections::SymbolKind::global, "next_resource"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; DialogResource Rsrc_Dialog_c9_409 (12 bytes, inferred to next global label)\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\nDB "), std::string::npos);
+    EXPECT_EQ(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\n"
+                                   "CHECK_OFFSET recode_rsrc_start, 0h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 0Ch\n\nPUBLIC ?next_resource@@3PAEA\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 10h\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, SeparatesRawBytesAfterSymbolicRelocations) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040200U};
+    input.original_bytes = {0U, 0U, 0U, 0U, 0x11U, 0x22U, 0x33U, 0x44U};
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative, "?target@@3HA",
+                                 data_sections::SymbolKind::global, "target", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DD IMAGEREL ?target@@3HA ; Address: 0x140040200\n"
+                                   "CHECK_OFFSET recode_rdata_start, 4h\n\n"
+                                   "DB 11h,22h,33h,44h ; Address: 0x140040204\n"),
+              std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, UsesCxxStyleCommentsForStructsAndDistinguishesFunctions) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041000U};
+    input.original_bytes.resize(16U, 0U);
+    core::DataTypeDescriptor node;
+    node.id = "node";
+    node.name = "SnapshotLinkNode";
+    node.namespace_name = "snapshot";
+    node.kind = core::DataTypeKind::structure;
+    node.size = 8U;
+    core::DataTypeDescriptor function_type;
+    function_type.id = "tick_signature";
+    function_type.name = "uint32_t()";
+    function_type.kind = core::DataTypeKind::function_definition;
+    const std::array types{node, function_type};
+    input.data_types = types;
+    input.symbols.push_back({0U, "?retarget_old@snapshot@@3U", data_sections::SymbolKind::global,
+                             "snapshot::retarget_old", node.id, node.size});
+    input.symbols.push_back(
+        {8U, "?tick@snapshot@@YAIXZ", data_sections::SymbolKind::function, "snapshot::tick", function_type.id, 0U});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; struct snapshot::retarget_old (8 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; function snapshot::tick : uint32_t()\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("Global/function"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, FormatsHexLiteralsWithLeadingLettersAsValidMasmNumbers) {
+    data_sections::Input input;
+    input.section_name = "Headers";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000000U};
+    input.original_bytes.resize(0xC1U, 0U);
+    input.original_bytes[0U] = 0x0EU;
+    input.original_bytes[1U] = 0x0AU;
+    input.original_bytes[2U] = 0xCAU;
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("DB 0Eh,0Ah,0CAh"), std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_Headers_start, 0C1h\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, SplitsRawByteListsIntoAssemblerSizedStatements) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000000U};
+    input.original_bytes.resize(64U);
+    for (std::size_t index{}; index < input.original_bytes.size(); ++index)
+        input.original_bytes[index] = static_cast<std::uint8_t>(index);
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    std::size_t raw_statements{};
+    std::istringstream lines{output->content};
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.starts_with("DB "))
+            continue;
+        ++raw_statements;
+        EXPECT_LE(static_cast<std::size_t>(std::ranges::count(line, ',')) + 1U, 16U) << line;
+    }
+    EXPECT_EQ(raw_statements, 4U);
+    EXPECT_NE(output->content.find(" ; Address: 0x140000010\n"), std::string::npos);
+    EXPECT_NE(output->content.find(" ; Address: 0x140000030\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, EmitsEvidenceBackedGlobalAndFunctionRelocations) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140030000U};
+    input.original_bytes.resize(16U, 0U);
+    input.symbols.push_back({8U, "?g_target@@3HA", data_sections::SymbolKind::global, "g_target"});
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?g_target@@3HA",
+                                 data_sections::SymbolKind::global, "g_target", 4});
+    input.relocations.push_back({8U, 4U, data_sections::RelocationEncoding::image_relative, "?fn_target@@YAXXZ",
+                                 data_sections::SymbolKind::function, "ns::fn_target", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->raw_byte_count, 4U);
+    EXPECT_EQ(output->relocation_count, 2U);
+    EXPECT_NE(output->content.find("EXTERN ?fn_target@@YAXXZ:PROC\n"), std::string::npos);
+    EXPECT_NE(output->content.find("\n; Reference: g_target\nDQ OFFSET ?g_target@@3HA + 4h ; Address: 0x140030000\n"
+                                   "CHECK_OFFSET recode_rdata_start, 8h\n"),
+              std::string::npos);
+    EXPECT_NE(
+        output->content.find("\n; Reference: ns::fn_target\nDD IMAGEREL ?fn_target@@YAXXZ ; Address: 0x140030008\n"
+                             "CHECK_OFFSET recode_rdata_start, 0Ch\n"),
+        std::string::npos);
+    EXPECT_NE(output->content.find("READ ALIAS(\".rdata\") 'CONST'"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsRvaAndAdjacentSizeAsSeparateFourByteFields) {
+    data_sections::Input input;
+    input.section_name = "Headers";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140000198U};
+    input.original_bytes = {0x00U, 0x90U, 0x01U, 0x00U, 0x34U, 0x12U, 0x00U, 0x00U};
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative, "?export_directory@@3HA",
+                                 data_sections::SymbolKind::global, "export_directory", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find(
+                  "\n; Reference: export_directory\nDD IMAGEREL ?export_directory@@3HA ; Address: 0x140000198\n"
+                  "CHECK_OFFSET recode_Headers_start, 4h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 34h,12h,0h,0h ; Address: 0x14000019C\n"), std::string::npos) << output->content;
+    EXPECT_EQ(output->content.find("DQ OFFSET ?export_directory@@3HA"), std::string::npos);
+    EXPECT_EQ(output->raw_byte_count, 4U);
+    EXPECT_EQ(output->relocation_count, 1U);
+}
+
+TEST(MasmDataSectionMaterialization, EmitsFourByteFunctionRvaAsImageRelativeAddress) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
+    input.original_bytes = {0x50U, 0x11U, 0x00U, 0x00U, 0x77U, 0x11U, 0x00U, 0x00U, 0x64U, 0x11U, 0x00U, 0x00U};
+    input.relocations.push_back({0U, 4U, data_sections::RelocationEncoding::image_relative, "?recursive_score@@YAHH@Z",
+                                 data_sections::SymbolKind::function, "recursive_score", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find(
+                  "\n; Reference: recursive_score\nDD IMAGEREL ?recursive_score@@YAHH@Z ; Address: 0x140019000\n"
+                  "CHECK_OFFSET recode_rdata_start, 4h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 77h,11h,0h,0h,64h,11h,0h,0h ; Address: 0x140019004\n"), std::string::npos);
+    EXPECT_EQ(output->raw_byte_count, 8U);
+    EXPECT_EQ(output->relocation_count, 1U);
+}
+
+TEST(MasmDataSectionMaterialization, AnnotatesUnresolvedReferenceFieldsForAnySection) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140019000U};
+    input.original_bytes = {0x50U, 0x11U, 0x00U, 0x00U, 0x77U, 0x11U, 0x00U, 0x00U, 0x64U, 0x11U, 0x00U, 0x00U};
+    input.unresolved_reference_fields.push_back(
+        {0U, 4U, "Function pointer to recursive_score; source declaration is not materialized"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; Function pointer to recursive_score; source declaration is not materialized; "
+                                   "original bytes retained.\n"
+                                   "DB 50h,11h,0h,0h ; Address: 0x140019000\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 77h,11h,0h,0h,64h,11h,0h,0h ; Address: 0x140019004\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsImportedIatBytesAndAddsConciseEnglishComment) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x140040000U};
+    input.original_bytes = {0x01U, 0x02U, 0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U,
+                            0x70U, 0x80U, 0x90U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U};
+    input.import_slots.push_back({2U, 8U, "kernel32.dll", "GetTickCount"});
+    input.relocations.push_back({2U, 8U, data_sections::RelocationEncoding::pointer, "__imp_GetTickCount",
+                                 data_sections::SymbolKind::function, "GetTickCount", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    EXPECT_NE(output->content.find("; IAT slot for imported API: kernel32.dll!GetTickCount; original bytes retained."),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 10h,20h,30h,40h,50h,60h,70h,80h,90h,5h,6h,7h,8h,9h ; Address: 0x140040002"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN __imp_GetTickCount"), std::string::npos);
+    EXPECT_EQ(output->content.find("PUBLIC __imp_GetTickCount"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, RetainsBytesAndReportsOverlappingRelocations) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140050000U};
+    input.original_bytes.resize(16U, 0xCCU);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?first@@3HA",
+                                 data_sections::SymbolKind::global, "first", 0});
+    input.relocations.push_back({4U, 8U, data_sections::RelocationEncoding::pointer, "?second@@3HA",
+                                 data_sections::SymbolKind::global, "second", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relocation_count, 1U);
+    ASSERT_EQ(output->diagnostics.size(), 1U);
+    EXPECT_NE(output->diagnostics.front().find("Overlapping relocation"), std::string::npos);
+    EXPECT_NE(output->content.find("DB 8 DUP (0CCh) ; Address: 0x140050008"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, KeepsOriginalBytesWhenALabelFallsInsideRelocationStorage) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140055000U};
+    input.original_bytes = {0x10U, 0x11U, 0x12U, 0x13U, 0x20U, 0x21U, 0x22U, 0x23U,
+                            0x30U, 0x31U, 0x32U, 0x33U, 0x40U, 0x41U, 0x42U, 0x43U};
+    input.symbols.push_back({4U, "?g_inner@@3HA", data_sections::SymbolKind::global, "g_inner"});
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?g_target@@3HA",
+                                 data_sections::SymbolKind::global, "g_target", 0});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relocation_count, 0U);
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    ASSERT_EQ(output->diagnostics.size(), 1U);
+    EXPECT_NE(output->diagnostics.front().find("Symbol label inside relocation"), std::string::npos);
+    EXPECT_EQ(output->content.find("DQ OFFSET ?g_target@@3HA"), std::string::npos);
+    EXPECT_NE(output->content.find("?g_inner@@3HA LABEL BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("DB 10h,11h,12h,13h ; Address: 0x140055000\n"), std::string::npos);
+    EXPECT_NE(output->content.find("; Address: 0x140055004"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, RenderingIsDeterministicForUnorderedEquivalentFacts) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140060000U};
+    input.original_bytes.resize(32U, 0U);
+    input.symbols = {{16U, "?g_b@@3HA", data_sections::SymbolKind::global, "g_b"},
+                     {4U, "?g_a@@3HA", data_sections::SymbolKind::global, "g_a"}};
+    auto shuffled = input;
+    std::ranges::reverse(shuffled.symbols);
+
+    const auto first = data_sections::MaterializationService{}.materialize(input);
+    const auto second = data_sections::MaterializationService{}.materialize(shuffled);
+
+    ASSERT_TRUE(first) << first.error().message;
+    ASSERT_TRUE(second) << second.error().message;
+    EXPECT_EQ(first->content, second->content);
+}
+
+TEST(MasmDataSectionMaterialization, PlacesOriginalAddressImmediatelyBeforeEveryStorageDirective) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.kind = data_sections::SectionKind::read_only;
+    input.start = {core::AddressSpaceId{"ram"}, 0x1400A0000U};
+    input.original_bytes.resize(96U, 0x5AU);
+    input.symbols.push_back({24U, "?g_overlay@@3HA", data_sections::SymbolKind::global, "g_overlay"});
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?g_target@@3HA",
+                                 data_sections::SymbolKind::global, "g_target", 0});
+    input.relocations.push_back({40U, 4U, data_sections::RelocationEncoding::image_relative, "?fn_target@@YAXXZ",
+                                 data_sections::SymbolKind::function, "fn_target", 0});
+    input.import_slots.push_back({64U, 8U, "kernel32.dll", "GetTickCount"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    std::string previous_line;
+    std::size_t storage_directive_count{};
+    std::istringstream lines{output->content};
+    for (std::string line; std::getline(lines, line); previous_line = line) {
+        if (!line.starts_with("DB ") && !line.starts_with("DD ") && !line.starts_with("DQ "))
+            continue;
+        EXPECT_NE(line.find(" ; Address: 0x"), std::string::npos) << line;
+        ++storage_directive_count;
+    }
+    EXPECT_GE(storage_directive_count, 4U);
+}
+
+TEST(MasmDataSectionMaterialization, HandlesTensOfThousandsOfGlobalLabelsInOneSection) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140070000U};
+    constexpr std::size_t symbol_count{20000U};
+    input.original_bytes.resize(symbol_count * 16U, 0U);
+    input.symbols.reserve(symbol_count);
+    for (std::size_t index{}; index < symbol_count; ++index)
+        input.symbols.push_back({static_cast<std::uint64_t>(index * 16U),
+                                 "?g_" + std::to_string(index) + "@@3HA",
+                                 data_sections::SymbolKind::global,
+                                 {}});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->raw_byte_count, input.original_bytes.size());
+    const auto first = output->content.find("PUBLIC ?g_0@@3HA");
+    const auto last = output->content.find("PUBLIC ?g_19999@@3HA");
+    ASSERT_NE(first, std::string::npos);
+    ASSERT_NE(last, std::string::npos);
+    EXPECT_LT(first, last);
+}
+
+TEST(MasmDataSectionMaterialization, StopsAppendingBeforeTheOutputBudgetIsExceeded) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140080000U};
+    input.original_bytes.resize(4096U, 0xABU);
+    input.maximum_output_bytes = 128U;
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_FALSE(output);
+    EXPECT_EQ(output.error().code, core::DiagnosticCode::resource_unavailable);
+    EXPECT_NE(output.error().message.find("output exceeds its per-file byte budget"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, StreamsThroughBoundedWindowsAndCompressesRepeatedBytes) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140090000U};
+    input.original_bytes.resize(128U * 1024U, 0U);
+    std::ranges::fill(input.original_bytes.begin() + 32U, input.original_bytes.begin() + 64U, 0xA5U);
+    input.original_bytes[64U] = 0xFFU;
+    input.original_bytes[65U] = 0x10U;
+
+    const auto in_memory = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(in_memory) << in_memory.error().message;
+
+    auto stream_input = input;
+    stream_input.section_size = input.original_bytes.size();
+    stream_input.original_bytes.clear();
+    std::size_t largest_read{};
+    std::size_t sink_calls{};
+    std::string streamed_text;
+    const data_sections::ByteReader read_bytes = [&](std::uint64_t offset,
+                                                     std::span<std::uint8_t> destination) -> core::Result<void> {
+        largest_read = std::max(largest_read, destination.size());
+        if (offset > input.original_bytes.size() || destination.size() > input.original_bytes.size() - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "out of range"));
+        std::ranges::copy(std::span<const std::uint8_t>{input.original_bytes}.subspan(static_cast<std::size_t>(offset),
+                                                                                      destination.size()),
+                          destination.begin());
+        return {};
+    };
+    const data_sections::TextSink write_text = [&](std::string_view fragment) {
+        ++sink_calls;
+        streamed_text.append(fragment);
+        return true;
+    };
+
+    const auto streamed = data_sections::MaterializationService{}.materialize_to(stream_input, read_bytes, write_text);
+
+    ASSERT_TRUE(streamed);
+    EXPECT_EQ(streamed->output_byte_count, streamed_text.size());
+    EXPECT_EQ(streamed_text, in_memory->content);
+    EXPECT_LE(largest_read, 64U * 1024U);
+    EXPECT_LT(sink_calls, 32U);
+    EXPECT_NE(streamed_text.find("DB 32 DUP (0h) ; Address: 0x140090000"), std::string::npos);
+    EXPECT_NE(streamed_text.find("DB 32 DUP (0A5h) ; Address: 0x140090020"), std::string::npos);
+    EXPECT_NE(streamed_text.find("DB 0FFh,10h ; Address: 0x140090040"), std::string::npos);
+}
+
+} // namespace recode::services::source_materialization::tests

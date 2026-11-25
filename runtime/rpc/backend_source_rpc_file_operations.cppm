@@ -409,6 +409,7 @@ struct GeneratedSourceMemberMove final {
          {"absolutePath",
           (std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / path).generic_string()},
          {"kind", value.kind == core::GeneratedSourceFileKind::header ? "header" : "implementation"},
+         {"generateMasm", core::generated_source_file_generates_masm(value)},
          {"orderMode", value.order_mode == core::GeneratedSourceOrderMode::automatic ? "automatic" : "manual"},
          {"sortKey", value.sort_key},
          {"groupByNamespace", value.group_by_namespace},
@@ -504,6 +505,13 @@ struct GeneratedSourceMemberMove final {
         if (!expected->is_number() || expected->integer() < 0 ||
             static_cast<std::uint64_t>(expected->integer()) != file.revision)
             throw RpcError{-32602, "Stale generated source layout revision for " + id};
+    }
+    if (const auto* generate_masm = params.find("generateMasm"); generate_masm != nullptr) {
+        if (!generate_masm->is_boolean())
+            throw RpcError{-32602, "generateMasm must be a boolean"};
+        if (file.kind != core::GeneratedSourceFileKind::implementation && generate_masm->boolean())
+            throw RpcError{-32602, "MASM companion generation is available only for .cpp files"};
+        file.generate_masm = generate_masm->boolean();
     }
     if (const auto* order_mode = params.find("orderMode"); order_mode != nullptr) {
         if (!order_mode->is_string() || (order_mode->string() != "automatic" && order_mode->string() != "manual"))
@@ -647,7 +655,23 @@ struct GeneratedSourceMemberMove final {
         }
         return changes;
     };
+    std::optional<std::string> disabled_masm_companion_path;
+    bool disabled_masm_companion_existed{};
     if (updated_file->has_value()) {
+        const auto& layout = updated_file->value();
+        if (layout.kind == core::GeneratedSourceFileKind::implementation &&
+            !core::generated_source_file_generates_masm(layout)) {
+            auto companion = std::filesystem::path{layout.relative_path};
+            companion.replace_extension(".asm");
+            disabled_masm_companion_path = companion.generic_string();
+            const auto absolute_companion = std::filesystem::path{context_.project_state.descriptor.rootPath} /
+                                            "recode" / companion;
+            std::error_code exists_error;
+            disabled_masm_companion_existed = std::filesystem::exists(absolute_companion, exists_error);
+            if (exists_error)
+                throw RpcError{-32001, "Unable to inspect the MASM companion before disabling it: " +
+                                           exists_error.message()};
+        }
         auto published = publish_layout(updated_file->value());
         changed_files = std::move(published.changed_files);
         removed_files = std::move(published.removed_files);
@@ -663,6 +687,17 @@ struct GeneratedSourceMemberMove final {
         append_paths(changed_files, published.changed_files);
         append_paths(removed_files, published.removed_files);
         append_paths(invalidated_files, published.invalidated_files);
+    }
+    if (disabled_masm_companion_path) {
+        auto relative = std::filesystem::path{*disabled_masm_companion_path};
+        const auto absolute = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / relative;
+        const bool removed = source::GeneratedSourceRepository::remove_generated_file(absolute);
+        if (removed || disabled_masm_companion_existed) {
+            if (std::ranges::find(removed_files, *disabled_masm_companion_path) == removed_files.end())
+                removed_files.push_back(*disabled_masm_companion_path);
+            if (std::ranges::find(invalidated_files, *disabled_masm_companion_path) == invalidated_files.end())
+                invalidated_files.push_back(*disabled_masm_companion_path);
+        }
     }
     for (const auto& [owner_id, relative_path] : removed_owner_paths) {
         static_cast<void>(owner_id);

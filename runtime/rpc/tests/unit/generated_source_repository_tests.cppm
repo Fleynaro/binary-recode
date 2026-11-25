@@ -662,5 +662,67 @@ TEST(RuntimeRpcGeneratedSourceRepository, PublishesFilesAndReportsFilesystemFail
     std::filesystem::remove_all(root, error);
     EXPECT_FALSE(error) << error.message();
 }
+
+/// Verifies streamed publication keeps only fixed-size comparison buffers and preserves the old artifact on failure.
+TEST(RuntimeRpcGeneratedSourceRepository, PublishesGeneratedFilesFromABoundedStream) {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("recode-generated-stream-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto path = root / "recode" / "asm" / "rdata.asm";
+    constexpr std::string_view first{"OPTION CASEMAP:NONE\n.data\n"};
+    constexpr std::string_view second{"DB 1024 DUP (0h)\nEND\n"};
+    std::error_code error;
+
+    source::GeneratedSourceRepository::write_generated_stream(
+        path,
+        [&](std::ostream& output) {
+            output.write(first.data(), static_cast<std::streamsize>(first.size()));
+            output.write(second.data(), static_cast<std::streamsize>(second.size()));
+        },
+        error);
+    ASSERT_FALSE(error) << error.message();
+    {
+        std::ifstream input(path, std::ios::binary);
+        ASSERT_TRUE(input);
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        EXPECT_EQ(contents, std::string{first} + std::string{second});
+    }
+
+    // Identical large-file candidates take the fixed-buffer compare path and retain the generated-readonly mode.
+    source::GeneratedSourceRepository::write_generated_stream(
+        path,
+        [&](std::ostream& output) {
+            output.write(first.data(), static_cast<std::streamsize>(first.size()));
+            output.write(second.data(), static_cast<std::streamsize>(second.size()));
+        },
+        error);
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
+              std::filesystem::perms::none);
+    ASSERT_FALSE(error) << error.message();
+
+    try {
+        source::GeneratedSourceRepository::write_generated_stream(
+            path, [](std::ostream& output) {
+                output << "partial candidate";
+                throw RpcError{-32001, "intentional stream failure"};
+            },
+            error);
+        FAIL() << "a failed stream producer must abort publication";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+    }
+    EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+    {
+        std::ifstream input(path, std::ios::binary);
+        ASSERT_TRUE(input);
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        EXPECT_EQ(contents, std::string{first} + std::string{second});
+    }
+    const auto cleanup_error = source::GeneratedSourceRepository::remove_generated_root(root.string());
+    EXPECT_FALSE(cleanup_error.has_value()) << cleanup_error.value_or("");
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error) << error.message();
+}
 } // namespace
 } // namespace recode::runtime::rpc::tests

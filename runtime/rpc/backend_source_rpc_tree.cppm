@@ -48,6 +48,7 @@ namespace recode::runtime::rpc::service {
         span.attribute("recode.source.tree.defer_reason", "project_headers_task_queue");
         return deferred_source_tree(type_count);
     }
+
     const auto namespace_index_result = namespace_path_mapping_index(query);
     if (!namespace_index_result)
         throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_index_result.error().message};
@@ -745,7 +746,48 @@ namespace recode::runtime::rpc::service {
                 global_header_span.result("rendered");
                 span.attribute("recode.source.global_header_render_elapsed_us", render_elapsed_us);
                 return files;
-            }};
+            },
+        .global_sources_published = [this, current_source_version](
+                                        std::span<const source::SourceTreeFile> files) {
+            std::uint64_t overlay_revision{14695981039346656037ULL};
+            const auto mix_text = [&overlay_revision](std::string_view value) {
+                for (const unsigned char byte : value) {
+                    overlay_revision ^= byte;
+                    overlay_revision *= 1099511628211ULL;
+                }
+                overlay_revision ^= 0xFFU;
+                overlay_revision *= 1099511628211ULL;
+            };
+            mix_text(std::to_string(current_source_version));
+            bool has_global_definitions{};
+            for (const auto& file : files) {
+                bool has_global_declarations{};
+                for (const auto& member : file.file.members) {
+                    if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                        member.role != core::GeneratedSourceEntityRole::declaration)
+                        continue;
+                    has_global_declarations = true;
+                    has_global_definitions = true;
+                    mix_text(member.entity_id);
+                }
+                if (has_global_declarations) {
+                    mix_text(file.file.relative_path);
+                    mix_text(std::to_string(file.file.revision));
+                }
+            }
+            if (!has_global_definitions)
+                return;
+            const auto queued = context_.project_state.facade->enqueue_masm_data_section_generation(overlay_revision);
+            if (!queued) {
+                telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                          "queue_masm_data_sections_after_global_publication", queued.error());
+                return;
+            }
+            telemetry::log(telemetry::Severity::debug, "source",
+                           "Queued MASM section generation after global source publication",
+                           std::array{telemetry::Field{"recode.source.masm.section.refresh_task_count",
+                                                       static_cast<std::int64_t>(*queued)}});
+        }};
     const auto inventory_prepare_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                   std::chrono::steady_clock::now() - source_tree_started_at)
                                                   .count();
@@ -754,6 +796,7 @@ namespace recode::runtime::rpc::service {
     const auto publish_elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - publish_started_at)
             .count();
+
     const auto published_generated_header_fingerprint = source::GeneratedHeaderManifest::generated_header_tree_fingerprint(
         generated_root, project_id, current_source_version, generated_files, types);
     {

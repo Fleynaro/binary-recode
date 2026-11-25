@@ -33,6 +33,45 @@ namespace recode::runtime::rpc::tests {
 namespace {
 namespace telemetry = recode::observability::telemetry;
 
+/// Exercises real indexed section capture, MASM rendering, and atomic artifact publication through the durable queue.
+TEST_F(BackendServiceIntegrationTest, MaterializesStandaloneMasmDataSections) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    static_cast<void>(wait_for_generated_source_tree());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    const auto asm_directory = project_root_ / "recode" / "asm";
+    std::filesystem::path artifact_path;
+    std::string assembly;
+    do {
+        if (std::filesystem::is_directory(asm_directory)) {
+            for (const auto& entry : std::filesystem::directory_iterator{asm_directory}) {
+                if (entry.is_regular_file() && entry.path().filename() == "data.asm") {
+                    artifact_path = entry.path();
+                    std::ifstream artifact{artifact_path, std::ios::binary};
+                    if (artifact)
+                        assembly.assign(std::istreambuf_iterator<char>{artifact},
+                                        std::istreambuf_iterator<char>{});
+                    if (assembly.find("engine_state") != std::string::npos)
+                        break;
+                }
+            }
+        }
+        if ((!artifact_path.empty() && assembly.find("engine_state") != std::string::npos) ||
+            std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    } while (true);
+    ASSERT_FALSE(artifact_path.empty()) << "Background source-tree generation published no data-section artifact";
+    ASSERT_NE(assembly.find("engine_state"), std::string::npos)
+        << "The finalized data-section artifact omitted the fixture global after global-source publication.\n"
+        << artifact_path.string() << "\n"
+        << assembly;
+    EXPECT_NE(assembly.find("OPTION CASEMAP:NONE"), std::string::npos) << artifact_path.string();
+    EXPECT_NE(assembly.find("END\n"), std::string::npos) << artifact_path.string();
+    EXPECT_EQ(assembly.find("INCLUDE "), std::string::npos) << artifact_path.string();
+    EXPECT_EQ(assembly.find("PUBLIC __imp_"), std::string::npos) << artifact_path.string();
+}
+
 /// Verifies generated layout members expose the same fully qualified C++ name for declaration and definition files.
 TEST_F(BackendServiceIntegrationTest, GeneratedFunctionLayoutDisplaysItsQualifiedCppName) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -368,6 +407,43 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcRewritesConstructor
                                       std::istreambuf_iterator<char>{}};
     EXPECT_NE(editable_header.find("namespace engine {"), std::string::npos) << editable_header;
     EXPECT_NE(editable_header.find("namespace Ped {"), std::string::npos) << editable_header;
+}
+
+/// Verifies cross-file MASM calls use the constructor's emitted ABI, including its explicit receiver, rather
+/// than assembling a different MSVC symbol from the archived prototype stored on the reference target.
+TEST_F(BackendServiceIntegrationTest, MasmCallUsesPublishedConstructorDefinitionIdentity) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 2> pdb_targets{"engine::Ped::Ped", "engine::Entity::Entity"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto callee_id = function_id_for_pdb_name(pdb_targets[1]);
+    const auto caller_id = function_id_for_pdb_name(pdb_targets[0]);
+
+    // Publish the callee before refreshing the caller so its current generated declaration is available.
+    // The two must still occupy distinct objects for a mismatched identity to be observable.
+    for (const auto& id : {callee_id, caller_id}) {
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", id}})));
+        static_cast<void>(wait_for_function_source_files(id));
+    }
+    const auto read_companion = [&](const std::string& id) {
+        const auto tree = wait_for_function_source_files(id);
+        for (const auto& file : tree.at("files").array()) {
+            if (!source_file_has_member(file, "function", id, "definition"))
+                continue;
+            auto path = project_root_ / "recode" / file.at("relativePath").string();
+            path.replace_extension(".asm");
+            std::ifstream source{path, std::ios::binary};
+            return std::string{std::istreambuf_iterator<char>{source}, std::istreambuf_iterator<char>{}};
+        }
+        return std::string{};
+    };
+    const auto callee = read_companion(callee_id);
+    const auto caller = read_companion(caller_id);
+    const auto public_position = callee.find("PUBLIC ?Entity@Entity@engine@@");
+    ASSERT_NE(public_position, std::string::npos) << callee;
+    const auto symbol_start = public_position + std::string_view{"PUBLIC "}.size();
+    const auto identity = callee.substr(symbol_start, callee.find('\n', symbol_start) - symbol_start);
+    EXPECT_NE(caller.find("EXTERN " + identity + ":PROC\n"), std::string::npos) << caller;
+    EXPECT_NE(caller.find("CALL " + identity + '\n'), std::string::npos) << caller;
 }
 
 /// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
