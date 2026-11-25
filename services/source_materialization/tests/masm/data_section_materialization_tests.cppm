@@ -173,6 +173,62 @@ TEST(MasmDataSectionMaterialization, SeparatesTypedGlobalExtentFromFollowingSect
               std::string::npos);
 }
 
+TEST(MasmDataSectionMaterialization, UsesDeclaredTypedefSizeInGlobalLabelComment) {
+    data_sections::Input input;
+    input.section_name = ".rsrc";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041200U};
+    input.original_bytes.resize(16U, 0U);
+
+    core::DataTypeDescriptor base;
+    base.id = "resource_payload";
+    base.name = "ResourcePayloadBase";
+    base.kind = core::DataTypeKind::unknown;
+
+    core::DataTypeDescriptor resource;
+    resource.id = "dialog_resource";
+    resource.name = "DialogResource";
+    resource.kind = core::DataTypeKind::typedef_type;
+    resource.element_type = base.id;
+    resource.size = 12U;
+    const std::array types{base, resource};
+    input.data_types = types;
+    input.symbols.push_back({0U, "?Rsrc_Dialog_c9_409@@3PAEA", data_sections::SymbolKind::global,
+                             "Rsrc_Dialog_c9_409", resource.id});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; DialogResource Rsrc_Dialog_c9_409 (12 bytes)\n"), std::string::npos);
+    EXPECT_NE(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\nDB "), std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 0Ch\n\n"), std::string::npos);
+}
+
+TEST(MasmDataSectionMaterialization, ShowsInferredSpanForGlobalWithoutRecoveredSize) {
+    data_sections::Input input;
+    input.section_name = ".rsrc";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140041300U};
+    input.original_bytes.resize(16U, 0U);
+
+    core::DataTypeDescriptor resource;
+    resource.id = "dialog_resource";
+    resource.name = "DialogResource";
+    resource.kind = core::DataTypeKind::unknown;
+    input.data_types = std::span{&resource, 1U};
+    input.symbols.push_back({0U, "?Rsrc_Dialog_c9_409@@3PAEA", data_sections::SymbolKind::global,
+                             "Rsrc_Dialog_c9_409", resource.id});
+    input.symbols.push_back({12U, "?next_resource@@3PAEA", data_sections::SymbolKind::global, "next_resource"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("; DialogResource Rsrc_Dialog_c9_409 (12 bytes, inferred to next global label)\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("?Rsrc_Dialog_c9_409@@3PAEA LABEL BYTE\n"
+                                   "CHECK_OFFSET recode_rsrc_start, 0h\n"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("CHECK_OFFSET recode_rsrc_start, 10h\n"), std::string::npos);
+}
+
 TEST(MasmDataSectionMaterialization, SeparatesRawBytesAfterSymbolicRelocations) {
     data_sections::Input input;
     input.section_name = ".rdata";

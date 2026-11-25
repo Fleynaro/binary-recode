@@ -235,6 +235,15 @@ public:
             std::ranges::sort(labels, {},
                               [](const Symbol* symbol) { return std::tie(symbol->link_name, symbol->display_name); });
         }
+        std::vector<std::uint64_t> global_symbol_offsets;
+        global_symbol_offsets.reserve(symbols_at.size());
+        for (const auto& [offset, labels] : symbols_at)
+            if (std::ranges::any_of(labels, [](const Symbol* symbol) { return symbol->kind == SymbolKind::global; }))
+                global_symbol_offsets.push_back(offset);
+        const auto inferred_global_span = [&global_symbol_offsets](std::uint64_t offset) {
+            const auto next = std::ranges::upper_bound(global_symbol_offsets, offset);
+            return next == global_symbol_offsets.end() ? std::uint64_t{} : *next - offset;
+        };
 
         std::map<std::string, const core::DataTypeDescriptor*, std::less<>> types_by_id;
         for (const auto& type : input.data_types)
@@ -248,6 +257,15 @@ public:
             for (std::size_t depth{}; type && type->kind == core::DataTypeKind::typedef_type && depth < 16U; ++depth)
                 type = find_type(type->element_type);
             return type;
+        };
+        const auto global_declared_size = [&find_type, &layout_type](const Symbol& symbol) {
+            const auto* declared_type = find_type(symbol.data_type_id);
+            if (declared_type && declared_type->size != 0U)
+                return declared_type->size;
+            const auto* resolved_type = layout_type(symbol.data_type_id);
+            if (resolved_type && resolved_type->size != 0U)
+                return resolved_type->size;
+            return symbol.data_size;
         };
         const auto type_name = [&find_type](const auto& self, std::string_view id, std::size_t depth) -> std::string {
             const auto* type = find_type(id);
@@ -295,7 +313,7 @@ public:
                  root_type->kind != core::DataTypeKind::union_type && root_type->kind != core::DataTypeKind::array))
                 continue;
             const auto available = extent - symbol.offset;
-            const auto declared_size = root_type->size != 0U ? root_type->size : symbol.data_size;
+            const auto declared_size = global_declared_size(symbol);
             const auto root_size = std::min<std::uint64_t>(declared_size, available);
             if (root_size == 0U)
                 continue;
@@ -424,8 +442,7 @@ public:
             for (const auto* symbol : labels) {
                 if (symbol->kind != SymbolKind::global || offset >= extent)
                     continue;
-                const auto* type = layout_type(symbol->data_type_id);
-                const auto declared_size = type && type->size != 0U ? type->size : symbol->data_size;
+                const auto declared_size = global_declared_size(*symbol);
                 const auto bounded_size = std::min<std::uint64_t>(declared_size, extent - offset);
                 if (bounded_size != 0U)
                     global_layout_ends.emplace(offset + bounded_size);
@@ -622,32 +639,36 @@ public:
                         const auto* type = find_type(symbol->data_type_id);
                         const auto* layout = layout_type(symbol->data_type_id);
                         const auto display_type = type ? type_name(type_name, symbol->data_type_id, 0U) : "unknown";
-                        const auto display_size =
-                            layout && layout->size != 0U ? layout->size : symbol->data_size;
-                        defer_offset_check = display_size != 0U;
+                        const auto declared_size = global_declared_size(*symbol);
+                        const auto inferred_span = declared_size == 0U ? inferred_global_span(offset) : 0U;
+                        const bool inferred_size = inferred_span != 0U;
+                        const auto display_size = inferred_size ? inferred_span : declared_size;
+                        defer_offset_check = display_size != 0U && !inferred_size;
+                        const auto append_size_comment = [&assembly, display_size, inferred_size]() {
+                            if (display_size == 0U)
+                                return true;
+                            return assembly.append(" (") && assembly.append_decimal(display_size) &&
+                                   assembly.append(inferred_size ? " bytes, inferred to next global label)" : " bytes)");
+                        };
                         if (layout && (layout->kind == core::DataTypeKind::structure ||
                                        layout->kind == core::DataTypeKind::union_type)) {
                             if (!assembly.append(layout->kind == core::DataTypeKind::union_type ? "; union "
                                                                                                 : "; struct ") ||
                                 !assembly.append(
                                     safe_comment(symbol->display_name.empty() ? display_type : symbol->display_name)) ||
-                                !assembly.append(" (") || !assembly.append_decimal(display_size) ||
-                                !assembly.append(" bytes)\n"))
+                                !append_size_comment() || !assembly.append('\n'))
                                 return output_limit_error();
                         } else if (layout && layout->kind == core::DataTypeKind::array) {
                             const auto name = symbol->display_name.empty() ? "<unnamed>" : symbol->display_name;
                             const auto declaration = type_declaration(type_declaration, symbol->data_type_id, name, 0U);
                             if (!assembly.append("; ") || !assembly.append(safe_comment(declaration)) ||
-                                !assembly.append(" (") || !assembly.append_decimal(display_size) ||
-                                !assembly.append(" bytes)\n"))
+                                !append_size_comment() || !assembly.append('\n'))
                                 return output_limit_error();
                         } else if (!symbol->data_type_id.empty()) {
                             const auto name = symbol->display_name.empty() ? "<unnamed>" : symbol->display_name;
                             const auto declaration = type_declaration(type_declaration, symbol->data_type_id, name, 0U);
                             if (!assembly.append("; ") || !assembly.append(safe_comment(declaration)) ||
-                                (display_size != 0U &&
-                                 (!assembly.append(" (") || !assembly.append_decimal(display_size) ||
-                                  !assembly.append(" bytes)"))) ||
+                                !append_size_comment() ||
                                 !assembly.append('\n'))
                                 return output_limit_error();
                         } else {
@@ -657,7 +678,8 @@ public:
                                 !assembly.append(" (type unavailable") ||
                                 (display_size != 0U &&
                                  (!assembly.append(", ") || !assembly.append_decimal(display_size) ||
-                                  !assembly.append(" bytes"))) ||
+                                  !assembly.append(inferred_size ? " bytes, inferred to next global label"
+                                                                 : " bytes"))) ||
                                 !assembly.append(")\n"))
                                 return output_limit_error();
                         }
