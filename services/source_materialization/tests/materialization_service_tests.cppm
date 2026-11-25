@@ -1487,7 +1487,7 @@ TEST(SourceMaterializationService, ResolvesIntegralMembersThroughGlobalArrayPoin
                                                  .address = 0x140010000U,
                                                  .size = handle_pointer_table.size}};
     core::SourceMaterializationImportedFunctionCall use_handle{
-        "UseHandle", "KERNEL32_DLL::UseHandle", "KERNEL32.DLL", "types/libs/kernel32.h"};
+        "UseHandle", "KERNEL32_DLL::UseHandle", "KERNEL32.DLL", "libs/kernel32.h"};
     use_handle.parameter_type_spellings = {"winnt_h::HANDLE"};
     use_handle.pointer_parameters = {true};
     use_handle.typed_object_pointer_parameters = {false};
@@ -1560,7 +1560,7 @@ TEST(SourceMaterializationService, ResolvesIntegralMembersThroughPointerMemberAc
     input.functions.front().signature = signature;
 
     core::SourceMaterializationImportedFunctionCall use_address{
-        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "types/libs/kernel32.h"};
+        "UseAddress", "KERNEL32_DLL::UseAddress", "KERNEL32.DLL", "libs/kernel32.h"};
     use_address.parameter_type_spellings = {"winnt_h::PVOID", "winnt_h::PVOID"};
     use_address.pointer_parameters = {true, true};
     use_address.typed_object_pointer_parameters = {false, false};
@@ -1644,30 +1644,42 @@ TEST(SourceMaterializationService, RegeneratesFunctionHeaderFromDurableArtifactW
     EXPECT_EQ(output->files.front().source_map.front().entity_id, "function.main");
 }
 
-TEST(SourceMaterializationService, EmitsThrowingFallbackForImportedSymbolWithoutPrototype) {
+TEST(SourceMaterializationService, EmitsDllImportDeclarationWithoutSourceArtifact) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::header);
+    input.file.id = "generated-source:libs/kernel32.h";
+    input.file.relative_path = "libs/kernel32.h";
     auto function = input.functions.front();
     function.name = "EnterCriticalSection";
     function.namespace_name = "KERNEL32_DLL";
     function.external = true;
-    function.signature.reset();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.imported_void";
+    void_type.kind = core::DataTypeKind::void_type;
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    function.signature = signature;
+    input.types.push_back(void_type);
     input.functions = {function};
     input.file.members = {{core::GeneratedSourceEntityKind::function, function.key.entity.value(),
                            core::GeneratedSourceEntityRole::declaration}};
     input.decompilations.clear();
-    input.function_artifacts = {
-        {function.key.entity.value(), "void EnterCriticalSection(...)\n{\n    return;\n}\n", std::nullopt},
-    };
+    input.function_artifacts.clear();
 
     const auto output = renderer.materialize(input, {});
 
     ASSERT_TRUE(output.has_value()) << output.error().message;
     ASSERT_EQ(output->files.size(), 1U);
     EXPECT_NE(output->files.front().content.find(
-                  "inline void EnterCriticalSection(...) { throw \"No implementation for imported API "
-                  "KERNEL32_DLL::EnterCriticalSection\"; }"),
+                  "__declspec(dllimport) void EnterCriticalSection(...);"),
               std::string::npos)
+        << output->files.front().content;
+    EXPECT_EQ(output->files.front().content.find("inline "), std::string::npos)
+        << output->files.front().content;
+    EXPECT_NE(output->files.front().content.find("extern \"C\" {"), std::string::npos)
+        << output->files.front().content;
+    EXPECT_EQ(output->files.front().content.find("extern \"C\" {"),
+              output->files.front().content.rfind("extern \"C\" {"))
         << output->files.front().content;
 }
 
@@ -1703,9 +1715,10 @@ TEST(SourceMaterializationService, ValueInitializesOmittedArgumentsForImportedAp
     EXPECT_NE(output->files.front().content.find("dwFlsIndex = {}"), std::string::npos)
         << output->files.front().content;
     EXPECT_NE(output->files.front().content.find(
-                  "inline ::int32 FlsGetValue(::int32 dwFlsIndex = {}) { return "
-                  "::re::imported_api<decltype(&FlsGetValue), \"KERNEL32.DLL\", \"FlsGetValue\">{}(dwFlsIndex); }"),
+                  "__declspec(dllimport) ::int32 FlsGetValue(::int32 dwFlsIndex = {});"),
               std::string::npos) << output->files.front().content;
+    EXPECT_EQ(output->files.front().content.find("imported_api"), std::string::npos)
+        << output->files.front().content;
 }
 
 TEST(SourceMaterializationService, OmitsCallDispatchHelpersFromBuiltins) {
@@ -2436,8 +2449,8 @@ TEST(SourceMaterializationService, EmitsDirectCallsAndPerLibraryIncludesForVerif
         "function.main",
         "void update(void)\n{\n    __imp_WriteFile(file, buffer, count, written, nullptr);\n}\n",
         std::nullopt,
-        {{"WriteFile", "WriteFile", "KERNEL32.DLL", "types/libs/kernel32.h"}},
-        {"types/libs/kernel32.h"},
+        {{"WriteFile", "WriteFile", "KERNEL32.DLL", "libs/kernel32.h"}},
+        {"libs/kernel32.h"},
         {}}};
 
     const auto result = renderer.materialize(input, {});
@@ -2445,7 +2458,7 @@ TEST(SourceMaterializationService, EmitsDirectCallsAndPerLibraryIncludesForVerif
     ASSERT_TRUE(result) << result.error().message;
     ASSERT_EQ(result->files.size(), 1U);
     const auto& source = result->files.front().content;
-    EXPECT_NE(source.find("#include \"types/libs/kernel32.h\""), std::string::npos) << source;
+    EXPECT_NE(source.find("#include \"libs/kernel32.h\""), std::string::npos) << source;
     EXPECT_NE(source.find("WriteFile(file, buffer, count, written, nullptr);"), std::string::npos) << source;
     EXPECT_EQ(source.find("recode_materialized_import_detail::function(__imp_WriteFile)"), std::string::npos)
         << source;
@@ -2941,18 +2954,16 @@ TEST(SourceMaterializationService, ImportedFunctionPointerInitializerUsesAddress
                                     .target_id = "function.kernel32.leavecriticalsection",
                                     .target_kind = core::GeneratedSourceEntityKind::function,
                                     .target_expression = "::KERNEL32_DLL::LeaveCriticalSection",
-                                    .declaration_header_path = "types/libs/kernel32.h",
+                                    .declaration_header_path = "libs/kernel32.h",
                                     .target_space = "external",
                                     .target_address = 0x14000c0c8U,
                                     .target_is_imported_function = true,
-                                    .imported_library_name = "KERNEL32.DLL",
-                                    .imported_function_name = "LeaveCriticalSection",
                                     .type_compatible = true}};
     input.global_initializers = {initializer};
 
     core::GeneratedSourceFile import_header;
-    import_header.id = "generated-source:types/libs/kernel32.h";
-    import_header.relative_path = "types/libs/kernel32.h";
+    import_header.id = "generated-source:libs/kernel32.h";
+    import_header.relative_path = "libs/kernel32.h";
     import_header.kind = core::GeneratedSourceFileKind::header;
     import_header.members = {{core::GeneratedSourceEntityKind::function,
                               "function.kernel32.leavecriticalsection",
@@ -2965,16 +2976,14 @@ TEST(SourceMaterializationService, ImportedFunctionPointerInitializerUsesAddress
     const auto definition = std::ranges::find(result->files, "globals/default.cpp",
                                                &core::SourceMaterializedFile::relative_path);
     ASSERT_NE(definition, result->files.end());
-    EXPECT_NE(definition->content.find("#include \"types/libs/kernel32.h\""), std::string::npos)
+    EXPECT_NE(definition->content.find("#include \"libs/kernel32.h\""), std::string::npos)
         << definition->content;
-    EXPECT_NE(definition->content.find(
-                  "::re::imported_api<decltype(&::KERNEL32_DLL::LeaveCriticalSection), "
-                  "\"KERNEL32.DLL\", \"LeaveCriticalSection\">{}.address()"),
-              std::string::npos)
+    EXPECT_NE(definition->content.find("&::KERNEL32_DLL::LeaveCriticalSection"), std::string::npos)
         << definition->content;
+    EXPECT_EQ(definition->content.find("imported_api"), std::string::npos) << definition->content;
     EXPECT_EQ(definition->content.find("0x6140"), std::string::npos) << definition->content;
     EXPECT_TRUE(std::ranges::contains(definition->included_source_files,
-                                      core::SourceFileIdentity{"generated-source:types/libs/kernel32.h"}));
+                                      core::SourceFileIdentity{"generated-source:libs/kernel32.h"}));
     EXPECT_TRUE(std::ranges::contains(definition->dependencies,
                                       core::SourceEntityDependency{core::SourceDependencyEntityKind::function,
                                                                    "function.kernel32.leavecriticalsection", {}}));

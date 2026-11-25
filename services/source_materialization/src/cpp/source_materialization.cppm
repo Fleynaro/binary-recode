@@ -20,5 +20,6 @@ export import recode.services.source_materialization.global_shard_ownership;
 export import recode.services.source_materialization.global_shard_planner;
 export import recode.services.source_materialization.global_source_map_builder;
 export import recode.services.source_materialization.global_initializer_planner;
+export import recode.services.source_materialization.import_definition_files;
 export import recode.services.source_materialization.high_pcode_projector;
 export import recode.services.source_materialization.materialization_service;

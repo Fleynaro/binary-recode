@@ -20,6 +20,7 @@ target_sources(recode_source_materialization PUBLIC
         src/cpp/global_shard_planner.cppm
         src/cpp/global_source_map_builder.cppm
         src/cpp/global_initializer_planner.cppm
+        src/cpp/import_definition_files.cppm
         src/cpp/high_pcode_projector.cppm
         src/cpp/materialization_service.cppm
         src/cpp/source_materialization.cppm
@@ -53,6 +54,7 @@ if(BUILD_TESTING)
               tests/global_shard_ownership_tests.cppm
               tests/global_shard_planner_tests.cppm
               tests/global_initializer_planner_tests.cppm
+              tests/import_definition_files_tests.cppm
               tests/materialization_service_tests.cppm
               tests/masm/masm_materialization_tests.cppm
               tests/masm/data_section_materialization_tests.cppm

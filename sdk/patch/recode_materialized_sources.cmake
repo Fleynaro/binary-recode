@@ -215,6 +215,9 @@ file(GLOB_RECURSE RECODE_MATERIALIZED_CLASS_HEADER_CANDIDATES CONFIGURE_DEPENDS 
 file(GLOB_RECURSE RECODE_MATERIALIZED_TYPE_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/types/*.h"
 )
+file(GLOB_RECURSE RECODE_MATERIALIZED_LIBRARY_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
+    "${RECODE_MATERIALIZED_ROOT}/libs/*.h"
+)
 file(GLOB_RECURSE RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES CONFIGURE_DEPENDS LIST_DIRECTORIES FALSE
     "${RECODE_MATERIALIZED_ROOT}/globals/*.h"
 )
@@ -305,6 +308,20 @@ foreach(type_header IN LISTS RECODE_MATERIALIZED_TYPE_HEADER_CANDIDATES)
     endif()
 endforeach()
 
+set(RECODE_MATERIALIZED_LIBRARY_HEADER_SOURCES)
+foreach(library_header IN LISTS RECODE_MATERIALIZED_LIBRARY_HEADER_CANDIDATES)
+    file(RELATIVE_PATH library_relative_path "${RECODE_MATERIALIZED_ROOT}" "${library_header}")
+    file(TO_CMAKE_PATH "${library_relative_path}" library_relative_path)
+    if(NOT library_relative_path MATCHES "(^|/)build/")
+        recode_materialized_is_selected("${library_relative_path}" FALSE header_selected)
+        if(header_selected)
+            recode_materialized_make_header_translation_unit(
+                "${library_header}" "library" library_header_source)
+            list(APPEND RECODE_MATERIALIZED_LIBRARY_HEADER_SOURCES "${library_header_source}")
+        endif()
+    endif()
+endforeach()
+
 set(RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES)
 foreach(global_header IN LISTS RECODE_MATERIALIZED_GLOBAL_HEADER_CANDIDATES)
     file(RELATIVE_PATH global_relative_path "${RECODE_MATERIALIZED_ROOT}" "${global_header}")
@@ -322,6 +339,7 @@ endforeach()
 set(RECODE_MATERIALIZED_HEADER_SOURCES
     ${RECODE_MATERIALIZED_FUNCTION_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_TYPE_SOURCES}
+    ${RECODE_MATERIALIZED_LIBRARY_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_GLOBAL_HEADER_SOURCES}
 )
 set(RECODE_MATERIALIZED_FILE_COUNT 0)
@@ -393,21 +411,39 @@ add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES}
 )
-add_executable(ReCodeImportedApiFixture "${CMAKE_CURRENT_LIST_DIR}/imported_api_compile_fixture.cpp")
-target_compile_features(ReCodeImportedApiFixture PRIVATE cxx_std_23)
-target_include_directories(ReCodeImportedApiFixture PRIVATE "${RECODE_MATERIALIZED_ROOT}")
-set_property(TARGET ReCodeImportedApiFixture PROPERTY CXX_SCAN_FOR_MODULES OFF)
-set_target_properties(ReCodeImportedApiFixture PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
-    PDB_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
-)
-foreach(configuration Debug Release RelWithDebInfo MinSizeRel)
-    string(TOUPPER "${configuration}" configuration_upper)
-    set_target_properties(ReCodeImportedApiFixture PROPERTIES
-        "RUNTIME_OUTPUT_DIRECTORY_${configuration_upper}" "${CMAKE_SOURCE_DIR}/bin"
-        "PDB_OUTPUT_DIRECTORY_${configuration_upper}" "${CMAKE_SOURCE_DIR}/bin"
+
+# Build one MSVC import library for every project-generated DLL definition file and link those libraries into the
+# recovered executable. DEF files live beside their corresponding generated DLL headers under recode/libs/.
+file(GLOB_RECURSE RECODE_MATERIALIZED_DEF_FILES CONFIGURE_DEPENDS
+    "${RECODE_MATERIALIZED_ROOT}/libs/*.def")
+set(RECODE_MATERIALIZED_IMPORT_LIBRARIES)
+set(RECODE_MATERIALIZED_IMPORT_LIBRARY_OUTPUTS)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(RECODE_MATERIALIZED_DEF_MACHINE X64)
+else()
+    set(RECODE_MATERIALIZED_DEF_MACHINE X86)
+endif()
+foreach(def_file IN LISTS RECODE_MATERIALIZED_DEF_FILES)
+    get_filename_component(def_stem "${def_file}" NAME_WE)
+    set(import_library "${CMAKE_CURRENT_BINARY_DIR}/generated_import_libraries/${def_stem}.lib")
+    add_custom_command(
+        OUTPUT "${import_library}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated_import_libraries"
+        COMMAND "${CMAKE_AR}" /nologo "/def:${def_file}" "/machine:${RECODE_MATERIALIZED_DEF_MACHINE}"
+                "/out:${import_library}"
+        DEPENDS "${def_file}"
+        COMMENT "Generating import library for ${def_stem}.dll"
+        VERBATIM
     )
+    list(APPEND RECODE_MATERIALIZED_IMPORT_LIBRARIES "${import_library}")
+    list(APPEND RECODE_MATERIALIZED_IMPORT_LIBRARY_OUTPUTS "${import_library}")
 endforeach()
+if(RECODE_MATERIALIZED_IMPORT_LIBRARY_OUTPUTS)
+    add_custom_target(ReCodeMaterializedImportLibraries DEPENDS ${RECODE_MATERIALIZED_IMPORT_LIBRARY_OUTPUTS})
+    add_dependencies(ReCodeMaterializedSources ReCodeMaterializedImportLibraries)
+    target_link_libraries(ReCodeMaterializedSources PRIVATE ${RECODE_MATERIALIZED_IMPORT_LIBRARIES})
+endif()
+
 set(RECODE_RUNNABLE_ENTRY_SOURCE "" CACHE FILEPATH
     "Explicit translation unit providing main for the strict recovered-source target")
 if(RECODE_RUNNABLE_ENTRY_SOURCE)

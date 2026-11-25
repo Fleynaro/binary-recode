@@ -2707,6 +2707,12 @@ private:
                     header = GeneratedSourceTextBuilder::render_function_header(
                         function_snapshot, artifact->second->source, rendered_signature, context,
                         artifact->second->has_hidden_return_parameter);
+                } else if (function->second->external) {
+                    // DLL imports have no local body to decompile. Their canonical database signature is sufficient
+                    // to emit the shared `dllimport` declaration during project-header finalization.
+                    rendered_signature = function->second->signature;
+                    header = GeneratedSourceTextBuilder::render_function_header(
+                        *function->second, {}, rendered_signature, context);
                 } else {
                     result.native_refresh_entities.push_back(member.entity_id);
                     continue;
@@ -2861,6 +2867,9 @@ private:
             rendered += extra_includes;
             rendered.push_back('\n');
         }
+        const bool imported_library_header = input.file.relative_path.starts_with("libs/");
+        if (imported_library_header)
+            rendered += "extern \"C\" {\n";
         std::vector<std::string> open_namespace_components;
         for (const auto& item : rendered_members) {
             rendered += transition_source_namespace(open_namespace_components, item.name_space);
@@ -2879,6 +2888,8 @@ private:
             rendered.push_back('\n');
         }
         rendered += close_source_namespaces(open_namespace_components);
+        if (imported_library_header)
+            rendered += "}\n";
         // The composed layout already separates members and closes namespaces. Preserve meaningful trailing
         // directives or comments, but do not duplicate blank padding from the selected declaration renderer.
         if (source_file_trailer.find_first_not_of(" \t\r\n") != std::string::npos) {
@@ -3263,7 +3274,8 @@ private:
                 decompilation != decompilations_by_id.end() &&
                 decompilation->second->status == core::DecompilationStatus::complete &&
                 !decompilation->second->c_source.empty();
-            if (function == functions_by_id.end() || (!has_current_artifact && !has_current_decompilation)) {
+            if (function == functions_by_id.end() ||
+                (!has_current_artifact && !has_current_decompilation && !function->second->external)) {
                 result.native_refresh_entities.push_back(member.entity_id);
                 continue;
             }
@@ -3277,7 +3289,8 @@ private:
                                       : std::nullopt;
             mapped_function.signature = signature;
             const auto source = has_current_artifact ? std::string_view{artifact->second->source}
-                                                     : std::string_view{decompilation->second->c_source};
+                                 : has_current_decompilation ? std::string_view{decompilation->second->c_source}
+                                                             : std::string_view{};
             const auto function_header =
                 GeneratedSourceTextBuilder::render_function_header(
                     mapped_function, source, signature, render_context,

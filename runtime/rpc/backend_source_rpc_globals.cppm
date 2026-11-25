@@ -1749,32 +1749,6 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                                    "no generated declaration is available");
                     continue;
                 }
-                std::string imported_library_name;
-                if (function->external) {
-                    const auto library_end = function->namespace_name.find("::");
-                    imported_library_name = function->namespace_name.substr(0U, library_end);
-                    const auto has_suffix = [&](std::string_view suffix) {
-                        if (imported_library_name.size() < suffix.size())
-                            return false;
-                        return std::ranges::equal(
-                            std::string_view{imported_library_name}.substr(imported_library_name.size() - suffix.size()),
-                            suffix, [](unsigned char left, unsigned char right) {
-                                return std::tolower(left) == std::tolower(right);
-                            });
-                    };
-                    if (imported_library_name.empty()) {
-                        input.global_initializers[binding.initializer_index].diagnostics.push_back(
-                            "External function target has no imported-library identity");
-                        add_unresolved_pointer_comment(binding, "function", function->name,
-                                                       function->key.entry.offset,
-                                                       "the imported library identity is unavailable");
-                        continue;
-                    }
-                    if (has_suffix("_DLL"))
-                        imported_library_name.replace(imported_library_name.size() - 4U, 4U, ".DLL");
-                    else if (!has_suffix(".DLL"))
-                        imported_library_name += ".DLL";
-                }
                 const auto compatible = compatible_function_pointer(
                     {static_cast<std::uint32_t>(binding.address.offset -
                                                 input.globals[binding.initializer_index].address),
@@ -1804,8 +1778,6 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                      .target_address = function->key.entry.offset,
                      .image_relative_base = image_relative_base,
                      .target_is_imported_function = function->external,
-                     .imported_library_name = std::move(imported_library_name),
-                     .imported_function_name = function->external ? function->name : std::string{},
                      .type_compatible = compatible});
                 ++resolved_pointer_target_count;
                 continue;

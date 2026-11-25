@@ -1,6 +1,7 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
+import recode.services.source_materialization.import_definition_files;
 
 namespace recode::runtime::rpc::service {
 
@@ -1008,6 +1009,7 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
         // migrated projects can have hundreds of thousands of functions; this broad pass runs on the background
         // source-header queue, never on project open or an interactive function request.
         std::map<std::string, std::vector<core::GeneratedSourceFileMember>, std::less<>> imported_members_by_path;
+        std::vector<recode::services::source_materialization::ImportedFunctionExport> imported_exports;
         constexpr std::size_t maximum_imported_function_members{65'536U};
         std::size_t imported_function_count{};
         std::optional<core::contracts::ProjectModelFunctionCursor> function_cursor;
@@ -1041,6 +1043,7 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
                 library_members.push_back({core::GeneratedSourceEntityKind::function,
                                            function.key.entity.value(),
                                            core::GeneratedSourceEntityRole::declaration});
+                imported_exports.push_back({function.namespace_name, function.name});
                 if (++imported_function_count > maximum_imported_function_members)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_unavailable,
@@ -1050,6 +1053,37 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
             if (!function_page->has_more)
                 break;
         } while (function_cursor.has_value());
+
+        // Materialize DEF inputs once during background layout preparation, using the same bounded DB inventory
+        // that assigns imported declaration headers. The pure service owns formatting; runtime owns the project
+        // path, filesystem publication, and the point in the lifecycle at which this one-time output is produced.
+        const auto definition_files =
+            recode::services::source_materialization::render_import_definition_files(imported_exports);
+        if (!definition_files)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Unable to generate imported DLL definition files: " +
+                                                         definition_files.error()));
+        const auto library_root = std::filesystem::path{project_root} / "recode" / "libs";
+        std::error_code filesystem_error;
+        std::filesystem::create_directories(library_root, filesystem_error);
+        if (filesystem_error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Unable to create the generated DLL library directory: " +
+                                                         filesystem_error.message()));
+        for (const auto& definition : *definition_files) {
+            const auto destination = std::filesystem::path{project_root} / "recode" / definition.relative_path;
+            std::ofstream output{destination, std::ios::binary | std::ios::trunc};
+            if (!output)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Unable to write generated DLL definition file: " +
+                                                             destination.string()));
+            output.write(definition.content.data(), static_cast<std::streamsize>(definition.content.size()));
+            output.close();
+            if (!output)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Unable to finish generated DLL definition file: " +
+                                                             destination.string()));
+        }
 
         if (!imported_members_by_path.empty()) {
             std::vector<core::GeneratedSourceFileMember> all_imported_members;
@@ -1231,6 +1265,37 @@ BackendSourceRpcService::finalize_queued_project_headers(std::uint64_t expected_
         const auto metadata = source_project_metadata(query, false, false, project_id, project_root.generic_string(),
                                                       true, true);
         const auto generated_root = project_root / "recode";
+        std::size_t imported_library_header_count{};
+        std::optional<std::string> after_library_header_path;
+        do {
+            const auto library_page = query->generated_source_file_page(
+                {.path_prefix = "libs/", .after_path = after_library_header_path, .limit = 100U,
+                 .kind = core::GeneratedSourceFileKind::header});
+            if (!library_page)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Unable to enumerate imported DLL declaration headers: " + library_page.error().message));
+            std::vector<std::string> library_file_ids;
+            library_file_ids.reserve(library_page->files.size());
+            for (const auto& summary : library_page->files)
+                library_file_ids.push_back(summary.id);
+            if (!library_file_ids.empty()) {
+                const auto library_files = query->generated_source_files_by_identity(library_file_ids);
+                if (!library_files)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Unable to read imported DLL declaration headers: " + library_files.error().message));
+                for (const auto& generated_file : *library_files) {
+                    // Imported APIs have canonical signatures in the database but no local implementation artifact.
+                    // Render declarations directly from those snapshots before users request recovered function bodies.
+                    static_cast<void>(publish_generated_source_header_file_layout(generated_file));
+                    ++imported_library_header_count;
+                }
+            }
+            after_library_header_path = library_page->next_after_path;
+        } while (after_library_header_path.has_value());
+        span.attribute("recode.source.headers.imported_library_header_count",
+                       static_cast<std::int64_t>(imported_library_header_count));
         const auto header_fingerprint = source::GeneratedHeaderManifest::generated_header_tree_fingerprint(
             generated_root, project_id, expected_source_version, metadata->generated_source_files,
             metadata->data_types);

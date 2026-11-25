@@ -533,24 +533,15 @@ public:
                     const bool is_typed_function_pointer = pointee != types_by_id.end() &&
                                                            pointee->second->kind ==
                                                                core::DataTypeKind::function_definition;
-                    if (resolved.target_is_imported_function) {
-                        pointer_expression = "::re::imported_api<decltype(&" + expression + "), \"" +
-                                             escape_string_literal(resolved.imported_library_name) + "\", \"" +
-                                             escape_string_literal(resolved.imported_function_name) +
-                                             "\">{}.address()";
-                        if (!is_typed_function_pointer || !resolved.type_compatible)
+                    pointer_expression = "&" + expression;
+                    if (!is_typed_function_pointer || resolved.interior_offset != 0 || !resolved.type_compatible) {
+                        if (!resolved.target_function_signature_type.empty() && resolved.interior_offset == 0) {
+                            const auto selected_overload = "static_cast<" +
+                                                           resolved.target_function_signature_type + ">(" +
+                                                           pointer_expression + ")";
+                            pointer_expression = "reinterpret_cast<" + spelling + ">(" + selected_overload + ")";
+                        } else {
                             pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
-                    } else {
-                        pointer_expression = "&" + expression;
-                        if (!is_typed_function_pointer || resolved.interior_offset != 0 || !resolved.type_compatible) {
-                            if (!resolved.target_function_signature_type.empty() && resolved.interior_offset == 0) {
-                                const auto selected_overload = "static_cast<" +
-                                                               resolved.target_function_signature_type + ">(" +
-                                                               pointer_expression + ")";
-                                pointer_expression = "reinterpret_cast<" + spelling + ">(" + selected_overload + ")";
-                            } else {
-                                pointer_expression = "reinterpret_cast<" + spelling + ">(" + pointer_expression + ")";
-                            }
                         }
                     }
                 } else if (resolved.target_is_string_storage) {

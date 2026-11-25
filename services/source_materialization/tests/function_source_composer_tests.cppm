@@ -27,7 +27,7 @@ TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlaces
     request.function_type_header_paths = {"types/locals.h"};
     request.callee_header_paths = {"functions/game/callee.h", "functions/game/tick.h"};
     request.global_header_paths = {"globals/default.h", "functions/game/callee.h"};
-    request.imported_library_header_paths = {"types/libs/kernel32.h", "types/libs/kernel32.h"};
+    request.imported_library_header_paths = {"libs/kernel32.h", "libs/kernel32.h"};
 
     auto result = renderer.compose_function_source(std::move(request));
 
@@ -36,11 +36,11 @@ TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlaces
     EXPECT_EQ(source.find("#include \"functions/game/tick.h\""), 0U);
     EXPECT_NE(source.find("#include \"functions/game/callee.h\""), std::string::npos);
     EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos);
-    EXPECT_NE(source.find("#include \"types/libs/kernel32.h\""), std::string::npos);
+    EXPECT_NE(source.find("#include \"libs/kernel32.h\""), std::string::npos);
     EXPECT_NE(source.find("#include \"types/locals.h\""), std::string::npos);
     EXPECT_EQ(source.find("functions/game/callee.h"), source.rfind("functions/game/callee.h"));
     EXPECT_EQ(source.find("functions/game/tick.h"), source.rfind("functions/game/tick.h"));
-    EXPECT_EQ(source.find("types/libs/kernel32.h"), source.rfind("types/libs/kernel32.h"));
+    EXPECT_EQ(source.find("libs/kernel32.h"), source.rfind("libs/kernel32.h"));
     EXPECT_NE(source.find("namespace game {"), std::string::npos);
     EXPECT_NE(source.find("// Function comment: Updates the value without creating another line"),
               std::string::npos);
@@ -111,13 +111,13 @@ TEST(SourceMaterializationFunctionSource, RewritesVerifiedImportsAtTheTranslatio
     request.source = "int write() { return __imp_WriteFile(handle, bytes, count, written, nullptr); }\n";
     request.function_name = "write";
     request.imported_function_calls = {{"WriteFile", "KERNEL32_DLL::WriteFile", "KERNEL32_DLL",
-                                        "types/libs/kernel32.h"}};
-    request.imported_library_header_paths = {"types/libs/kernel32.h"};
+                                        "libs/kernel32.h"}};
+    request.imported_library_header_paths = {"libs/kernel32.h"};
 
     const auto result = renderer.compose_function_source(std::move(request));
 
     ASSERT_TRUE(result.has_value());
-    EXPECT_NE(result->source.find("#include \"types/libs/kernel32.h\""), std::string::npos);
+    EXPECT_NE(result->source.find("#include \"libs/kernel32.h\""), std::string::npos);
     EXPECT_NE(result->source.find("KERNEL32_DLL::WriteFile(handle, bytes, count, written, nullptr)"),
               std::string::npos);
     EXPECT_EQ(result->source.find("recode_materialized_import_detail::function(__imp_WriteFile)"),
@@ -171,7 +171,7 @@ TEST(SourceMaterializationFunctionSource, UsesCanonicalRootsForPointerConversion
         const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
         return found == types.end() ? nullptr : std::addressof(*found);
     };
-    request.imported_function_calls = {{"Use", "platform::Use", "platform", "types/libs/platform.h",
+    request.imported_function_calls = {{"Use", "platform::Use", "platform", "libs/platform.h",
                                         {"Handle", "Handle"}, {false, false}, {true, true}}};
 
     const auto result = renderer.compose_function_source(std::move(request));
@@ -217,8 +217,8 @@ TEST(SourceMaterializationFunctionSource, UsesFallbackAddressStorageAtVerifiedPo
     request.function_name = "update";
     request.implicit_global_integer_names = {"address_cell"};
     request.imported_function_calls = {
-        {"Acquire", "platform::Acquire", "platform", "types/libs/platform.h"},
-        {"Consume", "platform::Consume", "platform", "types/libs/platform.h",
+        {"Acquire", "platform::Acquire", "platform", "libs/platform.h"},
+        {"Consume", "platform::Consume", "platform", "libs/platform.h",
          {"void*"}, {false}, {true}}};
     request.imported_function_calls.front().pointer_return = true;
     request.imported_function_calls.back().void_pointer_parameters = {true};
@@ -250,7 +250,7 @@ TEST(SourceMaterializationFunctionSource, ComparesVerifiedPointerOperandsAsAddre
                      "}";
     request.function_name = "test";
     request.implicit_global_integer_names = {"address_cell"};
-    request.imported_function_calls = {{"Consume", "abi::Consume", "abi", "types/libs/abi.h",
+    request.imported_function_calls = {{"Consume", "abi::Consume", "abi", "libs/abi.h",
                                         {"::abi::Handle"}, {false}, {true}}};
 
     const auto result = renderer.compose_function_source(std::move(request));

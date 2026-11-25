@@ -454,11 +454,11 @@ TEST(RuntimeRpcGeneratedSourceRepository, UsesDllIdentityAsPerLibraryHeaderName)
     imported.name = "WriteFile";
     imported.namespace_name = "KERNEL32_DLL";
     EXPECT_EQ(source::GeneratedSourceRepository::imported_library_header_relative_path(imported).generic_string(),
-              "types/libs/kernel32.h");
+              "libs/kernel32.h");
 
     imported.namespace_name = "WS2_32_DLL::Nested";
     EXPECT_EQ(source::GeneratedSourceRepository::imported_library_header_relative_path(imported).generic_string(),
-              "types/libs/ws2_32.h");
+              "libs/ws2_32.h");
 }
 
 /// Verifies default global declarations use stable shard paths and normalized location lookup.

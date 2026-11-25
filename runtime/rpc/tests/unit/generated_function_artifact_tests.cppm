@@ -1831,7 +1831,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripPreservesImportedF
         object({{"importedSymbolName", "WriteFile"},
                 {"callName", "KERNEL32_DLL::WriteFile"},
                 {"libraryName", "KERNEL32.DLL"},
-                {"libraryHeaderPath", "types/libs/kernel32.h"},
+                {"libraryHeaderPath", "libs/kernel32.h"},
                 {"parameterTypeSpellings", JsonValue::Array{"WinDef_h::HANDLE", "WinDef_h::LPCVOID"}},
                 {"typedObjectPointerParameters", JsonValue::Array{false, true}},
                 {"pointerParameters", JsonValue::Array{true, true}},
