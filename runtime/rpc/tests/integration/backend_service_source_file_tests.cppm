@@ -195,6 +195,42 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
     auto masm_path = std::filesystem::path{mixed_path};
     masm_path.replace_extension(".asm");
     const auto masm_file_path = project_root_ / "recode" / masm_path;
+    std::string masm_wait_error;
+    const auto wait_for_masm_companion = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        const auto file_id = layout.at("fileId").string();
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code file_error;
+            if (std::filesystem::is_regular_file(masm_file_path, file_error))
+                return true;
+            if (file_error && file_error != std::errc::no_such_file_or_directory) {
+                masm_wait_error = "Unable to inspect the expected MASM companion: " + file_error.message();
+                return false;
+            }
+            const auto tasks = service().handle(
+                "taskQueue/list", object({{"taskKind", "regenerate_masm_companion"}, {"status", "all"},
+                                          {"query", file_id}, {"limit", std::int64_t{20}}}));
+            const auto task_name = "Regenerate MASM companion: " + file_id;
+            const auto task = std::ranges::find_if(tasks.at("tasks").array(), [&](const auto& candidate) {
+                return candidate.at("taskName").string() == task_name;
+            });
+            if (task != tasks.at("tasks").array().end()) {
+                const auto status = task->at("status").string();
+                if (status == "failed" || status == "cancelled" || status == "superseded") {
+                    masm_wait_error = "MASM companion task ended as " + status + ": " + task->stringify();
+                    return false;
+                }
+                if (status == "completed") {
+                    masm_wait_error = "MASM companion task completed without publishing " + masm_file_path.string();
+                    return false;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        masm_wait_error = "Timed out waiting for MASM companion " + masm_file_path.string();
+        return false;
+    };
+    ASSERT_TRUE(wait_for_masm_companion()) << masm_wait_error;
     std::ifstream masm_source{masm_file_path, std::ios::binary};
     ASSERT_TRUE(masm_source) << masm_file_path.string();
     const std::string masm_text{std::istreambuf_iterator<char>{masm_source},
@@ -216,7 +252,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
     static_cast<void>(service().handle(
         "source/file/layout/set",
         object({{"fileId", layout.at("fileId")}, {"generateMasm", true}})));
-    EXPECT_TRUE(std::filesystem::exists(masm_file_path)) << masm_file_path.string();
+    EXPECT_TRUE(wait_for_masm_companion()) << masm_wait_error;
 }
 
 TEST_F(BackendServiceIntegrationTest, GenericSourceFileLookupRequiresOneStoredFileRecord) {

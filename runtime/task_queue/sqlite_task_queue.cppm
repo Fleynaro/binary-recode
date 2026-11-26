@@ -437,6 +437,8 @@ struct QueueCounts final {
     std::uint64_t running{};
     /// Tasks waiting for retry backoff.
     std::uint64_t retry_wait{};
+    /// Retry-wait source-refresh coordinators, which can safely yield to dependency coverage reconciliation.
+    std::uint64_t source_refresh_retry_wait{};
     /// Successfully published tasks retained in history.
     std::uint64_t completed{};
     /// Terminal failures retained for inspection.
@@ -449,6 +451,12 @@ struct QueueCounts final {
     std::uint64_t paused{};
     /// Durable worker reservations, counted independently from the number of running task rows.
     std::uint64_t active_workers{};
+
+    /// Active work excluding source-refresh coordinators that yielded while waiting for a fresh dependency index.
+    /// @return Active decompilation/file work and all non-yielded coordinator work.
+    [[nodiscard]] constexpr std::uint64_t active_excluding_source_refresh_retries() const noexcept {
+        return pending + running + (retry_wait - source_refresh_retry_wait) + paused;
+    }
 };
 
 /// Summarizes one bounded parent's children without loading their function task rows.
@@ -2474,7 +2482,7 @@ public:
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
             "SELECT pending_count,running_count,retry_wait_count,completed_count,failed_count,cancelled_count,"
-            "superseded_count,paused_count,q.revision,"
+            "superseded_count,paused_count,source_refresh_retry_wait_count,q.revision,"
             "(SELECT count(*) FROM runtime_task_claim_batches b WHERE b.queue_name=q.queue_name)+"
             "(SELECT count(*) FROM runtime_tasks t WHERE t.queue_name=q.queue_name AND t.status='running' "
             "AND NOT EXISTS(SELECT 1 FROM runtime_task_claim_batch_members m WHERE m.task_id=t.task_id)) "
@@ -2483,7 +2491,7 @@ public:
             std::array<std::string, 1>{std::string(queue_name)});
         if (!rows)
             return std::unexpected(rows.error());
-        if (rows->size() != 1U || rows->front().size() != 10U)
+        if (rows->size() != 1U || rows->front().size() != 11U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Runtime task queue counts are unavailable"));
         QueueCounts counts;
@@ -2499,10 +2507,18 @@ public:
                 return std::unexpected(value.error());
             *count_fields[index] = *value;
         }
-        const auto parsed_revision = task_queue_detail::parse_u64(rows->front()[8], "queue revision");
-        const auto active_workers = task_queue_detail::parse_u64(rows->front()[9], "active worker slots");
+        const auto source_refresh_retry_wait =
+            task_queue_detail::parse_u64(rows->front()[8], "source-refresh retry task count");
+        const auto parsed_revision = task_queue_detail::parse_u64(rows->front()[9], "queue revision");
+        const auto active_workers = task_queue_detail::parse_u64(rows->front()[10], "active worker slots");
+        if (!source_refresh_retry_wait)
+            return std::unexpected(source_refresh_retry_wait.error());
         if (!parsed_revision || !active_workers)
             return std::unexpected(!parsed_revision ? parsed_revision.error() : active_workers.error());
+        counts.source_refresh_retry_wait = *source_refresh_retry_wait;
+        if (counts.source_refresh_retry_wait > counts.retry_wait)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-refresh retry count exceeds the queue retry count"));
         counts.revision = *parsed_revision;
         counts.active_workers = *active_workers;
         return counts;
@@ -3673,34 +3689,41 @@ private:
                 "failed_count INTEGER NOT NULL DEFAULT 0 CHECK(failed_count>=0),"
                 "cancelled_count INTEGER NOT NULL DEFAULT 0 CHECK(cancelled_count>=0),"
                 "superseded_count INTEGER NOT NULL DEFAULT 0 CHECK(superseded_count>=0),"
-                "paused_count INTEGER NOT NULL DEFAULT 0 CHECK(paused_count>=0));"
+                "paused_count INTEGER NOT NULL DEFAULT 0 CHECK(paused_count>=0),"
+                "source_refresh_retry_wait_count INTEGER NOT NULL DEFAULT 0 CHECK(source_refresh_retry_wait_count>=0));"
                 // A lower schema marker can be restored while an earlier version-7 table survives. Rebuild these
                 // derived counters transactionally so the migration remains safe to replay.
                 "DELETE FROM runtime_task_queue_counts;"
                 "INSERT INTO runtime_task_queue_counts(queue_name,pending_count,running_count,retry_wait_count,"
-                "completed_count,failed_count,cancelled_count,superseded_count,paused_count) "
+                "completed_count,failed_count,cancelled_count,superseded_count,paused_count,"
+                "source_refresh_retry_wait_count) "
                 "SELECT queue_name,"
                 "SUM(status='pending' AND paused=0),SUM(status='running'),SUM(status='retry_wait'),"
                 "SUM(status='completed'),SUM(status='failed'),SUM(status='cancelled'),SUM(status='superseded'),"
-                "SUM(status='pending' AND paused=1) FROM runtime_tasks GROUP BY queue_name;"
+                "SUM(status='pending' AND paused=1),"
+                "SUM(task_kind='source_refresh' AND status='retry_wait') FROM runtime_tasks GROUP BY queue_name;"
                 "INSERT OR IGNORE INTO runtime_task_queue_counts(queue_name) SELECT queue_name FROM runtime_queues;"
                 "CREATE TRIGGER IF NOT EXISTS runtime_queue_counts_insert AFTER INSERT ON runtime_queues BEGIN "
                 "INSERT INTO runtime_task_queue_counts(queue_name) VALUES(NEW.queue_name) "
                 "ON CONFLICT(queue_name) DO NOTHING; END;"
                 "CREATE TRIGGER IF NOT EXISTS runtime_tasks_counts_insert AFTER INSERT ON runtime_tasks BEGIN "
                 "INSERT INTO runtime_task_queue_counts(queue_name,pending_count,running_count,retry_wait_count,"
-                "completed_count,failed_count,cancelled_count,superseded_count,paused_count) VALUES(NEW.queue_name,"
+                "completed_count,failed_count,cancelled_count,superseded_count,paused_count,"
+                "source_refresh_retry_wait_count) VALUES(NEW.queue_name,"
                 "(NEW.status='pending' AND NEW.paused=0),(NEW.status='running'),(NEW.status='retry_wait'),"
                 "(NEW.status='completed'),(NEW.status='failed'),(NEW.status='cancelled'),(NEW.status='superseded'),"
-                "(NEW.status='pending' AND NEW.paused=1)) ON CONFLICT(queue_name) DO UPDATE SET "
+                "(NEW.status='pending' AND NEW.paused=1),"
+                "(NEW.task_kind='source_refresh' AND NEW.status='retry_wait')) ON CONFLICT(queue_name) DO UPDATE SET "
                 "pending_count=pending_count+excluded.pending_count,running_count=running_count+excluded.running_count,"
                 "retry_wait_count=retry_wait_count+excluded.retry_wait_count,"
                 "completed_count=completed_count+excluded.completed_count,failed_count=failed_count+excluded.failed_count,"
                 "cancelled_count=cancelled_count+excluded.cancelled_count,"
                 "superseded_count=superseded_count+excluded.superseded_count,"
-                "paused_count=paused_count+excluded.paused_count; END;"
-                "CREATE TRIGGER IF NOT EXISTS runtime_tasks_counts_update AFTER UPDATE OF status,paused ON runtime_tasks "
-                "WHEN OLD.queue_name=NEW.queue_name AND (OLD.status<>NEW.status OR OLD.paused<>NEW.paused) BEGIN "
+                "paused_count=paused_count+excluded.paused_count,"
+                "source_refresh_retry_wait_count=source_refresh_retry_wait_count+excluded.source_refresh_retry_wait_count; END;"
+                "CREATE TRIGGER IF NOT EXISTS runtime_tasks_counts_update AFTER UPDATE OF status,paused,task_kind ON runtime_tasks "
+                "WHEN OLD.queue_name=NEW.queue_name AND (OLD.status<>NEW.status OR OLD.paused<>NEW.paused OR "
+                "OLD.task_kind<>NEW.task_kind) BEGIN "
                 "UPDATE runtime_task_queue_counts SET "
                 "pending_count=pending_count+(NEW.status='pending' AND NEW.paused=0)-(OLD.status='pending' AND OLD.paused=0),"
                 "running_count=running_count+(NEW.status='running')-(OLD.status='running'),"
@@ -3710,7 +3733,10 @@ private:
                 "cancelled_count=cancelled_count+(NEW.status='cancelled')-(OLD.status='cancelled'),"
                 "superseded_count=superseded_count+(NEW.status='superseded')-(OLD.status='superseded'),"
                 "paused_count=paused_count+(NEW.status='pending' AND NEW.paused=1)-"
-                "(OLD.status='pending' AND OLD.paused=1) WHERE queue_name=NEW.queue_name; END;"
+                "(OLD.status='pending' AND OLD.paused=1),"
+                "source_refresh_retry_wait_count=source_refresh_retry_wait_count+"
+                "(NEW.task_kind='source_refresh' AND NEW.status='retry_wait')-"
+                "(OLD.task_kind='source_refresh' AND OLD.status='retry_wait') WHERE queue_name=NEW.queue_name; END;"
                 "CREATE TRIGGER IF NOT EXISTS runtime_tasks_counts_move AFTER UPDATE OF queue_name ON runtime_tasks "
                 "WHEN OLD.queue_name<>NEW.queue_name BEGIN "
                 "UPDATE runtime_task_queue_counts SET "
@@ -3721,17 +3747,23 @@ private:
                 "cancelled_count=cancelled_count-(OLD.status='cancelled'),"
                 "superseded_count=superseded_count-(OLD.status='superseded'),"
                 "paused_count=paused_count-(OLD.status='pending' AND OLD.paused=1) WHERE queue_name=OLD.queue_name;"
+                "UPDATE runtime_task_queue_counts SET source_refresh_retry_wait_count="
+                "source_refresh_retry_wait_count-(OLD.task_kind='source_refresh' AND OLD.status='retry_wait') "
+                "WHERE queue_name=OLD.queue_name;"
                 "INSERT INTO runtime_task_queue_counts(queue_name,pending_count,running_count,retry_wait_count,"
-                "completed_count,failed_count,cancelled_count,superseded_count,paused_count) VALUES(NEW.queue_name,"
+                "completed_count,failed_count,cancelled_count,superseded_count,paused_count,"
+                "source_refresh_retry_wait_count) VALUES(NEW.queue_name,"
                 "(NEW.status='pending' AND NEW.paused=0),(NEW.status='running'),(NEW.status='retry_wait'),"
                 "(NEW.status='completed'),(NEW.status='failed'),(NEW.status='cancelled'),(NEW.status='superseded'),"
-                "(NEW.status='pending' AND NEW.paused=1)) ON CONFLICT(queue_name) DO UPDATE SET "
+                "(NEW.status='pending' AND NEW.paused=1),"
+                "(NEW.task_kind='source_refresh' AND NEW.status='retry_wait')) ON CONFLICT(queue_name) DO UPDATE SET "
                 "pending_count=pending_count+excluded.pending_count,running_count=running_count+excluded.running_count,"
                 "retry_wait_count=retry_wait_count+excluded.retry_wait_count,"
                 "completed_count=completed_count+excluded.completed_count,failed_count=failed_count+excluded.failed_count,"
                 "cancelled_count=cancelled_count+excluded.cancelled_count,"
                 "superseded_count=superseded_count+excluded.superseded_count,"
-                "paused_count=paused_count+excluded.paused_count; END;"
+                "paused_count=paused_count+excluded.paused_count,"
+                "source_refresh_retry_wait_count=source_refresh_retry_wait_count+excluded.source_refresh_retry_wait_count; END;"
                 "CREATE TRIGGER IF NOT EXISTS runtime_tasks_counts_delete AFTER DELETE ON runtime_tasks BEGIN "
                 "UPDATE runtime_task_queue_counts SET "
                 "pending_count=pending_count-(OLD.status='pending' AND OLD.paused=0),"
@@ -3740,7 +3772,9 @@ private:
                 "completed_count=completed_count-(OLD.status='completed'),failed_count=failed_count-(OLD.status='failed'),"
                 "cancelled_count=cancelled_count-(OLD.status='cancelled'),"
                 "superseded_count=superseded_count-(OLD.status='superseded'),"
-                "paused_count=paused_count-(OLD.status='pending' AND OLD.paused=1) WHERE queue_name=OLD.queue_name; END;"
+                "paused_count=paused_count-(OLD.status='pending' AND OLD.paused=1),"
+                "source_refresh_retry_wait_count=source_refresh_retry_wait_count-"
+                "(OLD.task_kind='source_refresh' AND OLD.status='retry_wait') WHERE queue_name=OLD.queue_name; END;"
                 "UPDATE runtime_schema_versions SET version='7' WHERE component='task_queue';"
                 "COMMIT;");
             if (!migrated) {
@@ -3799,11 +3833,29 @@ private:
             }
             stored_version = 9U;
         }
-        if (stored_version != 9U)
+        if (stored_version == 9U) {
+            const auto count_columns = connection_->query_text_rows("PRAGMA table_info(runtime_task_queue_counts);");
+            if (!count_columns)
+                return std::unexpected(count_columns.error());
+            const bool has_source_refresh_retry_count = std::ranges::any_of(*count_columns, [](const auto& column) {
+                return column.size() > 1U && column[1] == "source_refresh_retry_wait_count";
+            });
+            if (!has_source_refresh_retry_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Runtime task queue database schema is not supported",
+                    "Recreate this development project to use the current runtime task queue schema."));
+            if (const auto recorded = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='10' WHERE component='task_queue';");
+                !recorded)
+                return std::unexpected(recorded.error());
+            stored_version = 10U;
+        }
+        if (stored_version != 10U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "Runtime task queue database schema is not supported",
-                "Back up the project and use a backend version that supports this queue schema."));
+                "Recreate this development project to use the current runtime task queue schema."));
         return {};
     }
 

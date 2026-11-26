@@ -1743,12 +1743,13 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
 
     core::SourceMaterializationInput input;
     input.project_id = context_.project_state.descriptor.id;
-    input.project_revision = source_version();
+    input.project_revision = query->current_revision().value;
     input.target_pointer_size = target_pointer_size();
     input.target_wchar_size = target_wchar_size();
     input.builtin_user_operation_names = context_.project_state.facade->user_operation_names();
-    input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
-    input.overlay_revision = input.project_revision;
+    const auto overlay_revision = source_version();
+    input.file_generation = std::max<std::uint64_t>(1U, overlay_revision);
+    input.overlay_revision = overlay_revision;
     input.file = function_file;
     input.source_identity = {file.id};
     input.include_paired_header = false; // Prepared artifacts already contain the exact per-function headers.

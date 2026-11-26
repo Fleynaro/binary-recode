@@ -12,6 +12,8 @@ struct GeneratedSourceMemberMove final {
 };
 
 /// Moves one role between the shared physical-file records used by every source entity kind.
+/// Unrelated project revisions can race this write while background analysis is publishing artifacts, so refresh the
+/// bounded source snapshot and retry that expected optimistic conflict before surfacing it.
 [[nodiscard]] static GeneratedSourceMemberMove move_generated_source_member(
     const std::shared_ptr<api::ProjectFacade>& facade,
     const std::shared_ptr<const core::contracts::IProjectQuery>& query,
@@ -20,59 +22,77 @@ struct GeneratedSourceMemberMove final {
     bool preserve_empty_previous_file = false) {
     if (!facade || !query)
         throw RpcError{-32001, "A project query is required to move generated source ownership."};
-    const auto owner = query->generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
-    if (!owner)
-        throw RpcError{-32001, "Unable to resolve generated source member ownership: " + owner.error().message};
-    std::optional<core::GeneratedSourceFile> previous;
-    if (owner->has_value())
-        previous = owner->value();
+    constexpr std::size_t maximum_revision_conflict_retries{40U};
+    const auto retry_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    for (std::size_t attempt{};; ++attempt) {
+        const auto live_query = facade->query();
+        const auto current_query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!current_query)
+            throw RpcError{-32001, "Unable to refresh the generated source ownership snapshot."};
 
-    const auto path_owner = query->generated_source_file_by_path(relative_path);
-    if (!path_owner)
-        throw RpcError{-32001, "Unable to resolve generated source target path: " + path_owner.error().message};
-    core::GeneratedSourceFile target;
-    if (path_owner->has_value()) {
-        target = path_owner->value();
-    } else {
-        const auto unowned_path = generated_root / std::filesystem::path{relative_path};
-        std::error_code path_error;
-        const auto path_status = std::filesystem::symlink_status(unowned_path, path_error);
-        if (path_error != std::errc::no_such_file_or_directory && path_error)
-            throw RpcError{-32001, "Unable to inspect the generated source target path: " + path_error.message()};
-        if (!path_error && std::filesystem::exists(path_status))
-            throw RpcError{-32602, "The generated source target path is occupied by an unregistered file."};
-        target.id = "generated-source:" + relative_path;
-        target.relative_path = std::move(relative_path);
-        target.kind = file_kind;
+        const auto owner = current_query->generated_source_file_for_member(member.entity_kind, member.entity_id,
+                                                                            member.role);
+        if (!owner)
+            throw RpcError{-32001, "Unable to resolve generated source member ownership: " + owner.error().message};
+        std::optional<core::GeneratedSourceFile> previous;
+        if (owner->has_value())
+            previous = owner->value();
+
+        const auto path_owner = current_query->generated_source_file_by_path(relative_path);
+        if (!path_owner)
+            throw RpcError{-32001, "Unable to resolve generated source target path: " + path_owner.error().message};
+        core::GeneratedSourceFile target;
+        if (path_owner->has_value()) {
+            target = path_owner->value();
+        } else {
+            const auto unowned_path = generated_root / std::filesystem::path{relative_path};
+            std::error_code path_error;
+            const auto path_status = std::filesystem::symlink_status(unowned_path, path_error);
+            if (path_error != std::errc::no_such_file_or_directory && path_error)
+                throw RpcError{-32001, "Unable to inspect the generated source target path: " + path_error.message()};
+            if (!path_error && std::filesystem::exists(path_status))
+                throw RpcError{-32602, "The generated source target path is occupied by an unregistered file."};
+            target.id = "generated-source:" + relative_path;
+            target.relative_path = relative_path;
+            target.kind = file_kind;
+        }
+        if (target.kind != file_kind)
+            throw RpcError{-32602, "The selected generated source file has an incompatible extension."};
+        if (const auto invalid = core::validate_generated_source_file(target))
+            throw RpcError{-32602, *invalid};
+
+        const bool already_owned = std::ranges::find(target.members, member) != target.members.end();
+        const bool same_file = previous && previous->id == target.id &&
+                               previous->relative_path == target.relative_path && already_owned;
+        if (same_file)
+            return {current_query->current_revision().value, std::move(previous), std::move(target), false};
+
+        std::vector<core::GeneratedSourceFile> upserts;
+        std::vector<std::string> removals;
+        if (previous && previous->id != target.id) {
+            std::erase(previous->members, member);
+            if (previous->members.empty() && !preserve_empty_previous_file)
+                removals.push_back(previous->id);
+            else
+                upserts.push_back(*previous);
+        }
+        if (!already_owned)
+            target.members.push_back(member);
+        upserts.push_back(target);
+        const auto committed = facade->mutate_generated_source_files(std::move(upserts), std::move(removals),
+                                                                      current_query->current_revision());
+        if (committed)
+            return {committed->value, std::move(previous), std::move(target), true};
+
+        const auto& error = committed.error();
+        const bool revision_changed = error.code == core::DiagnosticCode::conflict &&
+                                      error.message.find("Project revision changed before commit") !=
+                                          std::string::npos;
+        if (!revision_changed || attempt >= maximum_revision_conflict_retries ||
+            std::chrono::steady_clock::now() >= retry_deadline)
+            throw RpcError{-32001, "Unable to move generated source member: " + error.message};
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
     }
-    if (target.kind != file_kind)
-        throw RpcError{-32602, "The selected generated source file has an incompatible extension."};
-    if (const auto invalid = core::validate_generated_source_file(target))
-        throw RpcError{-32602, *invalid};
-
-    const bool already_owned = std::ranges::find(target.members, member) != target.members.end();
-    const bool same_file = previous && previous->id == target.id &&
-                           previous->relative_path == target.relative_path && already_owned;
-    if (same_file)
-        return {query->current_revision().value, std::move(previous), std::move(target), false};
-
-    std::vector<core::GeneratedSourceFile> upserts;
-    std::vector<std::string> removals;
-    if (previous && previous->id != target.id) {
-        std::erase(previous->members, member);
-        if (previous->members.empty() && !preserve_empty_previous_file)
-            removals.push_back(previous->id);
-        else
-            upserts.push_back(*previous);
-    }
-    if (!already_owned)
-        target.members.push_back(std::move(member));
-    upserts.push_back(target);
-    const auto committed = facade->mutate_generated_source_files(std::move(upserts), std::move(removals),
-                                                                  query->current_revision());
-    if (!committed)
-        throw RpcError{-32001, "Unable to move generated source member: " + committed.error().message};
-    return {committed->value, std::move(previous), std::move(target), true};
 }
 
 [[nodiscard]] JsonValue BackendSourceRpcService::deferred_source_tree(std::size_t type_count) {
@@ -296,8 +316,11 @@ struct GeneratedSourceMemberMove final {
             resolved = std::move(candidate);
         }
     }
-    if (!resolved)
-        throw RpcError{-32602, "Unknown generated source file"};
+    if (!resolved) {
+        const auto missing_path = requested_path.empty() ? std::string{"by the supplied file identity"}
+                                                         : "at relative path " + requested_path;
+        throw RpcError{-32602, "Unknown generated source file " + missing_path};
+    }
     const auto source_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                              resolved->relative_path;
     auto type_has_source_declaration = std::unordered_map<std::string, bool>{};

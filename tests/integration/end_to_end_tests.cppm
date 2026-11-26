@@ -25,9 +25,9 @@ using recode::runtime::rpc::object;
 /// Normalizes the same-width integer spellings observed for one Windows x64 state-management call argument.
 /// The generated report stays raw in the build tree; only the golden comparison uses this canonical spelling.
 [[nodiscard]] std::string normalize_state_management_argument_cast(std::string_view report) {
-    constexpr std::string_view signed_cast{"__crt_state_management::value(0x140017ad0,(int8)param_6)"};
-    constexpr std::string_view unsigned_cast{"__crt_state_management::value(0x140017ad0,(uint8)param_6)"};
-    constexpr std::string_view canonical_call{"__crt_state_management::value(0x140017ad0,param_6)"};
+    constexpr std::string_view signed_cast{"::value(0x140017ad0,(int8)param_6)"};
+    constexpr std::string_view unsigned_cast{"::value(0x140017ad0,(uint8)param_6)"};
+    constexpr std::string_view canonical_call{"::value(0x140017ad0,param_6)"};
     std::string normalized{report};
     for (const std::string_view spelling : {signed_cast, unsigned_cast}) {
         std::size_t position{};
@@ -163,6 +163,29 @@ using recode::runtime::rpc::object;
         }
     }
     return normalized;
+}
+
+/// Preserves the integration report snapshots' legacy function artifact paths across namespace-aware layouts.
+[[nodiscard]] std::string normalize_function_artifact_namespace_paths(std::string_view report) {
+    static const std::regex namespaced_function_artifact_path{
+        R"(functions/(?:[^/\r\n"]+/)*(FUN_[^/\r\n"]+/FUN_[^/\r\n"]+\.h))"};
+    return std::regex_replace(std::string{report}, namespaced_function_artifact_path, "functions/$1");
+}
+
+TEST(FunctionReportArtifactPathTest, PreservesLegacyFunctionPathsAcrossNamespaceLayoutChanges) {
+    const std::string namespaced_report{
+        "#include \"functions/__FrameHandler3/FUN_14000B400/FUN_14000B400.h\"\n"
+        "#include \"functions/guard/FUN_140001090/FUN_140001090.h\"\n"
+        "#include \"functions/FrameHandler3/Lexical/FUN_1400011B0/FUN_1400011B0.h\"\n"};
+    EXPECT_EQ(normalize_function_artifact_namespace_paths(namespaced_report),
+              "#include \"functions/FUN_14000B400/FUN_14000B400.h\"\n"
+              "#include \"functions/FUN_140001090/FUN_140001090.h\"\n"
+              "#include \"functions/FUN_1400011B0/FUN_1400011B0.h\"\n");
+
+    const std::string legacy_report{"#include \"functions/FUN_140001090/FUN_140001090.h\"\n"};
+    EXPECT_EQ(normalize_function_artifact_namespace_paths(legacy_report), legacy_report);
+    const std::string unrelated_report{"#include \"functions/structures/game/Player.h\"\n"};
+    EXPECT_EQ(normalize_function_artifact_namespace_paths(unrelated_report), unrelated_report);
 }
 
 /// Stabilizes equivalent frame-handler ABI spellings that depend on which parallel decompile worker first persisted
@@ -578,6 +601,19 @@ protected:
         if (queue_status.at("decompilationWork").at("pendingFunctions").integer() != 0)
             throw std::runtime_error("Function source coverage remained incomplete before report generation: " +
                                      queue_status.stringify());
+
+        static_cast<void>(service().handle(
+            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}})));
+        auto source_generation = service().handle("source/tree/status", object({}));
+        while ((source_generation.at("state").string() == "queued" ||
+                source_generation.at("state").string() == "running") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            source_generation = service().handle("source/tree/status", object({}));
+        }
+        if (source_generation.at("state").string() != "complete")
+            throw std::runtime_error("Generated source tree did not complete before report generation: " +
+                                     source_generation.stringify());
 
         return service().handle(
             "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}}));
@@ -1579,8 +1615,9 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             normalizer = &normalize_frame_handler_report_abi_spelling;
         else if (filename == "FUN_14000B880.md")
             normalizer = &normalize_boolean_report_return_aliases;
+        const auto legacy_artifact_paths_markdown = normalize_function_artifact_namespace_paths(markdown);
         const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
-            generated_directory / filename, snapshot_directory / filename, markdown, normalizer);
+            generated_directory / filename, snapshot_directory / filename, legacy_artifact_paths_markdown, normalizer);
         EXPECT_TRUE(comparison.success) << comparison.message;
         if (comparison.snapshot_written)
             std::cout << comparison.message << '\n';

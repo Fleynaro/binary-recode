@@ -886,15 +886,16 @@ BackendSourceRpcService::materialize_generated_source_header_file(
 
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
-        input.project_revision = source_version();
+        input.project_revision = query->current_revision().value;
         input.target_pointer_size = target_pointer_size();
         input.target_wchar_size = target_wchar_size();
+        const auto overlay_revision = source_version();
         if (file.relative_path == "types/builtins.h" && context_.project_state.facade)
             input.builtin_user_operation_names = context_.project_state.facade->user_operation_names();
-        input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
+        input.file_generation = std::max<std::uint64_t>(1U, overlay_revision);
         input.file = file;
         input.source_identity = {file.id};
-        input.overlay_revision = input.project_revision;
+        input.overlay_revision = overlay_revision;
         input.include_source_map =
             false; // Publication is write-only; navigation builds a generation-pinned map on demand.
         input.replacement_member = replacement_member;
@@ -3078,7 +3079,7 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     output.relative_path = file.relative_path;
     output.file_kind = core::GeneratedSourceFileKind::implementation;
     output.generation = std::max<std::uint64_t>(1U, source_version());
-    output.project_revision = source_version();
+    output.project_revision = query->current_revision().value;
     output.readiness = core::SourceMaterializationReadiness::current;
     output.dependency_coverage = core::SourceDependencyCoverage::complete;
 

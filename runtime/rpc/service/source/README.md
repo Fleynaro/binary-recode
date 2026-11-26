@@ -161,8 +161,11 @@ tasks, then queues one globally deduplicated `regenerate_source_file` task per
 affected physical file. `decompile_function` itself never publishes generated
 `.h` or `.cpp` files. A durable file-regeneration task may reuse a current native
 artifact to rebuild missing or updated outputs without repeating native
-decompilation. Presentation schema upgrades also rebuild from retained native
-input, so updated source rendering takes effect without rerunning native
+decompilation. If a layout change exposes a function whose native source input
+is missing, the file worker queues that function and retries the selected file
+after its durable artifact is ready. A newer completed publication supersedes
+an older in-flight render for the same path. Presentation schema upgrades also
+rebuild from retained native input, so updated source rendering takes effect without rerunning native
 decompilation. Header tasks obtain the shared project type metadata snapshot
 before rendering so their include-cycle plan covers headers beyond the selected
 file's local dependency closure. The snapshot is built or reused in the durable

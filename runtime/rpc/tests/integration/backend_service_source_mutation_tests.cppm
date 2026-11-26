@@ -2471,7 +2471,10 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
         << " project=" << decompilation_work.at("projectRevision").integer()
         << " target_indexed=" << target_is_indexed()
         << " work=" << decompilation_work.stringify()
-        << " backfill=" << index_status.at("backfill").stringify();
+        << " counts=" << index_status.at("counts").stringify()
+        << " backfill=" << index_status.at("backfill").stringify()
+        << " retry_tasks=" << service().handle(
+               "taskQueue/list", object({{"status", "retry_wait"}, {"limit", std::int64_t{10}}})).stringify();
 
     const auto collect_with_index_retry = [&](JsonValue params) {
         std::string last_grouping_error;

@@ -3922,18 +3922,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto global_location = reopened_service.handle("global/get", object({{"globalId", global_id}}));
     const auto global_file_layout = reopened_service.handle(
         "source/file/get", object({{"relativePath", global_location.at("relativePath")}}));
-    const auto global_mutation_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                       std::chrono::system_clock::now().time_since_epoch())
-                                                       .count();
     const auto renamed_global = reopened_service.handle(
         "source/renameSymbol", object({{"symbolId", global_id}, {"newName", "migration_engine_state"}}));
     EXPECT_EQ(renamed_global.at("entityId").string(), global_id);
+    const auto global_type_mutation_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                            std::chrono::system_clock::now().time_since_epoch())
+                                                            .count();
     const auto typed_global = reopened_service.handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", c_exit_entry->at("dataTypeId")},
                                          {"targetKind", "global"}}));
     EXPECT_EQ(typed_global.at("entityId").string(), global_id);
     static_cast<void>(wait_for_source_file_regeneration(
-        reopened_service, global_file_layout.at("fileId").string(), global_mutation_requested_unix_ms));
+        reopened_service, global_file_layout.at("fileId").string(), global_type_mutation_requested_unix_ms));
     const auto renamed_search = reopened_service.handle(
         "search/global", object({{"query", "migration_engine_state"}, {"filter", "globals"},
                                  {"requestId", "migration-global-mutation-result"}}));

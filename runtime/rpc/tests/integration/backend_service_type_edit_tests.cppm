@@ -241,8 +241,9 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_EQ(reordered.at("prototype").at("parameters").array()[1].at("id").string(), "first");
 
     rpc_stage = "restore original prototype";
-    const auto restored = service().handle(
-        "function/prototype/set", object({{"functionId", function_id}, {"prototype", original.at("prototype")}}));
+    const auto restored = function_source_rpc_when_ready(
+        service(), "function/prototype/set",
+        object({{"functionId", function_id}, {"prototype", original.at("prototype")}}), function_id);
     EXPECT_EQ(restored.at("entityId").string(), function_id);
     } catch (const std::exception& error) {
         FAIL() << "RPC scenario failed during " << rpc_stage << ": " << error.what();
@@ -877,7 +878,10 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
     EXPECT_EQ(assigned.at("entityId").string(), function_id);
 
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
-    const auto updated_tree = wait_for_generated_source_tree();
+    // Prototype mutation invalidates the owning files; explicitly request their source refresh and wait for the
+    // function-specific publication before reading the declaration header.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto updated_tree = wait_for_function_source_files(function_id);
     const auto function_header = std::ranges::find_if(updated_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "header" && source_file_has_member(candidate, "function", function_id, "declaration");
     });

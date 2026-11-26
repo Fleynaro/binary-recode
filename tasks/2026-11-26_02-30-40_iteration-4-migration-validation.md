@@ -11,26 +11,48 @@ Append iteration 4 to `tasks/2026-11-26_00-57-38_migration_asm_build.md`, includ
 ## Execution Timeline
 
 - 2026-11-26 02:30:40 UTC: Began iteration-4 validation; checked board, process list, RPC discovery, and free disk before fresh profile startup.
+- 2026-11-26 02:31-02:34 UTC: Confirmed no existing backend or build lock, started tracked no-argument `pnpm run dev:extension:migration`, and opened fresh project `re-real-migration-zjynkp`. Decompilation had 355 pending functions, so I invoked `taskQueue/startDecompileAll` task 667.
+- 2026-11-26 02:35 UTC: Confirmed task 667's 355/355 success, 1,724 decompilation tasks complete, and all 366 MASM tasks complete with the source tree idle.
+- 2026-11-26 02:36:32-02:36:53 UTC: Checked all four section-anchor operands and the recursive CALL, configured the 395-input Ninja tree, and linked the MASM-only target successfully.
+- 2026-11-26 02:39-02:44 UTC: Ran the requested source-materialization filter (62/64 passed, two text-order assertions failed), reran those two individually, then ran the project queue test successfully. The implementation owner corrected only label ordering.
+- 2026-11-26 02:44-02:45 UTC: Reran the source-materialization filter successfully (64/64) and reran the project queue test successfully.
+- 2026-11-26 02:45-02:50 UTC: Ran the focused RPC MASM tests; both requested cases and all seven CTest entries passed.
+- 2026-11-26 02:51-02:53 UTC: Ran `NativeFunctionReportGeneration`; snapshot VERIFY found differences in 356 generated Markdown reports. Inspected a representative include-path diff without rewriting snapshots.
+- 2026-11-26 02:59-03:01 UTC: Completed final report updates, status checks, and whitespace review; confirmed no backend/RPC build process remains active.
 
 ## Implementation Details
 
 - No implementation changes are planned. This pass uses a fresh bundled-GZF migration because section fingerprint v3 must regenerate providers; build logs, generated source artifacts, and report updates are validation outputs.
 - The existing execution history remains in [`2026-11-26_00-57-38_migration_asm_build.md`](2026-11-26_00-57-38_migration_asm_build.md), [`2026-11-26_01-56-03_iteration-2-migration-validation.md`](2026-11-26_01-56-03_iteration-2-migration-validation.md), and [`2026-11-26_02-18-07_iteration-3-migration-validation.md`](2026-11-26_02-18-07_iteration-3-migration-validation.md).
+- Only generated-project input configuration was changed: both `materialized_sources.json` and `.in` select `.asm` in `asm`, `functions`, `classes`, `globals`, and `types`, with headers disabled; the documented fallback entry was copied to `asm/recode_materialized_entry.asm`. No generated function file or implementation source was manually changed.
+- The fresh project was `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-zjynkp`. Its target executable is the link-only artifact `recode\build\bin\ReCodeMaterializedSources.exe`; it was not executed.
 
 ## Problems and Resolutions
 
-- Pending validation. Record all encountered issues, causes, attempted resolutions, and final status.
+- The first source-materialization run failed two contiguous-output assertions after the new section anchor was emitted before the existing `_start` label. Both failures reproduced individually. The implementation owner moved the alias before `_start` without changing the address/object semantics; the complete focused source-materialization filter then passed. I made no implementation or test changes.
+- The targeted E2E test failed snapshot VERIFY for 356 function reports. A representative difference is the generated nested namespace path `functions/__FrameHandler3/FUN_14000724C/FUN_14000724C.h` versus the reviewed snapshot's flat `functions/FUN_14000724C/FUN_14000724C.h`. The output indicates a broader generated-file path drift; I did not rewrite snapshots because this assignment is validation-only.
+- The RPC build printed three CMake module-location disagreement diagnostics for `analyzer_pdb_universal` and `analyzer_demangler_microsoft`. Ninja completed and all RPC CTest entries passed; this remains a nonfatal build diagnostic for the implementation owner to review.
 
 ## Validation
 
-- Pre-launch state: no live ReCode RPC instances, no backend/Ninja/profile build process, and 27.11 GiB free on C:.
-- Fresh profile, complete migration/decompilation queues, section/function label assertions, 395-input Ninja/MSVC link, and conditional focused tests: pending.
-- No implementation edits, generated function ASM edits, staging, or commits have been made.
+- Pre-launch state: no live ReCode RPC instances, no backend/Ninja/profile build process, and 27.11 GiB free on C:. Fresh no-argument migration opened `re-real-migration-zjynkp`; backend PID 9612 was stopped after queue/build validation and before test builds.
+- Full coordinator: task 667 completed 355/355 with result `all_internal_functions_and_sources_complete`; final counts were 1,724 decompilation tasks and 366 MASM tasks completed, with no pending/running/retry/failed work. Source-tree status was idle.
+- Provider/function assertions passed: `.fptable.asm` exports `recode_section_14001a000_72616d`; `FUN_140003C30`, `FUN_140003C94`, `FUN_140003CB0`, and `FUN_140003DA4` use offsets `0D0h`, `018h`, `090h`, and `0A0h`; `FUN_140001150` retains `CALL L_ram_140001150`.
+- CMake configure selected all 395 ASM inputs and no `.h`/`.cpp`. Ninja completed 398/399 steps and linked successfully with the two DEF-derived import libraries. Output `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-zjynkp\recode\build\bin\ReCodeMaterializedSources.exe` exists and is 172,544 bytes. Ninja Debug x64 compile flags: `/DWIN32 /D_WINDOWS /EHsc /Ob0 /Od /RTC1 -MDd -Zi`; linker flags: `/machine:x64 /debug /INCREMENTAL /subsystem:console /DEFAULTLIB:MSVCRTD`; no force or unresolved-symbol suppression flags.
+- The link artifact was built before the implementation owner's later text-order-only alias move. The owner stated that moving the label before `_start` preserves the same address/object semantics; the focused source-materialization suite was rerun against the adjusted renderer and passed, but providers were not re-published and the Ninja link was not repeated afterward.
+- Configure elapsed 4.86 seconds; the full assemble/link command elapsed 6.125 seconds. Logs retained at the fresh project's `recode\build\iteration-4-configure.log` and `iteration-4-build.log` (2,424 and 344,310 bytes). Import libraries remain present: `kernel32.lib` 12,978 bytes and `user32.lib` 1,706 bytes.
+- Focused source-materialization tests: initial 64-case run had 62 pass/2 fail; two individual reruns reproduced the failures; after the implementation owner's label-order adjustment, final 64-case run passed (command 15.172 seconds, 0.10-second CTest runtime). Project queue test passed twice (first build+test about 175 seconds, 1.01-second test; final incremental command 3.212 seconds, 1.01-second test). RPC MASM command passed 7/7 CTest entries (270.421-second build+test; CTest 18.53 seconds; both requested cases passed).
+- Targeted E2E `NativeFunctionReportGenerationTest.FunctionReportGenerationWritesAllOracleStyleFiles` ran 105.120 seconds and failed on 356 snapshot differences at `tests/integration/end_to_end_tests.cppm:1584`. Generated output remains under `build/test-reports/native-function-report-generation`; no snapshot baseline was rewritten. Full log: `build/iteration4-native-e2e-test.log` (268,198 bytes).
+- No implementation edits, generated function ASM edits, snapshot rewrites, staging, or commits were made by this validator.
 
 ## Performance and Process Reflection
 
-- Record wall-clock duration; time spent investigating, building, waiting, editing reports, and testing; command counts/durations; retries and causes; focused-test results; and concrete process improvements when finalizing.
+- Total elapsed wall time through 03:01:39 UTC was approximately 30 minutes 59 seconds from 02:30:40. Preflight/API/process work took about 2 minutes; frontend/profile build and fresh migration about 3 minutes; queue wait was one 25-second interval followed by a completion check; configure/link took 10.985 seconds total; test builds/runs occupied about 14 minutes; report preparation and review took about 6 minutes. These category times are estimates from command and file timestamps.
+- Command counts: one fresh profile launch; one full-decompile coordinator; one CMake configure and one Ninja link; source-materialization filter run twice plus two individual failing-test reruns; project queue test twice; RPC MASM filter once; native E2E once. The requested source, project, and RPC checks pass after the source label-order adjustment; the targeted E2E remains failed on 356 snapshot/path differences.
+- Timings: initial source filter build/test 55.918-second log span (62/64 pass); isolated failing cases 1.938 and 1.869 seconds command-log spans (0.05-second tests); final source filter 15.172 seconds; first project queue build/test 175.259-second log span, final incremental project command 3.212 seconds; RPC build/test 270.421 seconds (CTest 18.53 seconds); E2E 105.120-second test / 123.048-second log span. Configure 4.86 seconds; Ninja link 6.125 seconds.
+- The source-filter failures were rerun individually and then the suite was rerun after the implementation owner corrected label order. The E2E test was not rerun or rewritten: all 356 outputs share a generated namespace-directory versus baseline-path difference, so another VERIFY run would not add evidence. No parallel agent/worktree conflict occurred. The fresh project avoided stale-provider artifacts; the single-function categories were all checked explicitly before link.
+- For similar validation, check known snapshot path/layout changes against the owning test's reviewed baseline before running the full report-generation fixture; continue using separate task-specific logs and time the outer build command as well as CTest.
 
 ## Final Outcome
 
-- Pending iteration-4 fresh migration, ASM-only link, and conditional focused tests.
+- Fresh migration and provider assertions passed; the exact 395-input ASM-only Ninja target linked successfully to a 172,544-byte x64 Debug executable with both DEF import libraries and no force flags. The link predates the implementation owner's later label-order-only update; the focused source suite passes on that adjusted renderer, but no post-adjustment provider republication/relink was run. Project-queue and RPC MASM checks pass. The targeted native E2E remains failed because 356 generated reports use namespace-nested include paths not present in their snapshots; no baselines were rewritten. No implementation or generated function ASM was changed by this validator.

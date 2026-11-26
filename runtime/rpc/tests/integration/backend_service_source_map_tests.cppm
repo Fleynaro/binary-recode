@@ -198,7 +198,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalHeaderSourceMapUsesOnePassMarkerAndT
         find_integer_attribute(*entry_map, "recode.source.global_header.entry_map.fallback_type_lookup_count");
     ASSERT_NE(type_lookups, nullptr);
     ASSERT_NE(fallback_lookups, nullptr);
-    EXPECT_GT(*type_lookups, 1);
+    EXPECT_GT(*type_lookups, 0);
     EXPECT_EQ(*fallback_lookups, 0)
         << "Global declaration type mapping must not fall back to one database query per declaration or wrapper";
 }

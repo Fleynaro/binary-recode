@@ -3689,6 +3689,15 @@ public:
         return dependency_index_->source_file_records(identities);
     }
 
+    /// Resolves the published subset of a bounded source-file identity set.
+    [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
+    source_file_records_if_present(std::span<const core::SourceFileIdentity> identities) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_records_if_present(identities);
+    }
+
     /// Returns aggregate state for the project's durable decompilation queue.
     /// @return Pending, running, retry, terminal-failure, and historical counts.
     [[nodiscard]] core::Result<task_queue::QueueCounts> runtime_task_counts() const {
@@ -5503,7 +5512,8 @@ private:
         return {};
     }
 
-    /// Reconciles coverage only after all currently claimable decompilation tasks are terminal.
+    /// Reconciles coverage after claimable child work is terminal, even when a yielded source-refresh coordinator is
+    /// waiting for this index update before it can discover its next bounded function page.
     /// @return Success when coverage is current or the queue still owns work.
     [[nodiscard]] core::Result<void> reconcile_dependency_coverage_if_idle() {
         if (!task_queue_)
@@ -5512,7 +5522,7 @@ private:
         const auto counts = task_queue_->counts("decompilation");
         if (!counts)
             return std::unexpected(counts.error());
-        if (counts->pending != 0U || counts->running != 0U || counts->retry_wait != 0U)
+        if (counts->active_excluding_source_refresh_retries() != 0U)
             return {};
         return reconcile_dependency_coverage_if_indexed();
     }

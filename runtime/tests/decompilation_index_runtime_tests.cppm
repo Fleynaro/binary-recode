@@ -616,6 +616,44 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     EXPECT_FALSE(unknown->complete);
 }
 
+/// Keeps the completed registry total aligned when later artifact or invalidation work inserts/removes a function row.
+TEST(RuntimeDependencyIndex, BackfillDenominatorTracksFunctionRowsAfterEnumeration) {
+    ScopedDependencyIndexDirectory directory{"backfill-denominator"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                 "project:backfill-denominator");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto claimed = (*index)->claim_backfill("worker:denominator", 5U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const std::array<std::pair<std::string, std::string>, 1> initial_page{{{"function:consumer", "input:5"}}};
+    const auto staged = (*index)->stage_backfill_functions("worker:denominator", initial_page);
+    ASSERT_TRUE(staged) << (staged ? "" : staged.error().message);
+    ASSERT_TRUE((*index)->advance_backfill("worker:denominator", 200U, "function:consumer", true, 1U));
+    ASSERT_TRUE((*index)->reconcile_coverage(5U));
+
+    const std::array<std::string, 1> late_function{{"function:late"}};
+    ASSERT_TRUE((*index)->mark_functions_pending(late_function));
+    const auto after_insert = (*index)->backfill_progress();
+    ASSERT_TRUE(after_insert) << (after_insert ? "" : after_insert.error().message);
+    ASSERT_TRUE(after_insert->has_value());
+    EXPECT_EQ(after_insert->value().total_functions, 2U);
+    ASSERT_TRUE((*index)->reconcile_coverage(5U));
+    const auto expanded_coverage = (*index)->coverage();
+    ASSERT_TRUE(expanded_coverage) << (expanded_coverage ? "" : expanded_coverage.error().message);
+    EXPECT_EQ(expanded_coverage->total_functions, 2U);
+
+    ASSERT_TRUE((*index)->mark_function_removed("function:late"));
+    const auto after_remove = (*index)->backfill_progress();
+    ASSERT_TRUE(after_remove) << (after_remove ? "" : after_remove.error().message);
+    ASSERT_TRUE(after_remove->has_value());
+    EXPECT_EQ(after_remove->value().total_functions, 1U);
+    ASSERT_TRUE((*index)->reconcile_coverage(5U));
+    const auto contracted_coverage = (*index)->coverage();
+    ASSERT_TRUE(contracted_coverage) << (contracted_coverage ? "" : contracted_coverage.error().message);
+    EXPECT_EQ(contracted_coverage->total_functions, 1U);
+}
+
 TEST(RuntimeDependencyIndex, NonFunctionRevisionKeepsCompleteBackfillCurrent) {
     ScopedDependencyIndexDirectory directory{"backfill-non-function-revision"};
     auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",

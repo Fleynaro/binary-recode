@@ -1,5 +1,7 @@
 # Runtime RPC
 
+For function files, the source-tree inventory combines its bounded in-memory marker window with non-pending source-file records from SQLite that match the pinned project revision. A complete inventory reads at most 1,024 typed file identities in three batches of at most 500; larger function catalogs keep the existing deferred inventory path. This makes published files remain visible after a model refresh clears the process-local marker cache, while each returned file is still checked against its current layout path and filesystem presence.
+
 This package is the process boundary between the C++ runtime and the VS Code extension. It owns JSON-RPC envelopes, UTF-8 JSON values, `Content-Length` framing, request dispatch, serialized response writes, and the authenticated HTTP adapter.
 
 ## Modules and navigation

@@ -670,6 +670,10 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     if (!facade || identity.id.empty())
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Source-file regeneration has no active project owner"));
+    const auto dependency_index = facade->dependency_index();
+    if (!dependency_index)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Source-file regeneration has no dependency index"));
     std::shared_lock publication_lock{context_.source_publication_mutex};
     const auto live_query = facade->query();
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
@@ -709,18 +713,31 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         std::unique_lock path_publication_lock{
             source_file_publication_lock_for(selected->value().relative_path)};
         if (source_cache_generation_id == 0U &&
-            source_file_index_covers(identity, selected->value().relative_path, requested_revision)) {
+            source_file_index_covers(identity, selected->value(), requested_revision)) {
             mark_function_file_members_materialized(selected->value());
             span.result("already_current");
             return {};
         }
         const ScopedSourceArtifactCacheGeneration cache_generation_scope{source_cache_generation_id};
         const ScopedMasmCompanionDeferral masm_deferral_scope{defer_masm_companion};
-        publish_current_generated_source_file(selected->value(), false, type_metadata.get());
+        publish_current_generated_source_file(selected->value(), true, type_metadata.get());
         // Publishing the file snapshot can refresh the project model and clear the bounded source-tree marker.
         // Re-mark function members after the file and its dependency snapshot are both current; this also covers
-        // shared headers, whose renderer does not set the standalone function-file marker itself.
-        mark_function_file_members_materialized(selected->value());
+        // shared headers, whose renderer does not set the standalone function-file marker itself. Resolve the
+        // selected owner again after publication so a newer layout that won the path lock is the one marked.
+        const auto published_query_owner = facade->query();
+        const auto published_query = published_query_owner ? published_query_owner->pinned_snapshot() : nullptr;
+        if (published_query) {
+            const auto current_layout = published_query->generated_source_file(identity.id);
+            const auto current_record = dependency_index->source_file_record(identity);
+            if (!current_layout || !current_record)
+                return std::unexpected(!current_layout ? current_layout.error() : current_record.error());
+            if (current_layout->has_value() && current_record->has_value() &&
+                !current_record->value().pending &&
+                current_record->value().relative_path == current_layout->value().relative_path &&
+                current_record->value().project_revision == published_query->current_revision().value)
+                mark_function_file_members_materialized(current_layout->value());
+        }
         span.result("generated_layout_published");
         return {};
     } catch (const MissingGeneratedFunctionArtifact& error) {
@@ -893,7 +910,7 @@ BackendSourceRpcService::source_file_publication_lock_for(std::string_view relat
 }
 
 [[nodiscard]] bool BackendSourceRpcService::source_file_index_covers(
-    const core::SourceFileIdentity& identity, std::string_view relative_path,
+    const core::SourceFileIdentity& identity, const core::GeneratedSourceFile& file,
     std::uint64_t requested_revision) const {
     const auto facade = context_.project_state.facade;
     const auto dependency_index = facade ? facade->dependency_index() : nullptr;
@@ -902,8 +919,38 @@ BackendSourceRpcService::source_file_publication_lock_for(std::string_view relat
     const auto record = dependency_index->source_file_record(identity);
     if (!record)
         throw RpcError{-32001, "Unable to inspect the current source-file publication: " + record.error().message};
-    return record->has_value() && !record->value().pending && record->value().relative_path == relative_path &&
-           record->value().project_revision >= requested_revision;
+    if (!record->has_value() || record->value().pending || record->value().relative_path != file.relative_path ||
+        record->value().project_revision < requested_revision)
+        return false;
+
+    // An index row can survive a missing generated file (for example, after a user deletes one output). Do not
+    // treat indexed coverage as durable publication until the selected bytes are still present on disk.
+    const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                        std::filesystem::path{file.relative_path};
+    std::error_code status_error;
+    const bool target_is_regular_file = std::filesystem::is_regular_file(target, status_error);
+    if (status_error == std::errc::no_such_file_or_directory)
+        return false;
+    if (status_error)
+        throw RpcError{-32001, "Unable to inspect the selected generated source file: " + status_error.message()};
+    if (!target_is_regular_file)
+        return false;
+    if (file.kind == core::GeneratedSourceFileKind::implementation &&
+        core::generated_source_file_generates_masm(file)) {
+        auto companion_relative_path = std::filesystem::path{file.relative_path};
+        companion_relative_path.replace_extension(".asm");
+        const auto companion = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
+                               companion_relative_path;
+        status_error.clear();
+        const bool companion_is_regular_file = std::filesystem::is_regular_file(companion, status_error);
+        if (status_error == std::errc::no_such_file_or_directory)
+            return false;
+        if (status_error)
+            throw RpcError{-32001, "Unable to inspect the selected generated MASM companion: " +
+                                       status_error.message()};
+        return companion_is_regular_file;
+    }
+    return true;
 }
 
 [[nodiscard]] std::vector<core::DataTypeDescriptor>
@@ -1083,10 +1130,44 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
                                                                path_lock_started_at)
             .count());
 
+    const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / relative_path;
+    const auto superseded_by_published_file = [&] {
+        const auto latest = dependency_index->source_file_record(file.source_identity);
+        if (!latest)
+            throw RpcError{-32001, "Unable to inspect generated source-file publication state: " +
+                                       latest.error().message};
+        if (!latest->has_value() || latest->value().pending ||
+            latest->value().relative_path != file.relative_path ||
+            latest->value().project_revision < file.project_revision ||
+            latest->value().generation < file.generation ||
+            (latest->value().project_revision == file.project_revision &&
+             latest->value().generation == file.generation))
+            return false;
+        std::error_code status_error;
+        const bool target_is_regular_file = std::filesystem::is_regular_file(target, status_error);
+        if (status_error == std::errc::no_such_file_or_directory)
+            status_error.clear();
+        if (status_error)
+            throw RpcError{-32001, "Unable to inspect the selected generated source file: " +
+                                       status_error.message()};
+        return target_is_regular_file;
+    };
+    if (superseded_by_published_file()) {
+        publication_span.result("superseded_by_published_generation");
+        return;
+    }
+
     telemetry::Span prepare_span{"source.file.index_prepare", telemetry::current_operation_id(),
                                  telemetry::SpanKind::internal, "source"};
     const auto preparation = dependency_index->prepare_source_file_publication(
         file.source_identity, file.relative_path, file.generation, file.project_revision);
+    if (!preparation && preparation.error().code == core::DiagnosticCode::conflict &&
+        superseded_by_published_file()) {
+        prepare_span.result("superseded_by_published_generation");
+        prepare_span.end();
+        publication_span.result("superseded_by_published_generation");
+        return;
+    }
     if (!preparation)
         throw RpcError{-32001, "Unable to prepare generated source-file publication: " +
                                    preparation.error().message};
@@ -1095,7 +1176,6 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
     prepare_span.result("publication_pending");
     prepare_span.end();
 
-    const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / relative_path;
     std::error_code error;
     telemetry::Span write_span{"source.file.disk_write", telemetry::current_operation_id(),
                                telemetry::SpanKind::internal, "source"};
@@ -1235,7 +1315,7 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
     file.relative_path = layout.relative_path;
     file.file_kind = layout.kind;
     file.generation = std::max<std::uint64_t>(1U, source_version());
-    file.project_revision = source_version();
+    file.project_revision = query->current_revision().value;
     file.content = std::string{content};
     file.content_digest = "sha256:" + core::sha256_digest_hex(content);
     file.dependency_coverage = core::SourceDependencyCoverage::complete;

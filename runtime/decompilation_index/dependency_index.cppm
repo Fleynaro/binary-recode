@@ -1533,7 +1533,9 @@ public:
                 return std::unexpected(!old_generation ? old_generation.error() : old_revision.error());
             if (*old_revision > project_revision)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                         "A newer source-file revision is already indexed"));
+                                                         "A newer source-file revision is already indexed (indexed=" +
+                                                             std::to_string(*old_revision) + ", requested=" +
+                                                             std::to_string(project_revision) + ")"));
             if (*old_generation >= preparation.generation) {
                 if (*old_generation == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                     return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -2271,6 +2273,56 @@ public:
             if (row.size() != 7U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Source-file snapshot batch returned a malformed row"));
+            const auto generation = dependency_index_detail::parse_u64(row[2], "source generation");
+            const auto revision = dependency_index_detail::parse_u64(row[3], "source revision");
+            const auto coverage = parse_source_coverage(row[5]);
+            if (!generation || !revision || !coverage)
+                return std::unexpected(!generation ? generation.error() : !revision ? revision.error() : coverage.error());
+            records.push_back(SourceFileIndexRecord{core::SourceFileIdentity{row[0]}, row[1], *generation, *revision,
+                                                    row[4], *coverage, row[6] == "pending"});
+        }
+        return records;
+    }
+
+    /// Resolves a bounded set of source-file records while omitting identities that have never been published.
+    /// This supports source-tree currentness checks where a current layout may not yet have a durable file snapshot.
+    [[nodiscard]] core::Result<std::vector<SourceFileIndexRecord>>
+    source_file_records_if_present(std::span<const core::SourceFileIdentity> identities) const {
+        constexpr std::size_t maximum_source_file_record_batch_size{500U};
+        if (identities.size() > maximum_source_file_record_batch_size ||
+            std::ranges::any_of(identities, [](const auto& identity) {
+                return identity.id.empty() || identity.id.size() > 4096U;
+            }) || std::set<core::SourceFileIdentity>(identities.begin(), identities.end()).size() != identities.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Optional source-file snapshot batch requires at most 500 distinct valid identities"));
+        if (identities.empty())
+            return std::vector<SourceFileIndexRecord>{};
+
+        std::string sql{"WITH requested(source_id) AS (VALUES "};
+        std::vector<std::string> values;
+        values.reserve(identities.size() + 1U);
+        for (std::size_t index{}; index < identities.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "(?)";
+            values.push_back(identities[index].id);
+        }
+        sql += ") SELECT s.source_id,s.relative_path,s.generation,s.project_revision,s.content_digest,"
+               "s.dependency_coverage,s.publication_state FROM source_file_state AS s JOIN requested AS r ON "
+               "r.source_id=s.source_id WHERE s.project_id=? ORDER BY s.source_id;";
+        values.push_back(project_id_);
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+
+        std::vector<SourceFileIndexRecord> records;
+        records.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 7U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Optional source-file snapshot batch returned a malformed row"));
             const auto generation = dependency_index_detail::parse_u64(row[2], "source generation");
             const auto revision = dependency_index_detail::parse_u64(row[3], "source revision");
             const auto coverage = parse_source_coverage(row[5]);
@@ -3892,6 +3944,20 @@ private:
                 "DROP TRIGGER IF EXISTS dependency_source_coverage_insert;"
                 "DROP TRIGGER IF EXISTS dependency_source_coverage_update;"
                 "DROP TRIGGER IF EXISTS dependency_source_coverage_delete;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_insert "
+                "AFTER INSERT ON dependency_backfill_functions WHEN NEW.status<>'removed' BEGIN "
+                "UPDATE dependency_backfill_state SET total_functions=total_functions+1 "
+                "WHERE project_id=NEW.project_id AND enumeration_complete=1; END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_update "
+                "AFTER UPDATE OF status ON dependency_backfill_functions BEGIN "
+                "UPDATE dependency_backfill_state SET total_functions=MAX(0,total_functions+"
+                "CASE WHEN NEW.status<>'removed' THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status<>'removed' THEN 1 ELSE 0 END) "
+                "WHERE project_id=NEW.project_id AND enumeration_complete=1; END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_delete "
+                "AFTER DELETE ON dependency_backfill_functions WHEN OLD.status<>'removed' BEGIN "
+                "UPDATE dependency_backfill_state SET total_functions=MAX(0,total_functions-1) "
+                "WHERE project_id=OLD.project_id AND enumeration_complete=1; END;"
                 "DROP INDEX IF EXISTS dependency_backfill_source_pending;"
                 "DROP INDEX IF EXISTS dependency_backfill_source_ready;"
                 "CREATE INDEX IF NOT EXISTS dependency_backfill_artifact_pending "

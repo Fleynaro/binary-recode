@@ -1166,6 +1166,60 @@ TEST(RuntimeTaskQueue, PersistentSourceRefreshPagesReuseOneCoordinatorRun) {
     EXPECT_EQ(history->front().status, "completed");
 }
 
+/// Verifies a yielded source-refresh coordinator is identifiable while other queued work still blocks coverage scans.
+TEST(RuntimeTaskQueue, SourceRefreshRetryWaitIsSeparatedFromOtherActiveWork) {
+    ScopedTaskQueueDirectory directory{"source-refresh-retry-count"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    const task_queue::TaskRequest source_refresh{
+        .queue_name = "decompilation",
+        .task_kind = "source_refresh",
+        .deduplication_key = "source-refresh-index-wait",
+        .payload_json = "{}",
+        .input_fingerprint = "source-refresh-index-wait-input",
+        .requested_revision = 1U,
+        .priority = 0,
+        .persistent = true};
+    const task_queue::TaskRequest function_work{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "function-still-active",
+        .function_identity = "function-still-active",
+        .payload_json = "{}",
+        .input_fingerprint = "function-still-active-input",
+        .requested_revision = 1U,
+        .priority = 10};
+    const std::array requests{source_refresh, function_work};
+    const auto enqueued = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 2U);
+
+    const auto coordinator_claim = (*store)->claim_next("decompilation", "source-refresh-worker",
+                                                        std::chrono::seconds{30});
+    ASSERT_TRUE(coordinator_claim) << (coordinator_claim ? "" : coordinator_claim.error().message);
+    ASSERT_TRUE(coordinator_claim->has_value());
+    ASSERT_EQ(coordinator_claim->value().task_id, enqueued->front().task_id);
+    ASSERT_TRUE((*store)->yield_task(enqueued->front().task_id, coordinator_claim->value().active_run_id,
+                                     "source-refresh-worker", "{}", 0U, 0U, std::chrono::hours{1}));
+
+    const auto function_claim = (*store)->claim_next("decompilation", "function-worker",
+                                                     std::chrono::seconds{30});
+    ASSERT_TRUE(function_claim) << (function_claim ? "" : function_claim.error().message);
+    ASSERT_TRUE(function_claim->has_value());
+    ASSERT_EQ(function_claim->value().task_id, enqueued->back().task_id);
+    ASSERT_TRUE((*store)->fail(function_claim->value().task_id, "function-worker", "temporary decompilation issue",
+                               true, 5U, std::chrono::hours{1}));
+
+    const auto counts = (*store)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->retry_wait, 2U);
+    EXPECT_EQ(counts->source_refresh_retry_wait, 1U);
+    EXPECT_EQ(counts->active_excluding_source_refresh_retries(), 1U)
+        << "A real function retry must continue to block dependency coverage reconciliation";
+}
+
 /// A coordinator yielding after admitting child work must give an older same-priority child the next queue turn.
 TEST(RuntimeTaskQueue, YieldedCoordinatorDoesNotStarveSamePriorityRegenerationWork) {
     ScopedTaskQueueDirectory directory{"yielded-coordinator-fairness"};
@@ -1472,7 +1526,7 @@ TEST(RuntimeTaskQueue, LegacyV4SidecarMigratesTaskHierarchyColumnsInPlace) {
         "SELECT version FROM runtime_schema_versions WHERE component='task_queue';");
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "9");
+    EXPECT_EQ(schema_version->front().front(), "10");
 }
 
 /// Verifies an existing run-history table from before retry deadlines is upgraded in place.

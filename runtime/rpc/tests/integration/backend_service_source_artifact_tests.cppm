@@ -426,15 +426,58 @@ TEST_F(BackendServiceIntegrationTest, MasmCallUsesPublishedConstructorDefinition
     }
     const auto read_companion = [&](const std::string& id) {
         const auto tree = wait_for_function_source_files(id);
+        std::filesystem::path companion_path;
+        std::string file_id;
         for (const auto& file : tree.at("files").array()) {
             if (!source_file_has_member(file, "function", id, "definition"))
                 continue;
-            auto path = project_root_ / "recode" / file.at("relativePath").string();
-            path.replace_extension(".asm");
-            std::ifstream source{path, std::ios::binary};
-            return std::string{std::istreambuf_iterator<char>{source}, std::istreambuf_iterator<char>{}};
+            companion_path = project_root_ / "recode" / file.at("relativePath").string();
+            companion_path.replace_extension(".asm");
+            file_id = file.at("fileId").string();
+            break;
         }
-        return std::string{};
+        if (companion_path.empty())
+            throw std::runtime_error("Generated source inventory has no implementation for function " + id);
+
+        // MASM companions have their own durable queue task, independent of the C++ file publication above.
+        // Wait for that bounded file task before reading the sidecar so this ABI assertion does not race it.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        std::string last_status;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto tasks = service().handle(
+                "taskQueue/list", object({{"taskKind", "regenerate_masm_companion"}, {"status", "all"},
+                                          {"query", file_id}, {"limit", std::int64_t{20}}}));
+            const auto task_name = "Regenerate MASM companion: " + file_id;
+            const auto task = std::ranges::find_if(tasks.at("tasks").array(), [&](const auto& candidate) {
+                return candidate.at("taskName").string() == task_name;
+            });
+            if (task != tasks.at("tasks").array().end()) {
+                last_status = task->stringify();
+                const auto status = task->at("status").string();
+                if (status == "failed" || status == "cancelled" || status == "superseded")
+                    throw std::runtime_error("MASM companion task ended as " + status + ": " + last_status);
+                if (status == "pending" || status == "running" || status == "retry_wait") {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    continue;
+                }
+            }
+
+            std::error_code file_error;
+            if (std::filesystem::is_regular_file(companion_path, file_error)) {
+                std::ifstream source{companion_path, std::ios::binary};
+                if (source)
+                    return std::string{std::istreambuf_iterator<char>{source}, std::istreambuf_iterator<char>{}};
+            } else if (file_error && file_error != std::errc::no_such_file_or_directory) {
+                throw std::runtime_error("Unable to inspect generated MASM companion " + companion_path.string() +
+                                         ": " + file_error.message());
+            }
+            if (task != tasks.at("tasks").array().end() && task->at("status").string() == "completed")
+                throw std::runtime_error("MASM companion task completed without publishing " +
+                                         companion_path.string() + ": " + last_status);
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for MASM companion " + companion_path.string() +
+                                 (last_status.empty() ? std::string{} : "; task=" + last_status));
     };
     const auto callee = read_companion(callee_id);
     const auto caller = read_companion(caller_id);

@@ -374,6 +374,57 @@ namespace recode::runtime::rpc::service {
             function_file_ids_by_role.emplace(
                 FunctionFileOwnerKey{owner.member.entity_id, owner.member.role}, owner.file_id);
     }
+    // A backend-model refresh clears the small process-local materialization window. Recover current publication
+    // markers from the durable SQLite file index for this bounded source-tree inventory so previously completed
+    // function files are not reported as pending merely because their cache marker was reset. The complete inventory
+    // is capped at 512 functions and large catalogs remain deferred, so this issues at most three 500-row set reads.
+    if (function_generation_allowed && !omit_function_inventory && !source_functions.empty()) {
+        std::vector<core::SourceFileIdentity> publication_identities;
+        publication_identities.reserve(function_file_ids_by_role.size());
+        for (const auto& [owner, file_id] : function_file_ids_by_role) {
+            if (context_.source_state.materialized_function_ids.contains(owner.first))
+                continue;
+            publication_identities.emplace_back(file_id);
+        }
+        std::ranges::sort(publication_identities, {}, &core::SourceFileIdentity::id);
+        publication_identities.erase(
+            std::unique(publication_identities.begin(), publication_identities.end()), publication_identities.end());
+        std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> current_publications;
+        constexpr std::size_t source_file_record_batch_size{500U};
+        for (std::size_t offset{}; offset < publication_identities.size(); offset += source_file_record_batch_size) {
+            const auto count = std::min(source_file_record_batch_size, publication_identities.size() - offset);
+            const auto records = context_.project_state.facade->source_file_records_if_present(
+                std::span<const core::SourceFileIdentity>{publication_identities}.subspan(offset, count));
+            if (!records)
+                throw RpcError{-32001, "Unable to inspect indexed function source publications: " +
+                                           records.error().message};
+            for (const auto& record : *records)
+                if (!record.pending && record.project_revision == query->current_revision().value)
+                    current_publications.emplace(record.identity.id,
+                                                 std::pair{record.relative_path, record.project_revision});
+        }
+        const auto has_current_publication = [&](const core::FunctionSnapshot& function,
+                                                 core::GeneratedSourceEntityRole role) {
+            const auto owner = function_file_ids_by_role.find({function.key.entity.value(), role});
+            if (owner == function_file_ids_by_role.end())
+                return false;
+            const auto publication = current_publications.find(owner->second);
+            return publication != current_publications.end() &&
+                   publication->second.first ==
+                       assigned_function_source_relative_path(query, function, role).generic_string();
+        };
+        for (const auto& function : source_functions) {
+            const auto& function_id = function.key.entity.value();
+            if (context_.source_state.materialized_function_ids.contains(function_id))
+                continue;
+            const auto header_path =
+                assigned_function_source_relative_path(query, function, core::GeneratedSourceEntityRole::declaration);
+            if (has_current_publication(function, core::GeneratedSourceEntityRole::definition) &&
+                (header_path.empty() ||
+                 has_current_publication(function, core::GeneratedSourceEntityRole::declaration)))
+                context_.source_state.materialized_function_ids.insert(function_id);
+        }
+    }
     bool missing_mixed_header{};
     for (const auto& source_file : source_files) {
         const auto& file = source_file.file;

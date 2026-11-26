@@ -264,6 +264,12 @@ public:
         return session_->source_file_records(identities);
     }
 
+    /// Resolves published source-file records for one bounded identity set, skipping identities with no snapshot.
+    [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
+    source_file_records_if_present(std::span<const core::SourceFileIdentity> identities) const {
+        return session_->source_file_records_if_present(identities);
+    }
+
     /// Reads compact queue counts for status panels without loading individual task records.
     /// @return Current durable decompilation lane counts or a storage diagnostic.
     [[nodiscard]] core::Result<task_queue::QueueCounts> runtime_task_counts() const {

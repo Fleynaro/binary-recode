@@ -519,3 +519,33 @@ MOV R10, qword ptr [14001A090h]
 ```
 
 No linker diagnostics or executable were produced. The expected executable is `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\build\bin\ReCodeMaterializedSources.exe`; it is absent. Since linking failed, the four focused source-materialization, project-queue, RPC MASM, and native end-to-end suites were not run. This pass changed no implementation or generated function source and used no force flags.
+
+## Iteration 4 Full Link and Focused Validation
+
+Iteration 4 used the required fresh bundled-GZF migration at `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-zjynkp` with no `--project-dir`. The full decompilation coordinator completed 355/355 (`all_internal_functions_and_sources_complete`); final SQLite counts were 1,724 completed decompilation tasks and 366 completed MASM tasks (one section inventory refresh, 356 function companions, nine section regenerations), with no pending/running/retry/failed tasks. `source/tree/status` was idle without errors.
+
+Fresh generated-source checks passed:
+
+- `asm/fptable.asm` exports `recode_section_14001a000_72616d`.
+- `FUN_140003C30` uses `[recode_section_14001a000_72616d + 0D0h]` for `0x14001a0d0`.
+- `FUN_140003C94` uses `[recode_section_14001a000_72616d + 018h]` for `0x14001a018`.
+- `FUN_140003CB0` uses `[recode_section_14001a000_72616d + 090h]` for `0x14001a090`.
+- `FUN_140003DA4` uses `[recode_section_14001a000_72616d + 0A0h]` for `0x14001a0a0`.
+- The recursive `FUN_140001150` call remains `CALL L_ram_140001150`.
+
+The generated project used an `.asm`-only manifest for `asm`, `functions`, `classes`, `globals`, and `types`, with headers disabled, and a separate MASM fallback entry. CMake selected all 395 inputs and explicitly confirmed no `.h`/`.cpp` compilation. The two DEF-derived import libraries were generated and linked: `kernel32.lib` (12,978 bytes) and `user32.lib` (1,706 bytes). No force-link or unresolved-symbol suppression flags were used.
+
+The exact Visual Studio 2026 x64 Ninja configure command was `cmake -S "<fresh-root>\recode\build" -B "<fresh-root>\recode\build\.ninja-masm-only" -G Ninja -DRECODE_BUILD_READONLY_SOURCES_ONLY=ON`; CMake configure took 4.86 seconds. The exact build command was `cmake --build "<fresh-root>\recode\build\.ninja-masm-only" --target ReCodeMaterializedSources --parallel 4`; all 395 source inputs were selected and Ninja completed the 398/399-step graph successfully in 6.125 seconds. Configure/build logs are `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-zjynkp\recode\build\iteration-4-configure.log` (2,424 bytes) and `iteration-4-build.log` (344,310 bytes).
+
+The linked, link-only validation artifact is `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-zjynkp\recode\build\bin\ReCodeMaterializedSources.exe` (172,544 bytes). Ninja target configuration is Debug x64. Compile flags are `/DWIN32 /D_WINDOWS /EHsc /Ob0 /Od /RTC1 -MDd -Zi`; link flags are `/machine:x64 /debug /INCREMENTAL /subsystem:console /DEFAULTLIB:MSVCRTD`. The executable was not run; the generated fallback entry is only for link validation.
+
+### Focused Test Results
+
+- `build.bat source_materialization --test --gtest_filter=MasmDataSectionMaterialization.*:MasmMaterialization.*:MsvcNameMangler.*` initially ran 64 tests: 62 passed and two `MasmDataSectionMaterialization` output-order assertions failed. The two failed cases were rerun individually and reproduced. The implementation owner then moved the section alias before the existing `_start` label without changing address/object semantics. After that update, the same focused command passed all 64 tests (30 data-section cases, 23 materialization cases, and 11 mangler cases; 15.172-second build/test invocation, 0.10-second CTest runtime). No implementation or test source was edited by the validator.
+- `build.bat project --test --gtest_filter=ProjectRuntimeTest.QueuesDataLikeSectionsOnTheBoundedMasmLane` passed twice: the first build/test took about 175 seconds with a 1.01-second CTest case; the post-fix incremental run took 3.212 seconds with a 1.01-second CTest case.
+- `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.MaterializesStandaloneMasmDataSections:BackendServiceIntegrationTest.MasmCallUsesPublishedConstructorDefinitionIdentity` passed. Both requested cases ran and passed (10.361 and 11.871 seconds); CTest reported 7/7 entries passed in 18.53 seconds, including zero-match shard processes. Build/test invocation took 270.421 seconds. Its log also contains three nonfatal CMake module-location disagreements for `analyzer_pdb_universal` and `analyzer_demangler_microsoft`; Ninja continued and all tests passed.
+- `build.bat integration --test --gtest_filter=NativeFunctionReportGenerationTest.FunctionReportGenerationWritesAllOracleStyleFiles` ran for 105.120 seconds and failed in snapshot VERIFY: 356 generated function reports differ from their reviewed snapshots. A representative generated include is `functions/__FrameHandler3/FUN_14000724C/FUN_14000724C.h`, while the baseline expects `functions/FUN_14000724C/FUN_14000724C.h`; companion references use the same added namespace directory. Failure assertions are at `tests/integration/end_to_end_tests.cppm:1584`. Generated outputs are under `build/test-reports/native-function-report-generation`; snapshots under `tests/integration/reports/native-function-report-generation` were not rewritten. Full E2E log: `C:\RE\re\build\iteration4-native-e2e-test.log`.
+
+The successful Ninja link used the freshly generated assembly before the implementation owner's later label-order-only adjustment that moved the new address alias before the existing `_start` label. The owner stated that this change preserves the same address/object semantics. The focused source-materialization suite was rerun against the adjusted renderer and passed, but no provider republication or Ninja relink was performed afterward; the artifact above is the pass-4 pre-order-adjustment link.
+
+Iteration 4 introduced no source edits, manual generated-function edits, snapshot rewrites, staging, or commits. The only unresolved validation result is the 356-report E2E snapshot/path drift; link and the requested focused source-materialization, project-queue, and RPC MASM checks pass.
