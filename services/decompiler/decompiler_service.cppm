@@ -6667,6 +6667,12 @@ struct CrossEdgeExpansionEvidence final {
     std::size_t rejected_target_count{};
     /// Number of complete out-of-body root targets accepted.
     std::size_t recovered_target_count{};
+    /// Number of unique out-of-body destinations supplied by complete native jump tables.
+    std::size_t jump_table_target_candidate_count{};
+    /// Number of jump-table destinations whose bounded CFG recovery was attempted.
+    std::size_t jump_table_target_attempted_count{};
+    /// Number of jump-table destinations covered by accepted decoded blocks.
+    std::size_t jump_table_target_recovered_count{};
     /// Number of bounded exact-child listing snapshots inspected for outgoing continuation edges.
     std::size_t nested_function_scan_count{};
     /// Number of instruction rows inspected in those bounded exact-child snapshots.
@@ -6769,11 +6775,13 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
 /// @param root Function whose native source pass reported an unresolved body edge.
 /// @param instruction_cache Request-local bounded listing cache shared by decompiler providers.
 /// @param pcode Memory-backed decoder used only for branch destinations without a function entry.
+/// @param recovered_jump_tables Complete native jump-table destinations from the first pass.
 /// @return At most 16 root targets, 64 KiB per target, 256 KiB total, 512 CFG blocks, and 64 recovered function bodies.
 [[nodiscard]] CrossEdgeExpansionEvidence recovered_out_of_body_branch_functions(
     const std::shared_ptr<const core::contracts::IProjectQuery>& query, const core::FunctionSnapshot& root,
     const std::shared_ptr<QueryInstructionSnapshotCache>& instruction_cache,
-    const std::shared_ptr<ContractPcodeProvider>& pcode) {
+    const std::shared_ptr<ContractPcodeProvider>& pcode,
+    std::span<const recode::decompiler::RecoveredJumpTableDescription> recovered_jump_tables) {
     constexpr std::size_t maximum_target_count = 16U;
     constexpr std::size_t maximum_target_body_bytes = 64U * 1024U;
     constexpr std::size_t maximum_total_body_bytes = 256U * 1024U;
@@ -6791,6 +6799,13 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
     if (!instructions)
         return evidence;
     const bool allow_short_direct_branch = small_function_body_length(root).has_value();
+    struct OutOfBodyTargetCandidate final {
+        core::Address target;
+        const core::Instruction* instruction{};
+        bool from_jump_table{};
+    };
+    std::vector<OutOfBodyTargetCandidate> candidates;
+    std::set<core::Address> candidate_addresses;
     const auto is_terminal_direct_branch = [&](const core::Instruction& instruction) {
         if (instruction.flow.kind != core::FlowKind::branch || instruction.flow.has_fallthrough ||
             instruction.length == 0U || instruction.key.address.offset >
@@ -6804,15 +6819,63 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
         });
     };
 
-    std::set<core::Address> selected_entries;
-    std::set<core::Address> selected_block_entries;
+    // A complete native jump table is exact destination evidence. Reuse it only for a small, whole set
+    // of out-of-body targets; never turn a partially selected table into a partial source expansion.
+    constexpr std::size_t maximum_jump_table_destination_scan_count = 4096U;
+    std::size_t scanned_jump_table_destination_count{};
+    std::size_t selected_jump_table_target_count{};
+    const FunctionInstructionStartLookup root_instruction_starts{root.instruction_starts};
+    for (const auto& table : recovered_jump_tables) {
+        const core::Address branch_address{root.key.entry.space, table.branch_address};
+        if (!root.body.contains(branch_address) ||
+            (!root.instruction_starts.empty() && !root_instruction_starts.contains(table.branch_address)))
+            continue;
+        const auto branch_instruction = std::ranges::find_if(**instructions, [&](const core::Instruction& candidate) {
+            return candidate.key.address == branch_address;
+        });
+        if (branch_instruction == (**instructions).end())
+            continue;
+
+        std::vector<core::Address> table_targets;
+        bool complete_target_set = true;
+        for (const std::uint64_t target_offset : table.target_addresses) {
+            if (scanned_jump_table_destination_count >= maximum_jump_table_destination_scan_count) {
+                complete_target_set = false;
+                break;
+            }
+            ++scanned_jump_table_destination_count;
+            const core::Address target{root.key.entry.space, target_offset};
+            if (target == root.key.entry || root.body.contains(target) || candidate_addresses.contains(target) ||
+                std::ranges::any_of(table_targets, [&](const core::Address& existing) { return existing == target; }))
+                continue;
+            table_targets.push_back(target);
+            if (table_targets.size() > maximum_target_count) {
+                complete_target_set = false;
+                break;
+            }
+        }
+        if (!complete_target_set || table_targets.size() > maximum_target_count - selected_jump_table_target_count)
+            continue;
+
+        for (const core::Address& target : table_targets) {
+            const auto exact_function = query->function_at(target);
+            if (exact_function && exact_function->key.entry == target)
+                continue; // Exact function entries use the separate ABI-checked tail-dispatch path.
+            if (candidate_addresses.insert(target).second) {
+                candidates.push_back(OutOfBodyTargetCandidate{target, &*branch_instruction, true});
+                ++evidence.jump_table_target_candidate_count;
+                ++selected_jump_table_target_count;
+            }
+        }
+    }
+
+    // Preserve direct and conditional recovery, after reserving room for complete recovered-table target sets.
     for (const auto& instruction : **instructions) {
         const bool conditional_edge = instruction.flow.kind == core::FlowKind::conditional_branch;
         std::optional<RecoveredBlockOwner> direct_target_owner;
         const bool direct_target_is_out_of_body =
             instruction.flow.kind == core::FlowKind::branch && instruction.flow.target &&
-            instruction.flow.target->space == root.key.entry.space &&
-            !root.body.contains(*instruction.flow.target);
+            instruction.flow.target->space == root.key.entry.space && !root.body.contains(*instruction.flow.target);
         if (direct_target_is_out_of_body)
             direct_target_owner = most_specific_recovered_block_owner(query, *instruction.flow.target);
         const bool direct_edge = instruction.flow.kind == core::FlowKind::branch &&
@@ -6820,21 +6883,52 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
                                   (direct_target_owner && !direct_target_owner->function.external));
         if ((!conditional_edge && !direct_edge) || !instruction.flow.target ||
             instruction.flow.target->space != root.key.entry.space || root.body.contains(*instruction.flow.target) ||
-            *instruction.flow.target == root.key.entry)
+            *instruction.flow.target == root.key.entry || candidate_addresses.contains(*instruction.flow.target))
+            continue;
+        candidates.push_back(OutOfBodyTargetCandidate{*instruction.flow.target, &instruction, false});
+        candidate_addresses.insert(*instruction.flow.target);
+    }
+
+    std::set<core::Address> selected_entries;
+    std::set<core::Address> selected_block_entries;
+    for (const auto& candidate : candidates) {
+        const core::Instruction& instruction = *candidate.instruction;
+        const core::Address& target = candidate.target;
+        const bool conditional_edge = !candidate.from_jump_table &&
+                                      instruction.flow.kind == core::FlowKind::conditional_branch;
+        std::optional<RecoveredBlockOwner> direct_target_owner;
+        const bool direct_target_is_out_of_body =
+            !candidate.from_jump_table && instruction.flow.kind == core::FlowKind::branch &&
+            instruction.flow.target && instruction.flow.target->space == root.key.entry.space &&
+            !root.body.contains(*instruction.flow.target);
+        if (direct_target_is_out_of_body)
+            direct_target_owner = most_specific_recovered_block_owner(query, *instruction.flow.target);
+        const bool direct_edge = !candidate.from_jump_table && instruction.flow.kind == core::FlowKind::branch &&
+                                 (allow_short_direct_branch || is_terminal_direct_branch(instruction) ||
+                                  (direct_target_owner && !direct_target_owner->function.external));
+        if (!candidate.from_jump_table && (!conditional_edge && !direct_edge))
             continue;
         // The root flow provider already converts an exact terminal JMP to CALL_RETURN; only unowned blocks need
         // cross-edge recovery to discover the same call boundary after one or more setup stubs.
-        if (instruction.flow.kind == core::FlowKind::branch && !instruction.flow.has_fallthrough) {
+        if (!candidate.from_jump_table && instruction.flow.kind == core::FlowKind::branch &&
+            !instruction.flow.has_fallthrough) {
             if (direct_target_owner && !direct_target_owner->function.external &&
-                direct_target_owner->function.key.entry == *instruction.flow.target)
+                direct_target_owner->function.key.entry == target)
                 continue;
         }
         ++evidence.candidate_count;
-        if (evidence.attempted_target_count >= maximum_target_count ||
-            selected_entries.contains(*instruction.flow.target) ||
-            selected_block_entries.contains(*instruction.flow.target))
+        if (evidence.attempted_target_count >= maximum_target_count || selected_entries.contains(target) ||
+            selected_block_entries.contains(target))
             continue;
+        if (std::ranges::find(evidence.decoded_instruction_starts, target.offset) !=
+            evidence.decoded_instruction_starts.end()) {
+            if (candidate.from_jump_table)
+                ++evidence.jump_table_target_recovered_count;
+            continue;
+        }
         ++evidence.attempted_target_count;
+        if (candidate.from_jump_table)
+            ++evidence.jump_table_target_attempted_count;
         // Route unowned blocks and conditional target bodies through one bounded worklist; exact terminal callee
         // transfers found inside those blocks are recorded as calls, not expanded function bodies.
         struct DecodedRange final {
@@ -6851,8 +6945,8 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
         std::set<std::uint64_t> candidate_starts;
         std::set<std::uint64_t> queued_starts;
         std::set<std::uint64_t> processed_starts;
-        std::vector<std::uint64_t> pending_starts{instruction.flow.target->offset};
-        queued_starts.insert(instruction.flow.target->offset);
+        std::vector<std::uint64_t> pending_starts{target.offset};
+        queued_starts.insert(target.offset);
         std::set<std::uint64_t> nested_function_target_addresses;
         std::size_t candidate_body_bytes{};
         std::size_t candidate_instruction_count{};
@@ -7290,8 +7384,10 @@ decode_recovered_branch_candidate(Decode&& decode) noexcept {
                 }))
                 evidence.stack_relay_calls.push_back(stack_relay_call);
         }
-        selected_block_entries.insert(*instruction.flow.target);
+        selected_block_entries.insert(target);
         ++evidence.recovered_target_count;
+        if (candidate.from_jump_table)
+            ++evidence.jump_table_target_recovered_count;
     }
     return evidence;
 }
@@ -8878,13 +8974,23 @@ public:
                                                initial_output_has_missing_halt);
             if (initial_output_has_missing_halt)
                 cross_edge_evidence = recovered_out_of_body_branch_functions(
-                    provider_project, request.function, instruction_snapshot_cache, legacy_pcode);
+                    provider_project, request.function, instruction_snapshot_cache, legacy_pcode,
+                    result.recovered_jump_tables);
             cross_edge_recovery_span.attribute("recode.decompiler.root_candidate_count",
                                                static_cast<std::int64_t>(cross_edge_evidence.candidate_count));
             cross_edge_recovery_span.attribute("recode.decompiler.attempted_target_count",
                                                static_cast<std::int64_t>(cross_edge_evidence.attempted_target_count));
             cross_edge_recovery_span.attribute("recode.decompiler.recovered_target_count",
                                                static_cast<std::int64_t>(cross_edge_evidence.recovered_target_count));
+            cross_edge_recovery_span.attribute(
+                "recode.decompiler.jump_table_target_candidate_count",
+                static_cast<std::int64_t>(cross_edge_evidence.jump_table_target_candidate_count));
+            cross_edge_recovery_span.attribute(
+                "recode.decompiler.jump_table_target_attempted_count",
+                static_cast<std::int64_t>(cross_edge_evidence.jump_table_target_attempted_count));
+            cross_edge_recovery_span.attribute(
+                "recode.decompiler.jump_table_target_recovered_count",
+                static_cast<std::int64_t>(cross_edge_evidence.jump_table_target_recovered_count));
             cross_edge_recovery_span.attribute("recode.decompiler.nested_function_scan_count",
                                                static_cast<std::int64_t>(cross_edge_evidence.nested_function_scan_count));
             cross_edge_recovery_span.attribute("recode.decompiler.nested_function_instruction_count",
