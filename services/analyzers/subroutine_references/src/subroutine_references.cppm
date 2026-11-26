@@ -151,8 +151,9 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
         if (reference.kind != ReferenceKind::unconditional_call && reference.kind != ReferenceKind::conditional_call &&
             reference.kind != ReferenceKind::computed_call && reference.kind != ReferenceKind::external) {
             ++non_call_references;
-            context.report_function_candidate_decision(reference.target, "Subroutine References", "rejected",
-                                                        "call_instruction_reference_kind_is_not_call");
+            // FunctionAnalyzer.addedCore() visits getFlowReferencesFrom(addr) and only records candidates for
+            // ReferenceType.isCall(). The native listing also retains non-call flow relations such as implicit
+            // fallthrough edges; those are not function-candidate decisions in Ghidra and must not appear as such.
             return;
         }
         // FunctionAnalyzer.fallthroughCall() compares the actual fall-through
@@ -178,17 +179,8 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
         for (const Address source : changed_sources) {
             const auto* indices = context.reference_indices_from(source);
             if (indices == nullptr || indices->empty()) {
-                if (context.has_function_candidate_decision_facts_handler()) {
-                    const bool instruction_available = context.instructions().contains(source);
-                    const FunctionCandidateDecisionFacts facts{
-                        {"source_address", std::format("{:x}", source)},
-                        {"instruction_available", instruction_available ? "true" : "false"},
-                        {"outgoing_reference_count", std::to_string(indices == nullptr ? 0U : indices->size())},
-                    };
-                    context.report_function_candidate_decision_with_facts(
-                        source, "Subroutine References", "rejected", "changed_source_has_no_outgoing_references",
-                        facts);
-                }
+                // FunctionAnalyzer.getReferenceSourceIterator() yields only addresses with outgoing references;
+                // changed code addresses without references are not candidate decisions.
                 continue;
             }
             for (const std::size_t index : *indices) {

@@ -247,6 +247,169 @@ TEST(DiscoveredNoReturnSchedulingTest, AppliesAllTargetCallOverridesBeforeRebuil
     }
 }
 
+/// Verifies caller-body repairs retain Ghidra ReferenceIterator order instead of sorting by function entry.
+TEST(DiscoveredNoReturnSchedulingTest, RebuildsCallersInReferenceManagerOrder) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().seed_provider_functions = false;
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address base = region->start + 0x280U;
+    const Address target = base;
+    const std::array<Address, 3> caller_entries{base + 0x300U, base + 0x100U, base + 0x200U};
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "ordered_no_return_target"));
+    for (std::size_t index = 0U; index < caller_entries.size(); ++index) {
+        const Address caller = caller_entries[index];
+        auto call = synthetic_instruction(caller, sleigh_runtime::FlowKind::call, target, true, false);
+        call.mnemonic = "CALL";
+        ASSERT_TRUE(context.define_instruction(std::move(call)));
+        ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+            caller + 1U, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+        ASSERT_TRUE(context.add_reference(Reference{caller, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                    caller + 1U, FlowOverride::none, false}));
+        ASSERT_TRUE(context.create_function(caller, "ordered_calling_function_" + std::to_string(index)));
+    }
+
+    non_returning_support::ReferenceIndicesByTarget references_by_target;
+    for (std::size_t index = 0U; index < context.references().size(); ++index) {
+        const Reference& reference = context.references()[index];
+        if (reference.target == target && reference.kind == ReferenceKind::unconditional_call) {
+            references_by_target[target].push_back(index);
+        }
+    }
+    ASSERT_EQ(references_by_target[target].size(), caller_entries.size());
+
+    std::vector<Address> body_changes;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::function_body_changed && !mutation.removed) {
+            body_changes.push_back(mutation.address);
+        }
+    });
+    CancellationToken cancellation;
+    EXPECT_EQ(non_returning_support::repair_callers(context, target, references_by_target, cancellation, false), 0U);
+
+    EXPECT_EQ(body_changes, std::vector<Address>(caller_entries.begin(), caller_entries.end()));
+}
+
+/// Ghidra repairs each referenced caller after setting terminal call flow, even when CALL_RETURN was already set.
+TEST(DiscoveredNoReturnSchedulingTest, RebuildsCallerBodyWhenCallFlowWasAlreadyTerminal) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().seed_provider_functions = false;
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address target = region->start + 0x280U;
+    const Address caller = target + 0x100U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "already_terminal_no_return_target"));
+    auto call = synthetic_instruction(caller, sleigh_runtime::FlowKind::call, target, true, false);
+    call.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(call)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(caller + 1U, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.add_reference(Reference{caller, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                caller + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.create_function(caller, "already_terminal_caller"));
+    ASSERT_TRUE(context.set_flow_override(caller, FlowOverride::call_return, target));
+    ASSERT_TRUE(context.functions().at(caller).instruction_starts.contains(caller + 1U))
+        << "setting CALL_RETURN intentionally leaves the pre-existing function body stale";
+
+    non_returning_support::ReferenceIndicesByTarget references_by_target;
+    for (std::size_t index = 0U; index < context.references().size(); ++index) {
+        const Reference& reference = context.references()[index];
+        if (reference.target == target && reference.kind == ReferenceKind::unconditional_call) {
+            references_by_target[target].push_back(index);
+        }
+    }
+    ASSERT_EQ(references_by_target[target].size(), 1U);
+
+    std::vector<Address> body_changes;
+    FunctionCandidateDecisionFacts repair_diagnostic;
+    std::string repair_diagnostic_name;
+    static_cast<void>(context.exchange_analyzer_diagnostic_handler(
+        [&](std::string_view name, const FunctionCandidateDecisionFacts& facts) {
+            repair_diagnostic_name = name;
+            repair_diagnostic = facts;
+        }));
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::function_body_changed && !mutation.removed) {
+            body_changes.push_back(mutation.address);
+        }
+    });
+    CancellationToken cancellation;
+    EXPECT_EQ(non_returning_support::repair_callers(context, target, references_by_target, cancellation, false, true), 0U);
+
+    EXPECT_EQ(body_changes, (std::vector<Address>{caller}));
+    EXPECT_FALSE(context.functions().at(caller).instruction_starts.contains(caller + 1U));
+    EXPECT_EQ(repair_diagnostic_name, "no_return_caller_body_repair");
+    EXPECT_EQ(repair_diagnostic.at("target"), std::format("0x{:X}", target));
+    EXPECT_EQ(repair_diagnostic.at("call_site"), std::format("0x{:X}", caller));
+    EXPECT_EQ(repair_diagnostic.at("caller_entry"), std::format("0x{:X}", caller));
+    EXPECT_EQ(repair_diagnostic.at("body_changed"), "true");
+    EXPECT_NE(repair_diagnostic.at("old_body_ranges"), repair_diagnostic.at("new_body_ranges"));
+}
+
+/// Ghidra skips fixupFunctionBody when an alternate branch keeps the exact caller body set unchanged.
+TEST(DiscoveredNoReturnSchedulingTest, ReportsNoBodyChangeWhenAlternateFlowPreservesCallerRanges) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().seed_provider_functions = false;
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address target = region->start + 0x280U;
+    const Address caller = target + 0x100U;
+    const Address call_site = caller + 1U;
+    const Address return_site = caller + 2U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "alternate_flow_no_return_target"));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        caller, sleigh_runtime::FlowKind::conditional_branch, return_site, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{caller, return_site, ReferenceKind::conditional_jump, std::nullopt,
+                                                std::nullopt, FlowOverride::none, false}));
+    auto call = synthetic_instruction(call_site, sleigh_runtime::FlowKind::call, target, true, false);
+    call.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(call)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(return_site, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.add_reference(Reference{call_site, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                return_site, FlowOverride::none, false}));
+    ASSERT_TRUE(context.create_function(caller, "alternate_flow_caller"));
+    const auto original_body_ranges = context.functions().at(caller).body_ranges;
+    ASSERT_TRUE(context.functions().at(caller).instruction_starts.contains(return_site));
+    ASSERT_TRUE(context.set_flow_override(call_site, FlowOverride::call_return, target));
+
+    non_returning_support::ReferenceIndicesByTarget references_by_target;
+    for (std::size_t index = 0U; index < context.references().size(); ++index) {
+        const Reference& reference = context.references()[index];
+        if (reference.target == target && reference.kind == ReferenceKind::unconditional_call) {
+            references_by_target[target].push_back(index);
+        }
+    }
+    ASSERT_EQ(references_by_target[target].size(), 1U);
+
+    FunctionCandidateDecisionFacts repair_diagnostic;
+    static_cast<void>(context.exchange_analyzer_diagnostic_handler(
+        [&](std::string_view name, const FunctionCandidateDecisionFacts& facts) {
+            if (name == "no_return_caller_body_repair") {
+                repair_diagnostic = facts;
+            }
+        }));
+    CancellationToken cancellation;
+    EXPECT_EQ(non_returning_support::repair_callers(context, target, references_by_target, cancellation, false, true),
+              0U);
+
+    EXPECT_EQ(context.functions().at(caller).body_ranges, original_body_ranges);
+    EXPECT_EQ(repair_diagnostic.at("old_body_ranges"), repair_diagnostic.at("new_body_ranges"));
+    EXPECT_EQ(repair_diagnostic.at("body_changed"), "false");
+}
+
 /// Verifies late code evidence requeues the discovered no-return analyzer after priority 302 has passed.
 TEST(DiscoveredNoReturnSchedulingTest, ReentersAfterLaterCallEvidence) {
     auto context = load_fixture("non_returning_functions_discovered");
@@ -1463,10 +1626,118 @@ TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) 
     ASSERT_TRUE(listing_result.completed);
     ASSERT_TRUE(context.functions().contains(provider_entry));
 
+    // Ghidra's repair clear set covers complete instruction code units. Model a data ref to the interior byte
+    // of the post-call MOV so the scheduler requeues the source even though it is not an instruction start.
+    const auto chain_call_before_repair =
+        std::find_if(context.references().begin(), context.references().end(), [](const Reference& reference) {
+            return reference.source == 0x140001053U && reference.kind == ReferenceKind::unconditional_call &&
+                   reference.fallthrough.has_value();
+        });
+    ASSERT_NE(chain_call_before_repair, context.references().end());
+    const Address post_call_instruction = *chain_call_before_repair->fallthrough;
+    ASSERT_TRUE(context.instructions().contains(post_call_instruction));
+    ASSERT_GT(context.instructions().at(post_call_instruction).instruction.length, 1U);
+    constexpr Address pdata_unwind_source = 0x140004058U;
+    ASSERT_TRUE(context.add_reference(Reference{pdata_unwind_source, post_call_instruction + 1U,
+                                                ReferenceKind::data, std::nullopt, std::nullopt,
+                                                FlowOverride::none, false}));
+    constexpr Address pdata_indirection_source = 0x14000405CU;
+    ASSERT_TRUE(context.add_reference(Reference{pdata_indirection_source, post_call_instruction + 2U,
+                                                ReferenceKind::indirection, std::nullopt, std::nullopt,
+                                                FlowOverride::none, false}));
+    constexpr Address pdata_cleared_flow_overlap_source = 0x140004060U;
+    ASSERT_TRUE(context.add_reference(Reference{pdata_cleared_flow_overlap_source, post_call_instruction + 3U,
+                                                ReferenceKind::data, std::nullopt, std::nullopt,
+                                                FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{post_call_instruction, post_call_instruction + 3U,
+                                                ReferenceKind::unconditional_jump, std::nullopt, std::nullopt,
+                                                FlowOverride::none, false}));
+
     // Run only the behavior under test after the listing prerequisites have seeded the PE provider and call evidence.
+    std::vector<Address> code_defined_notifications;
+    std::size_t provider_function_removal_notifications{};
+    std::optional<EventKind> provider_function_removal_event;
+    std::size_t provider_symbol_removal_notifications{};
+    const std::array traced_repair_destination{post_call_instruction + 3U};
+    context.set_diagnostic_trace_addresses(traced_repair_destination);
+    std::string repair_reference_diagnostic;
+    FunctionCandidateDecisionFacts repair_reference_facts;
+    static_cast<void>(context.exchange_analyzer_diagnostic_handler(
+        [&](std::string_view name, const FunctionCandidateDecisionFacts& facts) {
+            if (name == "no_return_flow_repair_references") {
+                repair_reference_diagnostic = name;
+                repair_reference_facts = facts;
+            }
+        }));
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.scheduler_notification && mutation.kind == EventKind::code_added) {
+            code_defined_notifications.push_back(mutation.address);
+        }
+        if (mutation.address == provider_entry && mutation.removed &&
+            (mutation.kind == EventKind::function_added || mutation.kind == EventKind::function_changed)) {
+            ++provider_function_removal_notifications;
+            provider_function_removal_event = mutation.kind;
+        }
+        if (mutation.address == provider_entry && mutation.removed && mutation.kind == EventKind::symbol_added) {
+            ++provider_symbol_removal_notifications;
+        }
+    });
     DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
+    EXPECT_NE(std::find(code_defined_notifications.begin(), code_defined_notifications.end(), 0x140004054U),
+              code_defined_notifications.end())
+        << "Ghidra ClearFlowAndRepairCmd.codeDefined(dataRefSet) requeues Subroutine References for the .pdata "
+           "reference source that points into the cleared provider entry";
+    EXPECT_NE(std::find(code_defined_notifications.begin(), code_defined_notifications.end(), pdata_unwind_source),
+              code_defined_notifications.end())
+        << "Ghidra's clearSet includes the full instruction byte range, so incoming data refs to an instruction "
+           "interior must also requeue their source";
+    EXPECT_NE(std::find(code_defined_notifications.begin(), code_defined_notifications.end(), pdata_indirection_source),
+              code_defined_notifications.end())
+        << "Ghidra RefType.INDIRECTION is a non-flow reference and must requeue its source";
+    EXPECT_NE(std::find(code_defined_notifications.begin(), code_defined_notifications.end(),
+                        pdata_cleared_flow_overlap_source),
+              code_defined_notifications.end())
+        << "ClearCmd removes outgoing references from cleared instructions before repairFlowsInto builds dataRefSet, "
+           "so a flow edge from an instruction in the clear set must not suppress the surviving DATA source";
+    EXPECT_EQ(repair_reference_diagnostic, "no_return_flow_repair_references");
+    EXPECT_EQ(repair_reference_facts.at("destination"), std::format("0x{:X}", post_call_instruction + 3U));
+    EXPECT_EQ(repair_reference_facts.at("flow_reference_suppressed_data"), "false");
+    EXPECT_NE(repair_reference_facts.at("incoming_references").find(
+                  std::format("0x{:X}->0x{:X}:UNCONDITIONAL_JUMP:flow=true:source_in_clear_flow=true",
+                              post_call_instruction, post_call_instruction + 3U)),
+              std::string::npos);
+    EXPECT_EQ(repair_reference_facts.at("selected_data_source"),
+              std::format("0x{:X}", pdata_cleared_flow_overlap_source));
+    EXPECT_EQ(provider_function_removal_notifications, 1U);
+    ASSERT_TRUE(provider_function_removal_event.has_value());
+    EXPECT_EQ(*provider_function_removal_event, EventKind::function_added)
+        << "Ghidra dispatches a function deletion through its FUNCTION_REMOVED event; native traces represent that "
+           "as function_added with removed=true so function analyzers receive the removal callback";
+    EXPECT_EQ(provider_symbol_removal_notifications, 1U)
+        << "Ghidra removes the default primary function symbol with the provider entry";
+    const Function* repaired_call_thunk = context.function_at(0x140001053U);
+    ASSERT_NE(repaired_call_thunk, nullptr);
+    const auto repaired_call_reference =
+        std::find_if(context.references().begin(), context.references().end(), [](const Reference& reference) {
+            return reference.source == 0x140001053U && reference.kind == ReferenceKind::unconditional_call;
+        });
+    ASSERT_NE(repaired_call_reference, context.references().end());
+    EXPECT_EQ(repaired_call_reference->flow_override, FlowOverride::call_return);
+    EXPECT_TRUE(repaired_call_thunk->thunk)
+        << "A single call whose flow is overridden to CALL_RETURN becomes a Ghidra thunk during body repair; flow="
+        << static_cast<int>(context.instructions().at(0x140001053U).instruction.flow.kind)
+        << " terminal=" << context.instructions().at(0x140001053U).instruction.flow.terminal
+        << " ref_count=" << context.instructions().at(0x140001053U).reference_indices.size()
+        << " override=" << static_cast<int>(repaired_call_reference->flow_override)
+        << " signature_source=" << static_cast<int>(repaired_call_thunk->signature_source)
+        << " name_source=" << static_cast<int>(repaired_call_thunk->name_source);
+    ASSERT_TRUE(repaired_call_thunk->thunk_target.has_value())
+        << "thunk=" << repaired_call_thunk->thunk << " name=" << repaired_call_thunk->name
+        << " target_function_exists=" << context.functions().contains(0x14000101CU);
+    EXPECT_EQ(*repaired_call_thunk->thunk_target, 0x14000101CU);
+    EXPECT_EQ(repaired_call_thunk->name, "thunk_FUN_14000101c");
 
     // Three post-call indicators establish terminal flow at four call sites, making the nested provider unreachable.
     EXPECT_TRUE(std::any_of(context.functions().begin(), context.functions().end(), [](const auto& item) {
@@ -1500,6 +1771,64 @@ TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) 
     EXPECT_FALSE(context.instructions().contains(chain_fallthrough + 8U))
         << "Ghidra repair should clear the whole unreachable linear block, including its return";
     EXPECT_FALSE(context.functions().contains(provider_entry));
+}
+
+/// Requeues a surviving .pdata DATA source after the exact target instruction range has been cleared.
+TEST(AnalyzerPipelineTest, RequeuesDataSourceIntoActuallyClearedInstructionRange) {
+    auto context = load_fixture("non_returning_functions_discovered", "test_non_returning_repair_flow.exe");
+    context.options().seed_provider_functions = true;
+    AutoAnalysisManager listing_manager(context);
+    listing_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    listing_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const auto listing_result = listing_manager.analyze();
+    ASSERT_TRUE(listing_result.completed);
+
+    const auto call = std::find_if(context.references().begin(), context.references().end(), [](const Reference& ref) {
+        return ref.source == 0x140001053U && ref.kind == ReferenceKind::unconditional_call && ref.fallthrough;
+    });
+    ASSERT_NE(call, context.references().end());
+    const Address call_source = call->source;
+    const Address target = call->target;
+    const Address fallthrough = *call->fallthrough;
+    ASSERT_TRUE(context.instructions().contains(fallthrough));
+    ASSERT_GT(context.instructions().at(fallthrough).instruction.length, 1U);
+
+    constexpr Address pdata_source = 0x140004054U;
+    const Address cleared_instruction_interior = fallthrough + 1U;
+    ASSERT_TRUE(context.add_reference(Reference{pdata_source, cleared_instruction_interior, ReferenceKind::data,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    ASSERT_TRUE(context.set_flow_override(call_source, FlowOverride::call_return, target));
+
+    const std::array traced_destination{cleared_instruction_interior};
+    context.set_diagnostic_trace_addresses(traced_destination);
+    std::vector<Address> reanalysis_notifications;
+    std::string clear_diagnostic_name;
+    FunctionCandidateDecisionFacts clear_diagnostic;
+    static_cast<void>(context.exchange_analyzer_diagnostic_handler(
+        [&](std::string_view name, const FunctionCandidateDecisionFacts& facts) {
+            if (name == "no_return_flow_repair_cleared_references") {
+                clear_diagnostic_name = name;
+                clear_diagnostic = facts;
+            }
+        }));
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.scheduler_notification && mutation.kind == EventKind::code_added) {
+            reanalysis_notifications.push_back(mutation.address);
+        }
+    });
+
+    const std::array repaired_call_fallthroughs{std::pair{call_source, fallthrough}};
+    const std::size_t removed_instruction_count =
+        context.clear_unreferenced_call_fallthrough_instructions(repaired_call_fallthroughs);
+
+    EXPECT_GT(removed_instruction_count, 0U);
+    EXPECT_FALSE(context.instructions().contains(fallthrough));
+    EXPECT_NE(std::find(reanalysis_notifications.begin(), reanalysis_notifications.end(), pdata_source),
+              reanalysis_notifications.end());
+    EXPECT_EQ(clear_diagnostic_name, "no_return_flow_repair_cleared_references");
+    EXPECT_EQ(clear_diagnostic.at("destination"), std::format("0x{:X}", cleared_instruction_interior));
+    EXPECT_EQ(clear_diagnostic.at("flow_reference_suppressed_data"), "false");
+    EXPECT_EQ(clear_diagnostic.at("selected_data_source"), std::format("0x{:X}", pdata_source));
 }
 
 /// Verifies flow repair follows an ordinary call made from code after a newly non-returning call.

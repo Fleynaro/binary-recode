@@ -1570,6 +1570,78 @@ TEST(AnalysisContextFunctionCreationTest, RebuildReportsBodyChangeWithoutGeneric
     EXPECT_EQ(std::count(events.begin(), events.end(), EventKind::function_changed), 0);
 }
 
+/// Ghidra subtracts a displaced owner's overlapping body before publishing the rebuilt candidate body's change.
+TEST(AnalysisContextFunctionCreationTest, RebuildPublishesCarvedOwnerBodyBeforeCandidateBody) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                         [](const pe::MemoryRegion& region) {
+                                             return region.executable && region.size >= 0x200U;
+                                         });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address candidate_entry = executable->start + 0x80U;
+    const Address shared_entry = executable->start + 0xA0U;
+    const Address owner_entry = executable->start + 0xC0U;
+    sleigh_runtime::Instruction candidate_branch;
+    candidate_branch.address = candidate_entry;
+    candidate_branch.length = 2U;
+    candidate_branch.bytes = {0x74U, 0x1EU};
+    candidate_branch.flow = {sleigh_runtime::FlowKind::conditional_branch,
+                             sleigh_runtime::Varnode{"ram", shared_entry, 8U}, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(candidate_branch)));
+
+    sleigh_runtime::Instruction candidate_return;
+    candidate_return.address = candidate_entry + 2U;
+    candidate_return.length = 1U;
+    candidate_return.bytes = {0xC3U};
+    candidate_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(candidate_return)));
+
+    sleigh_runtime::Instruction shared_return;
+    shared_return.address = shared_entry;
+    shared_return.length = 1U;
+    shared_return.bytes = {0xC3U};
+    shared_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(shared_return)));
+
+    sleigh_runtime::Instruction owner_branch;
+    owner_branch.address = owner_entry;
+    owner_branch.length = 2U;
+    owner_branch.bytes = {0x74U, 0xDEU};
+    owner_branch.flow = {sleigh_runtime::FlowKind::conditional_branch,
+                         sleigh_runtime::Varnode{"ram", shared_entry, 8U}, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(owner_branch)));
+
+    sleigh_runtime::Instruction owner_return;
+    owner_return.address = owner_entry + 2U;
+    owner_return.length = 1U;
+    owner_return.bytes = {0xC3U};
+    owner_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(owner_return)));
+
+    ASSERT_TRUE(context.create_function_placeholder(candidate_entry, "candidate_placeholder"));
+    ASSERT_TRUE(context.create_function(owner_entry));
+    ASSERT_TRUE(context.function_at(owner_entry)->instruction_starts.contains(shared_entry));
+
+    std::vector<Address> body_change_order;
+    context.set_event_observer([&body_change_order](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::function_body_changed) {
+            body_change_order.push_back(mutation.address);
+        }
+    });
+    ASSERT_TRUE(context.rebuild_function_body(candidate_entry));
+
+    EXPECT_EQ(body_change_order, (std::vector<Address>{owner_entry, candidate_entry}));
+    const Function* owner = context.function_at(owner_entry);
+    const Function* candidate = context.function_at(candidate_entry);
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(candidate, nullptr);
+    EXPECT_EQ(owner->body_ranges, (std::vector<AddressRange>{{owner_entry, owner_entry + 2U}}));
+    EXPECT_EQ(candidate->body_ranges,
+              (std::vector<AddressRange>{{candidate_entry, candidate_entry + 2U}, {shared_entry, shared_entry}}));
+}
+
 /// Verifies recursive thunk creation does not reject the thunk's own entry as a referring wrapper.
 /// The outer provider placeholder supplies the referral chain; Ghidra resolves the nested thunk before checking a
 /// normal function body for reclaimed referring entries, so both wrappers must remain separate from the final target.
@@ -1968,6 +2040,11 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
                                 [&](const ExternalSymbol& symbol) {
                                     return symbol.name == name.substr(std::string_view{"__acrt_"}.size());
                                 })) << name;
+        const auto* incoming = context.reference_indices_to(entry);
+        ASSERT_TRUE(incoming == nullptr || incoming->empty())
+            << "this direct-create test has no inbound Listing reference, so Ghidra has no dynamic primary symbol";
+        EXPECT_EQ(std::ranges::find(context.symbols(), entry, &SymbolRecord::address), context.symbols().end())
+            << "the fixture entry must not have an existing primary label";
         std::vector<std::pair<EventKind, bool>> function_symbol_events;
         context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
             if (mutation.address == entry &&
@@ -1978,8 +2055,7 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
         ASSERT_TRUE(context.create_function(entry, std::string{name})) << name;
         context.set_event_observer({});
         EXPECT_EQ(function_symbol_events,
-                  (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
-                                                           {EventKind::symbol_added, false},
+                  (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, false},
                                                            {EventKind::function_added, false}})) << name;
         const auto* function = context.function_at(entry);
         ASSERT_NE(function, nullptr) << name;
@@ -2000,6 +2076,44 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
     }
 }
 
+/// Verifies a referenced memory address has Ghidra's dynamic primary symbol and emits its cleanup before function
+/// symbol creation.
+TEST(AnalysisContextFunctionCreationTest, RemovesDynamicPrimarySymbolWhenCreatingReferencedFunction) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    constexpr Address entry = 0x140003C8CULL;
+    const auto executable = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address reference_source = executable->start + 0x600U;
+    ASSERT_NE(reference_source, entry);
+    ASSERT_TRUE(context.add_reference(Reference{reference_source, entry, ReferenceKind::unconditional_call,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    const auto* incoming = context.reference_indices_to(entry);
+    ASSERT_NE(incoming, nullptr);
+    ASSERT_FALSE(incoming->empty());
+
+    std::vector<std::pair<EventKind, bool>> function_symbol_events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.address == entry &&
+            (mutation.kind == EventKind::symbol_added || mutation.kind == EventKind::function_added)) {
+            function_symbol_events.emplace_back(mutation.kind, mutation.removed);
+        }
+    });
+    ASSERT_TRUE(context.create_function(entry));
+    context.set_event_observer({});
+
+    EXPECT_EQ(function_symbol_events,
+              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
+                                                       {EventKind::symbol_added, false},
+                                                       {EventKind::function_added, false}}));
+}
+
 /// Matches Ghidra's function-symbol and thunk-rename mutation order for an unnamed imported jump stub.
 TEST(AnalysisContextFunctionCreationTest, PublishesThunkNameChangeBetweenSymbolAndFunctionCreation) {
     const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
@@ -2009,6 +2123,9 @@ TEST(AnalysisContextFunctionCreationTest, PublishesThunkNameChangeBetweenSymbolA
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
     constexpr Address entry = 0x140003C8CULL;
+    const auto* incoming = context.reference_indices_to(entry);
+    ASSERT_TRUE(incoming == nullptr || incoming->empty());
+    ASSERT_EQ(std::ranges::find(context.symbols(), entry, &SymbolRecord::address), context.symbols().end());
     std::vector<std::pair<EventKind, bool>> function_symbol_events;
     context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
         if (mutation.address == entry &&
@@ -2021,8 +2138,7 @@ TEST(AnalysisContextFunctionCreationTest, PublishesThunkNameChangeBetweenSymbolA
     ASSERT_TRUE(context.create_function(entry));
     context.set_event_observer({});
     EXPECT_EQ(function_symbol_events,
-              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
-                                                       {EventKind::symbol_added, false},
+              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, false},
                                                        {EventKind::function_name_changed, false},
                                                        {EventKind::function_added, false}}));
     const Function* function = context.function_at(entry);
@@ -2087,6 +2203,9 @@ TEST(AnalysisContextFunctionCreationTest, ClearsImportedThunkNameWhenItMatchesIt
         });
     ASSERT_NE(imported_function, context.external_symbols().end());
     ASSERT_FALSE(imported_function->name.empty());
+    const auto* incoming = context.reference_indices_to(entry);
+    ASSERT_TRUE(incoming == nullptr || incoming->empty());
+    ASSERT_EQ(std::ranges::find(context.symbols(), entry, &SymbolRecord::address), context.symbols().end());
 
     const std::size_t named_functions_before = context.artifact_statistics().named_functions;
     std::vector<std::pair<EventKind, bool>> function_symbol_events;
@@ -2103,8 +2222,7 @@ TEST(AnalysisContextFunctionCreationTest, ClearsImportedThunkNameWhenItMatchesIt
     context.set_event_observer({});
 
     EXPECT_EQ(function_symbol_events,
-              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
-                                                       {EventKind::symbol_added, false},
+              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, false},
                                                        {EventKind::function_name_changed, false},
                                                        {EventKind::function_added, false}}));
     const Function* function = context.function_at(entry);

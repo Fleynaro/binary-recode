@@ -1,0 +1,1861 @@
+{
+  "analysis_limits": {
+    "address_table_index_workers": 1,
+    "cancellation_grace_milliseconds": 2000,
+    "decompiler_timeout_ms": 30000,
+    "maximum_analysis_time_milliseconds": 3000000,
+    "maximum_disassembly_instructions": 1500000000,
+    "maximum_events": 1500000000,
+    "non_returning_evidence_workers": 1,
+    "result_finalization_grace_milliseconds": 2000
+  },
+  "analyzer_averages": [
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "ASCII Strings",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Aggressive Instruction Finder",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Apply Data Archives",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Call Convention ID",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Call-Fixup Installer",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Condense Filler Bytes",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Constant Propagation",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Create Address Tables",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 16445.0,
+      "average_milliseconds": 16.445,
+      "id": "Create Thunks Early",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 16445,
+          "elapsed_milliseconds": 16.445,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Data Reference",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Decompiler Parameter ID",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Decompiler Switch Analysis",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Demangler Microsoft",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 381540.0,
+      "average_milliseconds": 381.54,
+      "id": "Disassemble Entry Points",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 381540,
+          "elapsed_milliseconds": 381.54,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Embedded Media",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "External Entry References",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Function ID",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Function Start Pre Search",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 6228.0,
+      "average_milliseconds": 6.228,
+      "id": "Function Start Search",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 6228,
+          "elapsed_milliseconds": 6.228,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Function Start Search After Code",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Function Start Search After Data",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 1100.0,
+      "average_milliseconds": 1.1,
+      "id": "Function Start Search In Functions",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 1100,
+          "elapsed_milliseconds": 1.1,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 50371.0,
+      "average_milliseconds": 50.371,
+      "id": "Non-Returning Functions - Discovered",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 50371,
+          "elapsed_milliseconds": 50.371,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 2759.0,
+      "average_milliseconds": 2.759,
+      "id": "Non-Returning Functions - Known",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 2759,
+          "elapsed_milliseconds": 2.759,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "PDB MSDIA",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "PDB Universal",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Reference",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Scalar Operand References",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 9913.0,
+      "average_milliseconds": 9.913,
+      "id": "Shared Return Calls - Function",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 9913,
+          "elapsed_milliseconds": 9.913,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 10222.0,
+      "average_milliseconds": 10.222,
+      "id": "Shared Return Calls - Instruction",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 10222,
+          "elapsed_milliseconds": 10.222,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Stack",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 16299.0,
+      "average_milliseconds": 16.299,
+      "id": "Subroutine References",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 16299,
+          "elapsed_milliseconds": 16.299,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "Variadic Function Signature Override",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "WindowsPE x86 Propagate External Parameters",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "WindowsResourceReference",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    },
+    {
+      "average_microseconds": 0.0,
+      "average_milliseconds": 0.0,
+      "id": "x86 Constant Reference Analyzer",
+      "measurement_count": 1,
+      "per_run": [
+        {
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "run": 1
+        }
+      ]
+    }
+  ],
+  "analyzer_jsonl_trace": {
+    "enabled": true,
+    "invocation_count": 59,
+    "per_run": [
+      {
+        "directory": "C:\\RE\\wt\\analyzer-oracle-min\\re\\build\\analyzer_step_equivalence_20261102\\trace_sequence_fix\\native\\run-1793589015712-0",
+        "invocation_count": 59,
+        "run": 1
+      }
+    ]
+  },
+  "analyzer_phase_cache": {
+    "cached_invocation_count": 0,
+    "enabled": false,
+    "per_run": [],
+    "restored_run_count": 0,
+    "stored_run_count": 0,
+    "total_restore_milliseconds": 0,
+    "total_write_milliseconds": 0
+  },
+  "average_artifact_counts": {
+    "address_tables": 0.0,
+    "bookmarks": 3.0,
+    "constants": 0.0,
+    "data_items": 340.0,
+    "data_items_by_type": {
+      "IMAGE_DOS_HEADER": 1.0,
+      "IMAGE_NT_HEADERS64": 1.0,
+      "IMAGE_RICH_HEADER": 1.0,
+      "IMAGE_SECTION_HEADER": 8.0,
+      "TerminatedCString": 72.0,
+      "_IMAGE_RUNTIME_FUNCTION_ENTRY": 255.0,
+      "pointer": 2.0
+    },
+    "embedded_media": 0.0,
+    "external_entries": 71.0,
+    "functions": 342.0,
+    "instructions": 10947.0,
+    "pdb_symbols": 0.0,
+    "pdb_types": 0.0,
+    "references": 5037.0,
+    "references_by_kind": {
+      "CONDITIONAL_JUMP": 1141.0,
+      "DATA": 902.0,
+      "FALL_THROUGH": 1970.0,
+      "INDIRECTION": 18.0,
+      "UNCONDITIONAL_CALL": 745.0,
+      "UNCONDITIONAL_JUMP": 261.0
+    },
+    "references_by_source": {
+      "DEFAULT": 5037.0
+    },
+    "stack_parameters": 0.0,
+    "stack_variables": 0.0,
+    "strings": 72.0,
+    "symbols": 2.0,
+    "symbols_by_kind": {
+      "function": 2.0
+    },
+    "symbols_by_source": {
+      "IMPORTED": 2.0
+    }
+  },
+  "completed_run_count": 1,
+  "configuration": "C:\\RE\\wt\\analyzer-oracle-min\\re\\.\\services\\analyzers\\tests\\cli\\differential_six_trace.json",
+  "elapsed_milliseconds": 1030,
+  "finished_at_utc": "2026-11-02T03:10:16.622Z",
+  "oracle": {
+    "allowed_errors_per_run": 1000000,
+    "enabled": false,
+    "path": "",
+    "require_all_functions": true
+  },
+  "profile": "default",
+  "repeat_count_requested": 1,
+  "runs": [
+    {
+      "analysis_completed": true,
+      "analysis_time_limit_milliseconds": 3000000,
+      "analyzer_jsonl_trace": {
+        "directory": "C:\\RE\\wt\\analyzer-oracle-min\\re\\build\\analyzer_step_equivalence_20261102\\trace_sequence_fix\\native\\run-1793589015712-0",
+        "enabled": true,
+        "invocation_count": 59
+      },
+      "analyzer_phase_cache": {
+        "cacheable_invocation_count": 0,
+        "directory": "",
+        "enabled": false,
+        "key": "",
+        "phase_milliseconds": 0,
+        "restore_milliseconds": 0,
+        "restored": false,
+        "stored": false,
+        "write_milliseconds": 0
+      },
+      "analyzer_work": {
+        "analyzer": "Function Start Search",
+        "completed": 0,
+        "functions_examined": 342,
+        "instructions_examined": 10947,
+        "is_final": false,
+        "phase": "validating delayed pattern candidates",
+        "references_examined": 5037,
+        "total": 118
+      },
+      "analyzers": [
+        {
+          "detail": "",
+          "elapsed_microseconds": 381540,
+          "elapsed_milliseconds": 381.54,
+          "emitted_event_count": 15802,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 6,
+            "instructions": 10977,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 4551,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Disassemble Entry Points",
+          "input_address_count": 3,
+          "input_event_count": 1,
+          "invocation_count": 1,
+          "manager_callback_microseconds": 381540,
+          "name": "Disassemble Entry Points",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 16445,
+          "elapsed_milliseconds": 16.445,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Create Thunks Early",
+          "input_address_count": 11041,
+          "input_event_count": 5,
+          "invocation_count": 5,
+          "manager_callback_microseconds": 16445,
+          "name": "Create Thunks Early",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Embedded Media",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Embedded Media",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Apply Data Archives",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Apply Data Archives",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Function Start Pre Search",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Function Start Pre Search",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "External Entry References",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "External Entry References",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 50371,
+          "elapsed_milliseconds": 50.371,
+          "emitted_event_count": 122,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 3,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 1,
+            "instructions": -30,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": -26,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Non-Returning Functions - Discovered",
+          "input_address_count": 11041,
+          "input_event_count": 5,
+          "invocation_count": 5,
+          "manager_callback_microseconds": 50371,
+          "name": "Non-Returning Functions - Discovered",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 9913,
+          "elapsed_milliseconds": 9.913,
+          "emitted_event_count": 33,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Shared Return Calls - Function",
+          "input_address_count": 71,
+          "input_event_count": 4,
+          "invocation_count": 4,
+          "manager_callback_microseconds": 9913,
+          "name": "Shared Return Calls - Function",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 10222,
+          "elapsed_milliseconds": 10.222,
+          "emitted_event_count": 63,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Shared Return Calls - Instruction",
+          "input_address_count": 10999,
+          "input_event_count": 3,
+          "invocation_count": 3,
+          "manager_callback_microseconds": 10222,
+          "name": "Shared Return Calls - Instruction",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Call-Fixup Installer",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Call-Fixup Installer",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 16299,
+          "elapsed_milliseconds": 16.299,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Subroutine References",
+          "input_address_count": 10978,
+          "input_event_count": 2,
+          "invocation_count": 2,
+          "manager_callback_microseconds": 16299,
+          "name": "Subroutine References",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 2759,
+          "elapsed_milliseconds": 2.759,
+          "emitted_event_count": 5,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 1,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Non-Returning Functions - Known",
+          "input_address_count": 3,
+          "input_event_count": 1,
+          "invocation_count": 1,
+          "manager_callback_microseconds": 2759,
+          "name": "Non-Returning Functions - Known",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 6228,
+          "elapsed_milliseconds": 6.228,
+          "emitted_event_count": 2,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 118,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Function Start Search",
+          "input_address_count": 3,
+          "input_event_count": 1,
+          "invocation_count": 1,
+          "manager_callback_microseconds": 6228,
+          "name": "Function Start Search",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 1100,
+          "elapsed_milliseconds": 1.1,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Function Start Search In Functions",
+          "input_address_count": 2,
+          "input_event_count": 1,
+          "invocation_count": 1,
+          "manager_callback_microseconds": 1100,
+          "name": "Function Start Search In Functions",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "completed"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Constant Propagation",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Constant Propagation",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Scalar Operand References",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Scalar Operand References",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Reference",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Reference",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Data Reference",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Data Reference",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Function Start Search After Code",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Function Start Search After Code",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Function Start Search After Data",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Function Start Search After Data",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Stack",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Stack",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Create Address Tables",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Create Address Tables",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "ASCII Strings",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "ASCII Strings",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Condense Filler Bytes",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Condense Filler Bytes",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Demangler Microsoft",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Demangler Microsoft",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "WindowsResourceReference",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "WindowsResourceReference",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "WindowsPE x86 Propagate External Parameters",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "WindowsPE x86 Propagate External Parameters",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "x86 Constant Reference Analyzer",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "x86 Constant Reference Analyzer",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Aggressive Instruction Finder",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Aggressive Instruction Finder",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Function ID",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Function ID",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Decompiler Switch Analysis",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Decompiler Switch Analysis",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Decompiler Parameter ID",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Decompiler Parameter ID",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Call Convention ID",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Call Convention ID",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "Variadic Function Signature Override",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "Variadic Function Signature Override",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "PDB Universal",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "PDB Universal",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        },
+        {
+          "detail": "",
+          "elapsed_microseconds": 0,
+          "elapsed_milliseconds": 0.0,
+          "emitted_event_count": 0,
+          "entity_delta": {
+            "address_tables": 0,
+            "bookmarks": 0,
+            "constants": 0,
+            "data_archives": 0,
+            "data_items": 0,
+            "embedded_media": 0,
+            "external_entries": 0,
+            "function_start_candidates": 0,
+            "functions": 0,
+            "instructions": 0,
+            "pdb_symbols": 0,
+            "pdb_types": 0,
+            "references": 0,
+            "stack_variables": 0,
+            "strings": 0,
+            "symbols": 0
+          },
+          "id": "PDB MSDIA",
+          "input_address_count": 0,
+          "input_event_count": 0,
+          "invocation_count": 0,
+          "manager_callback_microseconds": 0,
+          "name": "PDB MSDIA",
+          "oracle_and_progress_callback_microseconds": 0,
+          "state": "disabled"
+        }
+      ],
+      "artifacts": {
+        "address_table_records": [],
+        "address_tables": 0,
+        "bookmarks": 3,
+        "constants": 0,
+        "data_items": 340,
+        "data_items_by_type": {
+          "IMAGE_DOS_HEADER": 1,
+          "IMAGE_NT_HEADERS64": 1,
+          "IMAGE_RICH_HEADER": 1,
+          "IMAGE_SECTION_HEADER": 8,
+          "TerminatedCString": 72,
+          "_IMAGE_RUNTIME_FUNCTION_ENTRY": 255,
+          "pointer": 2
+        },
+        "embedded_media": 0,
+        "external_entries": 71,
+        "functions": 342,
+        "instructions": 10947,
+        "pdb_symbols": 0,
+        "pdb_types": 0,
+        "references": 5037,
+        "references_by_kind": {
+          "CONDITIONAL_JUMP": 1141,
+          "DATA": 902,
+          "FALL_THROUGH": 1970,
+          "INDIRECTION": 18,
+          "UNCONDITIONAL_CALL": 745,
+          "UNCONDITIONAL_JUMP": 261
+        },
+        "references_by_source": {
+          "DEFAULT": 5037
+        },
+        "stack_parameters": 0,
+        "stack_variables": 0,
+        "strings": 72,
+        "symbols": 2,
+        "symbols_by_kind": {
+          "function": 2
+        },
+        "symbols_by_source": {
+          "IMPORTED": 2
+        }
+      },
+      "cancellation_grace_milliseconds": 2000,
+      "cancelled": false,
+      "disassembly_work": {
+        "current_seed": 5368716240,
+        "current_seed_flow_addresses_examined": 0,
+        "current_seed_instructions_decoded": 0,
+        "flow_addresses_examined": 12064,
+        "pending_worklist_addresses": 0,
+        "reused_seed_flows": 164,
+        "seed_count": 280,
+        "seeds_completed": 280,
+        "seeds_with_new_instructions": 97
+      },
+      "elapsed_milliseconds": 676,
+      "errors": [],
+      "executed_analyzer_count": 23,
+      "executed_analyzers": [
+        "Non-Returning Functions - Known",
+        "Disassemble Entry Points",
+        "Create Thunks Early",
+        "Create Thunks Early",
+        "Non-Returning Functions - Discovered",
+        "Non-Returning Functions - Discovered",
+        "Shared Return Calls - Function",
+        "Create Thunks Early",
+        "Non-Returning Functions - Discovered",
+        "Shared Return Calls - Instruction",
+        "Create Thunks Early",
+        "Non-Returning Functions - Discovered",
+        "Shared Return Calls - Function",
+        "Shared Return Calls - Instruction",
+        "Subroutine References",
+        "Shared Return Calls - Function",
+        "Create Thunks Early",
+        "Non-Returning Functions - Discovered",
+        "Shared Return Calls - Instruction",
+        "Subroutine References",
+        "Function Start Search",
+        "Shared Return Calls - Function",
+        "Function Start Search In Functions"
+      ],
+      "oracle": {
+        "allowed_errors": 0,
+        "body_mismatch_functions": 0,
+        "call_fixup_mismatch_functions": 0,
+        "enabled": false,
+        "errors_detected": 0,
+        "exact_functions": 0,
+        "expected_functions": 0,
+        "missing_evidence": null,
+        "missing_or_pending_functions": 0,
+        "no_return_mismatch_functions": 0,
+        "provisional_functions": 0,
+        "require_all_functions": false
+      },
+      "run": 1,
+      "started_at_utc": "2026-11-02T03:10:15.591Z",
+      "status": "completed",
+      "strings_oracle": null,
+      "timed_out": false
+    }
+  ],
+  "schema_version": 1,
+  "started_at_utc": "2026-11-02T03:10:15.591Z",
+  "status": "completed",
+  "strings_oracle": {
+    "average_mismatch_count": 0.0,
+    "enabled": false,
+    "exact_run_count": 0,
+    "measurement_count": 0,
+    "path": null,
+    "per_run": [],
+    "total_mismatch_count": 0
+  },
+  "target_executable": "C:\\RE\\wt\\analyzer-oracle-min\\re\\.\\services\\analyzers\\tests\\data\\test_analyzers_integration.exe",
+  "telemetry_enabled": true
+}

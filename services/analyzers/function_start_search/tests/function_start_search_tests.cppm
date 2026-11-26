@@ -131,15 +131,96 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     const Address earlier_candidate = std::min(first_pattern_mark, second_pattern_mark);
     const Address later_candidate = std::max(first_pattern_mark, second_pattern_mark);
     const auto earlier_match = last_decision_position(earlier_candidate, "observed", "byte_pattern_matched");
-    const auto earlier_creation =
-        last_decision_position(earlier_candidate, "observed", "function_creation_requested");
+    const auto earlier_action =
+        last_decision_position(earlier_candidate, "scheduled", "undefined_data_pattern_start");
     const auto later_match = last_decision_position(later_candidate, "observed", "byte_pattern_matched");
     ASSERT_LT(earlier_match, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
-    ASSERT_LT(earlier_creation, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
+    ASSERT_LT(earlier_action, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
     ASSERT_LT(later_match, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
-    EXPECT_LT(earlier_match, earlier_creation);
-    EXPECT_LT(earlier_creation, later_match)
-        << "Ghidra applies each byte-pattern action as the ordered scan reaches it instead of batching all hits first";
+    EXPECT_LT(earlier_match, earlier_action);
+    EXPECT_LT(earlier_action, later_match)
+        << "Ghidra applies each byte-pattern action as the ordered scan reaches it, while deferring disassembly and "
+           "CreateFunctionCmd until the complete search batch ends";
+}
+
+/// Verifies Ghidra completes byte-pattern actions for the search batch before it queues any resulting disassembly.
+TEST(FunctionStartSearchAnalyzerTest, ObservesAllBatchMatchesBeforeStartingDisassembly) {
+    auto context = load_fixture("function_start_search");
+    context.options().function_start_search = true;
+    context.options().pattern_root = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_start_search" / "data" /
+                                    "patterns";
+
+    std::vector<std::string> ordered_events;
+    context.set_function_candidate_decision_handler(
+        [&](Address address, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            if (producer == "Function Start Search" && outcome == "observed" &&
+                reason == "byte_pattern_matched") {
+                ordered_events.push_back(std::format("match:{:x}", address));
+            }
+        });
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::code_added && !mutation.removed) {
+            ordered_events.push_back(std::format("code:{:x}", mutation.address));
+        }
+    });
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<FunctionStartAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartFunctionAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+
+    const auto first_code = std::find_if(ordered_events.begin(), ordered_events.end(), [](const std::string& event) {
+        return event.starts_with("code:");
+    });
+    const auto last_match = std::find_if(ordered_events.rbegin(), ordered_events.rend(),
+                                         [](const std::string& event) { return event.starts_with("match:"); });
+    const auto match_count = std::count_if(ordered_events.begin(), ordered_events.end(),
+                                           [](const std::string& event) { return event.starts_with("match:"); });
+    ASSERT_GE(match_count, 2);
+    ASSERT_NE(first_code, ordered_events.end()) << ::testing::PrintToString(ordered_events);
+    ASSERT_NE(last_match, ordered_events.rend()) << ::testing::PrintToString(ordered_events);
+    EXPECT_LT(last_match.base() - 1, first_code)
+        << "Ghidra's MemorySearcher applies every candidate action before FunctionStartAnalyzer schedules the "
+           "collected disassembly set";
+}
+
+/// Verifies a new unreferenced match does not report removal of a symbol that Ghidra would not have created.
+TEST(FunctionStartSearchAnalyzerTest, DoesNotRemoveMissingPrimarySymbolWhenCreatingPatternFunction) {
+    auto context = load_fixture("function_start_search");
+    context.options().pattern_root = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_start_search" / "data" /
+                                     "patterns";
+    const auto target = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                     [](const pe::ExportedSymbol& symbol) {
+                                         return symbol.name == "function_start_positive_pattern_two";
+                                     });
+    ASSERT_NE(target, context.image().exported_symbols().end());
+    const Address mark = target->address_va + 3U;
+    ASSERT_EQ(context.function_at(mark), nullptr);
+    ASSERT_EQ(std::ranges::find(context.symbols(), mark, &SymbolRecord::address), context.symbols().end());
+    const auto* incoming = context.reference_indices_to(mark);
+    ASSERT_TRUE(incoming == nullptr || incoming->empty())
+        << "the fixture candidate must have no incoming references and therefore no Ghidra dynamic primary symbol";
+
+    std::vector<Address> removed_symbol_addresses;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::symbol_added && mutation.removed) {
+            removed_symbol_addresses.push_back(mutation.address);
+        }
+    });
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    const AddressRange selected{mark, mark};
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {mark},
+                                          .memory_ranges = {selected}}};
+    analyzer.analyze(context, events, cancellation);
+    context.set_event_observer({});
+
+    EXPECT_NE(context.function_at(mark), nullptr);
+    EXPECT_FALSE(std::ranges::contains(removed_symbol_addresses, mark))
+        << "FunctionManagerDB only deletes an existing primary/dynamic label before adding a function symbol";
 }
 
 /// Verifies the separately selectable Ghidra pre-disassembly pattern analyzer can be omitted while ordinary
@@ -289,8 +370,8 @@ TEST(FunctionStartSearchAnalyzerTest, DoesNotRecheckExistingFunctionCandidateWit
     FunctionStartAnalyzer memory_search;
     memory_search.analyze(context, {}, cancellation);
     const auto decision_count_after_memory_search = decisions.size();
-    ASSERT_EQ(decision_count_after_memory_search, 2U)
-        << "The ordinary phase reports the body's rejection and still applies the existing-function action";
+    ASSERT_EQ(decision_count_after_memory_search, 1U)
+        << "The ordinary phase reports the body's rejection; applying the existing-function action is not a separate decision";
 
     FunctionStartFunctionAnalyzer function_phase;
     function_phase.analyze(context, {}, cancellation);
@@ -349,7 +430,7 @@ TEST(FunctionStartSearchAnalyzerTest, AppliesPatternLabelToExistingFunction) {
     EXPECT_NE(std::find(candidate_decisions.begin(), candidate_decisions.end(),
                         std::pair<std::string, std::string>{"rejected", "instruction_already_in_function_body"}),
               candidate_decisions.end());
-    EXPECT_NE(std::find(candidate_decisions.begin(), candidate_decisions.end(),
+    EXPECT_EQ(std::find(candidate_decisions.begin(), candidate_decisions.end(),
                         std::pair<std::string, std::string>{"accepted", "pattern_action_targets_existing_function"}),
               candidate_decisions.end());
 }
@@ -462,6 +543,41 @@ TEST(FunctionStartSearchAnalyzerTest, UsesStandalonePatternMarkAttribute) {
     CancellationToken cancellation;
     analyzer.analyze(context, events, cancellation);
     EXPECT_NE(context.function_at(mark), nullptr);
+}
+
+/// Verifies valid-code prerequisites use Ghidra's non-mutating pseudo-disassembler instead of changing Listing state.
+TEST(FunctionStartSearchAnalyzerTest, RejectedValidCodePatternDoesNotDisassembleProgramListing) {
+    auto context = load_fixture("function_start_search");
+    const auto target = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                     [](const pe::ExportedSymbol& symbol) {
+                                         return symbol.name == "function_start_positive_pattern";
+                                     });
+    ASSERT_NE(target, context.image().exported_symbols().end());
+    const auto bytes = context.image().read_memory(target->address_va, 6U);
+    ASSERT_TRUE(bytes.has_value());
+    const auto pattern = std::format(
+        "<patternlist><pattern mark=\"3\"><data>0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}</data>"
+        "<funcstart validcode=\"100\"/></pattern></patternlist>",
+        (*bytes)[0], (*bytes)[1], (*bytes)[2], (*bytes)[3], (*bytes)[4], (*bytes)[5]);
+    ScopedPatternDirectory corpus;
+    ASSERT_TRUE(corpus.write(pattern));
+    context.options().pattern_root = corpus.root;
+    const auto instruction_count_before = context.instructions().size();
+    const auto reference_count_before = context.references().size();
+    const Address mark = target->address_va + 3U;
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {mark},
+                                          .memory_ranges = {{mark, mark}}}};
+
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, events, cancellation);
+
+    EXPECT_EQ(context.instructions().size(), instruction_count_before)
+        << "Ghidra's PseudoDisassembler validates bytes without adding instructions to the program Listing";
+    EXPECT_EQ(context.references().size(), reference_count_before)
+        << "pseudo-disassembly must not publish references from a rejected candidate";
+    EXPECT_EQ(context.function_at(mark), nullptr);
 }
 
 /// Verifies a valid unreferenced leaf without a corpus pattern stays code rather than becoming a new function.

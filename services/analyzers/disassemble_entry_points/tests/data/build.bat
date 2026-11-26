@@ -35,4 +35,110 @@ link /nologo test_external_entry_boundary.obj /OUT:test_external_entry_boundary.
 if errorlevel 1 exit /b 1
 del /q test_external_entry_boundary.obj test_external_entry_boundary.lib test_external_entry_boundary.exp >nul 2>&1
 echo Built test_external_entry_boundary.exe
+
+ml64 /nologo /c test_call_fallthrough_commit_order.asm /Fo:test_call_fallthrough_commit_order.obj
+if errorlevel 1 exit /b 1
+link /nologo test_call_fallthrough_commit_order.obj /OUT:test_call_fallthrough_commit_order.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /EXPORT:discovered_target /Brepro
+if errorlevel 1 exit /b 1
+del /q test_call_fallthrough_commit_order.obj test_call_fallthrough_commit_order.lib test_call_fallthrough_commit_order.exp >nul 2>&1
+echo Built test_call_fallthrough_commit_order.exe
+
+ml64 /nologo /c test_call_commit_instruction_set_boundary.asm /Fo:test_call_commit_instruction_set_boundary.obj
+if errorlevel 1 exit /b 1
+link /nologo test_call_commit_instruction_set_boundary.obj /OUT:test_call_commit_instruction_set_boundary.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /EXPORT:discovered_target /Brepro
+if errorlevel 1 exit /b 1
+del /q test_call_commit_instruction_set_boundary.obj test_call_commit_instruction_set_boundary.lib test_call_commit_instruction_set_boundary.exp >nul 2>&1
+echo Built test_call_commit_instruction_set_boundary.exe
+
+ml64 /nologo /c test_forward_branch_revisits_fallthrough.asm /Fo:test_forward_branch_revisits_fallthrough.obj
+if errorlevel 1 exit /b 1
+link /nologo test_forward_branch_revisits_fallthrough.obj /OUT:test_forward_branch_revisits_fallthrough.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /Brepro
+if errorlevel 1 exit /b 1
+del /q test_forward_branch_revisits_fallthrough.obj test_forward_branch_revisits_fallthrough.lib test_forward_branch_revisits_fallthrough.exp >nul 2>&1
+echo Built test_forward_branch_revisits_fallthrough.exe
+
+ml64 /nologo /c test_overlapping_branch_paths_decode_twice.asm /Fo:test_overlapping_branch_paths_decode_twice.obj
+if errorlevel 1 exit /b 1
+link /nologo test_overlapping_branch_paths_decode_twice.obj /OUT:test_overlapping_branch_paths_decode_twice.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_bootstrap /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /Brepro
+if errorlevel 1 exit /b 1
+del /q test_overlapping_branch_paths_decode_twice.obj test_overlapping_branch_paths_decode_twice.lib test_overlapping_branch_paths_decode_twice.exp >nul 2>&1
+echo Built test_overlapping_branch_paths_decode_twice.exe
+
+ml64 /nologo /c test_placeholder_seed_batch_order.asm /Fo:test_placeholder_seed_batch_order.obj
+if errorlevel 1 exit /b 1
+link /nologo test_placeholder_seed_batch_order.obj /OUT:test_placeholder_seed_batch_order.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_branch_seed /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_branch_seed /EXPORT:fixture_fallthrough_seed /Brepro
+if errorlevel 1 exit /b 1
+del /q test_placeholder_seed_batch_order.obj test_placeholder_seed_batch_order.lib test_placeholder_seed_batch_order.exp >nul 2>&1
+echo Built test_placeholder_seed_batch_order.exe
+
+ml64 /nologo /c test_placeholder_same_phase_batch.asm /Fo:test_placeholder_same_phase_batch.obj
+if errorlevel 1 exit /b 1
+link /nologo test_placeholder_same_phase_batch.obj /OUT:test_placeholder_same_phase_batch.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_branch_seed /EXPORT:fixture_fallthrough_seed /Brepro
+if errorlevel 1 exit /b 1
+del /q test_placeholder_same_phase_batch.obj test_placeholder_same_phase_batch.lib test_placeholder_same_phase_batch.exp >nul 2>&1
+echo Built test_placeholder_same_phase_batch.exe
+
+ml64 /nologo /c test_placeholder_branch_to_existing_target.asm /Fo:test_placeholder_branch_to_existing_target.obj
+if errorlevel 1 exit /b 1
+link /nologo test_placeholder_branch_to_existing_target.obj /OUT:test_placeholder_branch_to_existing_target.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_branch_seed /EXPORT:fixture_fallthrough_seed /Brepro
+if errorlevel 1 exit /b 1
+del /q test_placeholder_branch_to_existing_target.obj test_placeholder_branch_to_existing_target.lib ^
+    test_placeholder_branch_to_existing_target.exp >nul 2>&1
+echo Built test_placeholder_branch_to_existing_target.exe
+
+ml64 /nologo /c test_existing_fallthrough_revisits_prior_branch_block.asm /Fo:test_existing_fallthrough_revisits_prior_branch_block.obj
+if errorlevel 1 exit /b 1
+link /nologo test_existing_fallthrough_revisits_prior_branch_block.obj /OUT:test_existing_fallthrough_revisits_prior_branch_block.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /Brepro
+if errorlevel 1 exit /b 1
+del /q test_existing_fallthrough_revisits_prior_branch_block.obj ^
+    test_existing_fallthrough_revisits_prior_branch_block.lib ^
+    test_existing_fallthrough_revisits_prior_branch_block.exp >nul 2>&1
+echo Built test_existing_fallthrough_revisits_prior_branch_block.exe
+
+ml64 /nologo /c test_fallthrough_revisits_instruction_after_set_boundary.asm /Fo:test_fallthrough_revisits_instruction_after_set_boundary.obj
+if errorlevel 1 exit /b 1
+link /nologo test_fallthrough_revisits_instruction_after_set_boundary.obj /OUT:test_fallthrough_revisits_instruction_after_set_boundary.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /Brepro
+if errorlevel 1 exit /b 1
+del /q test_fallthrough_revisits_instruction_after_set_boundary.obj ^
+    test_fallthrough_revisits_instruction_after_set_boundary.lib ^
+    test_fallthrough_revisits_instruction_after_set_boundary.exp >nul 2>&1
+echo Built test_fallthrough_revisits_instruction_after_set_boundary.exe
+
+ml64 /nologo /c test_priority_branch_over_current_branch_after_set_boundary.asm /Fo:test_priority_branch_over_current_branch_after_set_boundary.obj
+if errorlevel 1 exit /b 1
+link /nologo test_priority_branch_over_current_branch_after_set_boundary.obj /OUT:test_priority_branch_over_current_branch_after_set_boundary.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /Brepro
+if errorlevel 1 exit /b 1
+del /q test_priority_branch_over_current_branch_after_set_boundary.obj ^
+    test_priority_branch_over_current_branch_after_set_boundary.lib ^
+    test_priority_branch_over_current_branch_after_set_boundary.exp >nul 2>&1
+echo Built test_priority_branch_over_current_branch_after_set_boundary.exe
+
+ml64 /nologo /c test_default_operand_references.asm /Fo:test_default_operand_references.obj
+if errorlevel 1 exit /b 1
+link /nologo test_default_operand_references.obj /OUT:test_default_operand_references.exe ^
+    /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
+    /BASE:0x140000000 /EXPORT:fixture_entry /Brepro
+if errorlevel 1 exit /b 1
+del /q test_default_operand_references.obj test_default_operand_references.lib test_default_operand_references.exp >nul 2>&1
+echo Built test_default_operand_references.exe
 exit /b 0

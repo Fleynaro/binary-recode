@@ -61,6 +61,11 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
 - Candidate validation checks executable memory, parsed post-rule alignment,
   section-name and valid-code constraints, existing-function conditions,
   instruction overlap, and delayed phase eligibility before creating a function.
+- `validcode` prerequisites now decode into temporary facts with
+  `AnalysisContext::decode()` instead of calling mutating `disassemble_flow()`.
+  A rejected candidate therefore leaves no Listing instructions, references,
+  or follow-up callback work behind. The default pseudo-walk bound is 4,000
+  instructions, matching Ghidra 12.3 `PseudoDisassembler.DEFAULT_MAX_INSTRUCTIONS`.
 - The ordinary memory-search trace reports each byte-pattern match immediately
   before materializing that address's action, in ascending candidate order.
   This mirrors `MemoryBytePatternSearcher` invoking `FunctionStartAction` as
@@ -70,9 +75,16 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
   native analyzer now reports the Listing-body rejection before attempting
   shared function creation; Ghidra's action makes this check in
   `FunctionStartAction.applyActionToSet()`.
-- Function bodies are materialized through the shared flow-based disassembler
-  and `AnalysisContext::create_function()`. Optional analyzer bookmarks retain
-  the matched pattern index.
+- Accepted starts are collected without decoding or creating functions inline.
+  After the search completes, native queues one disassembly command at active
+  priority minus two (or Ghidra's standard `DISASSEMBLY` priority 300 for a
+  direct call), followed by one function-creation command at active priority
+  minus one. This follows `FunctionStartAnalyzer.addedCore()` and
+  `AutoAnalysisManager.getDisassemblyPriority()/getFunctionPriority()`;
+  Function Start Pre Search is independent, not a prerequisite. Placeholder
+  repair runs as part of the deferred function command after disassembly.
+  Optional analyzer bookmarks retain the matched pattern index and are
+  created while the search applies each accepted match action.
 - When a named `<funcstart validcode="function">` action labels an existing
   function, the native phase emits the same follow-up `functionDefined(entry)`
   scheduling notification as Ghidra after the symbol/name update. This matters
@@ -108,15 +120,15 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
 - Ghidra invokes every post-rule and every ordered match action on each pattern
   match. The native delayed-candidate map is still address-keyed with one
   `FunctionStartProperties` value, so multiple matching actions, `codeboundary`,
-  and `setcontext` are not represented faithfully. The exact shared action-list,
-  context-register overlay, pseudo-validation, protected-code, and deferred
-  disassembly APIs were requested from the coordinator; no shared files were
-  changed here.
+  and `setcontext` are not represented faithfully. Exact action lists,
+  context-register overlays, protected-code behavior, and deferred-disassembly
+  APIs remain pending.
 - Ghidra uses `BulkPatternSearcher`, `ProgramDecisionTree`, and
-  `PseudoDisassembler`. The port validates code through the available mutating
-  Sleigh disassembly path instead of Ghidra's non-mutating pseudo-disassembler.
-  Delay slots and architecture-specific instruction-alignment metadata are not
-  fully modeled.
+  `PseudoDisassembler`. The native `validcode` proof is now non-mutating, but
+  remains a simplified flow walk: it does not yet model all Java target-queue,
+  pseudo-instruction conflict, defined-data, incoming-offcut, delay-slot,
+  processor-context, non-returning-call, or exact p-code return rules.
+  Architecture-specific instruction-alignment metadata is not fully modeled.
 - Ghidra schedules explicit disassembly and delayed one-time analyzers through
   its analysis manager. The port represents these stages as ordered native
   analyzer callbacks and retains candidate state in the analysis context.
@@ -145,7 +157,9 @@ post-bit masks, raw-start alignment, callback-set clipping, standalone XML
 marks, duplicate-existing-function rejection, skipping unrelated candidates
 in the function-constrained phase, keeping already-existing matches out of its
 pending breadcrumb, retrying a match after its required function is created,
-and per-address hit/action ordering. The pipeline assertion still seeds a
-harmless earlier-phase candidate to ensure it does not suppress the ordinary
-corpus scan. Latest validation ran the two focused breadcrumb/label tests and
-the complete focused executable; all 10 tests passed.
+per-address hit/action ordering, and that every batch match action precedes
+the first disassembly mutation. A rejected `validcode="100"` pattern also
+asserts that temporary validation leaves instruction and reference counts
+unchanged. The pipeline assertion still seeds a harmless earlier-phase
+candidate to ensure it does not suppress the ordinary corpus scan. Latest
+validation ran the complete focused executable; all 12 tests passed.

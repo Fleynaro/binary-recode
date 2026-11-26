@@ -67,6 +67,19 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 - **Native observability addition:** the benchmark CLI receives bounded seed, worklist, decoded-instruction, and
   reference counts during long flows. The `CancellationToken` is checked within the worklist loop so the CLI's
   50-minute correctness pass limit can stop this analyzer without waiting for one seed to finish.
+- **Complete for the newly covered default operand-reference cases:** Ghidra 12.3's
+  `CodeManager.addReferencesForInstruction()` creates default operand references from prototype operand addresses
+  without requiring the target address to be mapped. Native target recovery now accepts absolute x86 operands when
+  Sleigh p-code identifies the corresponding memory location, including unmapped addresses such as `0` and `1`;
+  register-relative displacements remain excluded unless p-code confirms a concrete memory address. Native also keeps
+  an explicit conditional/unconditional jump edge when the flow target is the next instruction, alongside its own
+  `FALL_THROUGH` relation. The regression is
+  [`CreatesGhidraDefaultReferencesForUnmappedOperandsAndFallthroughJump`](tests/disassemble_entry_points_tests.cppm),
+  using [`test_default_operand_references.asm`](tests/data/test_default_operand_references.asm). It also covers a
+  RIP-relative `PREFETCHW`: Ghidra creates its default DATA reference from the resolved operand even though this
+  instruction emits no `LOAD`/`STORE` p-code. Native accepts the operand only when its full printed bracket expression
+  is exactly the same scalar address and no segment override is present; the same fixture checks that a `GS:[0x58]`
+  thread-local offset does not become a RAM reference and register-relative displacement operands remain excluded.
 
 ## Functionality not transferred or intentionally different
 
@@ -125,6 +138,14 @@ native address-set ordering. Six seed-validation rows also expose a remaining al
 `PseudoDisassembler.isValidSubroutine()`, while native currently reports only that each decoded external entry is
 unowned. The trace makes this difference explicit; it does not claim the validation logic is equivalent.
 
+For candidate trace facts, native treats `PeImage::entry_point_va()` as an external entry point even when the address is
+not a PE export. This follows Ghidra 12.3's `PeLoader.processEntryPoints()`, which calls
+`SymbolTable.addExternalEntryPoint(entryAddr)`, and `EntryPointAnalyzer` reads
+`primarySymbol.isExternalEntryPoint()`. This mapping aligns the trace's `external_entry` fact and resulting reason when
+the image-entry function is already owned. It does not change candidate eligibility or function creation; those remain
+governed by the existing image-entry phase and owner checks. The focused test seeds the same pre-existing owner seen in
+the Ghidra fixture so it tests this classification in a matched state.
+
 The expansion marker is valid only after all worklist successors for that instruction were queued. A seed stopped by
 cancellation, the instruction cap, or pending work rolls back marks created by that seed; previously completed marks
 remain valid. The decoder's instruction bytes and flow metadata are unchanged by the marker, and repeated traversal
@@ -152,6 +173,10 @@ does not emit new instructions or references.
   state that an upstream analyzer has not yet published.
 - No separate per-edge flow provenance is stored. The cache answers only whether the static outgoing edges of one
   decoded instruction were expanded, not which analyzer or root first reached it.
+- Default reference parity is covered by fixtures for unmapped absolute operands, branch-to-fall-through, and a
+  resolved RIP-relative `PREFETCHW` operand with no memory p-code. The GTA5 multiset still has two known missing
+  `PREFETCHW` references in the retained baseline comparison; rerun GTA5 after the latest fix before claiming binary-
+  wide parity, and continue auditing other instruction families.
 
 ## Sources, implementation, tests, and build navigation
 

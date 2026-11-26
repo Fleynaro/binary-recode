@@ -7,7 +7,7 @@ Ports the `FunctionStartPreFuncAnalyzer`, `FunctionStartAnalyzer`,
 
 ## Contract
 
-- Required state: executable bytes, decoded validation instructions, and existing functions when a delayed rule requires them.
+- Required state: executable bytes, temporary decoded validation facts for constrained candidates, and existing functions when a delayed rule requires them.
 - Consumes: memory, code, function, and data events depending on phase.
 - Produces: delayed candidates, decoded code, functions, and pattern bookmarks.
 - Priorities: `199`, `402`, `498`, and `898`.
@@ -24,8 +24,8 @@ the corresponding `x86win` files. This mirrors
 [`patternconstraints.xml`](data/patterns/patternconstraints.xml). When
 `AnalysisOptions::pattern_root` is configured, each phase loads masked
 hexadecimal/binary patterns, marked patternpairs, and action attributes from
-the bundled [`data/patterns/`](data/patterns/) XML corpus and validates each
-match through Sleigh. Pair parsing enforces Ghidra's `totalbits` and `postbits`
+the bundled [`data/patterns/`](data/patterns/) XML corpus and validates
+constrained candidates through non-mutating Sleigh decodes. Pair parsing enforces Ghidra's `totalbits` and `postbits`
 fixed-bit thresholds, honors complete byte/nibble/bit masks, XML pattern marks,
 and `<align>` post-rules. Search windows are derived from the current memory
 callback address set, include bounded pattern look-behind/look-ahead, and never
@@ -38,6 +38,11 @@ provider profiles currently limit execution to architectures for which an SLA
 is available. For the ordinary search callback, each byte-pattern hit and its
 candidate action are traced together in address order, matching Ghidra's
 per-match action loop; the matched pattern index remains a separate JSONL fact.
+Accepted starts are accumulated during that loop. Only after the complete
+search callback does the analyzer queue one compound disassembly request
+(active analyzer priority minus two) and one compound function-creation
+request (priority minus one), so later pattern actions see the same pre-command
+Listing state as Ghidra.
 The function-constrained phase retains a pre-match breadcrumb only when a
 `validcode="function"` action previously failed because its exact function entry
 did not yet exist. It rechecks those candidates after function creation and

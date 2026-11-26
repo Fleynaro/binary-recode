@@ -536,6 +536,8 @@ public:
             std::int32_t priority{};
             /// Stable insertion order used when two delayed commands share the same priority.
             std::uint64_t sequence{};
+            /// Analyzer callback that submitted the command; used to group trace output with its companion command.
+            std::uint64_t parent_invocation_id{};
             /// Compound command targets retained in their original callback scope.
             std::vector<Address> targets;
         };
@@ -999,6 +1001,13 @@ public:
         /// Keeps address uniqueness checks near-linear while event batches accumulate for each analyzer.
         std::map<std::size_t, std::map<std::pair<EventKind, bool>, std::unordered_set<Address>>>
             pending_address_index;
+        /// JSONL-only code/reference events emitted by a callback's disassembly command, later combined with its
+        /// companion CreateFunctionCmd output to match Ghidra's deferred-command trace scope.
+        std::map<std::uint64_t, std::vector<AnalysisEvent>> traced_disassembly_events_by_parent;
+        /// The first deferred function-creation command for each parent owns its preceding disassembly mutations,
+        /// matching the aggregate command-event grouping already used above.
+        std::map<std::uint64_t, std::uint64_t> traced_function_creation_command_ids_by_parent;
+        std::set<std::uint64_t> trace_parents_with_function_creation;
         std::set<std::size_t> scheduled;
         std::uint64_t schedule_sequence = 1;
         std::size_t processed_events = 0;
@@ -1105,9 +1114,11 @@ public:
         };
         auto dispatch = [&](const std::vector<AnalysisEvent>& events) {
             for (const auto& event : events) {
-                // Ghidra's AutoAnalysisManager schedules instruction/data callbacks for CODE_ADDED only. Code deletion
-                // is not sent through Analyzer.changed(); function removal has its own FunctionTaskList notification.
-                if (event.removed && event.kind != EventKind::function_changed) {
+                // Ghidra dispatches FUNCTION_REMOVED through FunctionAnalyzer.removed(), represented in this
+                // scheduler as function_added with removed=true. Code deletion is not sent through
+                // Analyzer.changed(); preserve the existing function_changed removal path as well.
+                if (event.removed && event.kind != EventKind::function_added &&
+                    event.kind != EventKind::function_changed) {
                     continue;
                 }
                 const std::size_t maximum_events = context_.options().maximum_events;
@@ -1166,6 +1177,8 @@ public:
                     }
                     if (jsonl_trace && callback_event.kind == EventKind::code_added) {
                         if (accepted_event.kind == EventKind::code_added) {
+                            // Preserve all raw code-unit starts: scheduler addresses can be coalesced later, while
+                            // the trace still needs the original per-instruction extents for Ghidra's AddressSet.
                             callback_event.trace_code_unit_addresses = callback_event.addresses;
                             callback_event.trace_code_unit_lengths = accepted_event.trace_code_unit_lengths;
                         } else if (accepted_event.kind == EventKind::flow_changed) {
@@ -1379,10 +1392,16 @@ public:
         auto collect_disassembly_commands = [&](std::uint64_t parent_invocation_id) {
             for (auto& request : context_.take_pending_disassembly_commands()) {
                 disassembly_command_queue.push(PendingDisassemblyCommand{
-                    request.priority, schedule_sequence++, std::move(request.targets)});
+                    request.priority, schedule_sequence++, parent_invocation_id, std::move(request.targets)});
             }
             for (auto& request : context_.take_pending_function_creations()) {
+                if (jsonl_trace) {
+                    trace_parents_with_function_creation.insert(parent_invocation_id);
+                }
                 const std::uint64_t command_id = schedule_sequence++;
+                if (jsonl_trace) {
+                    traced_function_creation_command_ids_by_parent.try_emplace(parent_invocation_id, command_id);
+                }
                 const auto before_command = artifact_counts(context_);
                 const auto trace_counts_before = trace_artifact_counts(before_command);
                 if (jsonl_trace) {
@@ -1632,7 +1651,7 @@ public:
             }
             for (const auto& saved_command : snapshot.deferred_disassembly_commands) {
                 disassembly_command_queue.push(PendingDisassemblyCommand{
-                    saved_command.priority, saved_command.sequence, saved_command.targets});
+                    saved_command.priority, saved_command.sequence, 0U, saved_command.targets});
             }
             for (const auto& saved_command : snapshot.deferred_function_creations) {
                 const auto before_command = artifact_counts(context_);
@@ -1947,6 +1966,11 @@ public:
             if (function_creation_command_precedes_disassembly) {
                 const PendingFunctionCreationCommand command = function_creation_command_queue.top();
                 function_creation_command_queue.pop();
+                if (jsonl_trace) {
+                    // From this point the function-creation observer itself owns nested mutations. Remove the mapping
+                    // first so a yielded disassembly command does not install a second observer for the same command.
+                    traced_function_creation_command_ids_by_parent.erase(command.parent_invocation_id);
+                }
                 // Deferred CreateFunctionCmd-equivalent work runs after its analyzer detail stream has closed; this
                 // temporary observer keeps nested thunk-target decisions attached to the originating command.
                 std::unique_ptr<AnalyzerJsonlTraceDeferredFunctionCreationScope> command_trace_scope;
@@ -1990,7 +2014,6 @@ public:
                     }
                     const bool target_preexisted = context_.function_at(entry) != nullptr;
                     if (target_preexisted) {
-                        targets_already_present++;
                         if (command.repair_placeholders && context_.repair_function_placeholder(entry)) {
                             placeholders_repaired++;
                             if (jsonl_trace) {
@@ -1998,6 +2021,7 @@ public:
                                     command.sequence, command.parent_invocation_id, entry, "repaired");
                             }
                         } else {
+                            targets_already_present++;
                             if (jsonl_trace) {
                                 jsonl_trace->record_deferred_function_creation_target(
                                     command.sequence, command.parent_invocation_id, entry, "already_present");
@@ -2018,6 +2042,20 @@ public:
                     }
                 }
                 const auto command_events = context_.take_pending_events();
+                std::vector<AnalysisEvent> trace_command_events;
+                if (jsonl_trace) {
+                    if (auto disassembly_events = traced_disassembly_events_by_parent.find(command.parent_invocation_id);
+                        disassembly_events != traced_disassembly_events_by_parent.end()) {
+                        trace_command_events = std::move(disassembly_events->second);
+                        traced_disassembly_events_by_parent.erase(disassembly_events);
+                    }
+                    trace_command_events.insert(trace_command_events.end(), command_events.begin(), command_events.end());
+                    std::stable_sort(trace_command_events.begin(), trace_command_events.end(),
+                                     [](const AnalysisEvent& left, const AnalysisEvent& right) {
+                                         return left.sequence < right.sequence;
+                                     });
+                    trace_parents_with_function_creation.erase(command.parent_invocation_id);
+                }
                 const auto command_artifacts_after = artifact_counts(context_);
                 const auto command_trace_counts_after = trace_artifact_counts(command_artifacts_after);
                 const auto command_elapsed_microseconds = static_cast<std::uint64_t>(
@@ -2032,7 +2070,7 @@ public:
                                                                                  : result.cancelled ? "cancelled" : "empty";
                 if (jsonl_trace) {
                     jsonl_trace->finish_deferred_function_creation(
-                        command.sequence, command.parent_invocation_id, command_events,
+                        command.sequence, command.parent_invocation_id, trace_command_events,
                         command_trace_counts_after, command_elapsed_microseconds, command_outcome, targets_created,
                         placeholders_repaired, targets_already_present, targets_rejected, targets_cancelled);
                 }
@@ -2055,6 +2093,15 @@ public:
             if (disassembly_command_ready) {
                 PendingDisassemblyCommand command = disassembly_command_queue.top();
                 disassembly_command_queue.pop();
+                std::unique_ptr<AnalyzerJsonlTraceDeferredFunctionCreationScope> disassembly_trace_scope;
+                if (jsonl_trace) {
+                    const auto function_command =
+                        traced_function_creation_command_ids_by_parent.find(command.parent_invocation_id);
+                    if (function_command != traced_function_creation_command_ids_by_parent.end()) {
+                        disassembly_trace_scope = std::make_unique<AnalyzerJsonlTraceDeferredFunctionCreationScope>(
+                            context_, *jsonl_trace, function_command->second, command.parent_invocation_id, false);
+                    }
+                }
                 const auto command_started = std::chrono::steady_clock::now();
                 const auto artifacts_before_command = artifact_counts(context_);
                 telemetry::Span command_span{"analysis.deferred_disassembly_command",
@@ -2103,6 +2150,12 @@ public:
                     command_span.exception("unknown", "Unknown deferred disassembly failure");
                 }
                 const auto command_events = context_.take_pending_events();
+                if (jsonl_trace && trace_parents_with_function_creation.contains(command.parent_invocation_id)) {
+                    // Retain only the bounded event batches from the same parent callback; these are diagnostic
+                    // projections and are released as soon as that callback's function command is traced.
+                    auto& trace_events = traced_disassembly_events_by_parent[command.parent_invocation_id];
+                    trace_events.insert(trace_events.end(), command_events.begin(), command_events.end());
+                }
                 const auto artifacts_after_command = artifact_counts(context_);
                 if (const auto reference_progress_entry = std::ranges::find(
                         analyzer_progress, "Reference", &AnalyzerProgressEntry::id);

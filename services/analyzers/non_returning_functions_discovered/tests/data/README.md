@@ -52,7 +52,7 @@ returning call.
 
 ## Damaged-Flow Repair Fixture
 
-`test_non_returning_repair_flow.exe` contains three evidence callers and one victim caller whose post-call flow crosses a manually described nested `.pdata` provider entry. With `Repair Flow Damage` enabled, Ghidra removes that default-source entry from the analyzed function database. The native regression asserts the same removal after discovered no-return evidence terminalizes the calls.
+`test_non_returning_repair_flow.exe` contains three evidence callers and one victim caller whose post-call flow crosses a manually described nested `.pdata` provider entry. With `Repair Flow Damage` enabled, Ghidra removes that default-source entry from the analyzed function database, then requeues `Subroutine References` for the `.pdata` source at `0x140004054` through `codeDefined(dataRefSet)`. The native regression asserts both provider removal and the matching scheduler-only callback notification after discovered no-return evidence terminalizes the calls.
 
 - [`test_non_returning_repair_flow.asm`](test_non_returning_repair_flow.asm) is the hand-authored x64 fixture. The nested runtime row makes the repair effect observable without depending on compiler-generated unwind layout.
 - [`build_repair_flow.bat`](build_repair_flow.bat) assembles and links the CRT-free executable with MSVC MASM and LINK.

@@ -1,0 +1,1387 @@
+{
+"active_work": null,
+"analysis_time_limit_milliseconds": 3000000,
+"analyzer_phase_cache": {
+"cacheable_invocation_count": 0,
+"enabled": false,
+"key": "",
+"restore_milliseconds": 0,
+"state": "active",
+"write_milliseconds": 0
+},
+"analyzers": [
+{
+"detail": "",
+"elapsed_microseconds": 4902,
+"emitted_event_count": 57,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 26,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 24,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Disassemble Entry Points",
+"input_address_count": 3,
+"input_event_count": 1,
+"invocation_count": 1,
+"name": "Disassemble Entry Points",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 2089,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Create Thunks Early",
+"input_address_count": 32,
+"input_event_count": 2,
+"invocation_count": 2,
+"name": "Create Thunks Early",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Embedded Media",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Embedded Media",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Apply Data Archives",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Apply Data Archives",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Function Start Pre Search",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Function Start Pre Search",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "External Entry References",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "External Entry References",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 2471,
+"emitted_event_count": 31,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 1,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": -1,
+"instructions": -9,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": -5,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Non-Returning Functions - Discovered",
+"input_address_count": 32,
+"input_event_count": 2,
+"invocation_count": 2,
+"name": "Non-Returning Functions - Discovered",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 1050,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Shared Return Calls - Function",
+"input_address_count": 3,
+"input_event_count": 2,
+"invocation_count": 1,
+"name": "Shared Return Calls - Function",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 865,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Shared Return Calls - Instruction",
+"input_address_count": 27,
+"input_event_count": 1,
+"invocation_count": 1,
+"name": "Shared Return Calls - Instruction",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Call-Fixup Installer",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Call-Fixup Installer",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 1400,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Subroutine References",
+"input_address_count": 27,
+"input_event_count": 1,
+"invocation_count": 1,
+"name": "Subroutine References",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 1054,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Non-Returning Functions - Known",
+"input_address_count": 3,
+"input_event_count": 1,
+"invocation_count": 1,
+"name": "Non-Returning Functions - Known",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 1628,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Function Start Search",
+"input_address_count": 3,
+"input_event_count": 1,
+"invocation_count": 1,
+"name": "Function Start Search",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 1497,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Function Start Search In Functions",
+"input_address_count": 3,
+"input_event_count": 2,
+"invocation_count": 1,
+"name": "Function Start Search In Functions",
+"state": "completed"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Constant Propagation",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Constant Propagation",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Scalar Operand References",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Scalar Operand References",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Reference",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Reference",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Data Reference",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Data Reference",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Function Start Search After Code",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Function Start Search After Code",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Function Start Search After Data",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Function Start Search After Data",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Stack",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Stack",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Create Address Tables",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Create Address Tables",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "ASCII Strings",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "ASCII Strings",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Condense Filler Bytes",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Condense Filler Bytes",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Demangler Microsoft",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Demangler Microsoft",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "WindowsResourceReference",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "WindowsResourceReference",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "WindowsPE x86 Propagate External Parameters",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "WindowsPE x86 Propagate External Parameters",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "x86 Constant Reference Analyzer",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "x86 Constant Reference Analyzer",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Aggressive Instruction Finder",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Aggressive Instruction Finder",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Function ID",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Function ID",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Decompiler Switch Analysis",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Decompiler Switch Analysis",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Decompiler Parameter ID",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Decompiler Parameter ID",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Call Convention ID",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Call Convention ID",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "Variadic Function Signature Override",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "Variadic Function Signature Override",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "PDB Universal",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "PDB Universal",
+"state": "disabled"
+},
+{
+"detail": "",
+"elapsed_microseconds": 0,
+"emitted_event_count": 0,
+"entity_delta": {
+"address_tables": 0,
+"bookmarks": 0,
+"constants": 0,
+"data_archives": 0,
+"data_items": 0,
+"embedded_media": 0,
+"external_entries": 0,
+"function_start_candidates": 0,
+"functions": 0,
+"instructions": 0,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 0,
+"stack_variables": 0,
+"strings": 0,
+"symbols": 0
+},
+"id": "PDB MSDIA",
+"input_address_count": 0,
+"input_event_count": 0,
+"invocation_count": 0,
+"name": "PDB MSDIA",
+"state": "disabled"
+}
+],
+"artifacts": {
+"address_tables": 0,
+"bookmarks": 1,
+"constants": 0,
+"data_items": 17,
+"embedded_media": 0,
+"external_entries": 1,
+"functions": 7,
+"instructions": 17,
+"pdb_symbols": 0,
+"pdb_types": 0,
+"references": 35,
+"stack_variables": 0,
+"strings": 2,
+"symbols": 0
+},
+"cancellation_grace_milliseconds": 2000,
+"configuration": "C:\\RE\\wt\\analyzer-oracle-min\\re\\services\\analyzers\\tests\\cli\\differential_six_trace.json",
+"dropped_history_event_count": 0,
+"elapsed_milliseconds": 150,
+"errors": [],
+"function_event_history": [],
+"message": "Analysis and oracle verification completed.",
+"oracle": {
+"allowed_errors": 1000000,
+"body_mismatch_functions": 0,
+"call_fixup_mismatch_functions": 0,
+"enabled": false,
+"errors_detected": 0,
+"exact_functions": 0,
+"expected_functions": 0,
+"missing_or_pending_functions": 0,
+"no_return_mismatch_functions": 0,
+"path": "",
+"provisional_functions": 0,
+"require_all_functions": true
+},
+"profile": "default",
+"progress_history": [
+{
+"active_analyzer": [
+null
+],
+"message": "Loading executable and preparing analyzer pipeline",
+"run": 1,
+"stage": "preparing",
+"time_utc": "2026-11-24T05:31:18.686Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "The analyzer pipeline is ready to process the executable",
+"run": 1,
+"stage": "analyzer_pipeline",
+"time_utc": "2026-11-24T05:31:18.785Z"
+},
+{
+"active_analyzer": [
+"Non-Returning Functions - Known"
+],
+"message": "Running Non-Returning Functions - Known",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.785Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Non-Returning Functions - Known",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.786Z"
+},
+{
+"active_analyzer": [
+"Disassemble Entry Points"
+],
+"message": "Running Disassemble Entry Points",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.786Z"
+},
+{
+"active_analyzer": [
+"Disassemble Entry Points"
+],
+"message": "Disassemble Entry Points | disassembling PE CodeMap entry | 30 | refs 0 | instructions 26 | functions 0",
+"run": 1,
+"stage": "analyzer_work",
+"time_utc": "2026-11-24T05:31:18.788Z"
+},
+{
+"active_analyzer": [
+"Disassemble Entry Points"
+],
+"message": "Seeds 8/8; flow addresses inspected 30; instructions 26; current seed 0x140001053",
+"run": 1,
+"stage": "disassembling_entry_points",
+"time_utc": "2026-11-24T05:31:18.790Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Disassemble Entry Points",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.791Z"
+},
+{
+"active_analyzer": [
+"Create Thunks Early"
+],
+"message": "Running Create Thunks Early",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.791Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Create Thunks Early",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.792Z"
+},
+{
+"active_analyzer": [
+"Non-Returning Functions - Discovered"
+],
+"message": "Running Non-Returning Functions - Discovered",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.792Z"
+},
+{
+"active_analyzer": [
+"Non-Returning Functions - Discovered"
+],
+"message": "Non-Returning Functions - Discovered | indexing reference targets | 0/40 | refs 0 | instructions 0 | functions 0",
+"run": 1,
+"stage": "analyzer_work",
+"time_utc": "2026-11-24T05:31:18.792Z"
+},
+{
+"active_analyzer": [
+"Create Thunks Early"
+],
+"message": "Yielding to Create Thunks Early",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.793Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Non-Returning Functions - Discovered",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.794Z"
+},
+{
+"active_analyzer": [
+"Non-Returning Functions - Discovered"
+],
+"message": "Running Non-Returning Functions - Discovered",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.794Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Non-Returning Functions - Discovered",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.794Z"
+},
+{
+"active_analyzer": [
+"Shared Return Calls - Function"
+],
+"message": "Running Shared Return Calls - Function",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.795Z"
+},
+{
+"active_analyzer": [
+"Shared Return Calls"
+],
+"message": "Shared Return Calls | processing callback-local selected target functions | 0/7 | refs 0 | instructions 0 | functions 7",
+"run": 1,
+"stage": "analyzer_work",
+"time_utc": "2026-11-24T05:31:18.795Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Shared Return Calls - Function",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.795Z"
+},
+{
+"active_analyzer": [
+"Shared Return Calls - Instruction"
+],
+"message": "Running Shared Return Calls - Instruction",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.795Z"
+},
+{
+"active_analyzer": [
+"Shared Return Calls"
+],
+"message": "Shared Return Calls | mapping new code to callback-local jump destinations | 0 | refs 0 | instructions 0 | functions 7",
+"run": 1,
+"stage": "analyzer_work",
+"time_utc": "2026-11-24T05:31:18.796Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Shared Return Calls - Instruction",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.796Z"
+},
+{
+"active_analyzer": [
+"Subroutine References"
+],
+"message": "Running Subroutine References",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.796Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Subroutine References",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.797Z"
+},
+{
+"active_analyzer": [
+"Function Start Search"
+],
+"message": "Running Function Start Search",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.797Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Function Start Search",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.799Z"
+},
+{
+"active_analyzer": [
+"Function Start Search In Functions"
+],
+"message": "Running Function Start Search In Functions",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.799Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Completed Function Start Search In Functions",
+"run": 1,
+"stage": "running_analyzers",
+"time_utc": "2026-11-24T05:31:18.800Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Finishing analyzer lifecycle callbacks",
+"run": 1,
+"stage": "finalizing_analyzers",
+"time_utc": "2026-11-24T05:31:18.800Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Analyzer stages are complete; collecting their results",
+"run": 1,
+"stage": "analyzer_results_ready",
+"time_utc": "2026-11-24T05:31:18.835Z"
+},
+{
+"active_analyzer": [
+null
+],
+"message": "Analysis and oracle verification completed.",
+"run": 1,
+"stage": "complete",
+"time_utc": "2026-11-24T05:31:19.689Z"
+}
+],
+"result_finalization_grace_milliseconds": 2000,
+"run": 1,
+"run_count": 1,
+"schema_version": 1,
+"stage": "complete",
+"status": "completed",
+"strings_oracle": null,
+"target_executable": "C:\\RE\\wt\\analyzer-oracle-min\\re\\services\\analyzers\\non_returning_functions_discovered\\tests\\data\\test_non_returning_repair_flow.exe",
+"trace_events": [],
+"updated_at_utc": "2026-11-24T05:31:19.690Z"
+}

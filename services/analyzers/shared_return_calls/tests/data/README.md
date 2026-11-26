@@ -100,6 +100,16 @@ of the GTA5 candidate without reproducing its different final analyzer schedule.
 - [`run_ghidra.py`](run_ghidra.py) seeds the owner's two disjoint body ranges, invokes the Java command, and checks that Ghidra makes the same targeted transition.
 - The generated Ghidra report appends the initial and final ownership state to [`test_shared_return_calls.md`](test_shared_return_calls.md).
 
+## Nested thunk resolution after outer-body carving
+
+[`test_shared_return_owned_forward_thunk_target.exe`](test_shared_return_owned_forward_thunk_target.exe) also contains
+a nested thunk chain where an outer candidate jumps forward to an inner thunk, and that inner thunk jumps backward to
+a target. A pre-existing lower-address owner initially claims all three instructions. Ghidra's
+[`CreateFunctionCmd`](../../../../../ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateFunctionCmd.java)
+computes and carves the outer candidate body before `resolveThunk()` recursively creates the inner thunk and target.
+The native regression [`ResolvesNestedThunkAfterOuterBodyCarve`](../shared_return_calls_tests.cppm) and the focused
+oracle probe `run_ghidra.py <fixture.exe> --nested-thunk-carve-only` record this ordering and the resulting bodies.
+
 ## Java contract
 
 The implementation spans

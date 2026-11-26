@@ -744,7 +744,8 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
                 continue;
             }
             if (!reference_visible_at_callback(context, *flow, maximum_callback_sequence)) {
-                // A decoded source can predate its edge; Java's earlier command sees only references already added.
+                // A candidate outside the current instruction callback snapshot belongs to a later code/reference
+                // batch and must wait for that later callback, even when the shared scan range overlaps it.
                 ++filter_counts.source_references_after_event_scope;
                 continue;
             }
@@ -1125,10 +1126,10 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
     // reference analysis has already updated the shared context.
     std::size_t instruction_scope_selection_references_after_scope{};
     std::size_t function_scope_event_addresses{};
-    /// Maps one original code-added callback slice without mixing its destinations with later slices.
+    /// Maps one original code-added address slice without mixing its destinations with later slices.
     /// @param addresses Code addresses from exactly one preserved callback batch.
     /// @param first_sequence First source mutation represented by the batch.
-    /// @param last_sequence Last visible source mutation, or zero when the callback end is unknown.
+    /// @param last_sequence Last visible source mutation; retained for batch call-site symmetry.
     /// @return Callback-local existing targets and the function entries whose Java ranges that callback scans.
     const auto select_instruction_callback = [&](std::span<const Address> addresses,
                                                   std::uint64_t first_sequence,
@@ -1167,7 +1168,6 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                 }
                 ++changed_code_jump_references;
                 if (!reference_visible_at_callback(context, reference, scope.maximum_sequence)) {
-                    // Java's instruction callback built its selected target set before this later relation existed.
                     ++instruction_scope_selection_references_after_scope;
                     continue;
                 }
@@ -1215,7 +1215,11 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
             continue;
         }
         if (event.address_batches.empty()) {
-            const auto last_sequence = event.last_sequence != 0U ? event.last_sequence : event.sequence;
+            // A merged Ghidra instruction callback receives one address set and queries the live Listing and
+            // ReferenceManager when it runs. The native scheduler may have accumulated later mutations before
+            // dispatching that callback, so use the current mutation boundary when no per-source callback batches
+            // were retained. Explicit batches below keep their individual chronology.
+            const auto last_sequence = context.latest_mutation_sequence();
             select_instruction_callback(event.addresses, event.sequence, last_sequence);
             continue;
         }
@@ -1497,15 +1501,18 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
             const std::string owner_entry = body_owner == nullptr
                                                 ? "none"
                                                 : std::format("0x{:X}", body_owner->entry);
+            const bool body_owner_selected = body_owner != nullptr && selected_entries.contains(body_owner->entry);
             const std::string flow_kind = flow == nullptr
                                               ? "none-or-multiple"
                                               : std::string{reference_kind_label(flow->kind)};
             const std::string callback_state = std::format(
                 "selected-functions={} scan-ranges={} in-scan-set={} decoded={} code-seq={} flow-count={} "
-                "flow-kind={} target={} reference-seq={} visible={} exact-function={} body-owner={}",
+                "flow-kind={} target={} reference-seq={} visible={} exact-function={} body-owner={} "
+                "body-owner-selected={}",
                 selected_entries.size(), scan_ranges.size(), in_scan_set, instruction != context.instructions().end(),
                 code_sequence, flow_reference_count, flow_kind, flow_target,
-                flow == nullptr ? 0U : flow->reference_added_sequence, flow_visible, exact_entry, owner_entry);
+                flow == nullptr ? 0U : flow->reference_added_sequence, flow_visible, exact_entry, owner_entry,
+                body_owner_selected);
             const auto trace_key = std::pair{instruction_scope, trace_address};
             const auto previous_trace_state = last_trace_callback_states.find(trace_key);
             if (previous_trace_state != last_trace_callback_states.end() &&
@@ -1518,11 +1525,11 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                 .phase = std::format(
                     "TRACE callback scope={} address=0x{:X} selected-functions={} scan-ranges={} in-scan-set={} "
                     "decoded={} code-seq={} callback-seq={} flow-count={} flow-kind={} target={} visible={} "
-                    "exact-function={} body-owner={}",
+                    "exact-function={} body-owner={} body-owner-selected={}",
                     instruction_scope ? "instruction" : "function", trace_address, selected_entries.size(),
                     scan_ranges.size(), in_scan_set, instruction != context.instructions().end(), code_sequence,
                     callback_sequence, flow_reference_count, flow_kind, flow_target, flow_visible, exact_entry,
-                    owner_entry),
+                    owner_entry, body_owner_selected),
                 .completed = scan_ranges.size(),
                 .total = scan_ranges.size(),
                 .instructions_examined = 0U,

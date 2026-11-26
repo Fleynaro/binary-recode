@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -647,6 +648,96 @@ def verify_owned_forward_thunk_target(input_path: Path) -> str:
             f"- Wrapper body after creation: `{wrapper_body}`; thunk target resolves to `{target_entry}`.\n"
             f"- Target body created as a side effect: `{target_body}`.\n"
         )
+    finally:
+        if project is not None:
+            project.close()
+        shutil.rmtree(project_parent, ignore_errors=True)
+
+
+def verify_nested_thunk_after_outer_body_carve(input_path: Path) -> str:
+    """Verify CreateFunctionCmd carves the outer candidate body before recursively resolving nested thunks.
+
+    @param input_path PE fixture whose owner initially contains outer, target, and inner thunk instructions.
+    @return Concise evidence for the Java-created owner, outer thunk, inner thunk, and leaf target.
+    @raises RuntimeError if Ghidra does not release the complete candidate interval before resolving the chain.
+    @sideeffects Creates and removes a temporary Ghidra project, disassembles the fixture, and creates two functions.
+    """
+    from ghidra.app.cmd.function import CreateFunctionCmd
+    from ghidra.base.project import GhidraProject
+    from ghidra.util.task import TaskMonitor
+
+    project_parent = Path(tempfile.mkdtemp(prefix="ghidra_shared_return_nested_thunk_carve_"))
+    project = None
+    try:
+        project = GhidraProject.createProject(str(project_parent), "nested_thunk_carve", False)
+        program = import_and_reopen(project, input_path)
+        prepare_disassembly(program)
+        symbol_table = program.getSymbolTable()
+        names = (
+            "shared_return_nested_thunk_owner",
+            "shared_return_nested_thunk_outer",
+            "shared_return_nested_thunk_target",
+            "shared_return_nested_thunk_inner",
+        )
+        addresses = {}
+        for name in names:
+            symbols = symbol_table.getSymbols(name)
+            if not symbols.hasNext():
+                raise RuntimeError(f"Nested-thunk fixture symbol was not imported: {name}")
+            addresses[name] = symbols.next().getAddress()
+
+        owner_entry = addresses[names[0]]
+        outer_entry = addresses[names[1]]
+        target_entry = addresses[names[2]]
+        inner_entry = addresses[names[3]]
+        if not (
+            owner_entry.compareTo(outer_entry) < 0
+            and outer_entry.compareTo(target_entry) < 0
+            and target_entry.compareTo(inner_entry) < 0
+        ):
+            raise RuntimeError(
+                f"Nested-thunk fixture order is invalid: owner={owner_entry}, outer={outer_entry}, "
+                f"target={target_entry}, inner={inner_entry}"
+            )
+
+        function_manager = program.getFunctionManager()
+        if not CreateFunctionCmd(owner_entry).applyTo(program):
+            raise RuntimeError(f"Ghidra could not create the nested-thunk body owner at {owner_entry}")
+        owner = function_manager.getFunctionAt(owner_entry)
+        if owner is None or not all(owner.getBody().contains(address) for address in (outer_entry, target_entry, inner_entry)):
+            raise RuntimeError(
+                f"Body owner did not acquire the complete candidate chain: {owner.getBody() if owner else None}"
+            )
+
+        raw_outer_body = CreateFunctionCmd.getFunctionBody(program, outer_entry, TaskMonitor.DUMMY)
+        if not all(raw_outer_body.contains(address) for address in (target_entry, inner_entry)):
+            raise RuntimeError(f"Outer flow body did not reach both nested thunk instructions: {raw_outer_body}")
+        if not CreateFunctionCmd(outer_entry).applyTo(program):
+            raise RuntimeError(f"Ghidra could not create the outer thunk at {outer_entry}")
+
+        outer = function_manager.getFunctionAt(outer_entry)
+        inner = function_manager.getFunctionAt(inner_entry)
+        target = function_manager.getFunctionAt(target_entry)
+        if outer is None or inner is None or target is None:
+            raise RuntimeError(f"Incomplete Java thunk chain: outer={outer}, inner={inner}, target={target}")
+        outer_target = outer.getThunkedFunction(False)
+        inner_target = inner.getThunkedFunction(False)
+        if not outer.isThunk() or outer_target is None or outer_target.getEntryPoint() != inner_entry:
+            raise RuntimeError(f"Outer function did not thunk to the inner entry: {outer_target}")
+        if not inner.isThunk() or inner_target is None or inner_target.getEntryPoint() != target_entry:
+            raise RuntimeError(f"Inner function did not thunk to the leaf target: {inner_target}")
+        if any(owner.getBody().contains(address) for address in (outer_entry, target_entry, inner_entry)):
+            raise RuntimeError(f"Original owner still claims bytes transferred to the thunk chain: {owner.getBody()}")
+
+        result = (
+            f"[nested-thunk-carve] owner={owner_entry}; outer={outer_entry}; target={target_entry}; "
+            f"inner={inner_entry}; outer_thunk={outer.isThunk()}->{outer_target.getEntryPoint()}; "
+            f"inner_thunk={inner.isThunk()}->{inner_target.getEntryPoint()}; "
+            f"owner_body={owner.getBody()}; outer_body={outer.getBody()}; inner_body={inner.getBody()}; "
+            f"target_body={target.getBody()}; raw_outer_body={raw_outer_body}"
+        )
+        print(result, flush=True)
+        return result
     finally:
         if project is not None:
             project.close()
@@ -2267,16 +2358,29 @@ def main() -> int:
     input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_shared_return_calls.exe"
     owned_forward_thunk_only = len(sys.argv) > 2 and sys.argv[2] == "--owned-forward-thunk-only"
     later_owner_thunk_only = len(sys.argv) > 2 and sys.argv[2] == "--later-owner-thunk-only"
+    nested_thunk_carve_only = len(sys.argv) > 2 and sys.argv[2] == "--nested-thunk-carve-only"
     output_path = (
         Path(sys.argv[2]).resolve()
-        if len(sys.argv) > 2 and not owned_forward_thunk_only and not later_owner_thunk_only
+        if len(sys.argv) > 2
+        and not owned_forward_thunk_only
+        and not later_owner_thunk_only
+        and not nested_thunk_carve_only
         else fixture_dir / "test_shared_return_calls.md"
     )
     if not input_path.is_file():
         print(f"ERROR: executable does not exist: {input_path}", file=sys.stderr)
         return 2
     import pyghidra
-    pyghidra.start()
+
+    ghidra_install_dir = os.environ.get("GHIDRA_INSTALL_DIR")
+    if not ghidra_install_dir:
+        print("ERROR: GHIDRA_INSTALL_DIR must point to the selected Ghidra 12.3 installation.", file=sys.stderr)
+        return 2
+    selected_install_dir = Path(ghidra_install_dir).resolve()
+    launcher = pyghidra.start(install_dir=selected_install_dir)
+    print(f"[+] PyGhidra selected installation: {selected_install_dir}", flush=True)
+    if launcher is not None and Path(str(launcher.install_dir)).resolve() != selected_install_dir:
+        raise RuntimeError(f"PyGhidra selected {launcher.install_dir}, expected {selected_install_dir}")
     if owned_forward_thunk_only:
         try:
             print(verify_owned_forward_thunk_target(input_path))
@@ -2290,6 +2394,13 @@ def main() -> int:
             return 0
         except Exception as error:
             print(f"ERROR: Later-owner-thunk fixture failed: {error}", file=sys.stderr)
+            return 1
+    if nested_thunk_carve_only:
+        try:
+            print(verify_nested_thunk_after_outer_body_carve(input_path))
+            return 0
+        except Exception as error:
+            print(f"ERROR: Nested-thunk-carve fixture failed: {error}", file=sys.stderr)
             return 1
     from ghidra.base.project import GhidraProject
 

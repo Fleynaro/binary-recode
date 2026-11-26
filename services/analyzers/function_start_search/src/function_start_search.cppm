@@ -1120,17 +1120,15 @@ std::set<Address> collect_candidates(AnalysisContext& context, std::span<const A
                                            properties.valid_code.subroutine;
     if (!has_valid_code_constraint)
         return true;
-    if (!context.instructions().contains(address)) {
-        static_cast<void>(context.disassemble_flow(address, &cancellation));
-    }
-    if (!context.instructions().contains(address))
-        return reject("valid_code_entry_has_no_decoded_instruction");
+    // FunctionStartAction validates with Ghidra's PseudoDisassembler. This must remain a private proof: decoding
+    // through AnalysisContext::disassemble_flow() writes Listing instructions/references before the candidate has
+    // passed its prerequisite and changes the later analyzer callback queue even when the pattern is rejected.
     std::uint32_t count = 0;
     bool terminal = false;
     std::deque<Address> work{address};
     std::set<Address> visited;
     const auto maximum = properties.valid_code.maximum_instructions.value_or(
-        properties.valid_code.minimum_instructions == 0 ? 256U : properties.valid_code.minimum_instructions);
+        4000U); // PseudoDisassembler.DEFAULT_MAX_INSTRUCTIONS in Ghidra 12.3.
     while (!work.empty() && count < maximum) {
         if (cancellation.is_cancelled()) {
             return reject("validation_cancelled");
@@ -1139,28 +1137,55 @@ std::set<Address> collect_candidates(AnalysisContext& context, std::span<const A
         work.pop_front();
         if (!visited.insert(cursor).second)
             continue;
-        const auto instruction = context.instructions().find(cursor);
-        if (instruction == context.instructions().end())
-            continue;
+        if (!context.can_disassemble(cursor))
+            return reject(count == 0U ? "valid_code_entry_not_disassemblable"
+                                      : "valid_code_flow_target_not_disassemblable");
+        const auto decoded = context.decode(cursor);
+        if (!decoded || decoded->length == 0U ||
+            decoded->length > std::numeric_limits<Address>::max() - cursor)
+            return reject(count == 0U ? "valid_code_entry_has_no_decoded_instruction"
+                                      : "valid_code_pseudo_decode_failed");
         ++count;
-        terminal = instruction->second.instruction.flow.terminal ||
-                   instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::return_op;
-        if (terminal)
-            break;
-        if (properties.valid_code.contiguous &&
-            instruction->second.instruction.flow.kind != sleigh_runtime::FlowKind::none &&
-            !instruction->second.instruction.flow.has_fallthrough)
-            continue;
-        if (const auto next = cursor + instruction->second.instruction.length;
-            instruction->second.instruction.flow.has_fallthrough ||
-            instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::none) {
+        const auto& flow = decoded->flow;
+        const bool is_call = flow.kind == sleigh_runtime::FlowKind::call ||
+                             flow.kind == sleigh_runtime::FlowKind::conditional_call ||
+                             flow.kind == sleigh_runtime::FlowKind::indirect_call;
+        const bool is_branch = flow.kind == sleigh_runtime::FlowKind::branch ||
+                               flow.kind == sleigh_runtime::FlowKind::conditional_branch ||
+                               flow.kind == sleigh_runtime::FlowKind::indirect_branch;
+        if (is_call && flow.target && context.function_at(flow.target->offset) != nullptr) {
+            // PseudoDisassembler accepts a known function call as corroborating subroutine evidence.
+            terminal = true;
+        }
+        if (flow.kind == sleigh_runtime::FlowKind::return_op) {
+            terminal = true;
+        }
+        const Address next = cursor + static_cast<Address>(decoded->length);
+        if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
             if (context.can_disassemble(next))
                 work.push_back(next);
         }
-        if (!properties.valid_code.contiguous && instruction->second.instruction.flow.target) {
-            const auto target = instruction->second.instruction.flow.target->offset;
-            if (context.can_disassemble(target))
+        if (is_branch && flow.target) {
+            const auto target = flow.target->offset;
+            if (context.function_at(target) != nullptr) {
+                terminal = true;
+                continue;
+            }
+            if (!properties.valid_code.contiguous && context.can_disassemble(target))
                 work.push_back(target);
+        }
+        if (properties.valid_code.contiguous && is_branch && !flow.has_fallthrough) {
+            // A required contiguous prefix ends at a non-fallthrough branch; that branch is still valid evidence for
+            // the subroutine-termination rule when it reaches an already known function.
+            continue;
+        }
+        if (flow.terminal && flow.kind == sleigh_runtime::FlowKind::indirect_branch && !flow.target) {
+            terminal = true;
+        }
+        if (!is_branch && !is_call && flow.terminal &&
+            flow.kind != sleigh_runtime::FlowKind::return_op) {
+            // A terminal non-returning instruction ends the pseudo walk, but does not by itself prove a return.
+            continue;
         }
     }
     if (count < properties.valid_code.minimum_instructions)
@@ -1177,6 +1202,11 @@ std::set<Address> collect_candidates(AnalysisContext& context, std::span<const A
 /// @return No direct value; accepted actions are applied through context and candidate progress is reported.
 void materialize_candidates(AnalysisContext& context, CancellationToken& cancellation, bool allow_possible,
                             bool only_existing_function, const std::set<Address>* pattern_hits = nullptr) {
+    std::vector<Address> disassembly_targets;
+    std::vector<Address> function_creation_targets;
+    disassembly_targets.reserve(pattern_hits == nullptr ? context.potential_function_starts().size()
+                                                        : pattern_hits->size());
+    function_creation_targets.reserve(context.potential_function_starts().size());
     std::size_t candidate_index{};
     const auto candidate_count = context.potential_function_starts().size();
     for (const auto& [address, pattern_index] : context.potential_function_starts()) {
@@ -1246,8 +1276,6 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
                 context.report_function_candidate_decision(address, "Function Start Search", "rejected",
                                                            "instruction_already_in_function_body");
             }
-            context.report_function_candidate_decision(address, "Function Start Search", "accepted",
-                                                       "pattern_action_targets_existing_function");
             if (properties.label) {
                 // Ghidra's FunctionStartAction renames the existing function's primary symbol without creating a
                 // second label or reporting a broad FUNCTION_CHANGED event. Its explicit functionDefined(address)
@@ -1275,57 +1303,28 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
             continue;
         }
         if (!context.instructions().contains(address)) {
-            const auto candidate_instruction = context.decode(address);
-            std::optional<Address> candidate_end;
-            if (candidate_instruction && candidate_instruction->length != 0U) {
-                const Address trailing_bytes = candidate_instruction->length - 1U;
-                if (trailing_bytes <= std::numeric_limits<Address>::max() - address) {
-                    candidate_end = address + trailing_bytes;
-                }
-            }
-            if (candidate_instruction && candidate_end &&
-                context.instruction_range_overlaps(address, *candidate_end)) {
-                // FunctionStartAction schedules disassembly and function creation independently. If another
-                // Listing instruction begins inside this candidate's byte sequence, Ghidra keeps a one-byte
-                // function boundary but cannot commit the overlapping instruction; preserve that placeholder.
-                const bool created = context.create_function_placeholder(
-                    address, properties.label.value_or(std::string{}));
-                if (created) {
-                    if (properties.no_return)
-                        static_cast<void>(context.set_function_no_return(address, true));
-                    if (properties.thunk)
-                        static_cast<void>(context.set_function_thunk(address, true));
-                    if (context.options().create_analysis_bookmarks) {
-                        static_cast<void>(context.add_bookmark(
-                            Bookmark{address, "Function Start Search", "Match pattern " + std::to_string(pattern_index)}));
-                    }
-                    context.report_function_candidate_decision(
-                        address, "Function Start Search", "accepted",
-                        "instruction_overlap_preserved_one_byte_function_placeholder");
-                } else {
-                    context.report_function_candidate_decision(
-                        address, "Function Start Search", "rejected",
-                        "instruction_overlap_placeholder_creation_failed");
-                }
-                continue;
-            }
+            // FunctionStartAction adds undefined-data starts to its disassembly AddressSet, but it does not mutate
+            // the Listing while MemoryBytePatternSearcher is still visiting later matches. The manager will run
+            // this compound command after the search callback, at active-priority minus two.
+            disassembly_targets.push_back(address);
         }
-        static_cast<void>(context.disassemble_flow(address, &cancellation));
-        if (!context.instructions().contains(address)) {
-            context.report_function_candidate_decision(address, "Function Start Search", "rejected",
-                                                       "pattern_candidate_disassembly_produced_no_instruction");
-            continue;
+        if (context.options().create_analysis_bookmarks) {
+            // Ghidra's bookmarkAction runs as each pattern match is accepted, before deferred disassembly or
+            // CreateFunctionCmd execution. Keep that synchronous action inside this search pass.
+            static_cast<void>(context.add_bookmark(
+                Bookmark{address, "Function Start Search", "Match pattern " + std::to_string(pattern_index)}));
         }
-        if (context.create_function(address, properties.label.value_or(std::string{}))) {
-            if (properties.no_return)
-                static_cast<void>(context.set_function_no_return(address, true));
-            if (properties.thunk)
-                static_cast<void>(context.set_function_thunk(address, true));
-            if (context.options().create_analysis_bookmarks) {
-                static_cast<void>(context.add_bookmark(
-                    Bookmark{address, "Function Start Search", "Match pattern " + std::to_string(pattern_index)}));
-            }
-        }
+        function_creation_targets.push_back(address);
+        context.report_function_candidate_decision(
+            address, "Function Start Search", "scheduled",
+            context.instructions().contains(address) ? "decoded_instruction_outside_function_body"
+                                                     : "undefined_data_pattern_start");
+    }
+    if (!cancellation.is_cancelled()) {
+        context.schedule_disassembly_for_active_analyzer(disassembly_targets);
+        // Java calls createFunction(AddressSet, false) once after the whole search. The shared scheduler preserves
+        // the equivalent active-priority-minus-one command boundary and lets disassembly at minus two run first.
+        context.schedule_function_creations(function_creation_targets, "Function Start Search", true);
     }
 }
 
@@ -1356,7 +1355,9 @@ void FunctionStartPreAnalyzer::analyze(AnalysisContext& context, std::span<const
 
 /// Returns the ordinary Function Start Search analyzer contract.
 AnalyzerDescriptor FunctionStartAnalyzer::descriptor() const {
-    return {"Function Start Search", 402, {EventKind::memory_added}, {"Function Start Pre Search"}};
+    // Ghidra's ordinary search can run independently of its optional early pre-function corpus. If both are
+    // enabled, their numeric priorities order the callbacks; one is not a prerequisite for the other.
+    return {"Function Start Search", 402, {EventKind::memory_added}, {}};
 }
 
 /// Validates delayed candidates, disassembles them, and creates function bodies.

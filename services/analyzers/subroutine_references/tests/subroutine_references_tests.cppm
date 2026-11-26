@@ -627,6 +627,12 @@ TEST(SubroutineReferencesIntegrationTest, IgnoresCallToActualFallthroughOnly) {
     ASSERT_TRUE(context.define_instruction(
         synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
 
+    using CandidateDecision = std::tuple<Address, std::string, std::string, std::string>;
+    std::vector<CandidateDecision> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) { decisions.emplace_back(entry, producer, outcome, reason); });
+
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     ASSERT_TRUE(manager.analyze().completed);
@@ -635,6 +641,14 @@ TEST(SubroutineReferencesIntegrationTest, IgnoresCallToActualFallthroughOnly) {
         return reference.source == call && reference.target == fallthrough &&
                reference.kind == ReferenceKind::unconditional_call;
     }));
+    EXPECT_TRUE(std::any_of(decisions.begin(), decisions.end(), [&](const CandidateDecision& decision) {
+        return std::get<0>(decision) == fallthrough && std::get<1>(decision) == "Subroutine References" &&
+               std::get<2>(decision) == "rejected" && std::get<3>(decision) == "call_target_is_call_fallthrough";
+    }));
+    EXPECT_FALSE(std::any_of(decisions.begin(), decisions.end(), [&](const CandidateDecision& decision) {
+        return std::get<0>(decision) == fallthrough &&
+               std::get<3>(decision) == "call_instruction_reference_kind_is_not_call";
+    })) << "Implicit instruction fallthrough is not a FunctionAnalyzer flow-reference candidate.";
 }
 
 /// Verifies CALL_RETURN preserves the Ghidra fallthrough semantics of an overridden unconditional jump.
@@ -705,13 +719,13 @@ TEST(SubroutineReferencesIntegrationTest, OverriddenJumpDoesNotInventCallFallthr
                source_fact->second == std::format("{:x}", source) && type_fact != decision.second.end() &&
                type_fact->second == "UNCONDITIONAL_CALL";
     })) << "Differential decision rows should preserve Ghidra's call-source and reference-type facts.";
-    EXPECT_TRUE(std::any_of(decision_facts.begin(), decision_facts.end(), [&](const auto& decision) {
+    EXPECT_FALSE(std::any_of(decision_facts.begin(), decision_facts.end(), [&](const auto& decision) {
         const auto instruction_fact = decision.second.find("instruction_available");
         const auto reference_count_fact = decision.second.find("outgoing_reference_count");
         return decision.first == empty_source && instruction_fact != decision.second.end() &&
                instruction_fact->second == "true" && reference_count_fact != decision.second.end() &&
                reference_count_fact->second == "0";
-    })) << "A changed source without outgoing references needs an explicit state trace, not a silent omission.";
+    })) << "FunctionAnalyzer iterates reference sources; an empty source is not a candidate decision.";
 }
 
 /// Verifies CreateFunctionCmd's thunk handoff: a newly discovered entry whose

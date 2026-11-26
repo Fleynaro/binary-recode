@@ -1,0 +1,21 @@
+{
+  "analyzers": {
+    "mode": "only",
+    "enable": ["Disassemble Entry Points"],
+    "disable": [],
+    "options": {}
+  },
+  "report": {
+    "max_functions": 1,
+    "shuffle": false,
+    "functions_json": false,
+    "decompile": false,
+    "decompiler_timeout_seconds": 30
+  },
+  "fixture_setup": {
+    "placeholder_function_symbols": [
+      "fixture_branch_seed",
+      "fixture_fallthrough_seed"
+    ]
+  }
+}

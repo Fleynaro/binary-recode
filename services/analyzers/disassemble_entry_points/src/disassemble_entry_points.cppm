@@ -443,7 +443,8 @@ private:
 /// Records the same post-disassembly entry classification that Ghidra emits for each seed phase.
 void report_disassembly_candidate(AnalysisContext& context, Address entry, std::string_view phase) {
     const bool instruction_decoded = context.instructions().contains(entry);
-    const bool external_entry = context.external_entries().contains(entry);
+    // Ghidra marks the primary image-entry symbol as an external entry point even when it is not a PE export.
+    const bool external_entry = context.external_entries().contains(entry) || context.image().entry_point_va() == entry;
     const Function* const owner = context.function_containing(entry);
     const std::string owner_entry = owner == nullptr ? std::string{} : std::format("{:x}", owner->entry);
 
@@ -606,7 +607,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                         .functions_examined = 0U,
                         .is_final = progress.finished || progress.cancelled,
                     });
-                });
+                }, {}, true);
             code_map_instructions_decoded += decoded;
             seeds_with_new_instructions += decoded > 0U ? 1U : 0U;
             cancelled = cancellation.is_cancelled();
@@ -723,6 +724,10 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             ordered_seeds.push_back(entry);
         }
     }
+    const bool single_external_entry_fast_path =
+        std::ranges::any_of(events, [](const AnalysisEvent& event) { return event.kind == EventKind::memory_added; }) &&
+        external_entry_candidates.size() == 1U && seeds.size() == 1U &&
+        seeds.contains(*external_entry_candidates.begin());
     std::set<Address> predecoded_external_entries;
     const auto capture_predecoded_external_entries = [&context, &external_entry_candidates,
                                                       &predecoded_external_entries]() {
@@ -753,6 +758,12 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             context.report_entry_point_seed_decision(entry, "discovery", "added_to_do_now",
                                                      "code_label_in_new_memory", facts);
         }
+        if (single_external_entry_fast_path) {
+            // EntryPointAnalyzer bypasses suspect-symbol validation when its doNow set contains exactly one external
+            // entry. It still submits that address to the subsequent doDisassembly() callback.
+            external_seed_validation_completed = true;
+            return;
+        }
         for (const Address entry : external_validation_order) {
             const bool already_defined = predecoded_external_entries.contains(entry) ||
                                         context.instructions().contains(entry) || context.data().contains(entry);
@@ -762,6 +773,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                     {"primary_symbol_type", context.function_at(entry) == nullptr ? "Label" : "Function"},
                     {"primary_symbol_external_entry", "true"},
                 };
+                // Outside Ghidra's one-entry fast path, preserve its traced removal while validating a multi-seed set.
                 context.report_entry_point_seed_decision(entry, "validation", "skipped",
                                                          "entry_already_defined_before_seed_disassembly", facts);
                 continue;
@@ -829,7 +841,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             continue;
         }
         if (seed_position >= placeholder_seed_count && external_entry_candidates.contains(seed) &&
-            !pseudo_validated_external_entries.contains(seed)) {
+            !single_external_entry_fast_path && !pseudo_validated_external_entries.contains(seed)) {
             // Ghidra moves a failed pseudo-subroutine proof to doLaterSet instead of decoding it immediately.
             ++seeds_completed;
             continue;
@@ -889,7 +901,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                                              // one event per decoded instruction in the hot traversal loop.
                                              non_executable_instructions_added +=
                                                  context.image().is_executable(address) ? 0U : 1U;
-                                         }) != 0U
+                                         }, true) != 0U
                     ? 1U
                     : 0U;
             flow_addresses_examined += current_flow_addresses_examined;
@@ -981,7 +993,13 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         // only the still-eligible entries. Reconstructing a smaller set changes both bucket and tree-bin order.
         auto do_now_decision_order = ghidra_address_set_iteration_order(
             std::vector<Address>(external_entry_candidates.begin(), external_entry_candidates.end()));
-        std::erase_if(do_now_decision_order, [&entries_to_create](Address entry) {
+        std::erase_if(do_now_decision_order, [&entries_to_create, &external_entry_candidates,
+                                               single_external_entry_fast_path](Address entry) {
+            if (single_external_entry_fast_path && external_entry_candidates.contains(entry)) {
+                // The one-external-entry fast path retains an already-decoded entry in Ghidra's doNowSet; the
+                // doDisassembly callback emits its rejection even though CreateFunctionCmd is not run for it.
+                return false;
+            }
             return !std::binary_search(entries_to_create.begin(), entries_to_create.end(), entry);
         });
         for (const Address entry : do_now_decision_order) {

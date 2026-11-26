@@ -1151,6 +1151,14 @@ TEST(SharedReturnCallsIntegrationTest, CreatesBackwardTargetInsideExistingDisjoi
     ASSERT_EQ(context.function_containing(target_entry)->entry, owner_entry);
     ASSERT_EQ(context.function_at(target_entry), nullptr);
 
+    std::vector<AnalysisMutation> creation_mutations;
+    context.set_event_observer([&creation_mutations](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::function_body_changed || mutation.kind == EventKind::symbol_added ||
+            mutation.kind == EventKind::function_added) {
+            creation_mutations.push_back(mutation);
+        }
+    });
+
     SharedReturnCallsAnalyzer analyzer;
     CancellationToken cancellation;
     const std::array owner_added_event{AnalysisEvent{EventKind::function_added, {owner_entry}}};
@@ -1165,6 +1173,25 @@ TEST(SharedReturnCallsIntegrationTest, CreatesBackwardTargetInsideExistingDisjoi
         return range.contains(target_entry);
     }));
 
+    const auto owner_body_change = std::ranges::find_if(creation_mutations, [owner_entry](const AnalysisMutation& m) {
+        return m.kind == EventKind::function_body_changed && m.address == owner_entry;
+    });
+    const auto target_symbol_change = std::ranges::find_if(creation_mutations, [target_entry](const AnalysisMutation& m) {
+        return m.kind == EventKind::symbol_added && m.address == target_entry;
+    });
+    const auto target_function_add = std::ranges::find_if(creation_mutations, [target_entry](const AnalysisMutation& m) {
+        return m.kind == EventKind::function_added && m.address == target_entry;
+    });
+    ASSERT_NE(owner_body_change, creation_mutations.end());
+    ASSERT_NE(target_symbol_change, creation_mutations.end());
+    ASSERT_NE(target_function_add, creation_mutations.end());
+    EXPECT_LT(std::distance(creation_mutations.begin(), owner_body_change),
+              std::distance(creation_mutations.begin(), target_symbol_change))
+        << "Ghidra subtracts the overlapping owner body before creating the candidate function symbol";
+    EXPECT_LT(std::distance(creation_mutations.begin(), owner_body_change),
+              std::distance(creation_mutations.begin(), target_function_add))
+        << "Ghidra emits FUNCTION_BODY_CHANGED before FUNCTION_ADDED for the same CreateFunctionCmd";
+
     const std::array target_added_event{AnalysisEvent{EventKind::function_added, {target_entry},
                                                       context.latest_mutation_sequence(), false}};
     analyzer.analyze(context, target_added_event, cancellation);
@@ -1173,6 +1200,48 @@ TEST(SharedReturnCallsIntegrationTest, CreatesBackwardTargetInsideExistingDisjoi
     ASSERT_NE(converted_jump, context.references().end());
     EXPECT_EQ(converted_jump->kind, ReferenceKind::unconditional_call);
     EXPECT_EQ(converted_jump->flow_override, FlowOverride::call_return);
+}
+
+/// Verifies the instruction-analyzer callback promotes a backward target already owned by another function body.
+TEST(SharedReturnCallsIntegrationTest, InstructionCallbackCreatesBackwardTargetInsideExistingFunctionBody) {
+    auto context = load_fixture("shared_return_calls", "test_shared_return_calls.exe");
+    context.options().seed_provider_functions = false;
+    context.options().shared_return_calls = true;
+    context.options().shared_return_assume_contiguous_functions_only = true;
+    prepare_fixture_listing(context);
+
+    const auto owner_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "shared_return_backward_body_owner"; });
+    ASSERT_NE(owner_symbol, context.image().exported_symbols().end());
+    const Address owner_entry = owner_symbol->address_va;
+    const Address jump_source = owner_entry + 2U;
+    const auto jump_instruction = context.instructions().find(jump_source);
+    ASSERT_NE(jump_instruction, context.instructions().end());
+    ASSERT_TRUE(jump_instruction->second.instruction.flow.target.has_value());
+    const Address target_entry = jump_instruction->second.instruction.flow.target->offset;
+
+    ASSERT_TRUE(context.create_function(owner_entry));
+    ASSERT_EQ(context.function_at(target_entry), nullptr);
+    ASSERT_NE(context.function_containing(target_entry), nullptr);
+    ASSERT_EQ(context.function_containing(target_entry)->entry, owner_entry);
+
+    const Address changed_jump_source = owner_entry + 0x100U;
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        changed_jump_source, sleigh_runtime::FlowKind::branch, owner_entry, false, true)));
+
+    SharedReturnCallsAnalyzer analyzer{SharedReturnCallbackMode::instruction};
+    CancellationToken cancellation;
+    const std::array code_added_event{AnalysisEvent{EventKind::code_added, {changed_jump_source}}};
+    analyzer.analyze(context, code_added_event, cancellation);
+
+    const Function* promoted = context.function_at(target_entry);
+    ASSERT_NE(promoted, nullptr)
+        << "The code-added callback selected the owner function, then should discover its backward shared-return target";
+    EXPECT_FALSE(std::ranges::any_of(context.function_at(owner_entry)->body_ranges,
+                                     [target_entry](const AddressRange& range) {
+                                         return range.contains(target_entry);
+                                     }));
 }
 
 /// Verifies a backward JMP in the selected boundary interval can promote an owned one-instruction thunk.
@@ -1422,6 +1491,79 @@ TEST(SharedReturnCallsIntegrationTest, PreservesOwnedTargetBeyondLaterFunctionEn
     EXPECT_FALSE(std::ranges::any_of(wrapper->body_ranges, [target_entry](const AddressRange& range) {
         return range.contains(*target_entry);
     }));
+}
+
+/// Verifies nested thunk resolution observes the outer CreateFunctionCmd body carve before creating its target chain.
+TEST(SharedReturnCallsIntegrationTest, ResolvesNestedThunkAfterOuterBodyCarve) {
+    auto context = load_fixture("shared_return_calls", "test_shared_return_owned_forward_thunk_target.exe");
+    context.options().seed_provider_functions = false;
+    context.options().retain_decoded_pcode = false;
+    prepare_fixture_listing(context);
+
+    const auto find_export = [&context](std::string_view name) -> std::optional<Address> {
+        const auto& symbols = context.image().exported_symbols();
+        const auto found = std::ranges::find_if(symbols, [name](const pe::ExportedSymbol& symbol) {
+            return symbol.name == name;
+        });
+        return found == symbols.end() ? std::nullopt : std::optional<Address>{found->address_va};
+    };
+    const auto owner_entry = find_export("shared_return_nested_thunk_owner");
+    const auto outer_entry = find_export("shared_return_nested_thunk_outer");
+    const auto target_entry = find_export("shared_return_nested_thunk_target");
+    const auto inner_entry = find_export("shared_return_nested_thunk_inner");
+    ASSERT_TRUE(owner_entry.has_value());
+    ASSERT_TRUE(outer_entry.has_value());
+    ASSERT_TRUE(target_entry.has_value());
+    ASSERT_TRUE(inner_entry.has_value());
+    ASSERT_LT(*owner_entry, *outer_entry);
+    ASSERT_LT(*outer_entry, *target_entry);
+    ASSERT_LT(*target_entry, *inner_entry);
+
+    ASSERT_TRUE(context.create_function(*owner_entry));
+    const Function* owner_before = context.function_at(*owner_entry);
+    ASSERT_NE(owner_before, nullptr);
+    EXPECT_EQ(context.function_containing(*outer_entry), owner_before);
+    EXPECT_EQ(context.function_containing(*target_entry), owner_before);
+    EXPECT_EQ(context.function_containing(*inner_entry), owner_before);
+    EXPECT_EQ(context.function_at(*outer_entry), nullptr);
+    EXPECT_EQ(context.function_at(*target_entry), nullptr);
+    EXPECT_EQ(context.function_at(*inner_entry), nullptr);
+
+    // Java computes and carves the complete outer flow body before resolveThunk recursively creates inner and target.
+    std::vector<std::pair<EventKind, Address>> observed_steps;
+    context.set_event_observer([&observed_steps](const AnalysisContext&, const AnalysisMutation& event) {
+        if (event.kind == EventKind::function_body_changed || event.kind == EventKind::function_added) {
+            observed_steps.emplace_back(event.kind, event.address);
+        }
+    });
+    ASSERT_TRUE(context.create_function(*outer_entry));
+    const Function* outer = context.function_at(*outer_entry);
+    const Function* inner = context.function_at(*inner_entry);
+    const Function* target = context.function_at(*target_entry);
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(target, nullptr);
+    EXPECT_TRUE(outer->thunk);
+    EXPECT_EQ(outer->thunk_target, inner_entry);
+    EXPECT_TRUE(inner->thunk);
+    EXPECT_EQ(inner->thunk_target, target_entry);
+    const Function* owner_after = context.function_at(*owner_entry);
+    ASSERT_NE(owner_after, nullptr);
+    EXPECT_EQ(owner_after->body_ranges, (std::vector<AddressRange>{{*owner_entry, *owner_entry + 1U}}));
+    EXPECT_EQ(outer->body_ranges, (std::vector<AddressRange>{{*outer_entry, *outer_entry + 4U}}));
+    EXPECT_EQ(target->body_ranges, (std::vector<AddressRange>{{*target_entry, *target_entry}}));
+    EXPECT_EQ(inner->body_ranges, (std::vector<AddressRange>{{*inner_entry, *inner_entry + 4U}}));
+    for (const Address carved_entry : {*outer_entry, *target_entry, *inner_entry}) {
+        EXPECT_FALSE(std::ranges::any_of(owner_after->body_ranges, [carved_entry](const AddressRange& range) {
+            return range.contains(carved_entry);
+        }));
+    }
+    EXPECT_EQ(observed_steps,
+              (std::vector<std::pair<EventKind, Address>>{
+                  {EventKind::function_body_changed, *owner_entry},
+                  {EventKind::function_added, *target_entry},
+                  {EventKind::function_added, *inner_entry},
+                  {EventKind::function_added, *outer_entry}}));
 }
 
 /// Verifies a lower function candidate cannot steal a forward disjoint range already owned by a higher function.
@@ -2506,8 +2648,8 @@ TEST(SharedReturnCallsIntegrationTest, IgnoresIncomingReferenceAddedAfterSelecte
         << "The callback must not observe a computed jump added after its ReferenceManager snapshot";
 }
 
-/// Verifies a late reference cannot select a destination for a code-added callback that already finished.
-TEST(SharedReturnCallsIntegrationTest, LateJumpReferenceDoesNotSelectAnOldInstructionCallbackTarget) {
+/// Verifies the current ReferenceManager is visible when a queued code-added callback finally executes.
+TEST(SharedReturnCallsIntegrationTest, LateJumpReferencePublishedBeforeCallbackExecutionIsVisible) {
     constexpr Address image_base = 0x140000000ULL;
     constexpr Address previous_boundary = image_base + 0x1000U;
     constexpr Address selected_target = image_base + 0x1020U;
@@ -2540,8 +2682,8 @@ TEST(SharedReturnCallsIntegrationTest, LateJumpReferenceDoesNotSelectAnOldInstru
         synthetic_instruction(late_reference_source, sleigh_runtime::FlowKind::indirect_branch, std::nullopt, false,
                              true)));
 
-    // The indirect jump relation is published after its code callback, as can happen when Reference analysis
-    // resolves a target from information that was unavailable during initial disassembly.
+    // The code event is queued first, then Reference analysis publishes the indirect flow edge before the
+    // Shared Return callback executes. Ghidra's callback reads the live ReferenceManager for the queued address set.
     const auto callback_sequence = context.instructions().at(late_reference_source).code_added_sequence;
     ASSERT_TRUE(context.add_reference(Reference{late_reference_source, selected_target, ReferenceKind::computed_jump,
                                                 std::nullopt, std::nullopt, FlowOverride::none, false}));
@@ -2554,17 +2696,16 @@ TEST(SharedReturnCallsIntegrationTest, LateJumpReferenceDoesNotSelectAnOldInstru
 
     SharedReturnCallsAnalyzer analyzer;
     CancellationToken cancellation;
-    const std::array old_code_callback{AnalysisEvent{
+    const std::array queued_code_callback{AnalysisEvent{
         .kind = EventKind::code_added,
         .addresses = {late_reference_source},
         .sequence = callback_sequence,
         .last_sequence = callback_sequence,
-        .address_batches = {AnalysisEventAddressBatch{0U, 1U, callback_sequence, callback_sequence}},
     }};
     std::vector<AnalyzerWorkProgressSnapshot> progress;
     context.set_analyzer_work_progress_handler(
         [&progress](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
-    analyzer.analyze(context, old_code_callback, cancellation);
+    analyzer.analyze(context, queued_code_callback, cancellation);
 
     const auto selected_targets = std::ranges::find_if(progress, [](const AnalyzerWorkProgressSnapshot& snapshot) {
         return snapshot.phase == "processing callback-local selected target functions";
@@ -2572,19 +2713,19 @@ TEST(SharedReturnCallsIntegrationTest, LateJumpReferenceDoesNotSelectAnOldInstru
     const auto contiguous_scan = std::ranges::find_if(progress, [](const AnalyzerWorkProgressSnapshot& snapshot) {
         return snapshot.phase.starts_with("contiguous scan complete:");
     });
-    EXPECT_EQ(selected_targets, progress.end())
-        << "A reference added after this code callback must not select a function for its scan scope";
-    EXPECT_EQ(contiguous_scan, progress.end())
-        << "Without a callback-visible target, Shared Return must not run a contiguous scan";
-    EXPECT_EQ(context.function_at(missing_target), nullptr)
-        << "A relation published after the code callback must not widen that callback's selected function scan set";
+    EXPECT_NE(selected_targets, progress.end())
+        << "The callback should select the existing destination using current reference state";
+    EXPECT_NE(contiguous_scan, progress.end())
+        << "A queued code event with a now-visible target reference should run the contiguous scan";
+    EXPECT_NE(context.function_at(missing_target), nullptr)
+        << "The selected scan should discover the earlier backward-jump target";
     const auto late_reference_after_callback = std::ranges::find_if(
         context.references(), [=](const Reference& reference) {
             return reference.source == late_reference_source && reference.target == selected_target;
         });
     ASSERT_NE(late_reference_after_callback, context.references().end());
-    EXPECT_EQ(late_reference_after_callback->flow_override, FlowOverride::none)
-        << "The late computed relation must remain outside the completed code callback's processing scope";
+    EXPECT_EQ(late_reference_after_callback->flow_override, FlowOverride::call_return)
+        << "The merged callback reads the now-current incoming jump reference";
 }
 
 /// Verifies an unconditional computed jump in a scanned inter-function gap can create a missing target function.

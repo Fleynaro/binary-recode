@@ -593,9 +593,105 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
 
     std::vector<Address> removable_entries;
     removable_entries.reserve(clear_flow_instructions.size() / 8U + 1U);
+    std::set<Address> data_reference_sources_to_reanalyze;
     for (const Address entry : clear_flow_instructions) {
         if (cancellation.is_cancelled()) {
             return 0U;
+        }
+        const auto decoded = context.instructions().find(entry);
+        if (decoded == context.instructions().end() || decoded->second.instruction.length == 0U) {
+            continue;
+        }
+        const Address instruction_length = decoded->second.instruction.length;
+        const Address instruction_end = instruction_length - 1U <= std::numeric_limits<Address>::max() - entry
+                                            ? entry + instruction_length - 1U
+                                            : std::numeric_limits<Address>::max();
+        for (Address destination = entry;; ++destination) {
+            if (cancellation.is_cancelled()) {
+                return 0U;
+            }
+            if (const auto* incoming = context.reference_indices_to(destination); incoming != nullptr) {
+                const Reference* first_data_reference{};
+                bool has_flow_reference{};
+                std::string traced_incoming_references;
+                const bool trace_incoming_references = context.is_diagnostic_trace_address(destination);
+                for (const std::size_t reference_index : *incoming) {
+                    const Reference& reference = context.references()[reference_index];
+                    const bool source_will_be_cleared = clear_flow_instructions.contains(reference.source);
+                    if (trace_incoming_references) {
+                        if (!traced_incoming_references.empty()) {
+                            traced_incoming_references.push_back(';');
+                        }
+                        const bool reference_is_flow = is_call_reference(reference.kind) ||
+                                                       reference.kind == ReferenceKind::fallthrough ||
+                                                       reference.kind == ReferenceKind::conditional_jump ||
+                                                       reference.kind == ReferenceKind::unconditional_jump ||
+                                                       reference.kind == ReferenceKind::computed_jump;
+                        const std::string_view reference_kind = [&]() -> std::string_view {
+                            switch (reference.kind) {
+                            case ReferenceKind::fallthrough: return "FALLTHROUGH";
+                            case ReferenceKind::conditional_jump: return "CONDITIONAL_JUMP";
+                            case ReferenceKind::unconditional_jump: return "UNCONDITIONAL_JUMP";
+                            case ReferenceKind::conditional_call: return "CONDITIONAL_CALL";
+                            case ReferenceKind::unconditional_call: return "UNCONDITIONAL_CALL";
+                            case ReferenceKind::computed_jump: return "COMPUTED_JUMP";
+                            case ReferenceKind::computed_call: return "COMPUTED_CALL";
+                            case ReferenceKind::data: return "DATA";
+                            case ReferenceKind::scalar: return "SCALAR";
+                            case ReferenceKind::stack: return "STACK";
+                            case ReferenceKind::external: return "EXTERNAL";
+                            case ReferenceKind::parameter: return "PARAMETER";
+                            case ReferenceKind::indirection: return "INDIRECTION";
+                            }
+                            return "UNKNOWN";
+                        }();
+                        traced_incoming_references +=
+                            std::format("0x{:X}->0x{:X}:{}:flow={}:source_in_clear_flow={}", reference.source,
+                                        reference.target, reference_kind,
+                                        reference_is_flow ? "true" : "false",
+                                        source_will_be_cleared ? "true" : "false");
+                    }
+                    if (source_will_be_cleared) {
+                        // ClearCmd removes outgoing references from the cleared source code before
+                        // ClearFlowAndRepairCmd.repairFlowsInto() examines references into clearSet;
+                        // those removed edges cannot suppress a surviving source's dataRefSet entry.
+                        continue;
+                    }
+                    const bool flow_reference = is_call_reference(reference.kind) ||
+                                                reference.kind == ReferenceKind::fallthrough ||
+                                                reference.kind == ReferenceKind::conditional_jump ||
+                                                reference.kind == ReferenceKind::unconditional_jump ||
+                                                reference.kind == ReferenceKind::computed_jump;
+                    if (flow_reference) {
+                        // Ghidra repairFlowsInto() prioritizes any flow reference to a destination over data refs.
+                        has_flow_reference = true;
+                        break;
+                    }
+                    if (first_data_reference == nullptr) {
+                        first_data_reference = &reference;
+                    }
+                }
+                if (trace_incoming_references) {
+                    const FunctionCandidateDecisionFacts facts{
+                        {"destination", std::format("0x{:X}", destination)},
+                        {"incoming_reference_count", std::to_string(incoming->size())},
+                        {"incoming_references", std::move(traced_incoming_references)},
+                        {"flow_reference_suppressed_data", has_flow_reference ? "true" : "false"},
+                        {"selected_data_source", first_data_reference == nullptr
+                                                      ? std::string{}
+                                                      : std::format("0x{:X}", first_data_reference->source)},
+                    };
+                    context.report_analyzer_diagnostic("no_return_flow_repair_references", facts);
+                }
+                if (!has_flow_reference && first_data_reference != nullptr) {
+                    // Ghidra's clearSet contains complete code-unit ranges, not only instruction starts. It picks
+                    // one non-flow reference source per destination and calls codeDefined(dataRefSet) after repair.
+                    data_reference_sources_to_reanalyze.insert(first_data_reference->source);
+                }
+            }
+            if (destination == instruction_end) {
+                break;
+            }
         }
         const Function* function = context.function_at(entry);
         if (function == nullptr || !function->provider_end || function->no_return ||
@@ -624,6 +720,18 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
         // Defer mutation until reachability and incoming-edge checks are complete because removal emits scheduler events.
         removed_count += context.remove_function(entry) ? 1U : 0U;
     }
+    for (const Address source : data_reference_sources_to_reanalyze) {
+        if (cancellation.is_cancelled()) {
+            break;
+        }
+        // Ghidra's codeDefined(dataRefSet) is a scheduler notification, not a new Listing instruction mutation.
+        context.notify_no_return_flow_reanalysis_source(source);
+    }
+    if (!data_reference_sources_to_reanalyze.empty() && !cancellation.is_cancelled()) {
+        // ClearFlowAndRepairCmd calls startAnalysis() after publishing dataRefSet. Drain the priority-202
+        // Create Thunks Early callback here, before the outer discovered-no-return task advances to another target.
+        context.yield_to_higher_priority_analyzers();
+    }
     return removed_count;
 }
 /// Repairs indexed call sites and optionally removes provider entries made unreachable by their new terminal flow.
@@ -632,10 +740,13 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
 /// @param reference_indices_by_target Stable target index built before analyzer mutations.
 /// @param cancellation Cooperative stop signal checked between call-site updates and flow walks.
 /// @param repair_flow_damage Whether to apply Ghidra's default-on damaged-flow repair after caller updates.
+/// @param rebuild_already_terminal_callers Whether Ghidra's discovered analyzer should re-check callers whose
+///        `CALL_RETURN` override was already set by an earlier analyzer.
 /// @return Number of default-source PE provider functions removed from the damaged fall-through flow.
 [[nodiscard]] std::size_t repair_callers(AnalysisContext& context, Address target,
                                          const ReferenceIndicesByTarget& reference_indices_by_target,
-                                         CancellationToken& cancellation, bool repair_flow_damage = true) {
+                                         CancellationToken& cancellation, bool repair_flow_damage = true,
+                                         bool rebuild_already_terminal_callers = false) {
     const auto incoming = reference_indices_by_target.find(target);
     if (incoming == reference_indices_by_target.end()) {
         return 0U;
@@ -643,6 +754,10 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
 
     std::vector<Address> repair_seeds;
     std::vector<Address> caller_entries_to_rebuild;
+    const bool trace_repair_diagnostics =
+        rebuild_already_terminal_callers && context.has_analyzer_diagnostic_handler();
+    std::unordered_map<Address, Address> first_call_site_by_caller;
+    std::unordered_set<Address> scheduled_caller_entries;
     // Ghidra's ReferenceDBManager returns the target RefList iterator in insertion order. Preserve the order of
     // reference indices built from the native event stream; address sorting changes observable flow_changed order.
     for (const std::size_t reference_index : incoming->second) {
@@ -662,26 +777,72 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
             // Known-name callbacks set terminal flow before the discovered analyzer performs Ghidra's repair pass.
             repair_seeds.push_back(*reference.fallthrough);
         }
-        if (context.set_flow_override(reference.source, FlowOverride::call_return, target)) {
-            if (reference.fallthrough) {
-                repair_seeds.push_back(*reference.fallthrough);
-            }
+        const bool flow_override_changed =
+            context.set_flow_override(reference.source, FlowOverride::call_return, target);
+        if (flow_override_changed && reference.fallthrough) {
+            repair_seeds.push_back(*reference.fallthrough);
+        }
+        if (flow_override_changed || rebuild_already_terminal_callers) {
             if (const auto caller = context.function_containing(reference.source)) {
-                caller_entries_to_rebuild.push_back(caller->entry);
+                // Ghidra's discovered analyzer calls fixCallingFunctionBody() after visiting all incoming references,
+                // even when CALL_RETURN was already set. The known-name analyzer only marks the function no-return;
+                // keep its existing behavior and enable this extra repair specifically for the discovered pass.
+                // Rebuild each caller at its first reference-manager occurrence to preserve callback order.
+                if (scheduled_caller_entries.insert(caller->entry).second) {
+                    caller_entries_to_rebuild.push_back(caller->entry);
+                    if (trace_repair_diagnostics) {
+                        first_call_site_by_caller.emplace(caller->entry, reference.source);
+                    }
+                }
             }
         }
     }
     // FindNoReturnFunctionsAnalyzer.setNoFallThru() applies CALL_RETURN to every call to one target before
-    // fixCallingFunctionBody() recomputes any caller. Preserve that two-phase order so a caller with several calls to
-    // the same target receives one rebuild from the complete override set, rather than a series of partial bodies.
-    std::ranges::sort(caller_entries_to_rebuild);
-    caller_entries_to_rebuild.erase(std::unique(caller_entries_to_rebuild.begin(), caller_entries_to_rebuild.end()),
-                                    caller_entries_to_rebuild.end());
+    // fixCallingFunctionBody() recomputes any caller. Preserve that two-phase order and rebuild distinct callers in
+    // first-reference order, as Ghidra's fixedSet skips subsequent references after the first body update.
     for (const Address caller_entry : caller_entries_to_rebuild) {
         if (cancellation.is_cancelled()) {
             break;
         }
+        if (!trace_repair_diagnostics) {
+            static_cast<void>(context.rebuild_function_body(caller_entry));
+            continue;
+        }
+
+        std::vector<AddressRange> old_body_ranges;
+        if (const Function* caller = context.function_at(caller_entry); caller != nullptr) {
+            old_body_ranges = caller->body_ranges;
+        }
         static_cast<void>(context.rebuild_function_body(caller_entry));
+        const Function* caller_after = context.function_at(caller_entry);
+        const std::span<const AddressRange> new_body_ranges =
+            caller_after == nullptr ? std::span<const AddressRange>{}
+                                    : std::span<const AddressRange>{caller_after->body_ranges};
+        // Match AnalyzerJsonlTrace.recordNoReturnCallerBodyRepair: the diagnostic reports exact body membership,
+        // while rebuild_function_body may also return true for CFG or thunk metadata changes when ranges are equal.
+        const bool body_changed = !std::ranges::equal(old_body_ranges, new_body_ranges);
+        const auto call_site = first_call_site_by_caller.find(caller_entry);
+        const auto format_body_ranges = [](std::span<const AddressRange> ranges) {
+            std::string formatted;
+            for (const AddressRange& range : ranges) {
+                if (!formatted.empty()) {
+                    formatted.push_back(';');
+                }
+                formatted += std::format("0x{:X}-0x{:X}", range.start, range.end);
+            }
+            return formatted;
+        };
+        const FunctionCandidateDecisionFacts facts{
+            {"target", std::format("0x{:X}", target)},
+            {"call_site", call_site == first_call_site_by_caller.end()
+                              ? std::string{}
+                              : std::format("0x{:X}", call_site->second)},
+            {"caller_entry", std::format("0x{:X}", caller_entry)},
+            {"old_body_ranges", format_body_ranges(old_body_ranges)},
+            {"new_body_ranges", format_body_ranges(new_body_ranges)},
+            {"body_changed", body_changed ? "true" : "false"},
+        };
+        context.report_analyzer_diagnostic("no_return_caller_body_repair", facts);
     }
     if (!repair_flow_damage || !context.options().non_returning_repair_flow_damage || cancellation.is_cancelled()) {
         return 0U;

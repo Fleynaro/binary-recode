@@ -67,6 +67,14 @@ public:
                                                  candidate_facts);
         context.report_function_candidate_decision_with_facts(entry_, "JSONL Trace Probe", "accepted",
                                                                "fixture_probe", candidate_facts);
+        context.report_analyzer_diagnostic("fixture_body_repair", FunctionCandidateDecisionFacts{
+            {"target", "0x140000020"},
+            {"call_site", "0x140000010"},
+            {"caller_entry", "0x140000000"},
+            {"old_body_ranges", "0x140000000-0x14000000F"},
+            {"new_body_ranges", "0x140000000-0x140000020"},
+            {"body_changed", "true"},
+        });
         context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
             .analyzer = "JSONL Trace Probe",
             .phase = "probe traversal",
@@ -113,7 +121,14 @@ public:
 
 class JsonlTraceDeferredCreationProbeAnalyzer final : public Analyzer {
 public:
-    explicit JsonlTraceDeferredCreationProbeAnalyzer(Address entry) : entry_(entry) {}
+    explicit JsonlTraceDeferredCreationProbeAnalyzer(Address entry, bool repair_placeholders = false)
+        : entries_{entry}, repair_placeholders_(repair_placeholders) {}
+    explicit JsonlTraceDeferredCreationProbeAnalyzer(std::vector<Address> entries, bool repair_placeholders = false,
+                                                     bool remove_existing_before_schedule = false,
+                                                     bool schedule_disassembly = false)
+        : entries_(std::move(entries)), repair_placeholders_(repair_placeholders),
+          remove_existing_before_schedule_(remove_existing_before_schedule),
+          schedule_disassembly_(schedule_disassembly) {}
 
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
         return AnalyzerDescriptor{"JSONL Trace Deferred Creation Probe", 101, {EventKind::memory_added}, {}};
@@ -122,11 +137,23 @@ public:
     void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                  CancellationToken&) override {
         ASSERT_FALSE(events.empty());
-        context.schedule_function_creation(entry_);
+        for (const Address entry : entries_) {
+            if (remove_existing_before_schedule_) {
+                ASSERT_TRUE(context.remove_function(entry));
+            }
+            const std::array<Address, 1> requested{entry};
+            if (schedule_disassembly_) {
+                context.schedule_disassembly_for_active_analyzer(requested);
+            }
+            context.schedule_function_creations(requested, {}, repair_placeholders_);
+        }
     }
 
 private:
-    Address entry_{};
+    std::vector<Address> entries_;
+    bool repair_placeholders_{};
+    bool remove_existing_before_schedule_{};
+    bool schedule_disassembly_{};
 };
 
 class YieldedSubroutineFixtureAnalyzer final : public Analyzer {
@@ -195,6 +222,7 @@ TEST(AnalyzerExecutionTraceTest, CapturesInputsMutationsDecisionsProgressAndOutp
     std::size_t existing_mutation_callbacks{};
     std::size_t existing_candidate_callbacks{};
     std::size_t existing_progress_callbacks{};
+    std::size_t existing_diagnostic_callbacks{};
     context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation&) {
         ++existing_mutation_callbacks;
     });
@@ -205,6 +233,8 @@ TEST(AnalyzerExecutionTraceTest, CapturesInputsMutationsDecisionsProgressAndOutp
     context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot&) {
         ++existing_progress_callbacks;
     });
+    static_cast<void>(context.exchange_analyzer_diagnostic_handler(
+        [&](std::string_view, const FunctionCandidateDecisionFacts&) { ++existing_diagnostic_callbacks; }));
 
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<JsonlTraceProbeAnalyzer>(owner->address_va));
@@ -217,6 +247,7 @@ TEST(AnalyzerExecutionTraceTest, CapturesInputsMutationsDecisionsProgressAndOutp
     EXPECT_GT(existing_mutation_callbacks, 0U);
     EXPECT_GT(existing_candidate_callbacks, 0U);
     EXPECT_GT(existing_progress_callbacks, 0U);
+    EXPECT_EQ(existing_diagnostic_callbacks, 1U);
 
     const std::filesystem::path run_directory{result.jsonl_trace_directory};
     const auto invocation_lines = read_lines(run_directory / "analyzer-invocations.jsonl");
@@ -243,6 +274,18 @@ TEST(AnalyzerExecutionTraceTest, CapturesInputsMutationsDecisionsProgressAndOutp
     const auto probe_lines = read_lines(detail_files.front());
     EXPECT_GE(probe_lines.size(), 5U);
     EXPECT_NE(probe_lines.front().find("\"record_type\":\"invocation_started\""), std::string::npos);
+    for (std::size_t index = 0U; index < probe_lines.size(); ++index) {
+        EXPECT_NE(probe_lines[index].find(std::format("\"sequence\":{},\"record_type\":", index + 1U)),
+                  std::string::npos)
+            << "Per-invocation detail sequence must preserve append order: " << probe_lines[index];
+        if (probe_lines[index].find("\"record_type\":\"mutation\"") != std::string::npos) {
+            EXPECT_NE(probe_lines[index].find("\"mutation_sequence\":"), std::string::npos)
+                << probe_lines[index];
+            EXPECT_EQ(probe_lines[index].find("\"sequence\":", probe_lines[index].find("\"sequence\":") + 1U),
+                      std::string::npos)
+                << "Mutation and per-detail order must not share a duplicate JSON key: " << probe_lines[index];
+        }
+    }
     EXPECT_TRUE(std::ranges::any_of(probe_lines, [](const std::string& line) {
         return line.find("\"record_type\":\"mutation\"") != std::string::npos &&
                line.find("\"event_kind\":\"function_added\"") != std::string::npos;
@@ -283,6 +326,13 @@ TEST(AnalyzerExecutionTraceTest, CapturesInputsMutationsDecisionsProgressAndOutp
                line.find("fixture_probe") != std::string::npos &&
                line.find("\"source_address\":\"140000010\"") != std::string::npos &&
                line.find("\"reference_type\":\"UNCONDITIONAL_CALL\"") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(probe_lines, [](const std::string& line) {
+        return line.find("\"record_type\":\"analyzer_diagnostic\"") != std::string::npos &&
+               line.find("\"diagnostic\":\"fixture_body_repair\"") != std::string::npos &&
+               line.find("\"target\":\"0x140000020\"") != std::string::npos &&
+               line.find("\"old_body_ranges\":\"0x140000000-0x14000000F\"") != std::string::npos &&
+               line.find("\"body_changed\":\"true\"") != std::string::npos;
     }));
     EXPECT_TRUE(std::ranges::any_of(probe_lines, [](const std::string& line) {
         return line.find("\"record_type\":\"work_progress\"") != std::string::npos &&
@@ -432,6 +482,9 @@ TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationInputAndOutput)
               }),
               1);
     EXPECT_NE(command_finish->find("\"target_outcome_counts\":{"), std::string::npos);
+    EXPECT_FALSE(std::ranges::any_of(command_lines, [](const std::string& line) {
+        return line.find("\"record_type\":\"function_creation_command_mutation\"") != std::string::npos;
+    })) << "compact decision mode must not retain command-level mutation rows";
 
     bool saw_invocation_boundary = false;
     for (const auto& detail_entry : std::filesystem::directory_iterator(run_directory / "details")) {
@@ -448,6 +501,125 @@ TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationInputAndOutput)
         }));
     }
     EXPECT_TRUE(saw_invocation_boundary);
+}
+
+/// Verifies full JSONL mode retains ordered mutation details, including reference targets and types, for deferred
+/// function creation commands.
+TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationMutationDetailsInFullMode) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-deferred-mutations-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    ScopedEnvironmentValue trace_environment{"RECODE_ANALYZER_JSONL_TRACE_DIR", trace_root.string()};
+    ScopedEnvironmentValue detail_environment{"RECODE_ANALYZER_JSONL_TRACE_DETAIL", "full"};
+    auto context = load_fixture("function_start_search");
+    const auto& runtime_functions = context.image().exception_functions();
+    ASSERT_FALSE(runtime_functions.empty());
+    const auto entry_row = std::ranges::max_element(runtime_functions, {}, [](const auto& runtime) {
+        return runtime.begin_va;
+    });
+    const std::vector<Address> entries{entry_row->begin_va};
+    context.options().seed_provider_functions = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(
+        std::make_unique<JsonlTraceDeferredCreationProbeAnalyzer>(std::move(entries), true, true, true));
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_FALSE(result.jsonl_trace_directory.empty());
+
+    const std::filesystem::path run_directory{result.jsonl_trace_directory};
+    const auto command_lines = read_lines(run_directory / "deferred-function-creations.jsonl");
+    std::vector<nlohmann::json> reference_mutations;
+    for (const std::string& line : command_lines) {
+        const auto parsed = nlohmann::json::parse(line, nullptr, false);
+        ASSERT_FALSE(parsed.is_discarded()) << line;
+        if (parsed.value("record_type", "") == "function_creation_command_mutation" &&
+            parsed.value("event_kind", "") == "reference_added") {
+            reference_mutations.push_back(parsed);
+        }
+    }
+    std::string command_dump;
+    for (const auto& line : command_lines) {
+        command_dump.append(line).push_back('\n');
+    }
+    ASSERT_FALSE(reference_mutations.empty())
+        << "the deferred command should retain concrete relation mutations; rows were:\n" << command_dump;
+    EXPECT_TRUE(std::ranges::all_of(reference_mutations, [](const nlohmann::json& row) {
+        return row.contains("target") && row.contains("reference_kind") && row.contains("mutation_sequence");
+    }));
+    bool saw_code_range_summary = false;
+    for (const std::string& line : command_lines) {
+        const auto parsed = nlohmann::json::parse(line, nullptr, false);
+        ASSERT_FALSE(parsed.is_discarded()) << line;
+        if (parsed.value("record_type", "") != "function_creation_command_finished") {
+            continue;
+        }
+        for (const auto& event : parsed.value("output_events", nlohmann::json::array())) {
+            if (event.value("kind", "") == "code_added" &&
+                !event.value("memory_ranges", nlohmann::json::array()).empty()) {
+                saw_code_range_summary = true;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_code_range_summary)
+        << "the parent function-creation command should retain deferred disassembly byte extents in its summary:\n"
+        << command_dump;
+    EXPECT_FALSE(std::ranges::any_of(command_lines, [](const std::string& line) {
+        return line.find("\"record_type\":\"function_creation_command_mutation\"") != std::string::npos &&
+               line.find("\"event_kind\":\"code_added\"") != std::string::npos;
+    })) << "code extents already exist in the command summary and should not be duplicated per instruction";
+}
+
+/// Keeps exact byte coverage in deferred-command output while coalescing adjacent CodeUnits like Ghidra's AddressSet.
+TEST(AnalyzerExecutionTraceTest, WritesCodeUnitRangesForDeferredCommandOutput) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-command-code-ranges-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    std::filesystem::path run_directory;
+    {
+        AnalyzerJsonlTrace trace{trace_root};
+        AnalysisEvent input;
+        input.kind = EventKind::memory_added;
+        input.addresses = {0x1000U};
+        const std::array<EventKind, 1> triggers{EventKind::memory_added};
+        const std::array<std::string_view, 1> callbacks{"analyze"};
+        const std::array<AnalyzerTraceArtifactCount, 0> artifacts{};
+        const std::array<AnalysisEvent, 1> inputs{input};
+        const auto invocation_id = trace.begin_invocation("Deferred Range Probe", 101, triggers, callbacks, inputs,
+                                                          artifacts, false);
+        ASSERT_NE(invocation_id, 0U);
+
+        const std::array<Address, 1> entries{0x1000U};
+        trace.begin_deferred_function_creation(1U, invocation_id, 100, "Deferred Range Probe", false, entries,
+                                               artifacts);
+        AnalysisEvent code;
+        code.kind = EventKind::code_added;
+        code.addresses = {0x1000U, 0x1005U};
+        code.trace_code_unit_lengths = {5U, 3U};
+        code.source_event_count = code.addresses.size();
+        const std::array<AnalysisEvent, 1> output_events{code};
+        trace.finish_deferred_function_creation(1U, invocation_id, output_events, artifacts, 0U, "created", 1U,
+                                                0U, 0U, 0U, 0U);
+        trace.finish_invocation({}, artifacts, 0U, "completed");
+        run_directory = trace.run_directory();
+    }
+
+    const auto command_rows = read_lines(run_directory / "deferred-function-creations.jsonl");
+    const auto finish = std::ranges::find_if(command_rows, [](const std::string& line) {
+        return line.find("\"record_type\":\"function_creation_command_finished\"") != std::string::npos;
+    });
+    ASSERT_NE(finish, command_rows.end());
+    const auto parsed = nlohmann::json::parse(*finish);
+    ASSERT_EQ(parsed["output_events"].size(), 1U);
+    EXPECT_EQ(parsed["output_events"][0]["addresses"], nlohmann::json::array({"0x1000"}));
+    EXPECT_EQ(parsed["output_events"][0]["memory_ranges"],
+              nlohmann::json::array({{{"start", "0x1000"}, {"end", "0x1007"}}}));
 }
 
 /// Verifies command-only details preserve callback boundaries while the shared command stream remains available.
@@ -648,7 +820,7 @@ TEST(AnalyzerExecutionTraceTest, UsesCapturedHistoricalCodeUnitLengthForCallback
     AnalysisEvent input;
     input.kind = EventKind::code_added;
     input.addresses = {0x1000U};
-    input.trace_code_unit_addresses = {0x1000U};
+    // The code-unit start is already in `addresses`; preserve the exact extent without a duplicate start vector.
     input.trace_code_unit_lengths = {7U};
     const std::array<EventKind, 1> triggers{EventKind::code_added};
     const std::array<std::string_view, 1> callbacks{"analyze"};
@@ -663,6 +835,43 @@ TEST(AnalyzerExecutionTraceTest, UsesCapturedHistoricalCodeUnitLengthForCallback
     ASSERT_EQ(rows.size(), 2U);
     EXPECT_NE(rows.front().find(
                   "\"memory_ranges\":[{\"start\":\"0x1000\",\"end\":\"0x1006\"}]"),
+              std::string::npos);
+}
+
+/// Emits coalesced byte coverage in callback summaries while keeping each CodeUnit mutation in detail records.
+TEST(AnalyzerExecutionTraceTest, CompactsCodeAddedInvocationOutputToExactAddressSetRanges) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-compact-output-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    AnalyzerJsonlTrace trace{trace_root};
+
+    AnalysisEvent input;
+    input.kind = EventKind::memory_added;
+    input.addresses = {0x1000U};
+    const std::array<EventKind, 1> triggers{EventKind::memory_added};
+    const std::array<std::string_view, 1> callbacks{"analyze"};
+    const std::array<AnalyzerTraceArtifactCount, 0> artifacts{};
+    const auto invocation_id = trace.begin_invocation("Code Range Output Probe", 202, triggers, callbacks,
+                                                      std::span{&input, 1U}, artifacts, false);
+    ASSERT_NE(invocation_id, 0U);
+
+    AnalysisEvent output;
+    output.kind = EventKind::code_added;
+    output.addresses = {0x1000U, 0x1002U, 0x1007U};
+    output.trace_code_unit_addresses = output.addresses;
+    output.trace_code_unit_lengths = {2U, 3U, 1U};
+    const std::array<AnalysisEvent, 1> outputs{std::move(output)};
+    trace.finish_invocation(outputs, artifacts, 0U, "completed_with_changes");
+
+    const auto rows = read_lines(trace.run_directory() / "analyzer-invocations.jsonl");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_NE(rows.back().find("\"addresses\":[\"0x1000\",\"0x1007\"]"), std::string::npos);
+    EXPECT_NE(rows.back().find(
+                  "\"memory_ranges\":[{\"start\":\"0x1000\",\"end\":\"0x1004\"},"
+                  "{\"start\":\"0x1007\",\"end\":\"0x1007\"}]"),
               std::string::npos);
 }
 

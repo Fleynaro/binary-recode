@@ -234,6 +234,85 @@ TEST(AnalyzerPipelineTest, CreatesDefaultMemoryOperandReferencesDuringEntryPoint
         << "Ghidra's CodeManager creates the operand WRITE reference when EntryPointAnalyzer disassembles this store";
 }
 
+/// Verifies default references include absolute operands outside memory and a jump to its own fall-through.
+TEST(AnalyzerPipelineTest, CreatesGhidraDefaultReferencesForUnmappedOperandsAndFallthroughJump) {
+    auto context = load_fixture("disassemble_entry_points", "test_default_operand_references.exe");
+    auto& options = context.options();
+    options.seed_provider_functions = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.reference = false;
+    options.data_reference = false;
+    options.scalar_operand_references = false;
+    options.stack = false;
+    options.constant_propagation = false;
+    options.non_returning_functions = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    const auto has_reference = [&context](Address source, Address target, ReferenceKind kind,
+                                          ReferenceAccess access) {
+        return std::ranges::any_of(context.references(), [&](const Reference& reference) {
+            return reference.source == source && reference.target == target && reference.kind == kind &&
+                   reference.access == access;
+        });
+    };
+    EXPECT_TRUE(has_reference(0x140001000ULL, 1U, ReferenceKind::data, ReferenceAccess::read))
+        << "Ghidra retains the default memory reference even though address 1 is unmapped";
+    EXPECT_TRUE(has_reference(0x140001008ULL, 0U, ReferenceKind::data, ReferenceAccess::read))
+        << "Ghidra retains an absolute read reference to address 0";
+    EXPECT_TRUE(has_reference(0x140001010ULL, 0U, ReferenceKind::data, ReferenceAccess::write))
+        << "Ghidra retains an absolute write reference to address 0";
+    EXPECT_TRUE(has_reference(0x14000101BULL, 0x14000101DULL, ReferenceKind::conditional_jump,
+                              ReferenceAccess::unspecified))
+        << "Ghidra preserves the conditional flow reference when its target equals fall-through";
+    const auto prefetch = std::find_if(context.instructions().begin(), context.instructions().end(),
+                                       [](const auto& entry) {
+                                           const auto& instruction = entry.second.instruction;
+                                           return instruction.mnemonic == "PREFETCHW" &&
+                                                  !instruction.operands.empty() &&
+                                                  instruction.operands.front().text.find("[0x140003000]") !=
+                                                      std::string::npos;
+                                       });
+    ASSERT_NE(prefetch, context.instructions().end()) << "fixture must decode its RIP-relative PREFETCHW";
+    ASSERT_FALSE(prefetch->second.instruction.operands.empty());
+    const auto& prefetch_operand = prefetch->second.instruction.operands.front();
+    std::string operand_details = "operand text=" + prefetch_operand.text +
+                                  " kind=" + std::to_string(static_cast<int>(prefetch_operand.kind)) +
+                                  " value=" + (prefetch_operand.value ? std::to_string(*prefetch_operand.value)
+                                                                     : std::string("<none>"));
+    for (const auto& object : prefetch_operand.objects) {
+        operand_details += " object(kind=" + std::to_string(static_cast<int>(object.kind)) + ", value=" +
+                           std::to_string(object.value) + ", address_scalar=" +
+                           (object.address_scalar ? "true" : "false") + ")";
+    }
+    EXPECT_TRUE(has_reference(prefetch->first, 0x140003000ULL, ReferenceKind::data, ReferenceAccess::unspecified))
+        << "Ghidra CodeManager creates the default data reference for a RIP-relative PREFETCHW operand; "
+        << operand_details;
+    std::string instruction_details;
+    for (const auto& [instruction_address, record] : context.instructions()) {
+        instruction_details += " " + std::to_string(instruction_address) + ":" + record.instruction.mnemonic;
+        for (const auto& operand : record.instruction.operands) {
+            instruction_details += " {" + operand.text + "}";
+        }
+    }
+    const auto segment_relative = std::find_if(context.instructions().begin(), context.instructions().end(),
+                                               [](const auto& entry) {
+                                                   const auto& instruction = entry.second.instruction;
+                                                   return instruction.mnemonic == "MOV" &&
+                                                          !instruction.operands.empty() &&
+                                                          instruction.operands.back().text.find("GS:") !=
+                                                              std::string::npos;
+                                               });
+    ASSERT_NE(segment_relative, context.instructions().end()) << instruction_details;
+    EXPECT_FALSE(has_reference(segment_relative->first, 0x58U, ReferenceKind::data,
+                               ReferenceAccess::unspecified))
+        << "GS:[0x58] is a thread-local segment offset, not a RAM reference to address 0x58";
+}
+
 /// Verifies all unowned decoded external entries are selected before the first function body is materialized.
 TEST(AnalyzerPipelineTest, CreatesAdjacentExternalEntriesFromOneCandidateSnapshot) {
     auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
@@ -341,6 +420,72 @@ TEST(AnalyzerPipelineTest, DecodesPeCodeMapEntryBeforeOrdinaryEntrySeeds) {
     EXPECT_TRUE(context.instructions().contains(*ordinary_seed));
 }
 
+/// Verifies Ghidra's one-external-entry fast path skips suspect validation but still submits an already-defined
+/// entry to the doNow disassembly callback for its owned-function rejection decision.
+TEST(AnalyzerPipelineTest, MatchesSingleExternalEntryDoNowFastPathTrace) {
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
+    context.options().seed_provider_functions = false;
+    const auto exported = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) {
+            return symbol.name && *symbol.name == "branch_queue_entry";
+        });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+    const Address entry = exported->address_va;
+    ASSERT_TRUE(context.external_entries().contains(entry));
+    ASSERT_TRUE(context.create_function_placeholder(entry, "predecoded_external"));
+
+    struct CandidateDecision final {
+        std::string outcome;
+        std::string reason;
+        std::string phase;
+    };
+    std::vector<CandidateDecision> candidate_decisions;
+    auto previous_candidate_handler = context.exchange_function_candidate_decision_facts_handler(
+        [&candidate_decisions, entry](Address address, std::string_view producer, std::string_view outcome,
+                                      std::string_view reason, std::optional<Address>,
+                                      const FunctionCandidateDecisionFacts& facts) {
+            if (address != entry || producer != "Disassemble Entry Points") {
+                return;
+            }
+            const auto phase = facts.find("phase");
+            candidate_decisions.push_back(CandidateDecision{
+                std::string{outcome}, std::string{reason}, phase == facts.end() ? std::string{} : phase->second});
+        });
+    std::vector<std::pair<std::string, std::string>> seed_decisions;
+    auto previous_seed_handler = context.exchange_entry_point_seed_decision_handler(
+        [&seed_decisions, entry](Address address, std::string_view stage, std::string_view outcome,
+                                 std::string_view reason, const FunctionCandidateDecisionFacts&) {
+            if (address == entry) {
+                seed_decisions.emplace_back(std::string{stage}, std::string{reason});
+                static_cast<void>(outcome);
+            }
+        });
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {entry},
+                                          .memory_ranges = {{entry, entry}}}};
+    analyzer.analyze(context, events, cancellation);
+    static_cast<void>(context.exchange_function_candidate_decision_facts_handler(
+        std::move(previous_candidate_handler)));
+    static_cast<void>(context.exchange_entry_point_seed_decision_handler(std::move(previous_seed_handler)));
+
+    EXPECT_TRUE(context.instructions().contains(entry));
+    EXPECT_EQ(std::ranges::count_if(seed_decisions, [](const auto& decision) {
+                  return decision.first == "validation";
+              }), 0)
+        << "Ghidra's single external entry fast path bypasses moveSuspectSymbolsToDoLaterSet()";
+    EXPECT_TRUE(std::ranges::any_of(seed_decisions, [](const auto& decision) {
+        return decision.first == "discovery" && decision.second == "code_label_in_new_memory";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(candidate_decisions, [](const CandidateDecision& decision) {
+        return decision.phase == "do_now" && decision.outcome == "rejected" &&
+               decision.reason == "entry_already_owned_by_function";
+    })) << ::testing::PrintToString(candidate_decisions);
+}
+
 /// Verifies Ghidra skips an external code label already decoded during placeholder handling.
 TEST(AnalyzerPipelineTest, DoesNotPromoteAnExternalEntryAlreadyDecodedBeforeItsSeedPass) {
     auto context = load_fixture("disassemble_entry_points");
@@ -362,6 +507,169 @@ TEST(AnalyzerPipelineTest, DoesNotPromoteAnExternalEntryAlreadyDecodedBeforeItsS
     analyzer.analyze(context, events, cancellation);
 
     EXPECT_EQ(context.function_at(entry), nullptr);
+}
+
+/// Verifies decode tracing preserves Ghidra's reparse when a later phase reaches existing code mid-block.
+TEST(AnalyzerPipelineTest, MatchesGhidraReparseAcrossCodeMapAndPlaceholderPhases) {
+    auto context = load_fixture("disassemble_entry_points", "test_placeholder_seed_batch_order.exe");
+    context.options().seed_provider_functions = false;
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) {
+                                return symbol.name && *symbol.name == name;
+                            });
+    };
+    const auto branch_seed = find_export("fixture_branch_seed");
+    const auto fallthrough_seed = find_export("fixture_fallthrough_seed");
+    ASSERT_NE(branch_seed, context.image().exported_symbols().end());
+    ASSERT_NE(fallthrough_seed, context.image().exported_symbols().end());
+    ASSERT_LT(branch_seed->address_va, fallthrough_seed->address_va);
+
+    // Ghidra's findDummyFunctions() observes these one-byte bodies before either entry has code, then submits the
+    // complete set to one doDisassembly() call. Keep the initial Listing state equivalent on the native side.
+    ASSERT_TRUE(context.create_function_placeholder(branch_seed->address_va, "fixture_branch_placeholder"));
+    ASSERT_TRUE(context.create_function_placeholder(fallthrough_seed->address_va,
+                                                    "fixture_fallthrough_placeholder"));
+    ASSERT_FALSE(context.instructions().contains(branch_seed->address_va));
+    ASSERT_FALSE(context.instructions().contains(fallthrough_seed->address_va));
+
+    std::vector<Address> decoded_instruction_order;
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_instruction_order](Address address, std::uint32_t) {
+            decoded_instruction_order.push_back(address);
+        }));
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+
+    // Ghidra's code-map phase reaches shared_target from the branch seed. Its later placeholder phase starts at the
+    // second export and parses through that already-defined instruction as part of the new fall-through block.
+    const Address shared_target = fallthrough_seed->address_va + 3U;
+    ASSERT_TRUE(context.instructions().contains(shared_target));
+    const std::vector<Address> expected_instruction_order{
+        branch_seed->address_va,
+        branch_seed->address_va + 3U,
+        branch_seed->address_va + 5U,
+        shared_target,
+        fallthrough_seed->address_va,
+        shared_target,
+    };
+    EXPECT_EQ(decoded_instruction_order, expected_instruction_order)
+        << "Ghidra parses the shared instruction once in code_map and again inside the later placeholder block";
+}
+
+/// Verifies each Ghidra AddressSet seed gets its own queue even when seeds share one analyzer phase.
+TEST(AnalyzerPipelineTest, MatchesGhidraReparseBetweenSeedsInOnePlaceholderPhase) {
+    auto context = load_fixture("disassemble_entry_points", "test_placeholder_same_phase_batch.exe");
+    context.options().seed_provider_functions = false;
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) {
+                                return symbol.name && *symbol.name == name;
+                            });
+    };
+    const auto branch_seed = find_export("fixture_branch_seed");
+    const auto fallthrough_seed = find_export("fixture_fallthrough_seed");
+    ASSERT_NE(branch_seed, context.image().exported_symbols().end());
+    ASSERT_NE(fallthrough_seed, context.image().exported_symbols().end());
+    ASSERT_TRUE(context.create_function_placeholder(branch_seed->address_va, "fixture_branch_placeholder"));
+    ASSERT_TRUE(context.create_function_placeholder(fallthrough_seed->address_va,
+                                                    "fixture_fallthrough_placeholder"));
+
+    std::vector<Address> decoded_instruction_order;
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_instruction_order](Address address, std::uint32_t) {
+            decoded_instruction_order.push_back(address);
+        }));
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+
+    // Ghidra's outer AddressSet loop creates a DisassemblerQueue for each undefined seed. The second seed's
+    // fall-through block therefore parses the existing shared target again, even though both seeds belong to the
+    // same placeholder doDisassembly() call.
+    const std::vector<Address> expected_instruction_order{
+        0x140001000ULL,
+        0x140001001ULL,
+        0x140001004ULL,
+        0x140001006ULL,
+        0x14000100AULL,
+        0x140001007ULL,
+        0x14000100AULL,
+    };
+    EXPECT_EQ(decoded_instruction_order, expected_instruction_order)
+        << "Expected Ghidra's same-phase per-seed queue and existing-instruction continuation behavior";
+}
+
+/// Verifies an existing instruction is not reparsed when a later seed reaches it as a queued block start.
+TEST(AnalyzerPipelineTest, MatchesGhidraSkipForExistingPlaceholderBranchTarget) {
+    auto context = load_fixture("disassemble_entry_points", "test_placeholder_branch_to_existing_target.exe");
+    context.options().seed_provider_functions = false;
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) {
+                                return symbol.name && *symbol.name == name;
+                            });
+    };
+    const auto branch_seed = find_export("fixture_branch_seed");
+    const auto fallthrough_seed = find_export("fixture_fallthrough_seed");
+    ASSERT_NE(branch_seed, context.image().exported_symbols().end());
+    ASSERT_NE(fallthrough_seed, context.image().exported_symbols().end());
+    ASSERT_TRUE(context.create_function_placeholder(branch_seed->address_va, "fixture_branch_placeholder"));
+    ASSERT_TRUE(context.create_function_placeholder(fallthrough_seed->address_va,
+                                                    "fixture_fallthrough_placeholder"));
+
+    std::vector<Address> decoded_instruction_order;
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_instruction_order](Address address, std::uint32_t) {
+            decoded_instruction_order.push_back(address);
+        }));
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+
+    const Address existing_target = branch_seed->address_va + 4U;
+    EXPECT_EQ(fallthrough_seed->address_va, branch_seed->address_va + 2U);
+    EXPECT_EQ(decoded_instruction_order,
+              (std::vector<Address>{0x140001000ULL, branch_seed->address_va, existing_target,
+                                    fallthrough_seed->address_va}))
+        << "Ghidra skips an existing Listing instruction when it is reached as a new branch block start";
+}
+
+/// Verifies a non-empty fall-through block reparses committed instructions even within one Ghidra flow walk.
+TEST(AnalyzerPipelineTest, MatchesGhidraReparseAfterInstructionSetBoundary) {
+    auto context = load_fixture("disassemble_entry_points",
+                                "test_fallthrough_revisits_instruction_after_set_boundary.exe");
+    context.options().seed_provider_functions = false;
+    const auto entry = std::find_if(context.image().exported_symbols().begin(),
+                                    context.image().exported_symbols().end(), [](const pe::ExportedSymbol& symbol) {
+                                        return symbol.name && *symbol.name == "fixture_entry";
+                                    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+
+    std::vector<Address> decoded_instruction_order;
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_instruction_order](Address address, std::uint32_t) {
+            decoded_instruction_order.push_back(address);
+        }));
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+
+    const Address shared_target = entry->address_va + 5U;
+    ASSERT_EQ(decoded_instruction_order.size(), 4096U)
+        << "Ghidra parses the already-committed fall-through run again from the back-edge block";
+    EXPECT_EQ(decoded_instruction_order.front(), entry->address_va);
+    EXPECT_EQ(decoded_instruction_order[1], shared_target);
+    EXPECT_EQ(decoded_instruction_order[2055], shared_target);
 }
 
 /// Verifies the decoded export flow promotes a valid external function with its imported symbol name.
@@ -487,6 +795,174 @@ TEST(AnalysisContextTest, ProcessesQueuedBranchDestinationsInAddressOrder) {
         << "Ghidra's DisassemblerQueue orders pending branch destinations before adding the call references";
 }
 
+/// Verifies Ghidra commits call references in InstructionSet block order after decoding the higher branch first.
+TEST(AnalysisContextTest, CommitsCallReferencesInGhidraInstructionSetOrder) {
+    auto context = load_fixture("disassemble_entry_points", "test_call_fallthrough_commit_order.exe");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) {
+                                return symbol.name && *symbol.name == name;
+                            });
+    };
+    const auto entry = find_export("fixture_entry");
+    const auto target = find_export("discovered_target");
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+    ASSERT_NE(target, context.image().exported_symbols().end());
+
+    std::vector<Address> committed_call_sources;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::reference_added && mutation.reference_target == target->address_va &&
+            mutation.reference_kind == ReferenceKind::unconditional_call) {
+            committed_call_sources.push_back(mutation.address);
+        }
+    });
+    std::vector<Address> decoded_addresses;
+    auto previous_decode_observer = context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_addresses](Address address, std::uint32_t) { decoded_addresses.push_back(address); });
+    const std::size_t decoded = context.disassemble_flow(entry->address_va);
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(std::move(previous_decode_observer)));
+
+    std::vector<Address> decode_call_sources;
+    for (const Address address : decoded_addresses) {
+        const auto instruction = context.instructions().find(address);
+        if (instruction != context.instructions().end() &&
+            instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::call &&
+            instruction->second.instruction.flow.target &&
+            instruction->second.instruction.flow.target->offset == target->address_va) {
+            decode_call_sources.push_back(address);
+        }
+    }
+
+    ASSERT_GT(decoded, 0U);
+    ASSERT_EQ(committed_call_sources.size(), 2U);
+    ASSERT_EQ(decode_call_sources.size(), 2U);
+    EXPECT_GT(decode_call_sources.front(), decode_call_sources.back())
+        << "Ghidra decodes the high branch call first before committing the parsed InstructionSet";
+    EXPECT_LT(committed_call_sources.front(), committed_call_sources.back())
+        << "CodeManager.addInstructions commits the lower call block first, matching InstructionSet.BlockIterator";
+}
+
+/// Verifies bounded 2048-instruction commits preserve Ghidra call-reference ordering across set boundaries.
+TEST(AnalysisContextTest, CommitsCallReferencesInGhidraOrderAcrossInstructionSetBoundary) {
+    auto context = load_fixture("disassemble_entry_points", "test_call_commit_instruction_set_boundary.exe");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) {
+                                return symbol.name && *symbol.name == name;
+                            });
+    };
+    const auto entry = find_export("fixture_entry");
+    const auto target = find_export("discovered_target");
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+    ASSERT_NE(target, context.image().exported_symbols().end());
+
+    std::vector<Address> committed_call_sources;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::reference_added && mutation.reference_target == target->address_va &&
+            mutation.reference_kind == ReferenceKind::unconditional_call) {
+            committed_call_sources.push_back(mutation.address);
+        }
+    });
+    std::vector<Address> decoded_addresses;
+    auto previous_decode_observer = context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_addresses](Address address, std::uint32_t) { decoded_addresses.push_back(address); });
+    const std::size_t decoded = context.disassemble_flow(entry->address_va);
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(std::move(previous_decode_observer)));
+
+    std::vector<Address> decode_call_sources;
+    for (const Address address : decoded_addresses) {
+        const auto instruction = context.instructions().find(address);
+        if (instruction != context.instructions().end() &&
+            instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::call &&
+            instruction->second.instruction.flow.target &&
+            instruction->second.instruction.flow.target->offset == target->address_va) {
+            decode_call_sources.push_back(address);
+        }
+    }
+
+    ASSERT_GT(decoded, 2048U);
+    ASSERT_EQ(committed_call_sources.size(), 2U);
+    ASSERT_EQ(decode_call_sources.size(), 2U);
+    EXPECT_LT(decode_call_sources.front(), decode_call_sources.back())
+        << "the low call belongs to the seed block, before its long continuation reaches the set limit";
+    EXPECT_LT(committed_call_sources.front(), committed_call_sources.back())
+        << "each set is committed in Ghidra's block order, even when the first set reaches its size limit";
+}
+
+/// Verifies a branch carried over from the preceding InstructionSet beats a new branch in the current set.
+TEST(AnalysisContextTest, PriorInstructionSetBranchPrecedesCurrentSetBranch) {
+    auto context = load_fixture("disassemble_entry_points",
+                                "test_priority_branch_over_current_branch_after_set_boundary.exe");
+    const auto entry = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                    [](const pe::ExportedSymbol& symbol) {
+                                        return symbol.name && *symbol.name == "fixture_entry";
+                                    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+
+    // The entry contains 2047 three-byte INC instructions; the conditional branch is instruction 2048 and
+    // therefore leaves its target in Ghidra's priority queue when the InstructionSet cap is reached.
+    const Address prior_branch_address = entry->address_va + 2047U * 3U;
+    const auto prior_branch = context.decode(prior_branch_address);
+    ASSERT_TRUE(prior_branch.has_value()) << prior_branch.error().message;
+    ASSERT_EQ(prior_branch->flow.kind, sleigh_runtime::FlowKind::conditional_branch);
+    ASSERT_TRUE(prior_branch->flow.target.has_value());
+
+    const Address current_branch_address = prior_branch_address + prior_branch->length;
+    const auto current_branch = context.decode(current_branch_address);
+    ASSERT_TRUE(current_branch.has_value()) << current_branch.error().message;
+    ASSERT_EQ(current_branch->flow.kind, sleigh_runtime::FlowKind::conditional_branch);
+    ASSERT_TRUE(current_branch->flow.target.has_value());
+    ASSERT_LT(current_branch->flow.target->offset, prior_branch->flow.target->offset)
+        << "the current-set target is lower so address sorting alone would incorrectly choose it first";
+
+    std::vector<Address> decoded_addresses;
+    auto previous_trace_handler = context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_addresses](Address address, std::uint32_t) { decoded_addresses.push_back(address); });
+    const std::size_t decoded = context.disassemble_flow(entry->address_va);
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(std::move(previous_trace_handler)));
+    ASSERT_GT(decoded, 0U);
+
+    const auto prior_target = std::find(decoded_addresses.begin(), decoded_addresses.end(),
+                                        prior_branch->flow.target->offset);
+    const auto current_target = std::find(decoded_addresses.begin(), decoded_addresses.end(),
+                                          current_branch->flow.target->offset);
+    ASSERT_NE(prior_target, decoded_addresses.end());
+    ASSERT_NE(current_target, decoded_addresses.end());
+    const auto prior_target_index = std::distance(decoded_addresses.begin(), prior_target);
+    const auto current_target_index = std::distance(decoded_addresses.begin(), current_target);
+    EXPECT_LT(prior_target_index, current_target_index)
+        << "Ghidra drains an older priorityQueue flow before a newly discovered currentBranchQueue flow; "
+        << "prior target index=" << prior_target_index << " current target index=" << current_target_index;
+}
+
+/// Negative control: a forward branch target decoded by linear fall-through is not decoded a second time by Ghidra.
+TEST(AnalysisContextTest, DoesNotDuplicateForwardBranchTargetAfterFallthrough) {
+    auto context = load_fixture("disassemble_entry_points", "test_forward_branch_revisits_fallthrough.exe");
+    const auto entry = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                    [](const pe::ExportedSymbol& symbol) {
+                                        return symbol.name && *symbol.name == "fixture_entry";
+                                    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+
+    std::vector<Address> decoded_addresses;
+    auto previous_decode_observer = context.exchange_disassembly_instruction_trace_handler(
+        [&decoded_addresses](Address address, std::uint32_t) { decoded_addresses.push_back(address); });
+    const std::size_t decoded = context.disassemble_flow(entry->address_va);
+    static_cast<void>(context.exchange_disassembly_instruction_trace_handler(std::move(previous_decode_observer)));
+
+    ASSERT_GT(decoded, 0U);
+    const auto branch = context.instructions().find(entry->address_va + 3U);
+    ASSERT_NE(branch, context.instructions().end());
+    ASSERT_EQ(branch->second.instruction.flow.kind, sleigh_runtime::FlowKind::conditional_branch);
+    ASSERT_TRUE(branch->second.instruction.flow.target);
+    const Address branch_target = branch->second.instruction.flow.target->offset;
+
+    EXPECT_EQ(decoded_addresses,
+              (std::vector<Address>{entry->address_va, entry->address_va + 3U, entry->address_va + 5U,
+                                    branch_target}))
+        << "Ghidra follows the linear block first and does not decode this forward target twice";
+}
+
 /// Verifies bulk memory coverage discovers an export omitted from the event's point seeds and promotes its function.
 TEST(AnalyzerPipelineTest, CreatesFunctionsForExternalEntriesInsideAddedMemoryRange) {
     auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
@@ -536,6 +1012,39 @@ TEST(AnalyzerPipelineTest, IgnoresExternalMemoryRangeAnchorAsCodeSeed) {
 
     EXPECT_EQ(std::ranges::find(candidate_entries, Address{0U}), candidate_entries.end());
     EXPECT_FALSE(context.instructions().contains(0x0U));
+}
+
+/// Verifies the image entry point uses Ghidra's external-entry symbol classification in candidate diagnostics.
+TEST(AnalyzerPipelineTest, ClassifiesOwnedImageEntryAsExternalLikeGhidra) {
+    auto context = load_fixture("disassemble_entry_points");
+    const auto image_entry = context.image().entry_point_va();
+    ASSERT_TRUE(image_entry.has_value());
+    ASSERT_FALSE(context.external_entries().contains(*image_entry))
+        << "the fixture entry is not a PE export; Ghidra nevertheless marks the primary image-entry symbol external";
+    ASSERT_TRUE(context.create_function_placeholder(*image_entry, "entry"))
+        << "Ghidra's oracle has an existing function at the image entry before D.E.P.; seed the same owner here";
+    ASSERT_NE(context.function_containing(*image_entry), nullptr);
+
+    struct CandidateDecision {
+        std::string outcome;
+        std::string reason;
+    };
+    std::vector<CandidateDecision> image_entry_decisions;
+    context.set_function_candidate_decision_handler(
+        [image_entry, &image_entry_decisions](Address address, std::string_view producer, std::string_view outcome,
+                                              std::string_view reason, std::optional<Address>) {
+            if (address == *image_entry && producer == "Disassemble Entry Points") {
+                image_entry_decisions.push_back(CandidateDecision{std::string{outcome}, std::string{reason}});
+            }
+        });
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_FALSE(image_entry_decisions.empty());
+    EXPECT_EQ(image_entry_decisions.front().outcome, "rejected");
+    EXPECT_EQ(image_entry_decisions.front().reason, "entry_already_owned_by_function");
 }
 
 /// Verifies a disconnected PE provider entry is promoted from its one-byte loader placeholder after its code is

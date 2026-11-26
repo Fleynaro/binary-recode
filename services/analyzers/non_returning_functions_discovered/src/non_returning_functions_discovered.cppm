@@ -402,6 +402,7 @@ std::size_t DiscoveredNoReturnFunctionsAnalyzer::reconcile_inferred_no_return(
 /// @return No value; discovered no-return facts and call-flow repairs are written into `context`.
 void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                             CancellationToken& cancellation) {
+    context.begin_no_return_flow_reanalysis();
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/FindNoReturnFunctionsAnalyzer.java
     // Relevant methods: added(), detectNoReturn(), targetOnlyCallsNoReturn(), setNoFallThru(), and
@@ -583,7 +584,8 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
                 static_cast<void>(context.add_bookmark(
                     Bookmark{symbol.address_va, "Non-Returning Function", "Non-Returning Function Identified"}));
             }
-            repair_flow_provider_functions_removed += repair_callers(context, symbol.address_va, reference_indices_by_target, cancellation);
+            repair_flow_provider_functions_removed += repair_callers(
+                context, symbol.address_va, reference_indices_by_target, cancellation, true, true);
             ++caller_repair_targets;
         }
         for (const auto& symbol : context.external_symbols()) {
@@ -598,7 +600,8 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
                 static_cast<void>(context.add_bookmark(
                     Bookmark{symbol.iat_address, "Non-Returning Function", "External no-return function"}));
             }
-            repair_flow_provider_functions_removed += repair_callers(context, symbol.iat_address, reference_indices_by_target, cancellation);
+            repair_flow_provider_functions_removed += repair_callers(
+                context, symbol.iat_address, reference_indices_by_target, cancellation, true, true);
             ++caller_repair_targets;
         }
     }
@@ -615,7 +618,8 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
             continue;
         }
         static_cast<void>(context.set_function_no_return(symbol.address, true));
-        repair_flow_provider_functions_removed += repair_callers(context, symbol.address, reference_indices_by_target, cancellation);
+        repair_flow_provider_functions_removed += repair_callers(
+            context, symbol.address, reference_indices_by_target, cancellation, true, true);
         ++pdb_no_return_targets;
         ++caller_repair_targets;
     }
@@ -1112,7 +1116,8 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
                         Bookmark{target, "Non-Returning Function", "Non-Returning Function Found"}));
                 }
             }
-            repair_flow_provider_functions_removed += repair_callers(context, target, reference_indices_by_target, cancellation);
+            repair_flow_provider_functions_removed += repair_callers(context, target, reference_indices_by_target,
+                                                                    cancellation, true, true);
             ++caller_repair_targets;
             continue;
         }
@@ -1142,7 +1147,8 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
         if (inferred_no_return_entries_.contains(target)) {
             inferred_postcall_evidence_paths_.insert_or_assign(target, evidence_paths[target]);
         }
-        repair_flow_provider_functions_removed += repair_callers(context, target, reference_indices_by_target, cancellation);
+        repair_flow_provider_functions_removed += repair_callers(context, target, reference_indices_by_target,
+                                                                cancellation, true, true);
         ++caller_repair_targets;
     }
     no_return_retractions += reconcile_inferred_no_return(context, known_names, reference_indices_by_target,

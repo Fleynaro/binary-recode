@@ -39,6 +39,8 @@ using FunctionCandidateDecisionFacts = std::map<std::string, std::string, std::l
 using FunctionCandidateDecisionFactsHandler =
     std::function<void(Address, std::string_view, std::string_view, std::string_view, std::optional<Address>,
                        const FunctionCandidateDecisionFacts&)>;
+/// Receives bounded analyzer-specific diagnostic records without changing analysis state.
+using AnalyzerDiagnosticHandler = std::function<void(std::string_view, const FunctionCandidateDecisionFacts&)>;
 /// Receives one entry-point seed-set decision with its stage and optional symbol or decode facts.
 using EntryPointSeedDecisionHandler =
     std::function<void(Address, std::string_view, std::string_view, std::string_view,
@@ -620,35 +622,72 @@ private:
         return access;
     }
 
-    /// Resolves a mapped target encoded by an instruction's structured operand objects.
+    /// Resolves a memory target encoded by an instruction's structured operand objects.
     [[nodiscard]] std::optional<Address> operand_memory_target(const sleigh_runtime::Instruction& instruction,
                                                                std::size_t operand_index) const {
         const auto& operand = instruction.operands[operand_index];
         if (operand.kind != sleigh_runtime::OperandKind::memory && operand.kind != sleigh_runtime::OperandKind::address) {
             return std::nullopt;
         }
-        if (operand.value && image_.find_memory_region(*operand.value)) {
-            return *operand.value;
+        if (operand.value) {
+            const Address target = *operand.value;
+            if (image_.find_memory_region(target) ||
+                std::ranges::any_of(instruction.pcode, [target](const auto& operation) {
+                    if (operation.output && is_target_memory_location(*operation.output, target)) {
+                        return true;
+                    }
+                    return std::ranges::any_of(operation.inputs, [target](const auto& input) {
+                        return is_target_memory_location(input, target);
+                    });
+                })) {
+                return target;
+            }
         }
         for (const auto& object : operand.objects) {
             if (object.kind != sleigh_runtime::Operand::HashObject::Kind::address || object.value < 0) {
                 continue;
             }
             const Address target = static_cast<Address>(object.value);
-            if (image_.find_memory_region(target)) {
-                return target;
-            }
+            return target;
         }
-        // On x86, Sleigh exposes an absolute memory operand such as [0x140003000] as a scalar hash object, while the
-        // emitted p-code directly names ram[0x140003000]. A displacement in [RAX+0x3000] must not become a reference:
-        // require both a mapped target and a matching non-constant memory-space p-code varnode.
+        // On x86, Sleigh exposes absolute memory operands as scalar hash objects. Usually p-code directly names the
+        // target; a displacement in [RAX+0x3000] must not become a reference, so require a matching non-constant
+        // memory-space p-code varnode. A strict printed [0xADDRESS] literal is also accepted above because some
+        // instructions such as PREFETCHW do not emit LOAD/STORE p-code despite carrying a concrete operand address.
+        // Keep unmapped absolute addresses too, matching Ghidra CodeManager.addReferencesForInstruction(), which
+        // creates default references independent of memory mapping.
         for (const auto& object : operand.objects) {
             if (object.kind != sleigh_runtime::Operand::HashObject::Kind::scalar || object.value < 0) {
                 continue;
             }
             const Address target = static_cast<Address>(object.value);
-            if (!image_.find_memory_region(target)) {
-                continue;
+            // Some x86 instructions (notably PREFETCHW) print a resolved memory operand as [0xADDRESS] but do not
+            // emit LOAD/STORE p-code. In that case Sleigh's scalar hash object is the effective address, not a
+            // displacement. Accept it only when the complete bracket expression is the same literal and has no
+            // segment override; GS:[0x58] is a thread-local offset, not the RAM address 0x58. Expressions such as
+            // [RAX + 0xADDRESS] still require p-code to name the target.
+            const auto open_bracket = operand.text.find('[');
+            const auto close_bracket = operand.text.find(']', open_bracket == std::string::npos ? 0U : open_bracket + 1U);
+            if (open_bracket != std::string::npos && close_bracket != std::string::npos &&
+                operand.text.substr(0U, open_bracket).find(':') == std::string::npos) {
+                std::string_view expression{operand.text.data() + open_bracket + 1U,
+                                            close_bracket - open_bracket - 1U};
+                while (!expression.empty() && std::isspace(static_cast<unsigned char>(expression.front())) != 0) {
+                    expression.remove_prefix(1U);
+                }
+                while (!expression.empty() && std::isspace(static_cast<unsigned char>(expression.back())) != 0) {
+                    expression.remove_suffix(1U);
+                }
+                if (expression.starts_with("0x") || expression.starts_with("0X")) {
+                    expression.remove_prefix(2U);
+                    Address printed_address{};
+                    const auto [parsed_end, parse_error] =
+                        std::from_chars(expression.data(), expression.data() + expression.size(), printed_address, 16);
+                    if (parse_error == std::errc{} && parsed_end == expression.data() + expression.size() &&
+                        printed_address == target) {
+                        return target;
+                    }
+                }
             }
             const bool names_target = std::ranges::any_of(instruction.pcode, [target](const auto& operation) {
                 if (operation.output && is_target_memory_location(*operation.output, target)) {
@@ -676,8 +715,10 @@ private:
                                                       operation.inputs.size() >= 2U
                                                   ? operation.inputs.size() - 2U
                                                   : operation.inputs.size() - 1U;
-            const Address target = operation.inputs[address_input].offset;
-            if (image_.find_memory_region(target)) {
+            const auto& address_operand = operation.inputs[address_input];
+            const Address target = address_operand.offset;
+            if (address_operand.space.name() != "const" && address_operand.space.name() != "register" &&
+                address_operand.space.name() != "unique") {
                 return target;
             }
         }
@@ -2172,10 +2213,25 @@ private:
                 decoded_thunk_instruction.emplace(std::move(*decoded));
                 thunk_instruction = &*decoded_thunk_instruction;
             }
-            if (has_thunk_side_effects(*thunk_instruction, register_state)) {
+            const auto& flow = instruction->second.instruction.flow;
+            std::optional<Address> call_return_target;
+            if (flow.kind == sleigh_runtime::FlowKind::call) {
+                for (const std::size_t reference_index : instruction->second.reference_indices) {
+                    const Reference& reference = references_[reference_index];
+                    if (is_call_reference(reference.kind) &&
+                        reference.flow_override == FlowOverride::call_return) {
+                        call_return_target = reference.target;
+                        break;
+                    }
+                }
+            }
+            const bool simple_direct_flow =
+                first_thunk_instruction &&
+                (flow.kind == sleigh_runtime::FlowKind::branch ||
+                 (flow.kind == sleigh_runtime::FlowKind::call && (flow.terminal || call_return_target)));
+            if (!simple_direct_flow && has_thunk_side_effects(*thunk_instruction, register_state)) {
                 return std::nullopt;
             }
-            const auto& flow = instruction->second.instruction.flow;
             if (flow.kind == sleigh_runtime::FlowKind::indirect_branch && flow.target &&
                 flow.target->space == "ram") {
                 std::optional<Address> indirect_target;
@@ -2214,9 +2270,15 @@ private:
             }
             const bool has_direct_terminal_flow =
                 flow.kind == sleigh_runtime::FlowKind::branch ||
-                (flow.kind == sleigh_runtime::FlowKind::call && flow.terminal);
-            const auto target = has_direct_terminal_flow ? concrete_target(*this, flow.target) : std::nullopt;
+                (flow.kind == sleigh_runtime::FlowKind::call && (flow.terminal || call_return_target));
+            const auto target = call_return_target
+                                    ? call_return_target
+                                    : has_direct_terminal_flow ? concrete_target(*this, flow.target) : std::nullopt;
             if (target) {
+                if (simple_direct_flow) {
+                    // Ghidra handles a single direct jump or CALL_RETURN before checking p-code side effects.
+                    return target;
+                }
                 if (flow.kind == sleigh_runtime::FlowKind::branch && !first_thunk_instruction) {
                     // Ghidra treats short unconditional branches as intra-function control flow while inspecting a
                     // multi-instruction thunk. Following the target can reveal a return or side effect that makes the
@@ -2639,6 +2701,7 @@ private:
     /// Optional decision observer used by the differential CLI to preserve rejected-candidate provenance.
     FunctionCandidateDecisionHandler function_candidate_decision_handler_;
     FunctionCandidateDecisionFactsHandler function_candidate_decision_facts_handler_;
+    AnalyzerDiagnosticHandler analyzer_diagnostic_handler_;
     EntryPointSeedDecisionHandler entry_point_seed_decision_handler_;
     /// Optional observer used by differential traces to preserve successful instruction-decode order.
     DisassemblyFlowInstructionHandler disassembly_instruction_trace_handler_;
@@ -2651,6 +2714,8 @@ private:
     /// Address filter supplied by diagnostic CLI runs; storage is replaced for each context and follows the bounded
     /// trace-address list rather than retaining analysis entities or growing with the binary.
     std::unordered_set<Address> diagnostic_trace_addresses_;
+    /// Deduplicates `.pdata`-source notifications across the pre-clear and post-clear halves of one NRD callback.
+    std::unordered_set<Address> no_return_flow_reanalysis_sources_;
     /// Monotonic context-local epoch used to mark instructions visited by the current flow traversal.
     std::uint64_t flow_visit_generation_{};
     /// Monotonic epoch used by sequential function-body walks to reuse instruction records as allocation-free visit marks.
@@ -3500,6 +3565,20 @@ public:
             AnalysisDeferredDisassembly{priority, std::vector<Address>{targets.begin(), targets.end()}});
     }
 
+    /// Schedules Ghidra's ordinary disassembly command immediately ahead of the active analyzer task.
+    /// @param targets Instruction addresses collected during the current analyzer callback.
+    /// @return No direct value; the manager drains the compound request after the callback returns.
+    /// @sideeffects Queues one ordered disassembly command, or executes it inline for direct analyzer calls.
+    /// @remarks Ghidra's AutoAnalysisManager uses `active task priority - 2`; without an active task it uses the
+    /// standard DISASSEMBLY priority 300. Function Start Search uses this overload to finish its pattern-action
+    /// batch before any candidate bytes are committed to the Listing.
+    void schedule_disassembly_for_active_analyzer(std::span<const Address> targets) {
+        constexpr std::int32_t ghidra_disassembly_priority = 300;
+        const std::int32_t priority = active_analyzer_name_.empty() ? ghidra_disassembly_priority
+                                                                    : active_analyzer_priority_ - 2;
+        schedule_disassembly(targets, priority);
+    }
+
     /// Repairs an existing one-byte placeholder when an analyzer's queued CreateFunctionCmd accepts its entry.
     /// @param entry Existing function entry selected for repair.
     /// @return True only when the Listing has a one-byte body and decoded instructions can rebuild that body.
@@ -3562,6 +3641,28 @@ public:
     /// @sideeffects Queues the Ghidra `functionDefined(entry)` callback notification without changing the function body.
     void notify_function_defined(Address entry) {
         emit(EventKind::function_added, entry, false, std::nullopt, false, nullptr, std::nullopt, std::nullopt, true);
+    }
+
+    /// Requeues code analyzers for reference sources after no-return flow repair clears their destinations.
+    /// @param source Address of a non-flow reference source inside Ghidra's repaired data-reference set.
+    /// @sideeffects Queues the Ghidra `codeDefined(source)` scheduler notification without creating Listing code.
+    void notify_code_defined(Address source) {
+        emit(EventKind::code_added, source, false, std::nullopt, false, nullptr, std::nullopt, std::nullopt, true);
+    }
+
+    /// Starts a new discovered-no-return callback's clear/reanalysis notification scope.
+    /// @sideeffects Clears only the bounded source-address set retained for duplicate suppression in this callback.
+    void begin_no_return_flow_reanalysis() {
+        no_return_flow_reanalysis_sources_.clear();
+    }
+
+    /// Publishes a cleared-flow DATA source once across pre-clear and post-clear repair passes in one NRD callback.
+    /// @param source Reference source that should receive a Ghidra-equivalent `codeDefined` reanalysis notification.
+    /// @sideeffects Emits a scheduler-only `code_added` event on first insertion; later duplicate requests are ignored.
+    void notify_no_return_flow_reanalysis_source(Address source) {
+        if (no_return_flow_reanalysis_sources_.insert(source).second) {
+            notify_code_defined(source);
+        }
     }
 
     /// Decodes one flow seed while retaining historical priority metadata for trace/cache consumers.
@@ -3792,6 +3893,35 @@ public:
         FunctionCandidateDecisionFactsHandler previous = std::move(function_candidate_decision_facts_handler_);
         function_candidate_decision_facts_handler_ = std::move(handler);
         return previous;
+    }
+
+    /// Temporarily installs an observer for analyzer-specific differential diagnostics.
+    /// @param handler Diagnostic observer, or empty to disable diagnostic tracing.
+    /// @return The observer that was previously installed.
+    [[nodiscard]] AnalyzerDiagnosticHandler exchange_analyzer_diagnostic_handler(AnalyzerDiagnosticHandler handler) {
+        AnalyzerDiagnosticHandler previous = std::move(analyzer_diagnostic_handler_);
+        analyzer_diagnostic_handler_ = std::move(handler);
+        return previous;
+    }
+
+    /// Emits one bounded analyzer-specific diagnostic without affecting scheduling or analysis state.
+    /// @param name Stable diagnostic name shared with the corresponding oracle trace.
+    /// @param facts Diagnostic addresses, ranges, and decision facts encoded as strings.
+    void report_analyzer_diagnostic(std::string_view name,
+                                    const FunctionCandidateDecisionFacts& facts) const noexcept {
+        if (!analyzer_diagnostic_handler_) {
+            return;
+        }
+        try {
+            analyzer_diagnostic_handler_(name, facts);
+        } catch (...) {
+            // Diagnostic observers must not change analyzer behavior.
+        }
+    }
+
+    /// Returns whether an opt-in diagnostic observer is currently installed.
+    [[nodiscard]] bool has_analyzer_diagnostic_handler() const noexcept {
+        return static_cast<bool>(analyzer_diagnostic_handler_);
     }
 
     /// Temporarily installs an observer for EntryPointAnalyzer seed discovery and validation decisions.
@@ -4178,49 +4308,89 @@ public:
     /// @param cancellation Optional cooperative stop signal checked at bounded intervals inside large flows.
     /// @param progress_handler Optional per-seed observer called periodically and once when a traversal stops.
     /// @param instruction_handler Optional observer called once for each newly inserted instruction in this traversal.
+    /// @param reparse_existing_instructions Re-decode existing code reached inside a new flow block without
+    /// repeating its Listing or reference mutations, matching Ghidra's parse-before-commit disassembly phases.
     /// @return Number of instructions newly decoded by this seed before completion, cancellation, or the work limit.
-    /// @remarks The instruction observer runs synchronously after the committed `code_added` mutation and before the
-    /// traversal follows that instruction's outgoing edges. Non-call branch destinations are drained in address
-    /// order before deferred call fall-throughs and call targets, matching Ghidra's ordered flow queues. Observer
-    /// exceptions propagate; already committed code remains in the context while provisional flow-expansion marks
-    /// are rolled back.
-    [[nodiscard]] std::size_t disassemble_flow(Address seed, CancellationToken* cancellation = nullptr,
-                                               const DisassemblyFlowProgressHandler& progress_handler = {},
-                                               const DisassemblyFlowInstructionHandler& instruction_handler = {}) {
-        if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
-            // The shared cap makes further work impossible; avoid allocating a queue for every remaining seed.
-            return 0U;
-        }
-        const auto seed_instruction = instructions_.find(seed);
-        if (seed_instruction != instructions_.end() && seed_instruction->second.flow_expanded) {
-            // A prior completed walk already explored every outgoing edge from this seed and its reachable nodes.
-            repair_pending_function_bodies();
-            return 0U;
-        }
-        std::deque<Address> work{seed};
-        // Ghidra's DisassemblerQueue orders flow types as PRIORITY, BRANCH, CALL_FALLTHROUGH, then CALL, sorting
-        // addresses inside each tier. Process linear fall-through work first, then drain these ordered tiers. The
-        // queue avoids an address sort on the sequential instruction path and stays bounded to discovered flow edges.
-        std::set<Address> deferred_branch_targets;
-        std::set<Address> deferred_call_fallthroughs;
-        std::set<Address> deferred_call_targets;
-        std::unordered_set<Address> rejected_addresses;
-        std::vector<Address> expanded_addresses;
-        std::size_t decoded_count = 0;
-        std::uint64_t addresses_examined = 0U;
-        bool cancellation_requested = false;
-        bool work_limit_reached = false;
-        bool progress_handler_available = static_cast<bool>(progress_handler);
-        auto last_progress_report = std::chrono::steady_clock::now();
-        std::uint64_t visit_generation = ++flow_visit_generation_;
-        if (visit_generation == 0U) {
+    /// @remarks Decode observers run in queue order before each bounded InstructionSet is committed. The native
+    /// commit walk follows the tested fall-through-first and address-sorted branch ordering from Ghidra's
+    /// `InstructionSet.BlockIterator`; sets are limited to Ghidra's 2048-instruction batch size. It does not yet
+    /// recreate every Java block-start, parse-conflict, or flow-context rule. Observer exceptions propagate; already
+    /// committed code remains in the context while incomplete flow-expansion marks stay unset.
+    /// Starts a fresh visit epoch for one Ghidra `Disassembler.disassemble(startAddr)` queue.
+    [[nodiscard]] std::uint64_t begin_flow_visit_generation() {
+        std::uint64_t generation = ++flow_visit_generation_;
+        if (generation == 0U) {
             // Epoch wrap is practically unreachable, but clearing marks keeps the visited invariant exact.
             for (auto& [address, instruction] : instructions_) {
                 static_cast<void>(address);
                 instruction.last_flow_visit_generation = 0U;
             }
-            visit_generation = ++flow_visit_generation_;
+            generation = ++flow_visit_generation_;
         }
+        return generation;
+    }
+
+    [[nodiscard]] std::size_t disassemble_flow(Address seed, CancellationToken* cancellation = nullptr,
+                                               const DisassemblyFlowProgressHandler& progress_handler = {},
+                                               const DisassemblyFlowInstructionHandler& instruction_handler = {},
+                                               bool reparse_existing_instructions = false) {
+        if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
+            // The shared cap makes further work impossible; avoid allocating a queue for every remaining seed.
+            return 0U;
+        }
+        const auto seed_instruction = instructions_.find(seed);
+        if (reparse_existing_instructions && seed_instruction != instructions_.end()) {
+            // EntryPointAnalyzer passes an AddressSet to Disassembler.disassemble(). Its outer loop starts a queue
+            // only when getUndefinedDataAt(seed) succeeds, so an existing Listing instruction is skipped as a root.
+            // Existing instructions can still be parsed again when another queue reaches them inside a new block.
+            repair_pending_function_bodies();
+            return 0U;
+        }
+        if (seed_instruction != instructions_.end() && seed_instruction->second.flow_expanded &&
+            !reparse_existing_instructions) {
+            // A prior completed walk already explored every outgoing edge from this seed and its reachable nodes.
+            repair_pending_function_bodies();
+            return 0U;
+        }
+        struct PendingInstruction final {
+            sleigh_runtime::Instruction instruction;
+            bool has_indirect_control_transfer_pcode{};
+            std::uint64_t last_flow_visit_generation{};
+        };
+        struct FlowWorkItem final {
+            Address address{};
+            bool starts_block{};
+        };
+        constexpr std::size_t ghidra_instruction_set_size_limit = 2048U;
+        const std::size_t remaining_instruction_budget = options_.maximum_disassembly_instructions - total_disassembled_;
+
+        // Ghidra parses an InstructionSet before CodeManager commits its blocks. Keep only one bounded set of
+        // decoded prototypes provisional so decode callbacks retain queue order, then commit references and code in
+        // the separate fall-through-first InstructionSet.BlockIterator order below.
+        std::map<Address, PendingInstruction> pending_instructions;
+        std::deque<FlowWorkItem> work{{seed, true}};
+        // Ghidra's DisassemblerQueue keeps flows carried from prior InstructionSets in priorityQueue and flows
+        // discovered inside the active set in currentBranchQueue. It sorts by flow type and then destination within
+        // each queue, while the active block's ordinary fall-through continues immediately ahead of both queues.
+        std::set<Address> priority_branch_targets;
+        std::set<Address> current_branch_targets;
+        std::set<Address> priority_call_fallthroughs;
+        std::set<Address> current_call_fallthroughs;
+        std::set<Address> deferred_call_targets;
+        std::unordered_set<Address> rejected_addresses;
+        std::vector<Address> expanded_addresses;
+        std::vector<Address> instruction_set_expanded_addresses;
+        std::optional<Address> instruction_set_seed;
+        std::size_t decoded_count = 0;
+        std::size_t committed_count = 0;
+        std::uint64_t addresses_examined = 0U;
+        bool cancellation_requested = false;
+        bool work_limit_reached = false;
+        bool progress_handler_available = static_cast<bool>(progress_handler);
+        auto last_progress_report = std::chrono::steady_clock::now();
+        // Ghidra creates a DisassemblerQueue for each undefined start address handled by its outer AddressSet
+        // loop. Sharing a visited epoch across analyzer seeds suppresses valid reparses by later seed queues.
+        const std::uint64_t visit_generation = begin_flow_visit_generation();
 
         /// Keeps progress checkpoints coarse and contains adapter exceptions inside the diagnostic boundary.
         const auto publish_progress = [&](bool finished, bool cancelled) {
@@ -4229,8 +4399,10 @@ public:
             }
             try {
                 progress_handler(DisassemblyFlowProgress{addresses_examined, decoded_count,
-                                                         work.size() + deferred_branch_targets.size() +
-                                                             deferred_call_fallthroughs.size() +
+                                                          work.size() + priority_branch_targets.size() +
+                                                              current_branch_targets.size() +
+                                                              priority_call_fallthroughs.size() +
+                                                              current_call_fallthroughs.size() +
                                                              deferred_call_targets.size(),
                                                          finished, cancelled});
                 last_progress_report = std::chrono::steady_clock::now();
@@ -4239,29 +4411,183 @@ public:
             }
         };
 
-        try {
-            while ((!work.empty() || !deferred_branch_targets.empty() || !deferred_call_fallthroughs.empty() ||
-                    !deferred_call_targets.empty()) &&
-                   decoded_count < options_.maximum_disassembly_instructions) {
+        const auto pending_overlaps = [&pending_instructions](Address start, Address end) {
+            const auto next = pending_instructions.lower_bound(start);
+            if (next != pending_instructions.end() && next->first <= end) {
+                return true;
+            }
+            if (next != pending_instructions.begin()) {
+                const auto previous = std::prev(next);
+                const auto previous_end = instruction_end(previous->first, previous->second.instruction.length);
+                if (previous_end && *previous_end >= start) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto overlaps_defined_data = [this](Address start, Address end) {
+            auto candidate = data_.lower_bound(start);
+            if (candidate != data_.begin()) {
+                const auto previous = std::prev(candidate);
+                const auto previous_end = checked_add(previous->first,
+                                                      static_cast<std::uint64_t>(previous->second.size - 1U));
+                if (previous_end && *previous_end >= start) {
+                    return true;
+                }
+            }
+            candidate = data_.lower_bound(start);
+            return candidate != data_.end() && candidate->first <= end;
+        };
+
+        const auto flush_instruction_set = [&]() {
+            if (pending_instructions.empty()) {
+                instruction_set_expanded_addresses.clear();
+                instruction_set_seed.reset();
+                return;
+            }
+            if (!instruction_set_seed) {
+                instruction_set_seed = instruction_set_expanded_addresses.empty()
+                                           ? pending_instructions.begin()->first
+                                           : instruction_set_expanded_addresses.front();
+            }
+
+            // Within a set, CodeManager visits the InstructionSet.BlockIterator graph: continue through a block's
+            // fall-through first, then visit its address-sorted branch flows. A CALL target is deliberately excluded
+            // here because Ghidra queues it for a later InstructionSet; its return site is a branch flow in this set.
+            std::deque<Address> commit_work{*instruction_set_seed};
+            std::set<Address> commit_branch_targets;
+            std::unordered_set<Address> committed_addresses;
+            committed_addresses.reserve(pending_instructions.size());
+            while (!commit_work.empty() || !commit_branch_targets.empty() ||
+                   committed_addresses.size() < pending_instructions.size()) {
+                if (commit_work.empty()) {
+                    if (!commit_branch_targets.empty()) {
+                        commit_work.push_back(*commit_branch_targets.begin());
+                        commit_branch_targets.erase(commit_branch_targets.begin());
+                    } else {
+                        const auto next_uncommitted = std::find_if(
+                            instruction_set_expanded_addresses.begin(), instruction_set_expanded_addresses.end(),
+                            [&committed_addresses](Address address) { return !committed_addresses.contains(address); });
+                        const Address fallback = next_uncommitted != instruction_set_expanded_addresses.end()
+                                                     ? *next_uncommitted
+                                                     : pending_instructions.begin()->first;
+                        commit_work.push_back(fallback);
+                    }
+                }
+                const Address address = commit_work.front();
+                commit_work.pop_front();
+                if (!pending_instructions.contains(address) || !committed_addresses.insert(address).second) {
+                    continue;
+                }
+
+                auto pending_instruction = pending_instructions.find(address);
+                const std::uint32_t instruction_length =
+                    static_cast<std::uint32_t>(pending_instruction->second.instruction.length);
+                if (!define_instruction(std::move(pending_instruction->second.instruction))) {
+                    // A late Listing conflict invalidates this node; do not publish any of its outgoing edges.
+                    continue;
+                }
+                ++committed_count;
+                ++total_disassembled_;
+                const auto inserted_instruction = instructions_.find(address);
+                if (inserted_instruction == instructions_.end()) {
+                    continue;
+                }
+                if (instruction_handler) {
+                    instruction_handler(address, instruction_length);
+                }
+
+                const auto& flow = inserted_instruction->second.instruction.flow;
+                const auto outgoing_kind = reference_kind(flow.kind);
+                const bool is_call_flow = outgoing_kind && is_call_reference(*outgoing_kind);
+                if (!is_call_flow && has_concrete_decoded_flow_target(inserted_instruction->second)) {
+                    const auto target = concrete_target(*this, flow.target);
+                    if (target && pending_instructions.contains(*target) && !is_external_iat_address(*target)) {
+                        commit_branch_targets.insert(*target);
+                    }
+                }
+                if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
+                    if (const auto next = checked_add(address, inserted_instruction->second.instruction.length);
+                        next && pending_instructions.contains(*next)) {
+                        if (is_call_flow) {
+                            // Ghidra records call return sites among the set's address-sorted branch flows.
+                            commit_branch_targets.insert(*next);
+                        } else {
+                            // Ordinary block fall-through is placed at the front of InstructionSet.BlockIterator.
+                            commit_work.push_front(*next);
+                        }
+                    }
+                }
+            }
+
+            // Parsing can visit pre-existing code between newly decoded nodes. Restore the parse epoch after the
+            // commit walk so later queue entries still recognize those nodes as already visited in this traversal.
+            for (const Address address : instruction_set_expanded_addresses) {
+                if (const auto instruction = instructions_.find(address); instruction != instructions_.end()) {
+                    instruction->second.last_flow_visit_generation = visit_generation;
+                }
+            }
+            pending_instructions.clear();
+            instruction_set_expanded_addresses.clear();
+            instruction_set_seed.reset();
+        };
+
+        // Ghidra's instructionSetAddedToProgram() moves every unprocessed non-call flow from the current set into the
+        // priority queue. Keep branch and call-return flow categories separate because the queue comparator orders
+        // BRANCH before CALL_FALLTHROUGH, and the entire prior-set queue outranks current-set flows.
+        const auto promote_current_set_flows = [&]() {
+            priority_branch_targets.insert(current_branch_targets.begin(), current_branch_targets.end());
+            current_branch_targets.clear();
+            priority_call_fallthroughs.insert(current_call_fallthroughs.begin(), current_call_fallthroughs.end());
+            current_call_fallthroughs.clear();
+        };
+
+        while ((!work.empty() || !priority_branch_targets.empty() || !current_branch_targets.empty() ||
+                !priority_call_fallthroughs.empty() || !current_call_fallthroughs.empty() ||
+                !deferred_call_targets.empty()) &&
+               decoded_count < remaining_instruction_budget) {
+                const bool ordered_call_set_starts = work.empty() && priority_branch_targets.empty() &&
+                                                     current_branch_targets.empty() &&
+                                                     priority_call_fallthroughs.empty() &&
+                                                     current_call_fallthroughs.empty() &&
+                                                     !deferred_call_targets.empty();
+                if (!pending_instructions.empty() &&
+                    (pending_instructions.size() >= ghidra_instruction_set_size_limit || ordered_call_set_starts)) {
+                    if (pending_instructions.size() >= ghidra_instruction_set_size_limit && !work.empty()) {
+                        // Ghidra terminates the current InstructionBlock at the set limit and queues its fallthrough
+                        // as a new PRIORITY block start in the next InstructionSet.
+                        work.front().starts_block = true;
+                    }
+                    flush_instruction_set();
+                    promote_current_set_flows();
+                }
                 if (cancellation != nullptr && (addresses_examined % 256U) == 0U && cancellation->is_cancelled()) {
                     cancellation_requested = true;
                     break;
                 }
                 if (work.empty()) {
-                    // Ghidra processes direct BRANCH flows before CALL_FALLTHROUGH and direct CALL flow seeds.
-                    if (!deferred_branch_targets.empty()) {
-                        work.push_back(*deferred_branch_targets.begin());
-                        deferred_branch_targets.erase(deferred_branch_targets.begin());
-                    } else if (!deferred_call_fallthroughs.empty()) {
-                        work.push_back(*deferred_call_fallthroughs.begin());
-                        deferred_call_fallthroughs.erase(deferred_call_fallthroughs.begin());
+                    // Ghidra drains the entire prior-set priorityQueue before currentBranchQueue. Within each queue,
+                    // BRANCH destinations precede CALL_FALLTHROUGH destinations and are address ordered.
+                    if (!priority_branch_targets.empty()) {
+                        work.push_back(FlowWorkItem{*priority_branch_targets.begin(), true});
+                        priority_branch_targets.erase(priority_branch_targets.begin());
+                    } else if (!priority_call_fallthroughs.empty()) {
+                        work.push_back(FlowWorkItem{*priority_call_fallthroughs.begin(), true});
+                        priority_call_fallthroughs.erase(priority_call_fallthroughs.begin());
+                    } else if (!current_branch_targets.empty()) {
+                        work.push_back(FlowWorkItem{*current_branch_targets.begin(), true});
+                        current_branch_targets.erase(current_branch_targets.begin());
+                    } else if (!current_call_fallthroughs.empty()) {
+                        work.push_back(FlowWorkItem{*current_call_fallthroughs.begin(), true});
+                        current_call_fallthroughs.erase(current_call_fallthroughs.begin());
                     } else {
-                        work.push_back(*deferred_call_targets.begin());
+                        work.push_back(FlowWorkItem{*deferred_call_targets.begin(), true});
                         deferred_call_targets.erase(deferred_call_targets.begin());
                     }
                 }
-                const Address address = work.front();
+                const FlowWorkItem work_item = work.front();
                 work.pop_front();
+                const Address address = work_item.address;
                 ++addresses_examined;
                 const auto progress_now = std::chrono::steady_clock::now();
                 if (progress_handler_available &&
@@ -4270,100 +4596,185 @@ public:
                     publish_progress(false, false);
                 }
                 auto existing_instruction = instructions_.find(address);
+                auto pending_instruction = pending_instructions.find(address);
+                std::optional<sleigh_runtime::Instruction> existing_block_start_decode;
                 if (existing_instruction != instructions_.end()) {
-                    if (existing_instruction->second.last_flow_visit_generation == visit_generation) {
+                    const bool reparses_existing_fallthrough = reparse_existing_instructions &&
+                                                               !work_item.starts_block &&
+                                                               pending_instruction == pending_instructions.end();
+                    if (existing_instruction->second.last_flow_visit_generation == visit_generation &&
+                        !reparses_existing_fallthrough) {
                         continue;
                     }
                     existing_instruction->second.last_flow_visit_generation = visit_generation;
-                    if (existing_instruction->second.flow_expanded) {
+                    if (reparse_existing_instructions && work_item.starts_block) {
+                        // Ghidra parses a prototype to compare a new block start with the existing Listing unit, then
+                        // silently terminates the block when it matches. Only a fall-through continuation inside a
+                        // non-empty new block reaches the later parse callback for an existing instruction.
+                        auto parsed_block_start = decode(address);
+                        const auto& prior = existing_instruction->second.instruction;
+                        if (parsed_block_start && parsed_block_start->address == address &&
+                            parsed_block_start->length == prior.length && parsed_block_start->bytes == prior.bytes &&
+                            parsed_block_start->flow.kind == prior.flow.kind &&
+                            parsed_block_start->flow.target == prior.flow.target &&
+                            parsed_block_start->flow.has_fallthrough == prior.flow.has_fallthrough &&
+                            parsed_block_start->flow.terminal == prior.flow.terminal &&
+                            parsed_block_start->pcode == prior.pcode) {
+                            continue;
+                        }
+                        if (parsed_block_start) {
+                            existing_block_start_decode = std::move(*parsed_block_start);
+                        }
+                    }
+                    if (existing_instruction->second.flow_expanded && !reparse_existing_instructions) {
                         continue;
                     }
+                } else if (pending_instruction != pending_instructions.end()) {
+                    if (pending_instruction->second.last_flow_visit_generation == visit_generation) {
+                        continue;
+                    }
+                    pending_instruction->second.last_flow_visit_generation = visit_generation;
                 } else if (rejected_addresses.contains(address)) {
                     // Invalid or non-executable targets can recur through many branch edges in the same flow.
                     continue;
                 }
-                const bool was_present = existing_instruction != instructions_.end();
+                const bool was_present = existing_instruction != instructions_.end() ||
+                                         pending_instruction != pending_instructions.end();
                 if (!can_disassemble(address)) {
                     // Validate each queued address once here; edge creation omits the duplicate enqueue-time region
                     // lookup, while decode still reports its own checked memory failure for accepted regions.
                     rejected_addresses.insert(address);
                     continue;
                 }
-                if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
+                if (decoded_count >= remaining_instruction_budget) {
                     work_limit_reached = true;
                     break;
                 }
-                if (!was_present && disassemble(address)) {
-                    ++decoded_count;
-                    ++total_disassembled_;
-                    const auto inserted_instruction = instructions_.find(address);
-                    if (inserted_instruction != instructions_.end()) {
-                        report_disassembly_instruction_trace(address,
-                                                             inserted_instruction->second.instruction.length);
+                if (!was_present) {
+                    if (instruction_range_overlaps(address, address) || pending_overlaps(address, address)) {
+                        rejected_addresses.insert(address);
+                        continue;
                     }
-                    if (instruction_handler) {
-                        // The observer keeps analyzer-local listing indexes current without rescanning the global map.
-                        if (inserted_instruction != instructions_.end()) {
-                            instruction_handler(address, inserted_instruction->second.instruction.length);
+                    auto decoded_instruction = decode(address);
+                    if (!decoded_instruction || decoded_instruction->address != address) {
+                        // A failed decode is stable during this flow and should not be retried for duplicate edges.
+                        rejected_addresses.insert(address);
+                        continue;
+                    }
+                    const auto decoded_end = instruction_end(decoded_instruction->address, decoded_instruction->length);
+                    if (!decoded_end || instruction_range_overlaps(address, *decoded_end) ||
+                        pending_overlaps(address, *decoded_end) || overlaps_defined_data(address, *decoded_end)) {
+                        rejected_addresses.insert(address);
+                        continue;
+                    }
+                    const bool has_indirect_control_transfer_pcode = std::ranges::any_of(
+                        decoded_instruction->pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                            return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
+                                   operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+                        });
+                    auto [inserted, was_inserted] = pending_instructions.emplace(
+                        address, PendingInstruction{std::move(*decoded_instruction),
+                                                    has_indirect_control_transfer_pcode, visit_generation});
+                    if (!was_inserted) {
+                        rejected_addresses.insert(address);
+                        continue;
+                    }
+                    pending_instruction = inserted;
+                    ++decoded_count;
+                    if (!instruction_set_seed) {
+                        instruction_set_seed = address;
+                    }
+                    instruction_set_expanded_addresses.push_back(address);
+                    // Ghidra reports parse progress before the InstructionSet is added to the program Listing.
+                    report_disassembly_instruction_trace(
+                        address, static_cast<std::uint32_t>(pending_instruction->second.instruction.length));
+                }
+                else if (existing_instruction != instructions_.end() && reparse_existing_instructions &&
+                         pending_instruction == pending_instructions.end()) {
+                    // Ghidra reports a parse callback for an existing instruction only when a new non-empty
+                    // InstructionBlock reaches it as a fall-through continuation. A matching block start was
+                    // handled silently above. Stage the continuation decode provisionally so its flow can be
+                    // followed, then let define_instruction reject the duplicate during commit without mutations.
+                    std::optional<sleigh_runtime::Instruction> reparsed_instruction;
+                    if (existing_block_start_decode) {
+                        reparsed_instruction = std::move(existing_block_start_decode);
+                    } else if (auto decoded_existing = decode(address)) {
+                        reparsed_instruction = std::move(*decoded_existing);
+                    }
+                    if (reparsed_instruction && reparsed_instruction->address == address &&
+                        reparsed_instruction->length == existing_instruction->second.instruction.length &&
+                        !pending_overlaps(address, address)) {
+                        const bool has_indirect_control_transfer_pcode = std::ranges::any_of(
+                            reparsed_instruction->pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                                return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
+                                       operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+                            });
+                        auto [inserted, was_inserted] = pending_instructions.emplace(
+                            address, PendingInstruction{std::move(*reparsed_instruction),
+                                                        has_indirect_control_transfer_pcode, visit_generation});
+                        if (was_inserted) {
+                            pending_instruction = inserted;
+                            if (!instruction_set_seed) {
+                                instruction_set_seed = address;
+                            }
+                            instruction_set_expanded_addresses.push_back(address);
+                            report_disassembly_instruction_trace(
+                                address, static_cast<std::uint32_t>(pending_instruction->second.instruction.length));
                         }
                     }
-                } else if (!was_present) {
-                    // A failed decode is stable during this flow and should not be retried for duplicate edges.
-                    rejected_addresses.insert(address);
-                    continue;
                 }
-                const auto instruction = instructions_.find(address);
-                if (instruction == instructions_.end()) {
-                    continue;
-                }
-                instruction->second.last_flow_visit_generation = visit_generation;
-                // Record rollback ownership before publishing the marker so allocation failure cannot strand it.
                 expanded_addresses.push_back(address);
-                instruction->second.flow_expanded = true;
-                const auto& flow = instruction->second.instruction.flow;
+                const sleigh_runtime::Instruction* instruction = nullptr;
+                bool has_concrete_flow_target = false;
+                if (pending_instruction != pending_instructions.end()) {
+                    instruction = &pending_instruction->second.instruction;
+                    has_concrete_flow_target = instruction->flow.target.has_value() &&
+                                               !pending_instruction->second.has_indirect_control_transfer_pcode;
+                } else if (existing_instruction != instructions_.end()) {
+                    instruction = &existing_instruction->second.instruction;
+                    has_concrete_flow_target = has_concrete_decoded_flow_target(existing_instruction->second);
+                }
+                if (instruction == nullptr) {
+                    continue;
+                }
+                const auto& flow = instruction->flow;
                 const auto outgoing_kind = reference_kind(flow.kind);
                 const bool is_call_flow = outgoing_kind && is_call_reference(*outgoing_kind);
-                if (has_concrete_decoded_flow_target(instruction->second)) {
+                if (has_concrete_flow_target) {
                     const auto target = concrete_target(*this, flow.target);
                     if (target && !is_external_iat_address(*target)) {
                         if (is_call_flow) {
                             // Ghidra places direct calls in the final ordered-seed tier.
                             deferred_call_targets.insert(*target);
                         } else {
-                            // Ghidra drains non-call branch destinations in address order before call fall-throughs.
-                            deferred_branch_targets.insert(*target);
+                            current_branch_targets.insert(*target);
                         }
                     }
                 }
                 if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
-                    if (const auto next = checked_add(address, instruction->second.instruction.length); next) {
+                    if (const auto next = checked_add(address, instruction->length); next) {
                         if (is_call_flow) {
                             // Ghidra defers the return site behind all non-call branch flows.
-                            deferred_call_fallthroughs.insert(*next);
+                            current_call_fallthroughs.insert(*next);
                         } else {
-                            // The queue visit performs the single permission check needed for an existing record or decode.
-                            work.push_back(*next);
+                            work.push_back(FlowWorkItem{*next, false});
                         }
                     }
                 }
             }
-        } catch (...) {
-            // Allocation failures must not leave partial edge caches that would hide successors on a resumed pass.
-            for (const Address address : expanded_addresses) {
-                if (const auto instruction = instructions_.find(address); instruction != instructions_.end()) {
-                    instruction->second.flow_expanded = false;
-                }
-            }
-            throw;
-        }
+
         const bool incomplete = cancellation_requested || work_limit_reached || !work.empty() ||
-                                !deferred_branch_targets.empty() || !deferred_call_fallthroughs.empty() ||
+                                !priority_branch_targets.empty() || !current_branch_targets.empty() ||
+                                !priority_call_fallthroughs.empty() || !current_call_fallthroughs.empty() ||
                                 !deferred_call_targets.empty();
-        if (incomplete) {
-            // Roll back only this seed's provisional marks so a later resumed pass can revisit queued successors.
+        flush_instruction_set();
+        std::sort(expanded_addresses.begin(), expanded_addresses.end());
+        expanded_addresses.erase(std::unique(expanded_addresses.begin(), expanded_addresses.end()),
+                                 expanded_addresses.end());
+        if (!incomplete) {
             for (const Address address : expanded_addresses) {
                 if (const auto instruction = instructions_.find(address); instruction != instructions_.end()) {
-                    instruction->second.flow_expanded = false;
+                    instruction->second.flow_expanded = true;
                 }
             }
         }
@@ -4375,7 +4786,7 @@ public:
             // function-change events while the worklist can still discover additional fall-through successors.
             repair_pending_function_bodies();
         }
-        return decoded_count;
+        return committed_count;
     }
 
     /// Commits one decoded instruction when its bytes are free of data and duplicate code starts.
@@ -4525,17 +4936,13 @@ public:
                 // avoids both decoding IAT bytes and duplicating that richer external relation.
             } else if (target && can_disassemble(*target)) {
                 const auto next = checked_add(address, inserted_instruction->second.instruction.length);
-                const bool branch_to_fallthrough =
-                    (kind == ReferenceKind::conditional_jump || kind == ReferenceKind::unconditional_jump) &&
-                    inserted_instruction->second.instruction.flow.has_fallthrough &&
-                    next && *next == *target;
                 Reference reference{address, *target, *kind, std::nullopt, std::nullopt, FlowOverride::none, false};
-                if (!branch_to_fallthrough && is_call_reference(*kind)) {
+                if (is_call_reference(*kind)) {
                     reference.fallthrough = next;
                 }
-                if (!branch_to_fallthrough) {
-                    static_cast<void>(add_reference(std::move(reference)));
-                }
+                // Ghidra records the explicit conditional flow edge even when its target is also the sequential
+                // fall-through address; the separate native FALL_THROUGH relation remains available for body logic.
+                static_cast<void>(add_reference(std::move(reference)));
             }
             const auto next = checked_add(address, inserted_instruction->second.instruction.length);
             if (inserted_instruction->second.instruction.flow.has_fallthrough && next && can_disassemble(*next)) {
@@ -4691,42 +5098,68 @@ public:
         // An import-address-table slot names an external function but contains no local instruction stream. Ghidra
         // keeps IAT jump wrappers as ordinary local functions, so their creation must not recurse into the slot.
         const bool thunk_target_is_import = thunk_target && is_external_iat_address(*thunk_target);
-        if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
-            // CreateThunkFunctionCmd.getReferencedFunction() only recursively creates a local target when its
-            // instruction is already present in Listing; it does not disassemble an undecoded jump destination.
-            // Preserve that decision boundary so the ordinary wrapper fallback is not promoted into a thunk merely
-            // because the native context can decode more code on demand.
+        if (thunk_target && *thunk_target != entry) {
+            // CreateFunctionCmd.applyTo() first follows the candidate body and subtracts overlapping owners. Only
+            // after those body changes does its createFunction() path call resolveThunk(), which may recursively
+            // create the referenced function. Prepare and publish that same ownership transition before recursing;
+            // otherwise a nested thunk can see its leaf target still owned and silently become an ordinary function.
             const bool target_instruction_was_decoded = instructions_.contains(*thunk_target);
-            const Function* target_owner = function_containing(*thunk_target);
-            bool candidate_releases_owned_target = target_owner == nullptr;
-            std::vector<FunctionBodyInstructionIterator> candidate_body;
+            const Function* target_owner_before_carve = function_containing(*thunk_target);
+            std::vector<FunctionBodyInstructionIterator> candidate_body =
+                follow_function_body(*this, entry, work_item_index, work_item_total,
+                                     producer == "Shared Return Calls");
             std::optional<Address> candidate_carve_end;
-            if (target_owner != nullptr && target_instruction_was_decoded) {
-                // New-function creation in Ghidra computes its full body and subtracts overlapping owners before
-                // CreateThunkFunctionCmd resolves this target. Reproduce that order only when the wrapper's body
-                // reaches the target and Ghidra's directional carve interval would remove the target from its owner.
-                candidate_body = follow_function_body(*this, entry, work_item_index, work_item_total,
-                                                     producer == "Shared Return Calls");
-                if (!candidate_body.empty() &&
-                    std::ranges::any_of(candidate_body, [thunk_target](FunctionBodyInstructionIterator instruction) {
-                        return instruction->first == *thunk_target;
-                    })) {
-                    const auto last_instruction = candidate_body.back();
-                    const auto candidate_end = instruction_end(last_instruction->first,
-                                                               last_instruction->second.instruction.length);
-                    candidate_carve_end = target_owner->entry < entry
-                                              ? candidate_end
-                                              : target_owner->entry == 0U
-                                                    ? std::nullopt
-                                                    : std::optional<Address>{target_owner->entry - 1U};
-                    candidate_releases_owned_target = candidate_carve_end && entry <= *thunk_target &&
-                                                       *thunk_target <= *candidate_carve_end;
+            bool candidate_body_committed_before_thunk = false;
+            if (!candidate_body.empty()) {
+                std::vector<Address> candidate_starts;
+                candidate_starts.reserve(candidate_body.size());
+                for (const FunctionBodyInstructionIterator instruction : candidate_body) {
+                    candidate_starts.push_back(instruction->first);
+                }
+                auto candidate_ranges = build_body_ranges(*this, candidate_starts);
+                auto owner_edits = plan_rebuilt_function_body_overlap_edits(entry, candidate_ranges);
+                if (body_ranges_contain_instruction(*this, candidate_ranges, entry)) {
+                    for (auto& edit : owner_edits) {
+                        auto& owner = functions_.at(edit.entry);
+                        remove_function_body_extension_targets(owner);
+                        assign_body_from_starts(*this, owner, std::move(edit.instruction_starts));
+                        add_function_body_extension_targets(owner);
+                        if (edit.old_pages != edit.new_pages) {
+                            remove_function_body_index(edit.entry, edit.old_pages);
+                            add_function_body_index(edit.entry, edit.new_pages);
+                        } else {
+                            update_function_body_page_overlap_cache(std::addressof(functions_.at(edit.entry)),
+                                                                    edit.new_pages, true);
+                        }
+                    }
+                    // Java's ProgramChangeRecord for the displaced owner precedes the recursively-created target's
+                    // symbols/functions. Publish the same callback boundary before entering the nested command.
+                    for (const auto& edit : owner_edits) {
+                        emit(EventKind::function_body_changed, edit.entry);
+                    }
+                    candidate_body_committed_before_thunk = true;
                 }
             }
+            if (target_owner_before_carve != nullptr && !candidate_body.empty() &&
+                std::ranges::any_of(candidate_body, [thunk_target](FunctionBodyInstructionIterator instruction) {
+                    return instruction->first == *thunk_target;
+                })) {
+                const auto last_instruction = candidate_body.back();
+                const auto candidate_end = instruction_end(last_instruction->first,
+                                                           last_instruction->second.instruction.length);
+                candidate_carve_end = target_owner_before_carve->entry < entry
+                                          ? candidate_end
+                                          : target_owner_before_carve->entry == 0U
+                                                ? std::nullopt
+                                                : std::optional<Address>{target_owner_before_carve->entry - 1U};
+            }
+
+            // A local target is recursively created only when its instruction was already decoded and the outer
+            // CreateFunctionCmd body carve has actually released it from any prior owner.
+            const Function* target_owner = function_containing(*thunk_target);
+            const bool candidate_releases_owned_target = target_owner == nullptr;
             if (!functions_.contains(*thunk_target) && target_instruction_was_decoded &&
-                candidate_releases_owned_target) {
-                // Only the existing-function fix-up path supplies this chain in Ghidra; ordinary function creation
-                // keeps its historical recursive behavior without imposing a new body exclusion.
+                candidate_body_committed_before_thunk && candidate_releases_owned_target && !thunk_target_is_import) {
                 if (!referring_thunk_addresses.empty() &&
                     std::ranges::find(referring_thunk_addresses, entry) == referring_thunk_addresses.end()) {
                     referring_thunk_addresses.push_back(entry);
@@ -4737,7 +5170,7 @@ public:
                                                        "thunk_target_function_creation_failed", *thunk_target);
                     return false;
                 }
-            } else if (!functions_.contains(*thunk_target)) {
+            } else if (!functions_.contains(*thunk_target) && !thunk_target_is_import) {
                 const std::string_view deferred_reason =
                     !target_instruction_was_decoded
                         ? "thunk_target_instruction_not_decoded_at_creation"
@@ -5276,6 +5709,12 @@ public:
                                                         true);
             }
         }
+        // Ghidra's CreateFunctionCmd.subtractBodyFromExisting() calls Function.setBody() before
+        // Listing.createFunction(). Publish the same owner-body callbacks before the candidate's symbol/function
+        // events so downstream analyzers observe the same mutation order.
+        for (const auto& edit : planned_body_edits) {
+            emit(EventKind::function_body_changed, edit.entry);
+        }
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
         if (!name.empty()) {
@@ -5326,21 +5765,39 @@ public:
         function_entry_index_.emplace(entry, &inserted_function->second);
         add_function_body_index(entry, function_body_index_pages(functions_.at(entry)));
         add_function_body_extension_targets(inserted_function->second);
-        // FunctionManagerDB.createFunction() promotes/removes the dynamic label, creates the function symbol, then
-        // publishes SYMBOL_RENAMED after creating every thunk record, even when an explicit wrapper label keeps the
-        // same display name, before publishing FUNCTION_ADDED. Preserve this callback contract for the scheduler.
-        emit(EventKind::symbol_added, entry, true);
+        // FunctionManagerDB.createFunction() only publishes SYMBOL_REMOVED when createMemoryFunctionSymbol() finds a
+        // primary label to promote/delete (or a dynamic primary created by incoming references). Do not fabricate a
+        // removal event for an unreferenced address with no primary label; this distinction is visible in Ghidra's
+        // ProgramChangeRecord stream even though the final Function symbol is present in either case.
+        const auto primary_symbol = std::ranges::find_if(symbols_, [entry](const SymbolRecord& symbol) {
+            return symbol.address == entry && symbol.primary;
+        });
+        const auto matching_symbol = std::ranges::find_if(symbols_, [entry, &name](const SymbolRecord& symbol) {
+            return symbol.address == entry && symbol.demangled_name == name;
+        });
+        bool matching_export_symbol = false;
+        if (const auto exported = exported_function_name_indices_.find(entry);
+            exported != exported_function_name_indices_.end()) {
+            const auto& export_symbol = image_.exported_symbols()[exported->second];
+            const std::string export_name =
+                export_symbol.name.value_or("Ordinal_" + std::to_string(export_symbol.ordinal));
+            matching_export_symbol = export_name == name;
+        }
+        const auto* incoming_symbols = reference_indices_to(entry);
+        const bool dynamic_primary_symbol = incoming_symbols != nullptr && !incoming_symbols->empty();
+        const bool symbol_will_be_removed = name_source == SymbolSource::default_source
+                                                ? primary_symbol != symbols_.end() || dynamic_primary_symbol
+                                                : matching_symbol != symbols_.end() || matching_export_symbol ||
+                                                      dynamic_primary_symbol;
+        if (symbol_will_be_removed) {
+            emit(EventKind::symbol_added, entry, true);
+        }
+        // The new function symbol is published after any old-primary removal and before FUNCTION_ADDED.
         emit(EventKind::symbol_added, entry);
         if (thunk_record_created) {
             emit(EventKind::function_name_changed, entry);
         }
         emit(EventKind::function_added, entry);
-        for (const auto& edit : planned_body_edits) {
-            // CreateFunctionCmd records the already-carved body change; rebuilding from flow could reclaim shared
-            // interior code that now belongs to the newly created function. FUNCTION_BODY_CHANGED is the Ghidra
-            // program-change callback for this edit; a separate FUNCTION_CHANGED record is not emitted for a body.
-            emit(EventKind::function_body_changed, edit.entry);
-        }
         // `discovered` already supplied the flow walk, while `new_starts` survived exact overlap carving. Build only
         // the two CFG views here; following flow again would repeat the expensive scan and could reclaim carved bytes.
         if (!is_one_byte_overlap_placeholder) {
@@ -5580,14 +6037,15 @@ public:
             if (thunk_state_changed || thunk_name_changed) {
                 emit(EventKind::function_changed, entry);
             }
+            for (const auto& edit : planned_owner_edits) {
+                // Ghidra's fixupFunctionBody() handles an overlapping setBody() by calling subtractBodyFromExisting()
+                // first; those displaced-owner FUNCTION_BODY_CHANGED records precede the candidate's setBody record.
+                emit(EventKind::function_body_changed, edit.entry);
+            }
             if (body_changed) {
                 // Ghidra's AutoAnalysisManager routes FUNCTION_BODY_CHANGED to function analyzers separately from
                 // signature and modifier notifications; keep that scheduler scope explicit in the native model.
                 emit(EventKind::function_body_changed, entry);
-            }
-            for (const auto& edit : planned_owner_edits) {
-                // Publish owner changes only after both the carved owners and rebuilt candidate have committed.
-                emit(EventKind::function_body_changed, edit.entry);
             }
             mutation.finish("applied");
         } else {
@@ -7284,6 +7742,81 @@ public:
                 pending_reference_indices_by_source_[reference.source].push_back(reference_index);
             }
         }
+        // ClearFlowAndRepairCmd invokes repairFlowsInto() only after ClearCmd has removed outgoing references from
+        // the cleared code. Inspect the actual removed CodeUnit byte ranges against that post-clear reference state;
+        // the earlier forward-flow walk alone can omit a DATA source when a code unit is cleared through a different
+        // block path (for example, a `.pdata` BeginAddress reference into a callee entry).
+        std::set<Address> data_reference_sources_to_reanalyze;
+        for (const auto& [range_start, range_end] : removed_code_ranges) {
+            for (Address destination = range_start;; ++destination) {
+                if (const auto* incoming = reference_indices_to(destination); incoming != nullptr) {
+                    const Reference* first_data_reference{};
+                    bool has_flow_reference{};
+                    std::string traced_incoming_references;
+                    const bool trace_incoming_references = is_diagnostic_trace_address(destination);
+                    for (const std::size_t reference_index : *incoming) {
+                        const Reference& reference = references_[reference_index];
+                        const bool flow_reference = is_call_reference(reference.kind) ||
+                                                    is_flow_reference(reference.kind) ||
+                                                    reference.kind == ReferenceKind::fallthrough;
+                        if (trace_incoming_references) {
+                            if (!traced_incoming_references.empty()) {
+                                traced_incoming_references.push_back(';');
+                            }
+                            const std::string_view reference_kind = [&]() -> std::string_view {
+                                switch (reference.kind) {
+                                case ReferenceKind::fallthrough: return "FALLTHROUGH";
+                                case ReferenceKind::conditional_jump: return "CONDITIONAL_JUMP";
+                                case ReferenceKind::unconditional_jump: return "UNCONDITIONAL_JUMP";
+                                case ReferenceKind::conditional_call: return "CONDITIONAL_CALL";
+                                case ReferenceKind::unconditional_call: return "UNCONDITIONAL_CALL";
+                                case ReferenceKind::computed_jump: return "COMPUTED_JUMP";
+                                case ReferenceKind::computed_call: return "COMPUTED_CALL";
+                                case ReferenceKind::data: return "DATA";
+                                case ReferenceKind::scalar: return "SCALAR";
+                                case ReferenceKind::stack: return "STACK";
+                                case ReferenceKind::external: return "EXTERNAL";
+                                case ReferenceKind::parameter: return "PARAMETER";
+                                case ReferenceKind::indirection: return "INDIRECTION";
+                                }
+                                return "UNKNOWN";
+                            }();
+                            traced_incoming_references +=
+                                std::format("0x{:X}->0x{:X}:{}:flow={}", reference.source,
+                                            reference.target, reference_kind,
+                                            flow_reference ? "true" : "false");
+                        }
+                        if (flow_reference) {
+                            // A surviving flow edge makes Ghidra redisassemble this destination instead of replaying
+                            // its data-reference source. Outgoing edges from removed code are already absent here.
+                            has_flow_reference = true;
+                            break;
+                        }
+                        if (first_data_reference == nullptr) {
+                            first_data_reference = &reference;
+                        }
+                    }
+                    if (trace_incoming_references) {
+                        const FunctionCandidateDecisionFacts facts{
+                            {"destination", std::format("0x{:X}", destination)},
+                            {"incoming_reference_count", std::to_string(incoming->size())},
+                            {"incoming_references", std::move(traced_incoming_references)},
+                            {"flow_reference_suppressed_data", has_flow_reference ? "true" : "false"},
+                            {"selected_data_source", first_data_reference == nullptr
+                                                          ? std::string{}
+                                                          : std::format("0x{:X}", first_data_reference->source)},
+                        };
+                        report_analyzer_diagnostic("no_return_flow_repair_cleared_references", facts);
+                    }
+                    if (!has_flow_reference && first_data_reference != nullptr) {
+                        data_reference_sources_to_reanalyze.insert(first_data_reference->source);
+                    }
+                }
+                if (destination == range_end) {
+                    break;
+                }
+            }
+        }
         if (instruction_overlap_index_built_) {
             instruction_ranges_by_page_.clear();
             instruction_overlap_index_built_ = false;
@@ -7303,6 +7836,10 @@ public:
         }
         for (const auto& [address, end] : removed_code_ranges) {
             emit(EventKind::code_added, address, true, std::nullopt, false, nullptr, end);
+        }
+        for (const Address source : data_reference_sources_to_reanalyze) {
+            // Match ClearFlowAndRepairCmd.codeDefined(dataRefSet) after the cleared Listing ranges are committed.
+            notify_no_return_flow_reanalysis_source(source);
         }
         for (const Address entry : affected_functions) {
             if (removable_instructions.contains(entry)) {
@@ -7487,7 +8024,14 @@ public:
         functions_.erase(function);
         function_entry_index_.erase(entry);
         queue_function_body_repairs(entry);
-        emit(EventKind::function_changed, entry, true);
+        // Ghidra dispatches FunctionAnalyzer.removed() through FUNCTION_REMOVED, which is
+        // represented by the native scheduler's function_added event kind plus removed=true.
+        // FUNCTION_CHANGED is reserved for changes to an existing function's attributes.
+        emit(EventKind::function_added, entry, true);
+        if (removed.name_source == SymbolSource::default_source) {
+            // FunctionDB deletes the autogenerated primary symbol along with a default function.
+            emit(EventKind::symbol_added, entry, true);
+        }
         repair_pending_function_bodies();
         mutation.finish("applied");
         return true;

@@ -34,6 +34,26 @@ PUBLIC shared_return_later_owner_thunk_target
 shared_return_later_owner_thunk_target PROC
     ret
 shared_return_later_owner_thunk_target ENDP
+
+; An outer function-flow walk reaches a forward thunk whose target is backward from that thunk. Ghidra first carves
+; the complete outer body out of this owner, then resolves the nested thunk chain. This catches early recursion that
+; tries to create the inner target before the outer body has released it.
+PUBLIC shared_return_nested_thunk_owner
+shared_return_nested_thunk_owner PROC
+    mov eax, ecx
+
+PUBLIC shared_return_nested_thunk_outer
+shared_return_nested_thunk_outer LABEL BYTE
+    jmp NEAR PTR shared_return_nested_thunk_inner
+
+PUBLIC shared_return_nested_thunk_target
+shared_return_nested_thunk_target LABEL BYTE
+    ret
+
+PUBLIC shared_return_nested_thunk_inner
+shared_return_nested_thunk_inner LABEL BYTE
+    jmp NEAR PTR shared_return_nested_thunk_target
+shared_return_nested_thunk_owner ENDP
 owned_forward_thunk ENDS
 
 END
