@@ -1,57 +1,42 @@
-# Direct Low P-Code Decompiler Report
+# DirectLowPcodeWideTypedRegisterLocalNarrowReturn
 
-> Hand-authored Low P-Code records bypass processor decoding and run through the native decompiler. This report preserves the operation input, control-flow structure, analyzed SSA graph, injected ABI/type inputs, and emitted C for human inspection.
-
-- **Function case:** `DirectLowPcodeWideTypedRegisterLocalNarrowReturn`
-- **Input format:** direct Low P-Code provider records; Sleigh is bypassed
-- **Normalization:** UTF-8 text, LF line endings, trailing line whitespace removed
-- **Native addresses:** process-owned object offsets are canonicalized; provider source addresses and Low P-Code values remain exact
-- **Native High P-Code and data-flow text:** dump rows are sorted for stable comparison; the structured graph and operation inventory retain their native sequence IDs
-- **Graphs:** Mermaid flowcharts are embedded in this Markdown document
-
-## DirectLowPcodeWideTypedRegisterLocalNarrowReturn
+## Overview
 
 > A selected uint64 register local narrows explicitly at an int32 function return.
 
-### Overview
-
 | Fact | Value |
 | --- | --- |
-| Function | `DirectLowPcodeWideTypedRegisterLocalNarrowReturn` |
 | Entry | `0x0000000000004070` |
 | Function interval (end exclusive) | `[0x0000000000004070, 0x0000000000004072)` |
 | Input size | 2 P-Code operations |
-| Provider source records | 2 |
-| Direct Low P-Code operations | 2 |
-| Native SSA operations / Varnodes | 2 / 3 |
-| CFG blocks | 1 |
-| Input context | Direct generic 64-bit P-Code provider; Sleigh was bypassed |
-| C output size | 125 characters |
+| Input operations / provider records | 2 / 2 |
+| Native SSA operations / varnodes | 2 / 3 |
+| Input mode | Direct generic 64-bit P-Code provider; Sleigh was bypassed |
 
-### INPUT
+## Exact function bytes
 
-#### Provider-supplied operation program
+<details>
+<summary>Show exact input bytes</summary>
 
-- **Input provider:** direct `PcodeProvider`; no SLEIGH language or machine bytes are involved
-- **Function entry:** `0x0000000000004070`
-- **Function interval (end exclusive):** `[0x0000000000004070, 0x0000000000004072)`
-- **Provider context:** Direct generic 64-bit P-Code provider; Sleigh was bypassed
+_Not applicable: this fixture supplies Low P-Code directly and has no machine-code byte image._
 
-### Direct Low P-Code listing
+</details>
 
-Each record below is submitted as canonical domain P-Code; no processor decoder translates it.
+## Decompiler input
 
-#### Source address `0x0000000000004070`
+<details>
+<summary>Show symbols, signature, variables, types, and decoder context</summary>
 
-```text
-registers:0x0000000000000000:4 = CALL(program:0x0000000000004080:8)
-```
+- **Input mode:** hand-authored Low P-Code provider; Sleigh bypassed
+- **Entry:** `0x0000000000004070`
+- **Function end (exclusive):** `0x0000000000004072`
+- **Context:** Direct generic 64-bit P-Code provider; Sleigh was bypassed
 
-#### Source address `0x0000000000004071`
+### Input symbols
 
-```text
-RETURN(const:0x0000000000000000:8)
-```
+| Address | Name | Namespace | Kind | Type / size | Attributes |
+| --- | --- | --- | --- | --- | --- |
+| `0x0000000000004080` | update_entity | _global_ | function | _unspecified_ | _none_ |
 
 ### Function prototype
 
@@ -79,120 +64,36 @@ The table expands types referenced by the injected prototype and local-variable 
 | int32 | 4 bytes | signed integer | true | _no additional definition_ |
 | uint64_t | 8 bytes | unsigned integer | false | _no additional definition_ |
 
-## Low P-Code (direct provider input)
+</details>
 
-This is the canonical provider input before native high-level analysis.
+## Low P-Code + ASM
 
-```text
-0
-Basic Block 0 0x00004070-0x00004071
-0x00004070:0:	RRET:4(0x00004070:0) = call fupdate_entity(free)
-0x00004071:1:	return(#0x0)
-```
+Each instruction expands to its decoded ASM and corresponding readable Low P-Code.
 
-## Control-Flow Graph
+<details>
+<summary>Show 2 instructions and 2 Low P-Code operations</summary>
 
-### Control-flow graph
+No machine bytes or decoded ASM were supplied; the direct provider operations are shown as input.
 
-The diagram groups direct Low P-Code source records into basic blocks and uses supplied flow facts. Calls remain instruction-level facts; unresolved indirect branches are called out in the block table.
+### Direct Low P-Code listing
 
-```mermaid
-flowchart TD
-  bb_0["B0 · 0x0000000000004070–0x0000000000004071 · 2 instructions&lt;br/&gt;LOW_PCODE RETURN"]
-  classDef basic fill:#e8f1ff,stroke:#315a8a,color:#172b4d
-  classDef exit fill:#e9f7ef,stroke:#2e7d52,color:#153b2b
-  class bb_0 basic
-```
+Each record below is submitted as canonical domain P-Code; no processor decoder translates it.
 
-| Block | Address range | Instructions | Terminator | Successors |
-| ---: | --- | ---: | --- | --- |
-| B0 | `0x0000000000004070–0x0000000000004071` | 2 | `LOW_PCODE RETURN` | _none / function exit_ |
-
-#### Native structured control-flow view
+#### Source address `0x0000000000004070`
 
 ```text
-0
-  Basic Block 0 0x00004070-0x00004071
+registers_0x0:4 = CALL(program_0x4080:8)
 ```
 
-## High P-Code (native SSA analysis)
-
-The SSA graph below uses the structured operation and Varnode provenance captured from the native analysis. The full native Varnode inventory follows as text.
-
-#### Native High Control-Flow Graph
-
-This is the transformed native graph that owns SSA operations. It is reported separately from the decoded machine CFG above because block boundaries and edge order can differ.
-
-```mermaid
-flowchart TD
-  high_block_0["High block 0 · 0x0000000000004070"]
-```
-
-#### High CFG block inventory
-
-| Block | Address space | Entry address |
-| ---: | --- | --- |
-| 0 | `program` | `0x0000000000004070` |
-
-#### High CFG edge inventory
-
-| Source | Target | Outgoing slot | Incoming slot | Native flags |
-| ---: | ---: | ---: | ---: | --- |
-| _none_ |  |  |  |  |
-
-### High P-Code SSA graph
-
-Each operation is connected to its input and output Varnode. Node IDs are the native per-result creation/sequence IDs; addresses identify the source instruction.
-
-```mermaid
-flowchart LR
-  vn_2["v2 · fspec:native_object_1 · 8 bytes"]
-  vn_3["v3 · const:0x0000000000000000 · 8 bytes"]
-  vn_5["v5 · registers:0x0000000000000000 · 4 bytes · lol"]
-  op_0{"op 0 · call · 0x0000000000004070"}
-  vn_2 -->|in 0| op_0
-  op_0 -->|out| vn_5
-  op_1{"op 1 · return · 0x0000000000004071"}
-  vn_3 -->|in 0| op_1
-  vn_5 -->|in 1| op_1
-  classDef varnode fill:#fff5df,stroke:#9a6b17,color:#3f2d08
-  classDef operation fill:#e9e2ff,stroke:#5b48a3,color:#241c4e
-  class vn_2 varnode
-  class vn_3 varnode
-  class vn_5 varnode
-  class op_0 operation
-  class op_1 operation
-```
-
-- **Operations:** 2
-- **Varnodes:** 3
-
-#### Operation inventory
-
-| Sequence | Origin address | Opcode | Parent block | Inputs / phi predecessor edges | Output |
-| ---: | --- | --- | ---: | --- | --- |
-| 0 | `0x0000000000004070` | `call` | 0 | v2 | v5 |
-| 1 | `0x0000000000004071` | `return` | 0 | v3, v5 | _none_ |
-
-#### Varnode inventory
-
-| Varnode | Storage | Width | High variable | Defining operation |
-| ---: | --- | ---: | --- | ---: |
-| v2 | `fspec:native_object_1` | 8 bytes | _temporary / unnamed_ | _input / undefined_ |
-| v3 | `const:0x0000000000000000` | 8 bytes | _temporary / unnamed_ | _input / undefined_ |
-| v5 | `registers:0x0000000000000000` | 4 bytes | lol | 0 |
-
-#### Native High P-Code listing
+#### Source address `0x0000000000004071`
 
 ```text
-int32 = RRET:4(0x00004070:0) mapped nlock (consumed=0xffffffff) (internal=<native-object-address>) (create=0x5)
-xunknown8 = #0x0 (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x3)
-xunknown8 = fupdate_entity(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x2)
+RETURN(0x0:8)
 ```
+
+</details>
 
 ## Decompiled C
-
-The following C text is the complete output of the native C printer for this fixture.
 
 ```c
 
@@ -206,60 +107,42 @@ int32 generic_lowpcode_cc update_entity_pointer(void)
 }
 ```
 
-## Additional analysis artifacts
+## High P-Code SSA graph
 
-### Local range / native C-AST view
+Operation nodes include sequence, opcode, source address, and block; varnode nodes include storage, width, and high-variable name. Edges show input slots and phi predecessor routing.
 
-```text
-stack: 0-7fffffff
-stack: ffffffff80000000-ffffffffffffffff
+<details>
+<summary>Show Mermaid SSA graph</summary>
+
+```mermaid
+flowchart LR
+  vn_2["v2 · fspec:native_object_1 · 8 bytes"]
+  vn_3["v3 · 0x0 · 8 bytes"]
+  vn_5["v5 · registers:0x0 · 4 bytes · lol"]
+  op_0{"op 0 · call · 0x0000000000004070 · calls update_entity · block 0"}
+  vn_2 -->|"in 0"| op_0
+  op_0 -->|out| vn_5
+  op_1{"op 1 · return · 0x0000000000004071 · block 0"}
+  vn_3 -->|"in 0"| op_1
+  vn_5 -->|"in 1"| op_1
+  classDef varnode fill:#fff5df,stroke:#9a6b17,color:#3f2d08
+  classDef operation fill:#e9e2ff,stroke:#5b48a3,color:#241c4e
+  class vn_2 varnode
+  class vn_3 varnode
+  class vn_5 varnode
+  class op_0 operation
+  class op_1 operation
 ```
 
-### Native data-flow view
+</details>
 
-The complete native data-flow dump supplements the structured SSA graph above.
+## Raw clang markup
 
-```text
-int32 = RRET:4(0x00004070:0) mapped nlock (consumed=0xffffffff) (internal=<native-object-address>) (create=0x5)
-xunknown8 = #0x0 (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x3)
-xunknown8 = fupdate_entity(free) (consumed=0xffffffffffffffff) (internal=<native-object-address>) (create=0x2)
-```
+<details>
+<summary>Show original XML markup</summary>
 
-### Native signature-analysis summary
+_No raw Clang markup was returned._
 
-| Fact | Value |
-| --- | --- |
-| Feature hashes | 0 |
-| Overall feature hash | `0x0000000000000000` |
-| Direct call targets | _none_ |
-| Contains unimplemented behavior | no |
-| Contains bad data | no |
-
-#### Individual signature feature hashes
-
-| Index | Hash |
-| ---: | --- |
-| _none_ |  |
-
-### Cross-representation provenance
-
-| Machine address | Instruction length | P-Code operation IDs | C markup node IDs |
-| --- | ---: | --- | --- |
-| _provenance capture unavailable_ |  |  |  |
-
-#### Debug instruction-to-C anchors
-
-These debugger-oriented mappings associate each instruction with one source-line anchor; they are separate from the exact native Clang/P-Code provenance above.
-
-| Machine address | Instruction length | C markup anchor | Mapping kind |
-| --- | ---: | ---: | --- |
-| _debug mapping unavailable_ |  |  |  |
-
-#### Clang markup nodes
-
-| Node | Parent | Statement | Element | Content | Selectable | Primary operation | Operation refs | Varnode | Field offset | Originating machine addresses |
-| ---: | ---: | ---: | --- | --- | --- | ---: | --- | ---: | ---: | --- |
-| _none_ |  |  |  |  |  |  |  |  |  |  |
+</details>
 
 ---
-

@@ -806,6 +806,12 @@ TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
         output.write(original_snapshot.data(), static_cast<std::streamsize>(original_snapshot.size()));
         ASSERT_TRUE(output.good());
     }
+    const auto sentinel_write_time = std::filesystem::file_time_type::clock::now() - std::chrono::hours{24};
+    std::error_code timestamp_error;
+    std::filesystem::last_write_time(snapshot_path, sentinel_write_time, timestamp_error);
+    ASSERT_FALSE(timestamp_error) << "Unable to set snapshot timestamp: " << timestamp_error.message();
+    const auto original_write_time = std::filesystem::last_write_time(snapshot_path, timestamp_error);
+    ASSERT_FALSE(timestamp_error) << "Unable to inspect snapshot timestamp: " << timestamp_error.message();
 
     const auto result = recode::tests::report_snapshots::verify_or_rewrite(
         generated_path, snapshot_path, "alpha\nbeta\n");
@@ -818,6 +824,10 @@ TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
         const std::string preserved{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
         EXPECT_EQ(preserved, original_snapshot);
     }
+    const auto preserved_write_time = std::filesystem::last_write_time(snapshot_path, timestamp_error);
+    EXPECT_FALSE(timestamp_error) << "Unable to inspect snapshot timestamp: " << timestamp_error.message();
+    EXPECT_EQ(preserved_write_time, original_write_time)
+        << "An equivalent snapshot should not be opened or rewritten";
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);
@@ -1230,7 +1240,15 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 constexpr std::string_view failed_dispatch_warning{
                     "Could not recover jumptable at 0x000140005e14"};
                 EXPECT_EQ(markdown.find(failed_dispatch_warning), std::string_view::npos) << markdown;
-                saw_recovered_memset_dispatch = markdown.find(failed_dispatch_warning) == std::string_view::npos;
+                constexpr std::string_view missing_flow_warning{
+                    "Function flow out of bounds: r0x000140005fc8"};
+                EXPECT_NE(markdown.find("switch(uVar4)"), std::string_view::npos) << markdown;
+                EXPECT_NE(markdown.find("paxVar3[-8] + uVar5"), std::string_view::npos) << markdown;
+                EXPECT_EQ(markdown.find(missing_flow_warning), std::string_view::npos) << markdown;
+                EXPECT_EQ(markdown.find("::re::halt_missing()"), std::string_view::npos) << markdown;
+                saw_recovered_memset_dispatch = markdown.find(failed_dispatch_warning) == std::string_view::npos &&
+                                                markdown.find(missing_flow_warning) == std::string_view::npos &&
+                                                markdown.find("::re::halt_missing()") == std::string_view::npos;
             }
             if (report_name == "overloaded_sum_float") {
                 const auto decompiled_c = markdown.find("## Decompiled C\n");
@@ -1292,7 +1310,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     EXPECT_TRUE(saw_exception_what_report)
         << "The std::exception::what report must keep its unknown-exception literal";
     EXPECT_TRUE(saw_recovered_memset_dispatch)
-        << "The memset dispatch at 0x140005e14 must not retain the failed-jumptable warning";
+        << "The memset report must recover both the 0x140005e14 jump table and the 0x140005fc8 case blocks";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},
