@@ -285,7 +285,7 @@ public:
             for (std::size_t index{}; index < width; ++index) {
                 if (index != 0U)
                     initializer += ", ";
-                initializer += "::std::byte{0x" + hexadecimal_literal(snapshot.bytes[offset + index]) + "}";
+                initializer += "0x" + hexadecimal_literal(snapshot.bytes[offset + index]) + "U";
             }
             initializer += "}}";
             return initializer;
@@ -462,10 +462,15 @@ public:
                     add_diagnostic(output, "Pointer type " + type.id + " is wider than 64 bits");
                     return std::nullopt;
                 }
-                const bool is_pointer_storage = pointer_width != snapshot.pointer_size;
+                const bool non_native_pointer_width = pointer_width != snapshot.pointer_size;
                 const auto raw_value = read_unsigned(offset, pointer_width);
                 if (!raw_value)
                     return std::nullopt;
+                if (non_native_pointer_width) {
+                    if (pointer_width == 1U || pointer_width == 2U || pointer_width == 4U || pointer_width == 8U)
+                        return "static_cast<" + type_name(type.id) + ">(" + unsigned_literal(*raw_value) + ")";
+                    return byte_storage_initializer(offset, pointer_width);
+                }
                 if (offset > std::numeric_limits<std::uint32_t>::max()) {
                     add_diagnostic(output, "Pointer slot offset exceeds the reference index width");
                     return std::nullopt;
@@ -475,15 +480,11 @@ public:
                     if (target != pointer_targets.end())
                         add_diagnostic(output, "Pointer bytes are null but reference evidence names a target at offset " +
                                                    std::to_string(offset));
-                    return is_pointer_storage ? byte_storage_initializer(offset, pointer_width)
-                                              : std::string{"nullptr"};
+                    return std::string{"nullptr"};
                 }
                 if (target == pointer_targets.end()) {
-                    if (!is_pointer_storage)
-                        add_diagnostic(output, "Non-null pointer at offset " + std::to_string(offset) +
-                                                   " in global " + global.id + " has no resolved project target");
-                    if (is_pointer_storage)
-                        return byte_storage_initializer(offset, pointer_width);
+                    add_diagnostic(output, "Non-null pointer at offset " + std::to_string(offset) +
+                                               " in global " + global.id + " has no resolved project target");
                     const auto spelling = type_name(type.id);
                     return "reinterpret_cast<" + spelling + ">(std::uintptr_t{0x" +
                            hexadecimal_literal(*raw_value) + "ULL})";
@@ -507,8 +508,6 @@ public:
                                    (*raw_value != *adjusted_target && !matches_image_relative_target))) {
                     add_diagnostic(output, "Pointer bytes and reference destination disagree at offset " +
                                                std::to_string(offset) + " in global " + global.id);
-                    if (is_pointer_storage)
-                        return byte_storage_initializer(offset, pointer_width);
                     return "reinterpret_cast<" + type_name(type.id) + ">(std::uintptr_t{0x" +
                            hexadecimal_literal(*raw_value) + "ULL})";
                 }
@@ -519,10 +518,6 @@ public:
                     declaration_headers.emplace(resolved.declaration_header_path);
                 if (!resolved.target_id.empty())
                     dependency_entities.emplace(resolved.target_kind, resolved.target_id);
-                // Width-mismatched pointers render as layout-only pointer_storage wrappers. Preserve the
-                // reference's source dependency above, but initialize the wrapper with the captured encoding.
-                if (is_pointer_storage)
-                    return byte_storage_initializer(offset, pointer_width);
                 const auto expression = resolved.target_expression.starts_with("::")
                                             ? resolved.target_expression
                                             : "::" + resolved.target_expression;

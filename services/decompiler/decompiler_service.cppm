@@ -4655,6 +4655,15 @@ private:
         if (!active.insert(type.id).second)
             return qualified_name(type);
         if (type.kind == core::DataTypeKind::pointer) {
+            if (type.size != 0U && pointer_size_ != 0U && type.size != pointer_size_) {
+                // A provider spelling such as `void_t*` does not carry the stored pointer width. Keep a
+                // non-native-width descriptor distinct so the native type resolver cannot alias it to the
+                // architecture's ordinary pointer type. The native decompiler then installs the pointer using
+                // the descriptor's stored width.
+                const auto result = qualified_name(type).empty() ? type.id : qualified_name(type);
+                active.erase(type.id);
+                return result;
+            }
             const auto target = source_name(type.element_type, active);
             active.erase(type.id);
             return target + "*";
@@ -4710,6 +4719,18 @@ private:
         result.size = source.size;
         result.alignment = source.alignment;
         result.kind = type_kind(source.kind);
+        if (source.kind == core::DataTypeKind::pointer && source.size != 0U && pointer_size_ != 0U &&
+            source.size != pointer_size_) {
+            // Keep the descriptor's pointer kind and stored width. A 32-bit encoded pointer in a 64-bit program
+            // is still four bytes in a structure; flattening it to `void*` loses that width during name lookup.
+            telemetry::Span width_span{"decompiler.provider.pointer_storage_width",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                       "decompiler"};
+            width_span.attribute("recode.type.id", source.id);
+            width_span.attribute("recode.type.name", result.name);
+            width_span.attribute("recode.type.storage_width", static_cast<std::int64_t>(source.size));
+            width_span.attribute("recode.type.native_pointer_width", static_cast<std::int64_t>(pointer_size_));
+        }
         if (source.kind == core::DataTypeKind::floating_point &&
             (source.size == 4U || source.size == 8U || source.size == 10U || source.size == 16U)) {
             // Native p-code already uses the canonical float4/float8 base types. Reusing those identities keeps a

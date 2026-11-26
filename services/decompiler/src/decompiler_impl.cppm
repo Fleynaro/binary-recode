@@ -4082,7 +4082,12 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                 cache.emplace(name, existing);
                 return apply_type_display_format(types, existing, description.display_format);
             }
-        } else {
+        } else if (description.kind != TypeKind::pointer ||
+                   (existing->getMetatype() == ghidra::TYPE_PTR &&
+                    existing->getSize() == static_cast<ghidra::int4>(
+                        description.size == 0U ? pointer_size : description.size))) {
+            // Preserve native/provider identities for existing nonpointer types and matching-width pointers.
+            // A same-named pointer of a different width must flow through the width check below.
             cache.emplace(name, existing);
             return apply_type_display_format(types, existing, description.display_format);
         }

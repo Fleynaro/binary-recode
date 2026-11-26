@@ -39,6 +39,57 @@ TEST(MasmDataSectionMaterialization, MatchesAbsoluteReferenceOnlyWhenAllPointerB
         data_sections::match_reference_field_encoding(std::span{pointer_bytes}.first(7U), target, image_base, 8U));
 }
 
+TEST(MasmDataSectionMaterialization, AllowsAnchorsForInitializedVirtualDataTails) {
+    const core::AddressSpaceId ram{"ram"};
+    core::MemoryRegion region;
+    region.id = core::EntityId{"memory_bytes:virtual_tail"};
+    region.range = {core::Address{ram, 0x140017c00U}, core::Address{ram, 0x1400189c7U}};
+    region.name = ".data";
+    region.permissions = {true, true, false};
+    region.initialized = true;
+    region.file_backed = false;
+
+    EXPECT_TRUE(data_sections::can_emit_section_address_anchor(region));
+
+    region.initialized = false;
+    EXPECT_FALSE(data_sections::can_emit_section_address_anchor(region));
+    region.initialized = true;
+    region.permissions.executable = true;
+    EXPECT_FALSE(data_sections::can_emit_section_address_anchor(region));
+}
+
+TEST(MasmDataSectionMaterialization, JoinsContiguousFileBackedAndVirtualRegionsInOnePeSection) {
+    const core::AddressSpaceId ram{"ram"};
+    core::MemoryRegion file_data;
+    file_data.id = core::EntityId{"memory_bytes:file_data"};
+    file_data.range = {core::Address{ram, 0x140017000U}, core::Address{ram, 0x140017bffU}};
+    file_data.name = ".data";
+    file_data.permissions = {true, true, false};
+    file_data.initialized = true;
+    file_data.file_backed = true;
+
+    core::MemoryRegion virtual_tail = file_data;
+    virtual_tail.id = core::EntityId{"memory_bytes:virtual_tail"};
+    virtual_tail.range = {core::Address{ram, 0x140017c00U}, core::Address{ram, 0x1400189c7U}};
+    virtual_tail.file_backed = false;
+    const std::array regions{file_data, virtual_tail};
+
+    EXPECT_TRUE(data_sections::share_contiguous_pe_section(
+        regions, core::Address{ram, 0x140017ac0U}, core::Address{ram, 0x140017e60U}));
+
+    auto gap = virtual_tail;
+    gap.range.start.offset += 1U;
+    const std::array discontiguous{file_data, gap};
+    EXPECT_FALSE(data_sections::share_contiguous_pe_section(
+        discontiguous, core::Address{ram, 0x140017ac0U}, core::Address{ram, 0x140017e60U}));
+
+    auto other_section = virtual_tail;
+    other_section.name = ".rdata";
+    const std::array split_sections{file_data, other_section};
+    EXPECT_FALSE(data_sections::share_contiguous_pe_section(
+        split_sections, core::Address{ram, 0x140017ac0U}, core::Address{ram, 0x140017e60U}));
+}
+
 TEST(MasmDataSectionMaterialization, OverlaysGlobalLabelsOnOriginalBytesWithoutChangingLayout) {
     data_sections::Input input;
     input.section_name = ".data";

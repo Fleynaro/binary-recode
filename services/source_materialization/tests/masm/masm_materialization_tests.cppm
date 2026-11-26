@@ -164,7 +164,7 @@ TEST(MasmMaterialization, RedirectsExactGlobalFallbackFromCopiedDataToTheGlobalS
     instruction.references = {{vtable, masm::ReferenceKind::local_data, "vtable fallback",
                                "L_rdata_ram_140003400"}};
     masm::ReadOnlyData fallback{vtable, "L_rdata_ram_140003400", {0U}, 1U};
-    fallback.exact_global_alias_link_name = "?vftable@@3PEAXEA";
+    fallback.global_alias_link_name = "?vftable@@3PEAXEA";
     input.read_only_data.push_back(std::move(fallback));
     masm::ReadOnlyData holder{core::Address{instruction.address.space, 0x140003500U}, "L_rdata_ram_140003500",
                               std::vector<std::uint8_t>(8U), 8U};
@@ -212,8 +212,10 @@ TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressF
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_TRUE(output->compile_ready);
     EXPECT_NE(output->content.find("L_rdata_ram_140003100 LABEL BYTE\n"
+                                   "; Warning: Exact generated global not found; using the nearest generated global plus offset.\n"
                                    "DQ OFFSET ?g_target@@3HA + 04h\n"
                                    "DD IMAGEREL ?target@@YAXXZ\n"
+                                   "; Warning: No generated global was found; using the mapped section start plus offset.\n"
                                    "DD SECTIONREL recode_section_140006000_72616d + 020h\n"
                                    "DB 0A0h,0A1h,0A2h,0A3h,0A4h,0A5h,0A6h,0A7h\n"),
               std::string::npos);
@@ -222,7 +224,7 @@ TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressF
 }
 
 /// Ensures an address field without a linker identity reserves its size as zero rather than retaining stale image bytes.
-TEST(MasmMaterialization, SuppressesUnresolvedCopiedAddressFieldBytes) {
+TEST(MasmMaterialization, RetainsAndDiagnosesUnresolvedCopiedAddressFieldBytes) {
     auto input = mixed_input();
     const core::AddressSpaceId ram{"ram"};
     masm::ReadOnlyData copy{core::Address{ram, 0x140003200U}, "L_rdata_ram_140003200",
@@ -238,9 +240,86 @@ TEST(MasmMaterialization, SuppressesUnresolvedCopiedAddressFieldBytes) {
     ASSERT_TRUE(output) << output.error().message;
     EXPECT_FALSE(output->compile_ready);
     EXPECT_NE(output->content.find("L_rdata_ram_140003200 LABEL BYTE\n"), std::string::npos);
-    EXPECT_NE(output->content.find("DB 8 DUP (0)"), std::string::npos);
-    EXPECT_NE(output->content.find("original address suppressed"), std::string::npos);
-    EXPECT_EQ(output->content.find("DB 0DEh,0ADh,0BEh,0EFh,11h,22h,33h,44h"), std::string::npos);
+    EXPECT_EQ(output->content.find("DB 8 DUP (0)"), std::string::npos);
+    EXPECT_NE(output->content.find("original bytes retained because no symbolic relocation was proven"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("DB 0DEh,0ADh,0BEh,0EFh,11h,22h,33h,44h"), std::string::npos);
+}
+
+TEST(MasmMaterialization, RedirectsInteriorCopiedRangeToNearestGeneratedGlobalWithWarning) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[3U];
+    const core::Address address{instruction.address.space, 0x140003438U};
+    instruction.assembly = "LEA RAX, [140003438h]";
+    instruction.references = {{address, masm::ReferenceKind::local_data, "interior vtable address",
+                               "L_rdata_ram_140003438"}};
+    masm::ReadOnlyData fallback{address, "L_rdata_ram_140003438", {0U}, 1U};
+    fallback.global_alias_link_name = "?vftable@@3PEAXEA";
+    fallback.global_alias_addend = 0x38U;
+    input.read_only_data.push_back(std::move(fallback));
+    masm::ReadOnlyData holder{core::Address{instruction.address.space, 0x140003500U}, "L_rdata_ram_140003500",
+                              std::vector<std::uint8_t>(8U), 8U};
+    holder.relocations.push_back(
+        {0U, 8U, masm::MemoryRelocationEncoding::pointer,
+         {address, masm::ReferenceKind::local_data, "interior vtable address", "L_rdata_ram_140003438"}});
+    input.read_only_data.push_back(std::move(holder));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("LEA RAX, [?vftable@@3PEAXEA + 38h]"), std::string::npos);
+    const auto warning = output->content.find("Warning: Exact generated global not found; using the nearest generated global plus offset.");
+    const auto lea = output->content.find("LEA RAX, [?vftable@@3PEAXEA + 38h]");
+    ASSERT_NE(warning, std::string::npos);
+    ASSERT_NE(lea, std::string::npos);
+    EXPECT_LT(warning, lea);
+    EXPECT_NE(output->content.find("EXTERN ?vftable@@3PEAXEA:BYTE"), std::string::npos);
+    EXPECT_EQ(output->content.find("L_rdata_ram_140003438 LABEL BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("; Warning: Exact generated global not found; using the nearest generated global plus offset.\n"
+                                  "DQ OFFSET ?vftable@@3PEAXEA + 038h"), std::string::npos);
+}
+
+TEST(MasmMaterialization, UsesMappedSectionStartWhenNoGeneratedGlobalOwnsAddress) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[3U];
+    const core::Address target{instruction.address.space, 0x140003420U};
+    instruction.assembly = "MOV DWORD PTR [140003420h], EAX";
+    instruction.references = {{target, masm::ReferenceKind::section_offset, "mapped data",
+                               "recode_section_140003000_72616d", 0x420U}};
+    auto& address_only = input.functions.front().instructions[4U];
+    address_only.assembly = "LEA RAX, [140003420h]";
+    address_only.references = instruction.references;
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("; Warning: No generated global was found; using the mapped section start plus offset."),
+              std::string::npos);
+    EXPECT_NE(output->content.find("MOV DWORD PTR [recode_section_140003000_72616d + 420h], EAX"),
+              std::string::npos);
+    EXPECT_NE(output->content.find("LEA RAX, [recode_section_140003000_72616d + 420h]"), std::string::npos);
+    EXPECT_NE(output->content.find("EXTERN recode_section_140003000_72616d:BYTE"), std::string::npos);
+}
+
+TEST(MasmMaterialization, WarnsWhenAddressOnlyFallbackUsesSectionStart) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[3U];
+    const core::Address section_start{instruction.address.space, 0x140003000U};
+    instruction.assembly = "LEA RAX, [140003000h]";
+    instruction.references = {{section_start, masm::ReferenceKind::section_offset, "mapped section start",
+                               "recode_section_140003000_72616d", 0U}};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    const auto warning = output->content.find(
+        "; Warning: No generated global was found; using the mapped section start plus offset.");
+    const auto lea = output->content.find("LEA RAX, [recode_section_140003000_72616d]");
+    ASSERT_NE(warning, std::string::npos) << output->content;
+    ASSERT_NE(lea, std::string::npos) << output->content;
+    EXPECT_LT(warning, lea);
 }
 
 TEST(MasmMaterialization, UsesImageRelativeLocalReadOnlyLabelForImageBaseIndexedOperand) {
@@ -359,6 +438,38 @@ TEST(MasmMaterialization, EmitsImageRelativeIndexedManualLabelTableAfterConditio
     EXPECT_LT(procedure_end, data_segment);
     EXPECT_LT(data_segment, table_label);
     EXPECT_EQ(output->content.find("_recode_jt_ram_140003000 LABEL DWORD\n", procedure_end), table_label);
+}
+
+/// Keeps a verified local dispatch table usable when Listing also names its original C++ global.
+TEST(MasmMaterialization, BindsSwitchTableReferenceToCapturedTableInsteadOfCppGlobal) {
+    auto input = mixed_input();
+    input.preferred_image_base = 0x140000000U;
+    auto& function = input.functions.front();
+    auto& anchor = function.instructions.front();
+    anchor.assembly = "LEA R8, [140000000h]";
+    anchor.references.push_back(
+        {core::Address{anchor.address.space, 0x140000000U}, masm::ReferenceKind::global, "image base", ""});
+
+    auto& indexed = function.instructions[3U];
+    const core::Address table_address{indexed.address.space, 0x140003000U};
+    constexpr std::string_view original_global{"?switchdata@@3IA"};
+    indexed.assembly = "MOV EAX, DWORD PTR [R8 + R13*4h + 3000h]";
+    indexed.references = {{table_address, masm::ReferenceKind::global, "switch table",
+                           std::string{original_global}}};
+    input.read_only_data.push_back(
+        {table_address, "_recode_jt_ram_140003000", std::vector<std::uint8_t>(8U, 0U), 4U,
+         {{0U, 4U, masm::MemoryRelocationEncoding::image_relative,
+           {function.instructions[2U].address, masm::ReferenceKind::local_label, {}, {}}},
+          {4U, 4U, masm::MemoryRelocationEncoding::image_relative,
+           {function.instructions[4U].address, masm::ReferenceKind::local_label, {}, {}}}},
+         true});
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("[R8 + R13*4h + IMAGEREL _recode_jt_ram_140003000]"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN " + std::string{original_global}), std::string::npos);
+    EXPECT_NE(output->content.find("_recode_jt_ram_140003000 LABEL DWORD"), std::string::npos);
 }
 
 TEST(MasmMaterialization, HashesLongMsvcNamesWithoutLinkerAliases) {

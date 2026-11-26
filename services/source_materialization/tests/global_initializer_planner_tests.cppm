@@ -199,7 +199,7 @@ TEST(GlobalInitializerPlanner, RetainsNarrowPointerStorageWidthForImageRelativeS
     EXPECT_EQ(slots.front().storage_width, 4U);
 }
 
-TEST(GlobalInitializerPlanner, InitializesNarrowPointerStorageFromCapturedBytes) {
+TEST(GlobalInitializerPlanner, InitializesNonNativePointerWidthAsUnsignedStorage) {
     core::DataTypeDescriptor target;
     target.id = "type.target";
     target.kind = core::DataTypeKind::structure;
@@ -227,13 +227,48 @@ TEST(GlobalInitializerPlanner, InitializesNarrowPointerStorageFromCapturedBytes)
     const std::array types{target, image_relative_pointer};
     const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [](std::string_view id) {
         if (id == "type.image_relative_pointer")
-            return std::string{"::re::pointer_storage<::Target, 4U>"};
+            return std::string{"uint4"};
         return std::string{"::Target"};
     });
 
     ASSERT_TRUE(plan.complete) << "diagnostic count: " << plan.diagnostics.size();
-    EXPECT_EQ(plan.expression,
-              "{{::std::byte{0x10}, ::std::byte{0x20}, ::std::byte{0x30}, ::std::byte{0x40}}}");
+    EXPECT_EQ(plan.expression, "static_cast<uint4>(1076895760)");
+}
+
+TEST(GlobalInitializerPlanner, PreservesBytesForUnusualNonNativePointerWidth) {
+    core::DataTypeDescriptor target;
+    target.id = "type.target";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 8U;
+
+    core::DataTypeDescriptor relative_storage;
+    relative_storage.id = "type.relative_storage";
+    relative_storage.kind = core::DataTypeKind::pointer;
+    relative_storage.element_type = target.id;
+    relative_storage.size = 3U;
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "global.relative_storage";
+    global.type_id = relative_storage.id;
+    global.space = "ram";
+    global.address = 0x1000U;
+    global.size = 3U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {0x10U, 0x20U, 0x30U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+
+    const std::array types{target, relative_storage};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [](std::string_view id) {
+        if (id == "type.relative_storage")
+            return std::string{"::re::unknown_bytes<3U>"};
+        return std::string{"::Target"};
+    });
+
+    ASSERT_TRUE(plan.complete) << "diagnostic count: " << plan.diagnostics.size();
+    EXPECT_EQ(plan.expression, "{{0x10U, 0x20U, 0x30U}}");
 }
 
 TEST(GlobalInitializerPlanner, RecursesIntoStructureFieldsAndResolvesFunctionPointerArrays) {

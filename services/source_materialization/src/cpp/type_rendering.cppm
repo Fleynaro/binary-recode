@@ -949,9 +949,7 @@ public:
             std::string result;
             if (type->kind == core::DataTypeKind::pointer && type->size != 0U && target_pointer_size != 0U &&
                 type->size != target_pointer_size) {
-                const auto target = resolve_type(type->element_type);
-                const auto target_name = target ? qualified_name(*target, render_namespace, render_type_name) : "void_t";
-                result = "::re::pointer_storage<" + target_name + ", " + std::to_string(type->size) + "U>";
+                result = fixed_width_unsigned_spelling(type->size);
             } else if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
                        *type->source_archive == "ghidra.gzf") {
                 auto target = resolve_type(type->element_type);
@@ -1063,16 +1061,12 @@ public:
 
             std::string result;
             if (type->kind == core::DataTypeKind::pointer) {
-                const auto target = resolver(type->element_type);
                 if (type->size != 0U && target_pointer_size != 0U && type->size != target_pointer_size) {
-                    const auto target_name = target ? qualified_name(*target, render_namespace, render_type_name)
-                                                    : "void_t";
-                    result = append_declarator(
-                        "::re::pointer_storage<" + target_name + ", " + std::to_string(type->size) + "U>",
-                        current_declarator);
+                    result = append_declarator(fixed_width_unsigned_spelling(type->size), current_declarator);
                     active.erase(type->id);
                     return result;
                 }
+                const auto target = resolver(type->element_type);
                 if (type->source_archive && *type->source_archive == "ghidra.gzf" &&
                     ((!target && !is_ghidra_null_type_identity(type->element_type)) ||
                      (target && target->kind == core::DataTypeKind::unknown &&
@@ -1348,6 +1342,17 @@ public:
     }
 
 private:
+    /// Uses an integer spelling for pointer-shaped storage that cannot be a native pointer on the target.
+    [[nodiscard]] static std::string fixed_width_unsigned_spelling(std::uint32_t width) {
+        switch (width) {
+        case 1U: return "uint1";
+        case 2U: return "uint2";
+        case 4U: return "uint4";
+        case 8U: return "uint8";
+        default: return "::re::unknown_bytes<" + std::to_string(width) + "U>";
+        }
+    }
+
     /// Mirrors the bounded transient pointer-to-array identity accepted by signature recovery.
     [[nodiscard]] static std::optional<std::pair<std::string_view, std::string_view>>
     unresolved_pointer_to_array(std::string_view identity) {

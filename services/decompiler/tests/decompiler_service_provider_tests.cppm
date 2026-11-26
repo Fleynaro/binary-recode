@@ -4792,6 +4792,56 @@ TEST(DecompilerServiceTypeProvider, MapsArchiveDefaultDataReferencesToOneUnknown
     EXPECT_FALSE(provider.type_named("ghidra.type.1"));
 }
 
+/// Keeps distinct pointer descriptors at their declared storage width rather than flattening them to native `void*`.
+TEST(DecompilerServiceTypeProvider, PreservesNonNativePointerStorageWidth) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.test.opaque_void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    core::DataTypeDescriptor encoded_address;
+    encoded_address.id = "type.test.encoded_address";
+    encoded_address.name = "EncodedAddress32";
+    encoded_address.kind = core::DataTypeKind::pointer;
+    encoded_address.size = 4U;
+    encoded_address.element_type = void_type.id;
+
+    core::DataTypeDescriptor target;
+    target.id = "type.test.relative_target";
+    target.name = "RelativeTarget";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 12U;
+    target.alignment = 4U;
+
+    core::DataTypeDescriptor relative_pointer;
+    relative_pointer.id = "type.test.relative_pointer";
+    relative_pointer.name = "RelativeTarget32";
+    relative_pointer.kind = core::DataTypeKind::pointer;
+    relative_pointer.size = 4U;
+    relative_pointer.element_type = target.id;
+
+    for (const auto& type : {void_type, encoded_address, target, relative_pointer}) {
+        types->id_by_name.emplace(type.name, type.id);
+        types->by_id.emplace(type.id, type);
+    }
+
+    QueryTypeProvider provider{types, {}, 8U};
+    const auto encoded_storage = provider.type_named(encoded_address.id);
+    ASSERT_TRUE(encoded_storage);
+    EXPECT_EQ(encoded_storage->name, "EncodedAddress32");
+    EXPECT_EQ(encoded_storage->kind, recode::decompiler::TypeKind::pointer);
+    EXPECT_EQ(encoded_storage->size, 4U);
+    EXPECT_EQ(encoded_storage->element_type, void_type.id);
+
+    const auto typed_relative_pointer = provider.type_named(relative_pointer.id);
+    ASSERT_TRUE(typed_relative_pointer);
+    EXPECT_EQ(typed_relative_pointer->name, "RelativeTarget32");
+    EXPECT_EQ(typed_relative_pointer->kind, recode::decompiler::TypeKind::pointer);
+    EXPECT_EQ(typed_relative_pointer->size, 4U);
+    EXPECT_EQ(typed_relative_pointer->element_type, target.id);
+}
+
 /// Resolves and renders namespace spellings already hydrated from stable namespace identities.
 TEST(DecompilerServiceTypeProvider, ResolvesAndRendersCurrentNamespaceIdentity) {
     auto types = std::make_shared<ProjectTypeSnapshot>();

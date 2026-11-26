@@ -74,7 +74,8 @@ struct ReadOnlyData final {
     std::uint32_t alignment{1U}; ///< Power-of-two alignment of the private label.
     std::vector<MemoryRelocation> relocations; ///< Non-overlapping fields ordered by byte offset.
     bool switch_table{}; ///< Proven DWORD dispatch table, rather than a byte-typed storage label.
-    std::string exact_global_alias_link_name; ///< Exact generated global identity when this range is only its local fallback.
+    std::string global_alias_link_name; ///< Generated global identity when this range is only a private fallback.
+    std::uint64_t global_alias_addend{}; ///< Offset from the generated global to this range's source address.
 };
 
 /// Exact numeric token that names a referenced memory base in decoded x86 operands.
@@ -216,7 +217,8 @@ public:
         std::map<std::string, ReferenceKind, std::less<>> external_names;
         std::size_t read_only_data_bytes{};
         std::map<std::string, core::Address, std::less<>> read_only_data_addresses;
-        std::map<std::string, std::string, std::less<>> exact_global_aliases;
+        std::map<core::Address, std::string> switch_table_labels;
+        std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> global_aliases;
         std::set<core::Address> exported_instruction_labels;
         for (const auto& blob : input.read_only_data) {
             if (!valid_assembler_identifier(blob.label) || blob.bytes.empty() || blob.alignment == 0U ||
@@ -228,12 +230,17 @@ public:
                     core::DiagnosticCode::invalid_argument,
                     "A MASM read-only data range has an invalid label, alignment, extent, or duplicate identity"));
             read_only_data_bytes += blob.bytes.size();
-            if (!blob.exact_global_alias_link_name.empty()) {
-                if (!valid_symbol(blob.exact_global_alias_link_name) ||
-                    !exact_global_aliases.emplace(blob.label, blob.exact_global_alias_link_name).second)
+            if (blob.switch_table && !switch_table_labels.emplace(blob.source_address, blob.label).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Multiple captured MASM switch tables share one source address"));
+            if (!blob.global_alias_link_name.empty()) {
+                if (!valid_symbol(blob.global_alias_link_name) ||
+                    !global_aliases.emplace(blob.label,
+                                            std::pair{blob.global_alias_link_name, blob.global_alias_addend}).second)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::invalid_argument,
-                        "A MASM copied range has an invalid or duplicate exact-global alias identity"));
+                        "A MASM copied range has an invalid or duplicate generated-global alias identity"));
             }
             std::size_t previous_end{};
             for (const auto& relocation : blob.relocations) {
@@ -322,16 +329,37 @@ public:
                 for (std::size_t reference_index{}; reference_index < instruction.references.size();
                      ++reference_index) {
                     const auto& reference = instruction.references[reference_index];
-                    if (reference.kind != ReferenceKind::local_data)
+                    if (reference.kind == ReferenceKind::local_data) {
+                        const auto alias = global_aliases.find(reference.link_name);
+                        if (alias == global_aliases.end())
+                            continue;
+                        if (!alias_adjusted_instruction)
+                            alias_adjusted_instruction = instruction;
+                        auto& adjusted = alias_adjusted_instruction->references[reference_index];
+                        adjusted.kind = ReferenceKind::global;
+                        adjusted.link_name = alias->second.first;
+                        if (alias->second.second > std::numeric_limits<std::uint64_t>::max() - adjusted.addend)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "A generated-global MASM alias addend overflows the address width"));
+                        adjusted.addend += alias->second.second;
                         continue;
-                    const auto alias = exact_global_aliases.find(reference.link_name);
-                    if (alias == exact_global_aliases.end())
+                    }
+                    // A verified switch table is emitted as local data in this companion. Keep its instruction
+                    // references bound to that emitted definition even when Listing also names a C++ global
+                    // that is absent from an assembly-only build.
+                    if (reference.kind == ReferenceKind::local_label || reference.kind == ReferenceKind::function ||
+                        reference.kind == ReferenceKind::import_pointer)
                         continue;
-                    if (!alias_adjusted_instruction)
-                        alias_adjusted_instruction = instruction;
-                    auto& adjusted = alias_adjusted_instruction->references[reference_index];
-                    adjusted.kind = ReferenceKind::global;
-                    adjusted.link_name = alias->second;
+                    if (const auto table = switch_table_labels.find(reference.target);
+                        table != switch_table_labels.end()) {
+                        if (!alias_adjusted_instruction)
+                            alias_adjusted_instruction = instruction;
+                        auto& adjusted = alias_adjusted_instruction->references[reference_index];
+                        adjusted.kind = ReferenceKind::local_data;
+                        adjusted.link_name = table->second;
+                        adjusted.addend = 0U;
+                    }
                 }
                 const auto& rendered_instruction = alias_adjusted_instruction
                     ? *alias_adjusted_instruction : instruction;
@@ -345,13 +373,22 @@ public:
                 if (std::ranges::contains(operand_symbols, std::string_view{"__ImageBase"}))
                     external_names.try_emplace("__ImageBase", ReferenceKind::global);
                 std::set<std::string, std::less<>> annotations;
+                std::set<std::string, std::less<>> fallback_warnings;
                 for (const auto& reference : rendered_instruction.references) {
+                    if (reference.kind == ReferenceKind::global && reference.addend != 0U)
+                        fallback_warnings.emplace(
+                            "; Warning: Exact generated global not found; using the nearest generated global plus offset.");
+                    else if (reference.kind == ReferenceKind::section_offset)
+                        fallback_warnings.emplace(
+                            "; Warning: No generated global was found; using the mapped section start plus offset.");
                     if (reference.kind == ReferenceKind::local_label || reference.display_name.empty() ||
                         reference.display_name.find('?') != std::string::npos ||
                         reference.display_name.starts_with("Symbols:"))
                         continue;
                     annotations.emplace(safe_comment(reference.display_name));
                 }
+                for (const auto& warning : fallback_warnings)
+                    code << warning << '\n';
                 for (const auto& annotation : annotations)
                     code << "; " << annotation << '\n';
                 if (!rendered) {
@@ -384,12 +421,12 @@ public:
 
         std::ostringstream read_only_data;
         const bool has_emitted_read_only_data = std::ranges::any_of(input.read_only_data, [](const auto& blob) {
-            return blob.exact_global_alias_link_name.empty();
+            return blob.global_alias_link_name.empty();
         });
         if (has_emitted_read_only_data) {
             read_only_data << "recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'\n";
             for (const auto& blob : input.read_only_data) {
-                if (!blob.exact_global_alias_link_name.empty())
+                if (!blob.global_alias_link_name.empty())
                     continue;
                 read_only_data << "ALIGN " << blob.alignment << '\n';
                 read_only_data << blob.label << (blob.switch_table ? " LABEL DWORD\n" : " LABEL BYTE\n");
@@ -399,16 +436,25 @@ public:
                     write_bytes(read_only_data, bytes.subspan(cursor, field.offset - cursor));
                     const auto& target = field.target;
                     std::string expression;
+                    auto relocation_addend = target.addend;
+                    auto relocation_kind = target.kind;
                     if (target.kind == ReferenceKind::local_label &&
                         !remaining_instruction_labels.contains(target.target)) {
                         expression = label_for(target.target);
                     } else if (target.kind == ReferenceKind::local_data) {
-                        if (const auto alias = exact_global_aliases.find(target.link_name);
-                            alias != exact_global_aliases.end()) {
-                            expression = assembler_name(alias->second);
+                        if (const auto alias = global_aliases.find(target.link_name);
+                            alias != global_aliases.end()) {
+                            expression = assembler_name(alias->second.first);
+                            relocation_kind = ReferenceKind::global;
                             auto global_reference = target;
                             global_reference.kind = ReferenceKind::global;
-                            global_reference.link_name = alias->second;
+                            global_reference.link_name = alias->second.first;
+                            if (alias->second.second > std::numeric_limits<std::uint64_t>::max() - relocation_addend)
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::invalid_argument,
+                                    "A copied MASM relocation alias addend overflows the address width"));
+                            relocation_addend += alias->second.second;
+                            global_reference.addend = relocation_addend;
                             add_external(global_reference, external_names, output.diagnostics);
                         } else if (read_only_data_addresses.contains(target.link_name)) {
                             expression = target.link_name;
@@ -423,15 +469,27 @@ public:
                     if (expression.empty() || field.width != (pointer ? 8U : 4U)) {
                         const core::Address source{blob.source_address.space, blob.source_address.offset + field.offset};
                         const auto diagnostic = "Unresolved copied address field at " + address_text(source) +
-                                                "; original address suppressed.";
+                                                "; original bytes retained because no symbolic relocation was proven.";
                         output.diagnostics.push_back(diagnostic);
-                        read_only_data << "; " << diagnostic << "\nDB " << field.width << " DUP (0)\n";
+                        read_only_data << "; " << diagnostic << '\n';
+                        if (field.width > bytes.size() - cursor)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "A copied MASM address field extends beyond its source bytes"));
+                        write_bytes(read_only_data, bytes.subspan(cursor, field.width));
                     } else {
+                        if (relocation_addend != 0U &&
+                            (relocation_kind == ReferenceKind::global ||
+                             relocation_kind == ReferenceKind::section_offset)) {
+                            read_only_data << (relocation_kind == ReferenceKind::global
+                                ? "; Warning: Exact generated global not found; using the nearest generated global plus offset.\n"
+                                : "; Warning: No generated global was found; using the mapped section start plus offset.\n");
+                        }
                         read_only_data << (pointer ? "DQ OFFSET " :
                                            field.encoding == MemoryRelocationEncoding::image_relative
                                                ? "DD IMAGEREL " : "DD SECTIONREL ") << expression;
-                        if (target.addend != 0U)
-                            read_only_data << " + 0" << hex(target.addend) << 'h';
+                        if (relocation_addend != 0U)
+                            read_only_data << " + 0" << hex(relocation_addend) << 'h';
                         read_only_data << '\n';
                     }
                     cursor = field.offset + field.width;

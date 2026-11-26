@@ -785,6 +785,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::vector<SwitchCandidate> switch_candidates;
     std::set<core::Address> switch_starts;
     std::map<core::Address, std::vector<core::Address>> switch_slots;
+    std::map<core::Address, std::vector<core::Address>> switch_table_loads;
     std::optional<telemetry::Span> switch_table_span{std::in_place,
         "source.file.masm.switch_table_resolution", telemetry::current_operation_id(),
         telemetry::SpanKind::internal, "source"};
@@ -843,6 +844,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     switch_table_span->attribute("recode.source.masm.table_base_count", static_cast<std::int64_t>(switch_starts.size()));
 
     /// Resolves a bounded batch of capture bases and embedded-reference targets to their mapped regions.
+    std::vector<core::MemoryRegion> section_region_catalog;
     const auto capture_regions = [&](std::span<const core::Address> addresses) {
         std::map<core::AddressSpaceId, std::vector<core::Address>> by_space;
         for (const auto& address : addresses)
@@ -853,6 +855,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             const auto regions = query->memory_regions_in_range(core::AddressRange{*first, *last}, 512U);
             if (!regions)
                 throw RpcError{-32001, "Unable to resolve MASM reference memory regions: " + regions.error().message};
+            for (const auto& region : *regions)
+                if (std::ranges::none_of(section_region_catalog, [&](const core::MemoryRegion& captured) {
+                        return captured.id == region.id;
+                    }))
+                    section_region_catalog.push_back(region);
             for (const auto& address : selected_addresses) {
                 const auto selected = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
                     return region.range.contains(address);
@@ -1041,6 +1048,9 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         const auto [table, inserted] = switch_slots.try_emplace(candidate.table, std::move(slots));
         if (!inserted && table->second != slots)
             continue;
+        auto& table_loads = switch_table_loads[candidate.table];
+        if (!std::ranges::contains(table_loads, candidate.load))
+            table_loads.push_back(candidate.load);
         auto& references = references_by_address[candidate.load];
         if (std::ranges::none_of(references, [&](const auto& reference) {
                 return reference.target == candidate.table && !is_function_reference(reference.kind);
@@ -1067,6 +1077,15 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     read_only_capture_span->attribute("recode.source.masm.path", source_file.relative_path);
     std::map<core::Address, MasmMemoryRead> memory_reads;
     std::set<std::pair<core::Address, core::Address>> copy_read_edges;
+    // A verified dispatch table is data even when the PE section carrying it is marked executable. The ordinary
+    // reference scanner intentionally skips executable bytes, so add these evidence-backed reads explicitly.
+    for (const auto& [table, loads] : switch_table_loads) {
+        auto& read = memory_reads[table];
+        read.width = std::max<std::size_t>(read.width, sizeof(std::uint32_t));
+        read.indexed = true;
+        for (const auto& load : loads)
+            copy_read_edges.emplace(load, table);
+    }
     for (const auto& [source_address, references] : references_by_address) {
         const auto locations = instruction_locations.find(source_address);
         if (locations == instruction_locations.end())
@@ -1094,9 +1113,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     continue;
                 const bool address_only = instruction.assembly.starts_with("LEA ");
                 // Executable references used merely as addresses stay code identities, not copied instructions.
-                if ((address_only && (region->second.permissions.executable ||
-                                      reference.target->offset == input.preferred_image_base)) ||
-                    (!address_only && operand->width == 0U))
+                if (address_only || region->second.permissions.executable ||
+                    reference.target->offset == input.preferred_image_base || operand->width == 0U)
                     continue;
                 auto& read = memory_reads[*reference.target];
                 read.width = std::max(read.width, operand->width);
@@ -1610,6 +1628,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             return left.entity_id == right.entity_id;
         }),
         global_owner_candidates.end());
+    std::vector<core::Address> global_owner_addresses;
+    global_owner_addresses.reserve(global_owner_candidates.size());
+    for (const auto& candidate : global_owner_candidates)
+        global_owner_addresses.emplace_back(core::AddressSpaceId{candidate.symbol->space}, candidate.symbol->address);
+    target_memory_regions.merge(capture_regions(global_owner_addresses));
     global_resolution_span->attribute("recode.source.masm.global_owner_candidate_count",
                                       static_cast<std::int64_t>(global_owner_candidates.size()));
     std::size_t exact_address_symbol_count{};
@@ -1641,9 +1664,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::size_t global_owner_lookup_count{};
     std::size_t global_owner_exact_match_count{};
     std::size_t global_owner_interior_match_count{};
-    std::size_t global_owner_address_outside_extent_count{};
     std::size_t global_owner_ambiguous_alias_count{};
     std::size_t global_owner_no_preceding_candidate_count{};
+    std::size_t global_owner_cross_section_rejection_count{};
+    std::size_t global_owner_split_section_match_count{};
     const auto find_global_owner = [&](const core::Address& target)
         -> std::optional<std::pair<std::string, std::uint64_t>> {
         ++global_owner_lookup_count;
@@ -1664,18 +1688,25 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             ++global_owner_no_preceding_candidate_count;
             return std::nullopt;
         }
+        const core::Address owner_address{core::AddressSpaceId{nearest_space}, nearest_address};
+        const auto target_region = target_memory_regions.find(target);
+        const auto owner_region = target_memory_regions.find(owner_address);
+        if (target_region == target_memory_regions.end() || owner_region == target_memory_regions.end() ||
+            !data_sections::share_contiguous_pe_section(section_region_catalog, owner_address, target)) {
+            ++global_owner_cross_section_rejection_count;
+            return std::nullopt;
+        }
+        if (target_region->second.id != owner_region->second.id)
+            ++global_owner_split_section_match_count;
         // An exact symbol start establishes ownership by identity; aliases at the same address do not make
         // that exact identity ambiguous. The ambiguity matters only when assigning an interior offset.
         if (target.offset == nearest_address) {
             ++global_owner_exact_match_count;
             return std::pair{nearest->entity_id, std::uint64_t{0U}};
         }
-        // Numerically preceding is not storage ownership: a switch table cannot own addresses in later code.
+        // The nearest generated global is the best source identity available for an interior/ambiguous address.
+        // Its declared C++ extent may be incomplete, so retain the byte addend instead of rejecting that identity.
         const auto addend = target.offset - nearest_address;
-        if (addend >= nearest->symbol->size) {
-            ++global_owner_address_outside_extent_count;
-            return std::nullopt;
-        }
         if (nearest != global_owner_candidates.begin()) {
             const auto previous = std::prev(nearest);
             // Same-address aliases have no canonical linker identity in the available source metadata.
@@ -1692,7 +1723,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::size_t copied_ranges_suppressed_for_global_owner_count{};
     std::size_t copied_ranges_retained_without_global_owner_count{};
     std::size_t copied_ranges_retained_outside_global_extent_count{};
-    std::size_t copied_ranges_redirected_to_exact_global_count{};
+    std::size_t copied_ranges_redirected_to_global_alias_count{};
     telemetry::Span copied_data_span{"source.file.masm.copied_data_ownership", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
     copied_data_span.attribute("recode.source.masm.path", source_file.relative_path);
@@ -1723,12 +1754,14 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         const auto& global = referenced_globals_by_id.at(owner->first);
         const auto linker_name = link_names_by_entity.find(owner->first);
         const bool within_extent = owner->second < global.size && copy.bytes.size() <= global.size - owner->second;
-        if (within_extent || owner->second != 0U || global.size != 0U || linker_name == link_names_by_entity.end())
+        if (within_extent || linker_name == link_names_by_entity.end())
             continue;
-        // Exact symbol identity survives missing extent metadata. The shared MASM materializer redirects operands
-        // from this private fallback to the proven global and omits the redundant copied bytes.
-        copy.exact_global_alias_link_name = linker_name->second;
-        ++copied_ranges_redirected_to_exact_global_count;
+        // The copy is only a fallback for an address already owned by a generated global. Preserve the nearest
+        // symbol identity and interior offset; the database-free MASM materializer redirects its users and omits
+        // the duplicate private bytes.
+        copy.global_alias_link_name = linker_name->second;
+        copy.global_alias_addend = owner->second;
+        ++copied_ranges_redirected_to_global_alias_count;
         if (copied_data_event_count < 16U) {
             const std::array fields{
                 telemetry::Field{"recode.source.masm.path", std::string{source_file.relative_path}},
@@ -1740,7 +1773,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 telemetry::Field{"recode.source.masm.global_addend", static_cast<std::int64_t>(owner->second)},
                 telemetry::Field{"recode.source.masm.global_size", static_cast<std::int64_t>(global.size)},
                 telemetry::Field{"recode.source.masm.copy_bytes", static_cast<std::int64_t>(copy.bytes.size())}};
-            copied_data_span.event("exact_global_with_unknown_extent", fields);
+            copied_data_span.event("nearest_global_alias_for_copied_range", fields);
             ++copied_data_event_count;
         }
     }
@@ -1767,8 +1800,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                static_cast<std::int64_t>(global_owner_lookup_count));
     copied_data_span.attribute("recode.source.masm.copied_range_count",
                                static_cast<std::int64_t>(input.read_only_data.size()));
-    copied_data_span.attribute("recode.source.masm.redirected_exact_global_count",
-                               static_cast<std::int64_t>(copied_ranges_redirected_to_exact_global_count));
+    copied_data_span.attribute("recode.source.masm.redirected_global_alias_count",
+                               static_cast<std::int64_t>(copied_ranges_redirected_to_global_alias_count));
     copied_data_span.attribute("recode.source.masm.retained_outside_global_extent_count",
                                static_cast<std::int64_t>(copied_ranges_retained_outside_global_extent_count));
     copied_data_span.result("ownership_resolved");
@@ -1807,11 +1840,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 target.kind = target.link_name.starts_with("__imp_") ? masm::ReferenceKind::import_pointer :
                     (function_ids_by_reference_address.contains(target.target) ? masm::ReferenceKind::function :
                                                                                 masm::ReferenceKind::global);
-            } else if (region != target_memory_regions.end() && region->second.file_backed &&
-                       region->second.initialized && region->second.permissions.readable &&
-                       !region->second.permissions.executable && !region->second.name.empty() &&
-                       region->second.range.end.offset - region->second.range.start.offset <
-                           data_sections::maximum_section_bytes) {
+            } else if (region != target_memory_regions.end() &&
+                       data_sections::can_emit_section_address_anchor(region->second)) {
                 target.link_name = data_sections::section_address_anchor(region->second.range.start);
                 target.kind = masm::ReferenceKind::section_offset;
                 target.addend = target.target.offset - region->second.range.start.offset;
@@ -1882,9 +1912,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 !reference.external && reference.location_kind == core::ReferenceLocationKind::memory &&
                 !is_function_reference(reference.kind) && !has_import_symbol_at(target_address) &&
                 target_link == link_names_by_entity.end() && region != target_memory_regions.end() &&
-                region->second.file_backed && region->second.initialized && region->second.permissions.readable &&
-                !region->second.permissions.executable && !region->second.name.empty() &&
-                region->second.range.end.offset - region->second.range.start.offset < data_sections::maximum_section_bytes;
+                data_sections::can_emit_section_address_anchor(region->second);
             std::string effective_link_name;
             if (target_link != link_names_by_entity.end()) {
                 effective_link_name = target_link->second;
@@ -1956,8 +1984,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                            static_cast<std::int64_t>(global_owner_interior_match_count));
     global_owner_resolution_span.attribute("recode.source.masm.global_owner_no_preceding_candidate_count",
                                            static_cast<std::int64_t>(global_owner_no_preceding_candidate_count));
-    global_owner_resolution_span.attribute("recode.source.masm.global_owner_address_outside_extent_count",
-                                           static_cast<std::int64_t>(global_owner_address_outside_extent_count));
+    global_owner_resolution_span.attribute("recode.source.masm.global_owner_cross_section_rejection_count",
+                                           static_cast<std::int64_t>(global_owner_cross_section_rejection_count));
+    global_owner_resolution_span.attribute("recode.source.masm.global_owner_split_section_match_count",
+                                           static_cast<std::int64_t>(global_owner_split_section_match_count));
     global_owner_resolution_span.attribute("recode.source.masm.global_owner_ambiguous_alias_count",
                                            static_cast<std::int64_t>(global_owner_ambiguous_alias_count));
     global_owner_resolution_span.result("references_resolved");
@@ -1971,7 +2001,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     const auto output = masm::MaterializationService{}.materialize(input);
     if (!output)
         throw RpcError{-32001, "Unable to render MASM companion: " + output.error().message};
-    const auto suppressed_address_fields = std::ranges::count_if(output->diagnostics, [](const auto& diagnostic) {
+    const auto unresolved_address_fields = std::ranges::count_if(output->diagnostics, [](const auto& diagnostic) {
         return diagnostic.starts_with("Unresolved copied address field");
     });
     std::size_t unresolved_address_event_count{};
@@ -1991,11 +2021,11 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         render_span.event("copied_address_unresolved", fields);
         ++unresolved_address_event_count;
     }
-    if (suppressed_address_fields != 0)
-        telemetry::log(telemetry::Severity::warning, "source", "MASM suppressed unresolved copied address fields",
+    if (unresolved_address_fields != 0)
+        telemetry::log(telemetry::Severity::warning, "source", "MASM retained unresolved copied address fields",
                        std::array{telemetry::Field{"recode.source.masm.path", source_file.relative_path},
-                                  telemetry::Field{"recode.source.masm.suppressed_address_field_count",
-                                                   static_cast<std::int64_t>(suppressed_address_fields)}});
+                                  telemetry::Field{"recode.source.masm.unresolved_address_field_count",
+                                                   static_cast<std::int64_t>(unresolved_address_fields)}});
     constexpr std::size_t maximum_masm_diagnostic_events{16U};
     constexpr std::size_t maximum_masm_diagnostic_bytes{512U};
     const auto diagnostic_event_count = std::min(output->diagnostics.size(), maximum_masm_diagnostic_events);
@@ -2041,8 +2071,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         static_cast<std::int64_t>(supplemental_switch_instruction_count));
     masm_span.attribute("recode.source.masm.embedded_reference_count", static_cast<std::int64_t>(embedded_reference_count));
     masm_span.attribute("recode.source.masm.diagnostic_count", static_cast<std::int64_t>(output->diagnostics.size()));
-    masm_span.attribute("recode.source.masm.suppressed_address_field_count",
-                        static_cast<std::int64_t>(suppressed_address_fields));
+    masm_span.attribute("recode.source.masm.unresolved_address_field_count",
+                        static_cast<std::int64_t>(unresolved_address_fields));
     masm_span.attribute("recode.source.masm.global_owner_lookup_count",
                         static_cast<std::int64_t>(global_owner_lookup_count));
     masm_span.attribute("recode.source.masm.global_owner_exact_match_count",
@@ -2051,8 +2081,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         static_cast<std::int64_t>(global_owner_interior_match_count));
     masm_span.attribute("recode.source.masm.global_owner_no_preceding_candidate_count",
                         static_cast<std::int64_t>(global_owner_no_preceding_candidate_count));
-    masm_span.attribute("recode.source.masm.global_owner_address_outside_extent_count",
-                        static_cast<std::int64_t>(global_owner_address_outside_extent_count));
+    masm_span.attribute("recode.source.masm.global_owner_cross_section_rejection_count",
+                        static_cast<std::int64_t>(global_owner_cross_section_rejection_count));
+    masm_span.attribute("recode.source.masm.global_owner_split_section_match_count",
+                        static_cast<std::int64_t>(global_owner_split_section_match_count));
     masm_span.attribute("recode.source.masm.global_owner_ambiguous_alias_count",
                         static_cast<std::int64_t>(global_owner_ambiguous_alias_count));
     masm_span.attribute("recode.source.masm.copied_ranges_suppressed_for_global_owner_count",
@@ -2061,8 +2093,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         static_cast<std::int64_t>(copied_ranges_retained_without_global_owner_count));
     masm_span.attribute("recode.source.masm.copied_ranges_retained_outside_global_extent_count",
                         static_cast<std::int64_t>(copied_ranges_retained_outside_global_extent_count));
-    masm_span.attribute("recode.source.masm.copied_ranges_redirected_to_exact_global_count",
-                        static_cast<std::int64_t>(copied_ranges_redirected_to_exact_global_count));
+    masm_span.attribute("recode.source.masm.copied_ranges_redirected_to_global_alias_count",
+                        static_cast<std::int64_t>(copied_ranges_redirected_to_global_alias_count));
     masm_span.result("published");
 }
 

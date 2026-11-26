@@ -3963,8 +3963,8 @@ TEST(SourceMaterializationTypeRendering, PreservesTypedFlexibleArrayMembers) {
     EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
 }
 
-/// Preserves source pointer widths when a Ghidra pointer typedef is narrower than the target's native pointer.
-TEST(SourceMaterializationTypeRendering, PreservesNarrowTypedPointerStorage) {
+/// Renders pointer-shaped descriptors with non-native widths as fixed-width unsigned storage, independent of name.
+TEST(SourceMaterializationTypeRendering, RendersNonNativePointerWidthsAsUnsignedStorage) {
     core::DataTypeDescriptor uint4;
     uint4.id = "type.relative.uint4";
     uint4.name = "uint4";
@@ -4054,14 +4054,43 @@ TEST(SourceMaterializationTypeRendering, PreservesNarrowTypedPointerStorage) {
         declarations, "types/ghidra/Hierarchy.h", context);
 
     EXPECT_EQ(source::TypeRendering::source_object_size(second_alias.id, resolve, 8U, 2U), 4U);
-    EXPECT_NE(header.find("using Target_32_relative = ::re::pointer_storage<::RTTI::Target, 4U>;"),
-              std::string::npos) << header;
-    EXPECT_NE(header.find("using Target_32_relative_32_relative = "
-                          "::re::pointer_storage<::RTTI::Target_32_relative, 4U>;"),
-              std::string::npos) << header;
+    EXPECT_NE(header.find("using Target_32_relative = uint4;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using Target_32_relative_32_relative = uint4;"), std::string::npos) << header;
     EXPECT_NE(header.find("::RTTI::Target_32_relative_32_relative pBaseClassArray;"),
               std::string::npos) << header;
     EXPECT_EQ(header.find("unknown_bytes"), std::string::npos) << header;
+}
+
+/// Chooses storage spellings from descriptor width alone across integer and byte-array widths.
+TEST(SourceMaterializationTypeRendering, SelectsNonNativePointerStorageByWidth) {
+    constexpr std::array cases{
+        std::pair{1U, std::string_view{"uint1"}},
+        std::pair{2U, std::string_view{"uint2"}},
+        std::pair{3U, std::string_view{"::re::unknown_bytes<3U>"}},
+        std::pair{4U, std::string_view{"uint4"}},
+        std::pair{16U, std::string_view{"::re::unknown_bytes<16U>"}},
+    };
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    for (const auto& [width, expected] : cases) {
+        static_cast<void>(expected);
+        core::DataTypeDescriptor pointer;
+        pointer.id = "type.pointer_width_" + std::to_string(width);
+        pointer.kind = core::DataTypeKind::pointer;
+        pointer.size = width;
+        types.emplace(pointer.id, std::move(pointer));
+    }
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+
+    for (const auto& [width, expected] : cases) {
+        const auto id = "type.pointer_width_" + std::to_string(width);
+        EXPECT_EQ(source::TypeRendering::source_spelling(id, resolve, {}, {}, 8U), expected);
+        EXPECT_EQ(source::TypeRendering::source_declaration(id, "storage", resolve, {}, {}, 8U),
+                  std::string{expected} + " storage");
+    }
 }
 
 /// Keeps a pointer member typed when its included alias header names an aggregate with an omitted definition header.

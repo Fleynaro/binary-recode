@@ -6,11 +6,69 @@ import std;
 import recode.core.address;
 import recode.core.data_type;
 import recode.core.diagnostics;
+import recode.core.memory_region;
 
 export namespace recode::source_materialization::masm::data_sections {
 
 /// Maximum captured bytes in one independently materialized PE data region.
 inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
+
+/// Whether one initialized, readable, non-code memory region can be emitted with a section-address anchor.
+/// File-backed storage is not required: generated data-section artifacts also contain initialized virtual tails.
+[[nodiscard]] inline bool can_emit_section_address_anchor(const core::MemoryRegion& region) noexcept {
+    if (region.range.start.space.empty() || region.range.start.space != region.range.end.space ||
+        region.range.start.offset > region.range.end.offset || !region.initialized ||
+        !region.permissions.readable || region.permissions.executable)
+        return false;
+    const auto delta = region.range.end.offset - region.range.start.offset;
+    return delta != std::numeric_limits<std::uint64_t>::max() && delta + 1U <= maximum_section_bytes;
+}
+
+/// Checks that two data addresses lie in one continuously mapped PE section, even when GZF split that section
+/// into adjacent file-backed and virtual-tail memory regions. Disjoint same-named sections are rejected.
+[[nodiscard]] inline bool share_contiguous_pe_section(std::span<const core::MemoryRegion> regions,
+                                                       const core::Address& first,
+                                                       const core::Address& last) {
+    if (first.space.empty() || first.space != last.space || first.offset > last.offset || regions.empty())
+        return false;
+    const auto containing_region = [&](const core::Address& address) -> const core::MemoryRegion* {
+        const core::MemoryRegion* result{};
+        for (const auto& region : regions) {
+            if (region.range.start.space != address.space || !region.range.contains(address))
+                continue;
+            if (result != nullptr)
+                return nullptr;
+            result = std::addressof(region);
+        }
+        return result;
+    };
+    const auto* first_region = containing_region(first);
+    const auto* last_region = containing_region(last);
+    if (first_region == nullptr || last_region == nullptr || first_region->name.empty() ||
+        first_region->name != last_region->name)
+        return false;
+
+    auto cursor = first.offset;
+    for (;;) {
+        const core::MemoryRegion* covering{};
+        for (const auto& region : regions) {
+            if (region.range.start.space != first.space || region.range.start.offset > cursor ||
+                region.range.end.offset < cursor)
+                continue;
+            if (covering != nullptr)
+                return false;
+            covering = std::addressof(region);
+        }
+        if (covering == nullptr || covering->name != first_region->name ||
+            !can_emit_section_address_anchor(*covering))
+            return false;
+        if (covering->range.end.offset >= last.offset)
+            return true;
+        if (covering->range.end.offset == std::numeric_limits<std::uint64_t>::max())
+            return false;
+        cursor = covering->range.end.offset + 1U;
+    }
+}
 
 /// Chooses the portable MASM spelling for a COFF name in both section and function objects.
 /// @param link_name Original COFF name, which may exceed the assembler's identifier limit.
