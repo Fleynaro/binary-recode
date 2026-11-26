@@ -178,24 +178,32 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
 
 }
 
+/// Exercises sidecar publication and layout toggles with the same projected switch references as the migration profile.
 TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCompanion) {
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_for_export("overloaded_sum");
-    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
-    const auto tree = wait_for_function_source_files(function_id);
-    const auto implementation = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
-        return file.at("kind").string() == "implementation" &&
-               source_file_has_member(file, "function", function_id, "definition");
-    });
-    ASSERT_NE(implementation, tree.at("files").array().end()) << tree.stringify();
-    const auto mixed_path = implementation->at("relativePath").string();
-    const auto layout = service().handle("source/file/get", object({{"relativePath", mixed_path}}));
+    const auto project_root = std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-masm-switch-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"}, {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()}, {"projectName", "GZF MASM switch"}}));
+    ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+
+    // The native PE analysis fixture has no computed edges for these switches; the archive preserves the XREFs
+    // required to verify both ordinary dispatch and orphaned case recovery through the real publication path.
+    const std::string function_id{"FUN_140005C80"};
+    const auto refresh = migration_service.handle("source/refreshEntity", object({{"entityId", function_id}}));
+    ASSERT_FALSE(refresh.at("invalidatedFiles").array().empty()) << refresh.stringify();
+    const auto mixed_path = refresh.at("invalidatedFiles").array().front().string();
+    ASSERT_TRUE(mixed_path.ends_with(".cpp")) << refresh.stringify();
+    const auto layout = wait_for_generated_source_file_layout(migration_service, mixed_path);
     ASSERT_TRUE(layout.at("generateMasm").boolean()) << layout.stringify();
 
     auto masm_path = std::filesystem::path{mixed_path};
     masm_path.replace_extension(".asm");
-    const auto masm_file_path = project_root_ / "recode" / masm_path;
+    const auto masm_file_path = project_root / "recode" / masm_path;
     std::string masm_wait_error;
+    /// Polls for sidecar output and records file/task failures for actionable test diagnostics.
     const auto wait_for_masm_companion = [&] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
         const auto file_id = layout.at("fileId").string();
@@ -207,7 +215,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
                 masm_wait_error = "Unable to inspect the expected MASM companion: " + file_error.message();
                 return false;
             }
-            const auto tasks = service().handle(
+            const auto tasks = migration_service.handle(
                 "taskQueue/list", object({{"taskKind", "regenerate_masm_companion"}, {"status", "all"},
                                           {"query", file_id}, {"limit", std::int64_t{20}}}));
             const auto task_name = "Regenerate MASM companion: " + file_id;
@@ -238,18 +246,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
     masm_source.close();
     EXPECT_NE(masm_text.find("OPTION CASEMAP:NONE"), std::string::npos) << masm_text;
     EXPECT_NE(masm_text.find(".code"), std::string::npos) << masm_text;
+    const auto function_end = masm_text.find(" ENDP\n");
+    const auto data_segment = masm_text.find("recode_masm_rdata SEGMENT");
+    const auto dispatch_table = masm_text.find(" LABEL DWORD\n");
+    ASSERT_NE(function_end, std::string::npos) << masm_text;
+    ASSERT_NE(data_segment, std::string::npos) << masm_text;
+    ASSERT_NE(dispatch_table, std::string::npos) << masm_text;
+    EXPECT_LT(function_end, data_segment) << masm_text;
+    EXPECT_LT(data_segment, dispatch_table) << masm_text;
+    for (const auto table : {"_recode_jt_ram_14001b000", "_recode_jt_ram_14001b040",
+                             "_recode_jt_ram_14001b064", "_recode_jt_ram_14001b088"}) {
+        EXPECT_NE(masm_text.find(std::string{"IMAGEREL "} + table), std::string::npos);
+        EXPECT_NE(masm_text.find(std::string{table} + " LABEL DWORD\nDD IMAGEREL L_ram_"), std::string::npos);
+    }
+    EXPECT_EQ(masm_text.find("Unresolved copied address field"), std::string::npos) << masm_text;
 
-    const auto disabled = service().handle(
+    const auto disabled = migration_service.handle(
         "source/file/layout/set",
         object({{"fileId", layout.at("fileId")}, {"generateMasm", false}}));
-    const auto disabled_layout = service().handle("source/file/get", object({{"fileId", layout.at("fileId")}}));
+    const auto disabled_layout = migration_service.handle("source/file/get", object({{"fileId", layout.at("fileId")}}));
     EXPECT_FALSE(disabled_layout.at("generateMasm").boolean()) << disabled_layout.stringify();
     EXPECT_TRUE(std::ranges::any_of(disabled.at("removedFiles").array(), [&](const auto& path) {
         return path.string() == masm_path.generic_string();
     })) << disabled.stringify();
     EXPECT_FALSE(std::filesystem::exists(masm_file_path));
 
-    static_cast<void>(service().handle(
+    static_cast<void>(migration_service.handle(
         "source/file/layout/set",
         object({{"fileId", layout.at("fileId")}, {"generateMasm", true}})));
     EXPECT_TRUE(wait_for_masm_companion()) << masm_wait_error;

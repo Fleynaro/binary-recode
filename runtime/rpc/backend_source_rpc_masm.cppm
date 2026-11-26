@@ -56,10 +56,9 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
            });
 }
 
-[[nodiscard]] bool is_read_only_data_section(std::string_view name) noexcept {
-    return name == ".rdata" || name.starts_with(".rdata$");
-}
-
+/// Names a private copy independently of the original region name.
+/// @param address Exact original range start in the projected image.
+/// @return A MASM identifier in the companion's private data namespace.
 [[nodiscard]] std::string local_read_only_data_label(const core::Address& address) {
     std::string label{"L_rdata_"};
     for (const unsigned char character : address.space.name()) {
@@ -71,21 +70,6 @@ constexpr std::size_t maximum_masm_global_declaration_bytes{64U * 1024U};
     }
     label += '_' + std::format("{:x}", address.offset);
     return label;
-}
-
-[[nodiscard]] std::size_t memory_operand_access_size(std::string_view assembly) noexcept {
-    std::string upper{assembly};
-    std::ranges::transform(upper, upper.begin(), [](unsigned char character) {
-        return static_cast<char>(std::toupper(character));
-    });
-    constexpr std::array<std::pair<std::string_view, std::size_t>, 9U> access_sizes{{
-        {"ZMMWORD PTR", 64U}, {"YMMWORD PTR", 32U}, {"XMMWORD PTR", 16U}, {"TBYTE PTR", 10U},
-        {"FWORD PTR", 6U}, {"QWORD PTR", 8U}, {"DWORD PTR", 4U}, {"WORD PTR", 2U}, {"BYTE PTR", 1U},
-    }};
-    for (const auto& [spelling, size] : access_sizes)
-        if (upper.find(spelling) != std::string::npos)
-            return size;
-    return 1U;
 }
 
 [[nodiscard]] std::string_view strip_leading_cpp_line_comments(std::string_view declaration) noexcept {
@@ -316,6 +300,68 @@ BackendSourceRpcService::generated_masm_declarations(
     std::span<const std::string> ids, core::GeneratedSourceEntityKind kind) const {
     return collect_generated_masm_declarations(query, project_root, ids, kind);
 }
+
+/// Reads a little-endian DWORD without depending on the host's alignment or byte order.
+/// @param bytes At least four bytes starting at the encoded field.
+/// @return The unsigned DWORD represented by the first four bytes.
+[[nodiscard]] std::uint32_t masm_dword(std::span<const std::uint8_t> bytes) noexcept {
+    return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+           (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
+}
+
+/// Extracts an RVA only from the x64 load/add/indirect-jump idiom with matching registers.
+/// @param load DWORD load from an image-relative indexed address.
+/// @param add Immediately following addition of the base to the zero-extended value.
+/// @param jump Immediately following register jump with projected computed destinations.
+/// @param image_base Preferred image base used to verify the Listing displacement.
+/// @return The candidate table base and the register that supplies the preferred image base.
+[[nodiscard]] std::optional<std::pair<core::Address, std::string>> masm_switch_base(
+    const masm::Instruction& load, const masm::Instruction& add, const masm::Instruction& jump,
+    std::uint64_t image_base) {
+    if (image_base == 0U || load.bytes.size() < 6U)
+        return std::nullopt;
+    const auto canonical = [](std::string_view text) {
+        std::string value;
+        for (const unsigned char c : text.substr(0U, text.find_first_of(";#")))
+            if (!std::isspace(c))
+                value.push_back(static_cast<char>(std::toupper(c)));
+        return value;
+    };
+    const auto transfer = canonical(jump.assembly);
+    if (!transfer.starts_with("JMPR"))
+        return std::nullopt;
+    const auto result = transfer.substr(3U);
+    const auto sum = canonical(add.assembly);
+    const auto prefix = "ADD" + result + ',';
+    if (!sum.starts_with(prefix) || sum.size() == prefix.size())
+        return std::nullopt;
+    const auto base_register = sum.substr(prefix.size());
+    const auto assembly = canonical(load.assembly);
+    const auto destination = result.size() == 3U && std::isalpha(static_cast<unsigned char>(result[1]))
+        ? "E" + result.substr(1U) : result + 'D';
+    if (!assembly.starts_with("MOV" + destination + ",DWORDPTR[") || !assembly.contains('*'))
+        return std::nullopt;
+    const auto memory = std::string_view{assembly}.substr(assembly.find('[') + 1U);
+    // Require the unscaled base term, not a substring of the destination or scaled index register.
+    if (!memory.starts_with(base_register + '+') && !memory.contains('+' + base_register + '+') &&
+        !memory.ends_with('+' + base_register + ']'))
+        return std::nullopt;
+    const auto rva = masm_dword(std::span<const std::uint8_t>{load.bytes}.last(4U));
+    if (rva > std::numeric_limits<std::uint64_t>::max() - image_base)
+        return std::nullopt;
+    const core::Address address{load.address.space, image_base + rva};
+    const auto operand = masm::memory_operand(load.assembly, address.offset, image_base);
+    if (!operand || !operand->image_relative || operand->width != 4U)
+        return std::nullopt;
+    return std::pair{address, base_register};
+}
+
+/// Describes the union of compatible reads that start at one original image address.
+struct MasmMemoryRead final {
+    std::size_t width{}; ///< Largest proven operand width among fixed reads at this base.
+    bool indexed{}; ///< At least one read has a runtime index and needs an object extent.
+    bool address_only{}; ///< A LEA or untyped address-taking operand needs an addressable object, not a scalar.
+};
 
 std::optional<BackendSourceRpcService::MasmFunctionSignature>
 BackendSourceRpcService::recover_masm_function_signature(
@@ -667,6 +713,473 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     std::ranges::sort(reference_target_addresses);
     reference_target_addresses.erase(std::unique(reference_target_addresses.begin(), reference_target_addresses.end()),
                                      reference_target_addresses.end());
+    // Recognize dispatch without depending on a Ghidra-generated name or a transient linear register state.
+    // A candidate must prove its load/add/JMP register chain and cover the projected computed destinations.
+    struct SwitchCandidate final {
+        std::size_t function_index{}; ///< Owner of the projected dispatch instruction.
+        core::Address load; ///< Instruction whose displacement must be rewritten.
+        core::Address table; ///< Original DWORD table base.
+        std::set<core::Address> allowed; ///< Projected destinations, empty when imported dispatch edges are absent.
+    };
+    std::vector<SwitchCandidate> switch_candidates;
+    std::set<core::Address> switch_starts;
+    std::map<core::Address, std::vector<core::Address>> switch_slots;
+    for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
+        const auto& function = input.functions[function_index];
+        const auto next_instruction = [&](const masm::Instruction& current) -> const masm::Instruction* {
+            if (current.address.offset > std::numeric_limits<std::uint64_t>::max() - current.bytes.size())
+                return nullptr;
+            const auto location = instruction_locations.find(
+                core::Address{current.address.space, current.address.offset + current.bytes.size()});
+            if (location == instruction_locations.end())
+                return nullptr;
+            const auto owner = std::ranges::find(location->second, function_index, &std::pair<std::size_t, std::size_t>::first);
+            return owner == location->second.end() ? nullptr : std::addressof(function.instructions[owner->second]);
+        };
+        std::set<std::string, std::less<>> image_base_registers;
+        for (const auto& load : function.instructions) {
+            if (input.preferred_image_base != 0U && load.assembly.starts_with("LEA ")) {
+                if (const auto anchor = masm::memory_operand(load.assembly, input.preferred_image_base, 0U);
+                    anchor && !anchor->indexed) {
+                    const auto first = load.assembly.find_first_not_of(" \t", 4U);
+                    const auto last = load.assembly.find_first_of(" \t,", first);
+                    if (first < last)
+                        image_base_registers.emplace(load.assembly.substr(first, last - first));
+                }
+            }
+            if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
+                continue;
+            const auto* add = next_instruction(load);
+            const auto* jump = add ? next_instruction(*add) : nullptr;
+            if (!jump)
+                continue;
+            const auto base = masm_switch_base(load, *add, *jump, input.preferred_image_base);
+            if (!base || !image_base_registers.contains(base->second))
+                continue;
+            SwitchCandidate candidate{function_index, load.address, base->first, {}};
+            if (const auto dispatch = references_by_address.find(jump->address); dispatch != references_by_address.end())
+                for (const auto& edge : dispatch->second)
+                    if (edge.target && (edge.kind == core::ReferenceKind::computed_jump ||
+                                        edge.kind == core::ReferenceKind::conditional_computed_jump))
+                        candidate.allowed.emplace(*edge.target);
+            const auto load_references = references_by_address.find(load.address);
+            const bool projected_table = load_references != references_by_address.end() &&
+                std::ranges::any_of(load_references->second, [&](const auto& edge) {
+                    return edge.target == candidate.table && !is_function_reference(edge.kind);
+                });
+            if (!candidate.allowed.empty() || projected_table) {
+                switch_starts.emplace(candidate.table);
+                switch_candidates.push_back(std::move(candidate));
+            }
+        }
+    }
+
+    /// Resolves a bounded batch of capture bases and embedded-reference targets to their mapped regions.
+    const auto capture_regions = [&](std::span<const core::Address> addresses) {
+        std::map<core::AddressSpaceId, std::vector<core::Address>> by_space;
+        for (const auto& address : addresses)
+            by_space[address.space].push_back(address);
+        std::map<core::Address, core::MemoryRegion> mapped;
+        for (const auto& [space, selected_addresses] : by_space) {
+            const auto [first, last] = std::ranges::minmax_element(selected_addresses);
+            const auto regions = query->memory_regions_in_range(core::AddressRange{*first, *last}, 512U);
+            if (!regions)
+                throw RpcError{-32001, "Unable to resolve MASM reference memory regions: " + regions.error().message};
+            for (const auto& address : selected_addresses) {
+                const auto selected = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
+                    return region.range.contains(address);
+                });
+                if (selected != regions->end())
+                    mapped.emplace(address, *selected);
+            }
+            static_cast<void>(space);
+        }
+        return mapped;
+    };
+    auto region_addresses = reference_target_addresses;
+    region_addresses.insert(region_addresses.end(), switch_starts.begin(), switch_starts.end());
+    auto target_memory_regions = capture_regions(region_addresses);
+    std::size_t supplemental_switch_instruction_count{};
+    for (const auto& candidate : switch_candidates) {
+        const auto region = target_memory_regions.find(candidate.table);
+        if (region == target_memory_regions.end() || !region->second.initialized || !region->second.permissions.readable)
+            continue;
+        auto extent = std::min<std::uint64_t>(256U * 4U - 1U,
+                                              region->second.range.end.offset - candidate.table.offset) + 1U;
+        if (const auto next = switch_starts.upper_bound(candidate.table);
+            next != switch_starts.end() && next->space == candidate.table.space)
+            extent = std::min(extent, next->offset - candidate.table.offset);
+        using AddressKind = core::contracts::ProjectModelAddressPageKind;
+        if (extent > 1U) {
+            const core::Address next{candidate.table.space, candidate.table.offset + 1U};
+            const auto symbols = query->project_model_address_cursor_page({AddressKind::symbols, next, {}, 1U});
+            if (symbols)
+                for (const auto& symbol : std::get<std::vector<core::Symbol>>(symbols->rows))
+                    if (symbol.address && symbol.address->space == candidate.table.space)
+                        extent = std::min(extent, symbol.address->offset - candidate.table.offset);
+        }
+        const auto bytes = context_.project_state.facade->read_project_memory(candidate.table, extent);
+        if (!bytes || bytes->size() != extent)
+            continue;
+        const auto raw = bytes->values();
+        std::set<core::Address> seen;
+        std::vector<core::Address> slots;
+        for (std::size_t offset{}; offset + 4U <= raw.size(); offset += 4U) {
+            const auto rva = masm_dword(std::span<const std::uint8_t>{raw}.subspan(offset));
+            if (rva == 0U || rva > std::numeric_limits<std::uint64_t>::max() - input.preferred_image_base)
+                break;
+            const core::Address target{candidate.table.space, input.preferred_image_base + rva};
+            if (!candidate.allowed.empty() && !candidate.allowed.contains(target))
+                break;
+            // Without computed edges, the XREF and dispatch idiom establish the element format, but the
+            // entries still need exact nearby code boundaries rather than merely plausible-looking integers.
+            if (candidate.allowed.empty() && (target.offset < functions[candidate.function_index].key.entry.offset ||
+                (target.offset > candidate.load.offset && target.offset - candidate.load.offset > 4096U)))
+                break;
+            seen.emplace(target);
+            slots.push_back(target);
+        }
+        if (slots.empty() || (!candidate.allowed.empty() && seen != candidate.allowed))
+            continue;
+        std::vector<core::Address> missing;
+        for (const auto& target : seen) {
+            const auto location = instruction_locations.find(target);
+            if (location == instruction_locations.end() ||
+                std::ranges::none_of(location->second, [&](const auto& item) { return item.first == candidate.function_index; }))
+                missing.push_back(target);
+        }
+        if (!missing.empty()) {
+            std::vector<core::AddressRange> exact_targets;
+            for (const auto& target : missing)
+                exact_targets.emplace_back(target, target);
+            std::set<core::Address> labelled;
+            constexpr auto batch_limit = core::contracts::maximum_project_model_symbol_address_ranges;
+            for (std::size_t offset{}; offset < exact_targets.size(); offset += batch_limit) {
+                const auto count = std::min(batch_limit, exact_targets.size() - offset);
+                const auto labels = query->symbols_of_kind_in_address_ranges(core::SymbolKind::label,
+                    std::span<const core::AddressRange>{exact_targets}.subspan(offset, count));
+                if (labels)
+                    for (const auto& symbol : *labels)
+                        if (symbol.address)
+                            labelled.emplace(*symbol.address);
+            }
+            if (candidate.allowed.empty() && !std::ranges::all_of(missing, [&](const auto& target) {
+                    return labelled.contains(target);
+                }))
+                continue;
+
+            // Imported function bodies can omit symbolized fallthrough case tails. Recover only one bounded
+            // contiguous Listing tail ending in RET; never take code from a different function or invent bytes.
+            const auto first = missing.front();
+            const auto last = missing.back();
+            if (last.offset - first.offset <= 240U && last.offset <= std::numeric_limits<std::uint64_t>::max() - 15U) {
+                core::contracts::ListingQueryRange range;
+                range.address_space = first.space;
+                range.start_offset = first.offset;
+                range.end_offset_inclusive = last.offset + 15U;
+                range.limit = 256U;
+                range.direction = core::contracts::ListingQueryDirection::forward;
+                range.include_instructions_overlapping_start = false;
+                const auto page = query->listing_range_page(range, {}, core::contracts::QueryAccessPattern::bounded_transient);
+                std::vector<masm::Instruction> tail;
+                std::vector<core::Address> tail_addresses;
+                auto cursor_offset = first.offset;
+                bool returned{};
+                if (page)
+                    for (const auto& row : page->records) {
+                        const auto& decoded = row.instruction;
+                        if (decoded.key.address.offset != cursor_offset || decoded.length == 0U || decoded.length > 15U ||
+                            decoded.length != decoded.bytes.size() ||
+                            (decoded.flow.kind != core::FlowKind::none && decoded.flow.kind != core::FlowKind::return_op) ||
+                            decoded.assembly.empty())
+                            break;
+                        std::string assembly = decoded.assembly;
+                        if (!decoded.mnemonic.empty() && !assembly.starts_with(decoded.mnemonic))
+                            assembly = decoded.mnemonic + ' ' + assembly;
+                        tail_addresses.push_back(decoded.key.address);
+                        tail.push_back({decoded.key.address, decoded.bytes.values(), std::move(assembly), {}, {}});
+                        if (decoded.flow.kind == core::FlowKind::return_op || decoded.mnemonic == "RET") {
+                            returned = true;
+                            break;
+                        }
+                        cursor_offset += decoded.length;
+                    }
+                if (!returned && tail.empty() && page) {
+                    // Some archives preserve named case entries but no decoded instructions there. Decode at
+                    // most one bounded straight-line image slice, and require no conflict with saved Listing.
+                    const auto owner_region = query->memory_region_at(first);
+                    if (owner_region && *owner_region && (*owner_region)->initialized &&
+                        (*owner_region)->permissions.executable && (*owner_region)->range.contains(last)) {
+                        const auto end = std::min(range.end_offset_inclusive, (*owner_region)->range.end.offset);
+                        const auto code = context_.project_state.facade->read_project_memory(first, end - first.offset + 1U);
+                        if (code) {
+                            const core::ProcessorContext processor_context{{
+                                {"addrsize", 2U}, {"opsize", 1U}, {"rexprefix", 0U}, {"longMode", 1U}}};
+                            const auto data = std::span<const std::uint8_t>{code->values()};
+                            for (std::size_t offset{}; offset < data.size();) {
+                                const core::Address address{first.space, first.offset + offset};
+                                const auto probe = data.subspan(offset, std::min<std::size_t>(15U, data.size() - offset));
+                                const auto decoded = context_.project_state.facade->decode_instruction(
+                                    core::contracts::DecodeRequest{address, core::Bytes{probe},
+                                                                   processor_context});
+                                if (!decoded || decoded->length == 0U || decoded->length > probe.size() ||
+                                    (decoded->flow.kind != core::FlowKind::none &&
+                                     decoded->flow.kind != core::FlowKind::return_op) || decoded->assembly.empty() ||
+                                    std::ranges::any_of(decoded->operands, [](const auto& operand) {
+                                        return operand.kind == core::OperandKind::address;
+                                    }))
+                                    break;
+                                // Native probe may be wider than the decoded instruction. Retain only its exact bytes.
+                                auto assembly = decoded->assembly;
+                                if (!decoded->mnemonic.empty() && !assembly.starts_with(decoded->mnemonic))
+                                    assembly = decoded->mnemonic + ' ' + assembly;
+                                tail_addresses.push_back(address);
+                                tail.push_back({address, {probe.begin(), probe.begin() + decoded->length},
+                                                std::move(assembly), {}, {}});
+                                offset += decoded->length;
+                                if (decoded->flow.kind == core::FlowKind::return_op || decoded->mnemonic == "RET") {
+                                    returned = page->records.empty() ||
+                                        page->records.front().instruction.key.address.offset >= first.offset + offset;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (returned && std::ranges::includes(tail_addresses, missing) &&
+                    tail.size() <= maximum_masm_instructions_per_file - instruction_count) {
+                    const auto owners = query->function_candidates_containing_batch(tail_addresses);
+                    const auto code_refs = query->references_from_range_page_checked(
+                        {first, tail_addresses.back()}, {}, 1U);
+                    // A recovered tail has no existing byte ownership or address references to resolve.
+                    if (owners && owners->empty() && code_refs && code_refs->references.empty()) {
+                        auto& body = input.functions[candidate.function_index].instructions;
+                        for (auto& decoded : tail) {
+                            instruction_locations[decoded.address].emplace_back(candidate.function_index, body.size());
+                            body.push_back(std::move(decoded));
+                            ++instruction_count;
+                            ++supplemental_switch_instruction_count;
+                        }
+                    }
+                }
+            }
+        }
+        const auto [table, inserted] = switch_slots.try_emplace(candidate.table, std::move(slots));
+        if (!inserted && table->second != slots)
+            continue;
+        auto& references = references_by_address[candidate.load];
+        if (std::ranges::none_of(references, [&](const auto& reference) {
+                return reference.target == candidate.table && !is_function_reference(reference.kind);
+            })) {
+            core::Reference reference;
+            reference.source = candidate.load;
+            reference.target = candidate.table;
+            reference.kind = core::ReferenceKind::read_indirect;
+            references.push_back(std::move(reference));
+        }
+    }
+
+    std::map<core::Address, MasmMemoryRead> memory_reads;
+    std::set<std::pair<core::Address, core::Address>> copy_read_edges;
+    for (const auto& [source_address, references] : references_by_address) {
+        const auto locations = instruction_locations.find(source_address);
+        if (locations == instruction_locations.end())
+            continue;
+        for (const auto& reference : references) {
+            if (!reference.target || reference.external || is_function_reference(reference.kind) ||
+                reference.kind == core::ReferenceKind::scalar || reference.kind == core::ReferenceKind::fallthrough ||
+                reference.location_kind == core::ReferenceLocationKind::stack ||
+                reference.location_kind == core::ReferenceLocationKind::register_location)
+                continue;
+            const auto kind = core::effective_reference_kind(reference);
+            if (kind == core::ReferenceKind::write || kind == core::ReferenceKind::write_indirect ||
+                kind == core::ReferenceKind::read_write || kind == core::ReferenceKind::read_write_indirect)
+                continue; // Never turn writable or read-modify-write storage into a private constant.
+            const auto region = target_memory_regions.find(*reference.target);
+            if (region == target_memory_regions.end() || !region->second.initialized ||
+                !region->second.permissions.readable || region->second.permissions.writable)
+                continue;
+            for (const auto& [function_index, instruction_index] : locations->second) {
+                const auto& instruction = input.functions[function_index].instructions[instruction_index];
+                const auto operand = masm::memory_operand(instruction.assembly, reference.target->offset,
+                                                          input.preferred_image_base);
+                if (!operand || (reference.operand_index && *reference.operand_index < 4U &&
+                                 *reference.operand_index != operand->operand_index))
+                    continue;
+                const bool address_only = instruction.assembly.starts_with("LEA ");
+                // Executable references used merely as addresses stay code identities, not copied instructions.
+                if ((address_only && (region->second.permissions.executable ||
+                                      reference.target->offset == input.preferred_image_base)) ||
+                    (!address_only && operand->width == 0U))
+                    continue;
+                auto& read = memory_reads[*reference.target];
+                read.width = std::max(read.width, operand->width);
+                read.indexed |= operand->indexed;
+                read.address_only |= address_only;
+                copy_read_edges.emplace(source_address, *reference.target);
+            }
+        }
+    }
+
+    std::vector<core::Address> embedded_region_addresses;
+    std::size_t copied_bytes{};
+    std::size_t embedded_reference_count{};
+    std::size_t heuristic_range_count{};
+    for (const auto& [address, read] : memory_reads) {
+        const auto& region = target_memory_regions.at(address);
+        auto size = read.width;
+        const auto section_remaining = std::min<std::uint64_t>(maximum_masm_read_only_data_range_bytes - 1U,
+                                                               region.range.end.offset - address.offset) + 1U;
+        const auto table = switch_slots.find(address);
+        if (table != switch_slots.end()) {
+            size = std::max(size, table->second.size() * 4U);
+        } else if (read.indexed || read.address_only) {
+            // Prefer explicit Listing extents. Otherwise seek once to each nearest real boundary; these indexed
+            // first-row lookups do not hydrate a list of unrelated symbols, functions, or data objects.
+            size = std::max<std::size_t>(size, 1U);
+            const auto objects = query->data_objects_covering_addresses(std::span<const core::Address>{&address, 1U});
+            const auto object = objects ? std::ranges::find_if(*objects, [&](const auto& item) {
+                // Indexed data often arrives as adjacent scalar Listing rows, not as an array root. One slot
+                // is not evidence that the indexed object ends there. A typed string already knows its extent.
+                return item.range.contains(address) && (item.string_value || !read.indexed ||
+                       item.range.end.offset - address.offset >= read.width);
+            }) : std::vector<core::DataObject>::const_iterator{};
+            if (objects && object != objects->end()) {
+                size = static_cast<std::size_t>(std::min(section_remaining - 1U,
+                    object->range.end.offset - address.offset) + 1U);
+            } else if (section_remaining > size) {
+                ++heuristic_range_count;
+                const core::Address next{address.space, address.offset + 1U};
+                const core::Address last{address.space, address.offset + section_remaining - 1U};
+                auto end = section_remaining;
+                const auto bound = [&](const core::Address& boundary) {
+                    if (boundary.space == address.space && boundary.offset > address.offset)
+                        end = std::min(end, boundary.offset - address.offset);
+                };
+                using AddressKind = core::contracts::ProjectModelAddressPageKind;
+                const auto symbols = query->project_model_address_cursor_page({AddressKind::symbols, next, {}, 1U});
+                if (symbols)
+                    for (const auto& symbol : std::get<std::vector<core::Symbol>>(symbols->rows))
+                        if (symbol.address)
+                            bound(*symbol.address);
+                const auto entries = query->project_model_address_cursor_page({AddressKind::function_entries, next, {}, 1U});
+                if (entries)
+                    for (const auto& function : std::get<std::vector<core::FunctionSnapshot>>(entries->rows))
+                        bound(function.key.entry);
+                const auto next_objects = query->data_objects_in_range_page({next, last}, {}, 1U);
+                if (next_objects && !next_objects->objects.empty()) {
+                    const auto& next_object = next_objects->objects.front();
+                    if (next_object.string_value || (!read.indexed && next_object.range.start.offset > address.offset) ||
+                        next_object.range.end.offset - next_object.range.start.offset >= read.width)
+                        bound(next_object.range.start);
+                }
+                size = static_cast<std::size_t>(end);
+            }
+            size = std::max(size, read.width);
+        }
+        if (size == 0U || size > section_remaining || size > maximum_masm_read_only_data_bytes_per_file - copied_bytes)
+            continue;
+
+        // A fixed read may overlap only part of an address field. Read a short halo to recognize the full
+        // field, but never extend the bytes published for a fixed operand to include that halo.
+        const auto before = std::min<std::uint64_t>(7U, address.offset - region.range.start.offset);
+        const auto after = std::min<std::uint64_t>(7U, region.range.end.offset - address.offset - (size - 1U));
+        const core::Address capture_start{address.space, address.offset - before};
+        const auto bytes = context_.project_state.facade->read_project_memory(capture_start, before + size + after);
+        if (!bytes || bytes->size() != before + size + after)
+            continue;
+        const auto raw = bytes->values();
+        auto label = table != switch_slots.end() ? "_recode_jt_" + address.space.name() + '_' +
+                                                    std::format("{:x}", address.offset)
+                                                  : local_read_only_data_label(address);
+        masm::ReadOnlyData copy{address, std::move(label),
+            {raw.begin() + before, raw.begin() + before + size},
+            static_cast<std::uint32_t>(std::bit_floor(std::min<std::size_t>(16U, size))), {},
+            table != switch_slots.end()};
+        std::map<std::size_t, masm::MemoryRelocation> fields;
+        if (table != switch_slots.end())
+            for (std::size_t slot{}; slot < table->second.size(); ++slot) {
+                const auto& target = table->second[slot];
+                const auto kind = instruction_locations.contains(target) ? masm::ReferenceKind::local_label
+                                                                         : masm::ReferenceKind::external;
+                fields.emplace(slot * 4U, masm::MemoryRelocation{slot * 4U, 4U,
+                    masm::MemoryRelocationEncoding::image_relative, {target, kind}});
+            }
+        const core::Address capture_end{address.space, address.offset + size - 1U};
+        std::optional<core::ReferenceRangeCursor> cursor;
+        do {
+            const auto page = query->references_from_range_page_checked({capture_start, capture_end}, cursor, 256U);
+            if (!page)
+                throw RpcError{-32001, "Unable to inspect references in a MASM memory copy: " + page.error().message};
+            cursor = page->next_cursor;
+            for (const auto& edge : page->references) {
+                if (++embedded_reference_count > maximum_masm_references_per_file)
+                    throw RpcError{-32001, "MASM copied storage exceeds its 8192-reference working-set bound."};
+                if (!edge.target || edge.source_reference || edge.target->space != address.space ||
+                    edge.kind == core::ReferenceKind::fallthrough || edge.kind == core::ReferenceKind::scalar ||
+                    edge.location_kind == core::ReferenceLocationKind::stack ||
+                    edge.location_kind == core::ReferenceLocationKind::register_location)
+                    continue;
+                const auto source_offset = static_cast<std::size_t>(edge.source.offset - capture_start.offset);
+                const auto field_bytes = std::span<const std::uint8_t>{raw}.subspan(source_offset);
+                const auto encoding = data_sections::match_reference_field_encoding(field_bytes, edge.target->offset,
+                                                                                     input.preferred_image_base, 8U);
+                auto width = encoding ? encoding->width : std::uint8_t{};
+                auto format = encoding && encoding->encoding == data_sections::RelocationEncoding::image_relative
+                    ? masm::MemoryRelocationEncoding::image_relative : masm::MemoryRelocationEncoding::pointer;
+                if (!encoding && edge.location_kind == core::ReferenceLocationKind::offset_memory && edge.offset &&
+                    *edge.offset > 0 && field_bytes.size() >= 4U && masm_dword(field_bytes) ==
+                        static_cast<std::uint64_t>(*edge.offset)) {
+                    width = 4U;
+                    format = masm::MemoryRelocationEncoding::section_relative;
+                }
+                if (width == 0U || source_offset + width <= before)
+                    continue;
+                const auto start = std::max<std::size_t>(source_offset, before) - before;
+                const auto end = std::min<std::size_t>(source_offset + width, before + size) - before;
+                masm::ResolvedReference target{*edge.target, masm::ReferenceKind::external};
+                if (source_offset >= before && end - start == width) {
+                    target.link_name = edge.target_entity ? edge.target_entity->value() : std::string{};
+                    embedded_region_addresses.push_back(*edge.target);
+                    reference_target_addresses.push_back(*edge.target);
+                    if (edge.target_entity)
+                        reference_target_ids.push_back(edge.target_entity->value());
+                    // A section-relative reference is accepted only if its recorded offset later agrees with
+                    // the mapped destination's start. Before resolution addend temporarily holds that evidence.
+                    if (format == masm::MemoryRelocationEncoding::section_relative)
+                        target.addend = static_cast<std::uint64_t>(*edge.offset);
+                } else {
+                    // Partial fields cannot be represented as a COFF relocation of the original width.
+                    target.kind = masm::ReferenceKind::local_data;
+                }
+                const auto [selected, inserted] = fields.try_emplace(start,
+                    masm::MemoryRelocation{start, end - start, format, std::move(target)});
+                if (!inserted && (selected->second.target.target != *edge.target ||
+                                  selected->second.width != end - start || selected->second.encoding != format)) {
+                    selected->second.width = std::max(selected->second.width, end - start);
+                    selected->second.target = {*edge.target, masm::ReferenceKind::local_data};
+                }
+            }
+        } while (cursor);
+        for (auto& [offset, field] : fields) {
+            if (!copy.relocations.empty()) {
+                auto& previous = copy.relocations.back();
+                if (offset < previous.offset + previous.width) {
+                    previous.width = std::max(previous.offset + previous.width, offset + field.width) - previous.offset;
+                    previous.target.kind = masm::ReferenceKind::local_data;
+                    previous.target.link_name.clear();
+                    continue;
+                }
+            }
+            copy.relocations.push_back(std::move(field));
+        }
+        copied_bytes += size;
+        input.read_only_data.push_back(std::move(copy));
+    }
+    target_memory_regions.merge(capture_regions(embedded_region_addresses));
+    std::ranges::sort(reference_target_addresses);
+    reference_target_addresses.erase(std::unique(reference_target_addresses.begin(), reference_target_addresses.end()),
+                                     reference_target_addresses.end());
     // For address-backed references without an exact generated symbol, pick the closest preceding emitted C++
     // global by identity. Follow address identity even for addends beyond the declared size: references can name
     // fields or array elements, and compileability takes priority over runtime layout equivalence here.
@@ -876,14 +1389,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                        valid_msvc_link_name(symbol.external_identity))
                 link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
         }
-    std::unordered_map<std::string, core::SymbolKind> referenced_symbol_kinds_by_id;
     std::unordered_map<std::string, const core::Symbol*> referenced_symbols_by_id;
-    referenced_symbol_kinds_by_id.reserve(referenced_symbols.size());
     referenced_symbols_by_id.reserve(referenced_symbols.size());
-    for (const auto& symbol : referenced_symbols) {
-        referenced_symbol_kinds_by_id.emplace(symbol.id.value(), symbol.kind);
+    for (const auto& symbol : referenced_symbols)
         referenced_symbols_by_id.emplace(symbol.id.value(), std::addressof(symbol));
-    }
     const auto is_import_symbol = [](const core::Symbol& symbol) {
         return symbol.source == core::SymbolSource::import &&
                (symbol.kind == core::SymbolKind::external ||
@@ -1001,119 +1510,66 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         return std::pair{nearest->entity_id, addend};
     };
 
-    // Collect read-only ranges in section-sized batches. References to unmaterialized `.rdata` symbols are copied
-    // into this object and receive private labels; no symbol from the preceding C++ global is borrowed for them.
-    std::map<core::AddressSpaceId, std::vector<core::Address>> target_addresses_by_space;
-    std::vector<core::Address> memory_region_candidate_addresses = reference_target_addresses;
-    std::ranges::sort(memory_region_candidate_addresses);
-    memory_region_candidate_addresses.erase(
-        std::unique(memory_region_candidate_addresses.begin(), memory_region_candidate_addresses.end()),
-        memory_region_candidate_addresses.end());
-    for (const auto& address : memory_region_candidate_addresses)
-        target_addresses_by_space[address.space].push_back(address);
-    std::map<core::Address, core::MemoryRegion> target_memory_regions;
-    for (const auto& [space, addresses] : target_addresses_by_space) {
-        if (addresses.empty())
-            continue;
-        const core::AddressRange requested_range{addresses.front(), addresses.back()};
-        const auto regions = query->memory_regions_in_range(requested_range, 512U);
-        if (!regions)
-            throw RpcError{-32001, "Unable to resolve MASM reference memory regions: " + regions.error().message};
-        for (const auto& address : addresses) {
-            const auto selected = std::ranges::find_if(*regions, [&](const core::MemoryRegion& region) {
-                return region.range.contains(address);
-            });
-            if (selected != regions->end())
-                target_memory_regions.emplace(address, *selected);
-        }
-        static_cast<void>(space);
-    }
-
-    std::set<core::Address> exact_unmaterialized_read_only_symbols;
-    for (const auto& [id, global] : referenced_globals_by_id) {
-        const auto kind = referenced_symbol_kinds_by_id.find(id);
-        if (kind == referenced_symbol_kinds_by_id.end() || global_declarations.contains(id) ||
-            (kind->second != core::SymbolKind::data && kind->second != core::SymbolKind::label))
-            continue;
-        exact_unmaterialized_read_only_symbols.emplace(core::Address{core::AddressSpaceId{global.space},
-                                                                       global.address});
-    }
-
-    std::map<core::Address, std::size_t> read_only_copy_sizes;
-    for (const auto& [source_address, references] : references_by_address) {
-        const auto locations = instruction_locations.find(source_address);
-        if (locations == instruction_locations.end())
-            continue;
-        for (const auto& reference : references) {
-            if (!reference.target || is_function_reference(reference.kind) ||
-                owned_global_ids_by_address.contains(*reference.target) ||
-                function_ids_by_reference_address.contains(*reference.target))
-                continue;
-            if (reference.target_entity && global_declarations.contains(reference.target_entity->value()))
-                continue;
-            const auto region = target_memory_regions.find(*reference.target);
-            if (region == target_memory_regions.end() || !is_read_only_data_section(region->second.name) ||
-                !region->second.permissions.readable || region->second.permissions.writable ||
-                region->second.permissions.executable || !region->second.initialized ||
-                reference.location_name.find("switchdata") != std::string::npos)
-                continue;
-            const auto exact_symbol_ids = reference_symbol_ids_by_address.find(*reference.target);
-            // PE import slots can reside in a read-only region and also have data/label symbols there. Their exact
-            // import identity must win over the private byte-copy fallback used for ordinary unmaterialized rdata.
-            if (has_import_symbol_at(*reference.target))
-                continue;
-            const bool is_switch_table = exact_symbol_ids != reference_symbol_ids_by_address.end() &&
-                std::ranges::any_of(exact_symbol_ids->second, [&](const std::string& id) {
-                    const auto global = referenced_globals_by_id.find(id);
-                    return global != referenced_globals_by_id.end() &&
-                           global->second.name.find("switchdata") != std::string::npos;
-                });
-            if (is_switch_table)
-                continue;
-            const bool has_exact_unmaterialized_read_only_symbol =
-                exact_unmaterialized_read_only_symbols.contains(*reference.target);
-            if (!has_exact_unmaterialized_read_only_symbol && find_global_owner(*reference.target))
-                continue;
-
-            std::size_t copy_size{};
-            for (const auto& [function_index, instruction_index] : locations->second) {
-                const auto& instruction = input.functions[function_index].instructions[instruction_index];
-                copy_size = std::max(copy_size, memory_operand_access_size(instruction.assembly));
-            }
-            for (const auto& [id, global] : referenced_globals_by_id) {
-                static_cast<void>(id);
-                if (global.space == reference.target->space.name() && global.address == reference.target->offset)
-                    copy_size = std::max(copy_size, static_cast<std::size_t>(global.size));
-            }
-            if (copy_size == 0U)
-                copy_size = 1U;
-            copy_size = std::min(copy_size, maximum_masm_read_only_data_range_bytes);
-            const auto bytes_after_target = region->second.range.end.offset - reference.target->offset;
-            const auto remaining_region_bytes = bytes_after_target == std::numeric_limits<std::uint64_t>::max()
-                                                    ? bytes_after_target
-                                                    : bytes_after_target + 1U;
-            copy_size = std::min(copy_size, static_cast<std::size_t>(std::min<std::uint64_t>(
-                                                  remaining_region_bytes, maximum_masm_read_only_data_range_bytes)));
-            auto& selected_size = read_only_copy_sizes[*reference.target];
-            selected_size = std::max(selected_size, copy_size);
-        }
-    }
-
     std::map<core::Address, std::string> local_read_only_labels;
-    std::size_t copied_read_only_bytes{};
-    for (const auto& [address, requested_size] : read_only_copy_sizes) {
-        if (requested_size == 0U || requested_size > maximum_masm_read_only_data_bytes_per_file -
-                                                        std::min(maximum_masm_read_only_data_bytes_per_file,
-                                                                 copied_read_only_bytes))
-            continue;
-        const auto bytes = context_.project_state.facade->read_project_memory(address, requested_size);
-        if (!bytes || bytes->size() != requested_size)
-            continue;
-        auto label = local_read_only_data_label(address);
-        const auto alignment = static_cast<std::uint32_t>(std::bit_floor(std::min<std::size_t>(16U, requested_size)));
-        input.read_only_data.push_back({address, label, bytes->values(), alignment});
-        local_read_only_labels.emplace(address, std::move(label));
-        copied_read_only_bytes += requested_size;
+    std::erase_if(input.read_only_data, [&](const masm::ReadOnlyData& copy) {
+        if (has_import_symbol_at(copy.source_address))
+            return true;
+        // Executable bytes used as data and verified dispatch storage are never aliases of generated C++ globals.
+        if (!copy.switch_table && !target_memory_regions.at(copy.source_address).permissions.executable) {
+            if (const auto owner = find_global_owner(copy.source_address)) {
+                const auto& global = referenced_globals_by_id.at(owner->first);
+                if (owner->second < global.size && copy.bytes.size() <= global.size - owner->second)
+                    return true;
+            }
+        }
+        local_read_only_labels.emplace(copy.source_address, copy.label);
+        return false;
+    });
+    for (auto& copy : input.read_only_data) {
+        for (auto& field : copy.relocations) {
+            auto& target = field.target;
+            if (target.kind != masm::ReferenceKind::external)
+                continue; // Verified local labels and suppressed partial/ambiguous fields are already final.
+            auto entity = std::exchange(target.link_name, {});
+            const auto region = target_memory_regions.find(target.target);
+            if (field.encoding == masm::MemoryRelocationEncoding::section_relative) {
+                if (region == target_memory_regions.end() ||
+                    target.target.offset - region->second.range.start.offset != target.addend)
+                    continue;
+                target.addend = 0U;
+            }
+            if (const auto imported = unique_import_symbol_at(target.target)) {
+                entity = imported->id.value();
+            } else if (instruction_locations.contains(target.target)) {
+                target.kind = masm::ReferenceKind::local_label;
+                continue;
+            } else if (const auto local = local_read_only_labels.find(target.target);
+                       local != local_read_only_labels.end()) {
+                target.kind = masm::ReferenceKind::local_data;
+                target.link_name = local->second;
+                continue;
+            } else if (const auto function = function_ids_by_reference_address.find(target.target);
+                       function != function_ids_by_reference_address.end()) {
+                entity = function->second;
+            } else if (const auto owner = find_global_owner(target.target)) {
+                entity = owner->first;
+                target.addend = owner->second;
+            }
+            if (const auto link = link_names_by_entity.find(entity); link != link_names_by_entity.end()) {
+                target.link_name = link->second;
+                target.kind = target.link_name.starts_with("__imp_") ? masm::ReferenceKind::import_pointer :
+                    (function_ids_by_reference_address.contains(target.target) ? masm::ReferenceKind::function :
+                                                                                masm::ReferenceKind::global);
+            } else if (region != target_memory_regions.end() && region->second.file_backed &&
+                       region->second.initialized && region->second.permissions.readable &&
+                       !region->second.permissions.executable && !region->second.name.empty() &&
+                       region->second.range.end.offset - region->second.range.start.offset <
+                           data_sections::maximum_section_bytes) {
+                target.link_name = data_sections::section_address_anchor(region->second.range.start);
+                target.kind = masm::ReferenceKind::section_offset;
+                target.addend = target.target.offset - region->second.range.start.offset;
+            }
+        }
     }
 
     std::size_t mapped_section_reference_count{};
@@ -1134,7 +1590,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                            reference.target;
                 });
             const auto local_read_only = !local_branch && reference.target &&
-                    !is_function_reference(reference.kind)
+                    copy_read_edges.contains({address, *reference.target})
                 ? local_read_only_labels.find(*reference.target)
                 : local_read_only_labels.end();
             const bool local_read_only_reference = local_read_only != local_read_only_labels.end();
@@ -1172,8 +1628,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 }
             }
             const auto target_link = link_names_by_entity.find(target_id);
-            // A real mapped PE section can own indexed memory operands that fall outside all declared objects.
-            // The renderer additionally requires a standalone bracketed address before using this fallback.
+            // A mapped data section can own shared storage outside declared objects. The renderer still requires
+            // the displacement in the actual bracket expression to agree with the projected address.
             const auto region = target_memory_regions.find(target_address);
             const bool use_section_offset = !local_branch && !local_read_only_reference && reference.target &&
                 !reference.external && reference.location_kind == core::ReferenceLocationKind::memory &&
@@ -1236,73 +1692,25 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         }
     }
 
-    std::set<core::Address> emitted_jump_table_addresses;
-    for (const auto& function : input.functions) {
-        std::set<core::Address> local_instruction_addresses;
-        for (const auto& instruction : function.instructions)
-            local_instruction_addresses.emplace(instruction.address);
-        for (const auto& instruction : function.instructions) {
-            if (!instruction.assembly.starts_with("JMP "))
-                continue;
-            std::vector<core::Address> referenced_local_targets;
-            for (const auto& reference : instruction.references)
-                if (local_instruction_addresses.contains(reference.target))
-                    referenced_local_targets.push_back(reference.target);
-            if (referenced_local_targets.empty() || referenced_local_targets.size() > 256U)
-                continue;
-            const std::set<core::Address> allowed_targets{referenced_local_targets.begin(),
-                                                          referenced_local_targets.end()};
-
-            for (const auto& candidate_instruction : function.instructions) {
-                for (const auto& table_reference : candidate_instruction.references) {
-                    if (table_reference.display_name.find("switchdata") == std::string::npos ||
-                        table_reference.target.offset < context_.query_state.preferred_image_base ||
-                        emitted_jump_table_addresses.contains(table_reference.target))
-                        continue;
-                    const auto byte_count = referenced_local_targets.size() * 4U;
-                    const auto bytes = context_.project_state.facade->read_project_memory(
-                        table_reference.target, byte_count);
-                    if (!bytes || bytes->size() != byte_count)
-                        continue;
-                    const auto raw = bytes->values();
-                    masm::JumpTable table;
-                    table.source_address = table_reference.target;
-                    bool valid_table = true;
-                    for (std::size_t slot{}; slot < referenced_local_targets.size(); ++slot) {
-                        const auto offset = slot * 4U;
-                        const auto rva = static_cast<std::uint32_t>(raw[offset]) |
-                                         (static_cast<std::uint32_t>(raw[offset + 1U]) << 8U) |
-                                         (static_cast<std::uint32_t>(raw[offset + 2U]) << 16U) |
-                                         (static_cast<std::uint32_t>(raw[offset + 3U]) << 24U);
-                        if (rva > std::numeric_limits<std::uint64_t>::max() -
-                                      context_.query_state.preferred_image_base) {
-                            valid_table = false;
-                            break;
-                        }
-                        const core::Address target{table.source_address.space,
-                                                   context_.query_state.preferred_image_base + rva};
-                        if (!allowed_targets.contains(target)) {
-                            valid_table = false;
-                            break;
-                        }
-                        table.targets.push_back(target);
-                    }
-                    if (valid_table && table.targets.size() == referenced_local_targets.size()) {
-                        input.jump_tables.push_back(std::move(table));
-                        emitted_jump_table_addresses.emplace(table_reference.target);
-                    }
-                }
-            }
-        }
-    }
-
     for (auto& [address, stub] : unresolved_function_stubs) {
         static_cast<void>(address);
         input.functions.push_back(std::move(stub));
     }
+    // Supplemental case code was appended during capture so recorded operand indices remain valid. Restore
+    // address order only after all instruction references have been attached to their captured instructions.
+    if (supplemental_switch_instruction_count != 0U)
+        for (auto& function : input.functions)
+            std::ranges::sort(function.instructions, {}, &masm::Instruction::address);
     const auto output = masm::MaterializationService{}.materialize(input);
     if (!output)
         throw RpcError{-32001, "Unable to render MASM companion: " + output.error().message};
+    const auto suppressed_address_fields = std::ranges::count_if(output->diagnostics, [](const auto& diagnostic) {
+        return diagnostic.starts_with("Unresolved copied address field");
+    });
+    if (suppressed_address_fields != 0)
+        telemetry::log(telemetry::Severity::warning, "source", "MASM suppressed unresolved copied address fields",
+                       std::array{telemetry::Field{"recode.source.masm.suppressed_address_field_count",
+                                                  static_cast<std::int64_t>(suppressed_address_fields)}});
     std::error_code write_error;
     source::GeneratedSourceRepository::write_generated(absolute_companion_path, output->content, write_error);
     if (write_error)
@@ -1313,6 +1721,16 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                         static_cast<std::int64_t>(referenced_function_declarations.size()));
     masm_span.attribute("recode.source.masm.mapped_section_reference_candidates",
                         static_cast<std::int64_t>(mapped_section_reference_count));
+    masm_span.attribute("recode.source.masm.copied_range_count", static_cast<std::int64_t>(input.read_only_data.size()));
+    masm_span.attribute("recode.source.masm.captured_data_bytes", static_cast<std::int64_t>(copied_bytes));
+    masm_span.attribute("recode.source.masm.heuristic_range_count", static_cast<std::int64_t>(heuristic_range_count));
+    masm_span.attribute("recode.source.masm.switch_table_count", static_cast<std::int64_t>(switch_slots.size()));
+    masm_span.attribute("recode.source.masm.supplemental_switch_instruction_count",
+                        static_cast<std::int64_t>(supplemental_switch_instruction_count));
+    masm_span.attribute("recode.source.masm.embedded_reference_count", static_cast<std::int64_t>(embedded_reference_count));
+    masm_span.attribute("recode.source.masm.diagnostic_count", static_cast<std::int64_t>(output->diagnostics.size()));
+    masm_span.attribute("recode.source.masm.suppressed_address_field_count",
+                        static_cast<std::int64_t>(suppressed_address_fields));
     masm_span.result("published");
 }
 
