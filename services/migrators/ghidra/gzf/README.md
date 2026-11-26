@@ -23,6 +23,10 @@ Generated type-header paths include the filename in the 220-byte relative-path b
 - [`GHIDRA_PORT.md`](GHIDRA_PORT.md) documents the original Ghidra sources, transferred layouts, compatibility boundaries, and known limitations.
 - [`CMakeLists.txt`](CMakeLists.txt) registers module sources, dependencies, and the focused test target; parent wiring lives in [`../CMakeLists.txt`](../CMakeLists.txt) and [`../../CMakeLists.txt`](../../CMakeLists.txt).
 
+## Imported functions and IAT globals
+
+GZF can store an IAT association as an external DATA reference (`RefType.DATA`, value 100) or an explicit `__imp_<name>` Symbol. The extractor uses those saved records to assign imported functions to their IAT addresses. When the archive has no explicit `__imp_<name>` symbol, it creates a searchable `GLOBAL_VAR` symbol at the same address. If neither record gives an IAT address, migration fails instead of keeping a synthetic external-space address. No PE parsing or PDB data is used. Source materialization already suppresses `__imp_*` declarations in generated `.cpp` files.
+
 ## Checked-in archive inventory
 
 The [`integration fixture`](../../../../tests/data/test_analyzers_integration.exe.gzf) currently yields 408 named functions, 4,828 symbols, 4,837 datatype rows, namespace-grouped header bindings, 3,179 defined-data rows, 800 string-family items, 11,178 instructions, 19 bookmarks, 940 current comments, 942 comment-history rows, 10 memory blocks, 11 memory sub-blocks, one File Bytes record, and initialized memory-byte entities. Ghidra's `StringDataInstance`/`ArrayStringable` rules identify 800 string-family items; this excludes 297 `AlignmentDataType` false positives from a broad `hasStringValue()` query. Counts are saved database rows and can differ from older public-API snapshots.

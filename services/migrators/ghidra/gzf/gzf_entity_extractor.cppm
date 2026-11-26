@@ -1465,8 +1465,8 @@ public:
         extraction_tables.reserve(catalog->size());
         for (const auto& table : *catalog)
             extraction_tables.push_back(&table);
-        // Data supplies typed global symbols; Symbols supplies import-slot identities; FROM REFS links IAT slots to
-        // external targets. Function Data must follow all three so its canonical external entry can be the IAT slot.
+        // Data supplies typed globals; FROM REFS links IAT data slots to external targets; Function Data follows so
+        // imported FunctionSnapshots can use those saved Ghidra IAT addresses.
         const auto extraction_rank = [](const GzfTableDescriptor* table) {
             return table->name == "Data" ? 0U : table->name == "Symbols" ? 2U :
                    table->name == "FROM REFS" ? 3U : table->name == "Function Data" ? 4U : 1U;
@@ -2071,9 +2071,11 @@ public:
                     // Use the already-decoded reference result to identify external targets, avoiding a second
                     // address-map decode for every fact. Only external references proceed to the indexed IAT test.
                     for (std::size_t index{}; index < reference_batch.size(); ++index) {
-                        if (!(*transformed)[index].external)
-                            continue;
                         const auto& fact = reference_batch[index];
+                        // Ghidra stores an IAT slot to an imported function as an external RefType.DATA (100).
+                        // The saved reference is authoritative even when an archive omits the `__imp_*` label.
+                        if (!(*transformed)[index].external || fact.type_id != ghidra_data_reference_type_id)
+                            continue;
                         const auto inserted = source_index.insert_external_iat_mapping(
                             std::to_string(fact.target_key), std::to_string(fact.source_key));
                         if (!inserted)
@@ -2725,31 +2727,38 @@ public:
             table_progress.finish(table_rows_scanned);
         }
 
-        // External FUNCTION and LABEL symbols are not guaranteed to have a Function Data row. In particular,
-        // Ghidra may preserve a PE import as an external LABEL with its library namespace but no Function object.
-        // Such rows
-        // were previously emitted only as Symbols, so ReCode had no canonical imported FunctionSnapshot to bind to
-        // the IAT slot or place in the per-library header. Synthesize a signature-less imported snapshot only when
-        // there is no saved Function Data row; saved prototypes always remain authoritative.
+        // External FUNCTION and LABEL symbols are not guaranteed to have a Function Data row. Bind imports to their
+        // saved IAT addresses and materialize the matching `__imp_*` global. If the IAT reference is missing, fail
+        // instead of persisting a synthetic `ghidra-external` address as a DLL function entry.
         const auto synthesized_imports = source_index.for_each_record(
             "Symbols", [&](const GzfDatabaseRecord& symbol) -> core::Result<void> {
                 const auto symbol_type = unsigned_value(field_value(symbol.fields_json, "Symbol Type"));
                 // Ghidra represents function imports either as FUNCTION symbols (5) or external LABEL symbols (0).
-                // Requiring the external namespace and a matching IAT slot below prevents ordinary labels/data from
-                // being promoted to callable imports.
+                // Only external FUNCTION and LABEL symbols can represent callable imports here.
                 if (!symbol_type || (*symbol_type != ghidra_function_symbol_type && *symbol_type != 0U))
                     return {};
                 const auto address = unsigned_value(field_value(symbol.fields_json, "Address"));
                 if (!address || address_decoder->decode(*address).starts_with("0x"))
                     return {};
+                const auto name_value = field_value(symbol.fields_json, "Name");
+                const auto name = name_value.is_string() ? name_value.get<std::string>() : std::string{};
+                if (name.empty())
+                    return {};
                 const auto saved_function = source_index.find_record("Function Data", symbol.key);
                 if (!saved_function)
                     return std::unexpected(saved_function.error());
-                if (*saved_function)
-                    return {};
-                const auto iat_key = source_index.external_iat_address(std::to_string(*address));
+                const bool has_function_data = saved_function->has_value();
+                const auto symbol_flags = unsigned_value(field_value(symbol.fields_json, "Flags")).value_or(0U);
+                const bool imported_function = ghidra_symbol_source_name(symbol_flags) == "IMPORTED";
+                const auto namespace_id = unsigned_value(field_value(symbol.fields_json, "Namespace"));
+                const auto namespace_key = namespace_id ? std::to_string(*namespace_id) : std::string{};
+                const auto iat_key = source_index.external_iat_address(
+                    std::to_string(*address), name, namespace_key);
                 if (!iat_key)
                     return std::unexpected(iat_key.error());
+                if (!*iat_key && imported_function && (*symbol_type == ghidra_function_symbol_type || has_function_data))
+                    return std::unexpected(record_error(
+                        "Ghidra provided no IAT address for the imported function", "Symbols", symbol.key));
                 if (!*iat_key)
                     return {};
                 std::uint64_t iat_address{};
@@ -2760,11 +2769,6 @@ public:
                     return std::unexpected(record_error(
                         "A GZF external function maps to an invalid IAT address", "Symbols", symbol.key));
 
-                const auto name_value = field_value(symbol.fields_json, "Name");
-                const auto name = name_value.is_string() ? name_value.get<std::string>() : std::string{};
-                if (name.empty())
-                    return {};
-                const auto namespace_id = unsigned_value(field_value(symbol.fields_json, "Namespace"));
                 const auto function_namespace = namespace_id
                                                     ? resolve_namespace_path(source_index, *namespace_id)
                                                     : core::Result<std::string>{std::string{}};
@@ -2773,9 +2777,33 @@ public:
                 if (function_namespace->empty())
                     return {};
 
-                const auto symbol_flags = unsigned_value(field_value(symbol.fields_json, "Flags"));
-                const bool infer_import_name = !symbol_flags ||
-                                               ghidra_symbol_source_name(*symbol_flags) != "DEFAULT";
+                const auto has_saved_iat_symbol = source_index.has_import_iat_slot(std::to_string(iat_address));
+                if (!has_saved_iat_symbol)
+                    return std::unexpected(has_saved_iat_symbol.error());
+                if (!*has_saved_iat_symbol) {
+                    const auto import_name = "__imp_" + name;
+                    const auto symbol_payload = Json{{"schema_version", 1U},
+                                                     {"name", import_name},
+                                                     {"address", address_decoder->decode(iat_address)},
+                                                     // The import pointer is a RAM global owned by the executable;
+                                                     // only the external function belongs to the DLL namespace.
+                                                     {"namespace", ""},
+                                                     {"symbol_type", "GLOBAL_VAR"},
+                                                     {"source", "IMPORTED"},
+                                                     {"primary", true},
+                                                     {"external", false}};
+                    progress.extend_total("symbol");
+                    const auto emitted_symbol = emit(MigrationEntity{
+                        "symbol", "ghidra-import-iat:" + std::to_string(iat_address), symbol_payload.dump()},
+                        accept, progress);
+                    if (!emitted_symbol)
+                        return emitted_symbol;
+                }
+
+                if (has_function_data)
+                    return {};
+
+                const bool infer_import_name = ghidra_symbol_source_name(symbol_flags) != "DEFAULT";
                 const auto inferred_import = generated_source_grouping_plan.entity_namespace_plan.apply(
                     infer_import_name ? std::string_view{name} : std::string_view{}, *function_namespace);
 
@@ -3023,6 +3051,8 @@ private:
     static constexpr std::uint64_t ghidra_parameter_symbol_type{6U};
     /// Ghidra's persisted SymbolType.NAMESPACE ID; class and library scopes must retain their entity kind.
     static constexpr std::uint64_t ghidra_namespace_symbol_type{3U};
+    /// RefType.DATA value persisted in Ghidra's FROM REFS records.
+    static constexpr std::uint8_t ghidra_data_reference_type_id{100U};
     /// Retains at most 131,072 datatype rows and 32 MiB of display-name bytes for concurrent Data normalization.
     static constexpr std::size_t maximum_data_type_lookup_entries{131'072U};
     static constexpr std::size_t maximum_data_type_name_bytes{32U * 1024U * 1024U};
@@ -3453,6 +3483,7 @@ private:
               named_data_symbol_address_insert_(std::exchange(other.named_data_symbol_address_insert_, nullptr)),
               named_data_symbol_lookup_(std::exchange(other.named_data_symbol_lookup_, nullptr)),
               import_iat_slot_insert_(std::exchange(other.import_iat_slot_insert_, nullptr)),
+              import_iat_symbol_insert_(std::exchange(other.import_iat_symbol_insert_, nullptr)),
               external_iat_mapping_insert_(std::exchange(other.external_iat_mapping_insert_, nullptr)),
               external_iat_mapping_lookup_(std::exchange(other.external_iat_mapping_lookup_, nullptr)),
               named_symbol_data_type_insert_(std::exchange(other.named_symbol_data_type_insert_, nullptr)),
@@ -3758,13 +3789,18 @@ private:
                         reset_statement(source_row_insert_);
                         return inserted;
                     }
+                    if (const auto inserted = insert_import_iat_symbol(
+                            name.get_ref<const std::string&>(), parent_id, std::to_string(*address)); !inserted) {
+                        reset_statement(source_row_insert_);
+                        return inserted;
+                    }
                 }
             }
             reset_statement(source_row_insert_);
             return {};
         }
 
-        /// Stores an IAT slot key while the GZF Symbols table is staged.
+        /// Stores an explicit IAT label address while the GZF Symbols table is staged.
         /// @param address_key Unsigned AddressMapDB key of a symbol named `__imp_*`.
         /// @return Success after the slot enters the disk-backed address index.
         [[nodiscard]] core::Result<void> insert_import_iat_slot(std::string_view address_key) {
@@ -3779,6 +3815,44 @@ private:
                 return std::unexpected(error);
             }
             reset_statement(import_iat_slot_insert_);
+            return {};
+        }
+
+        /// Checks whether Ghidra already saved an explicit `__imp_*` label for one IAT address.
+        [[nodiscard]] core::Result<bool> has_import_iat_slot(std::string_view address_key) {
+            constexpr std::string_view sql{"SELECT 1 FROM import_iat_slots WHERE address_key=?;"};
+            sqlite3_stmt* statement{};
+            if (sqlite3_prepare_v2(database_, sql.data(), static_cast<int>(sql.size()), &statement, nullptr) != SQLITE_OK)
+                return std::unexpected(storage_error("Unable to prepare a GZF import IAT lookup", database_));
+            const bool bound = bind_text(statement, 1, address_key);
+            const auto step = bound ? sqlite3_step(statement) : SQLITE_TOOBIG;
+            sqlite3_finalize(statement);
+            if (!bound)
+                return std::unexpected(storage_error("A GZF import IAT lookup key exceeds SQLite limits"));
+            if (step == SQLITE_ROW)
+                return true;
+            if (step == SQLITE_DONE)
+                return false;
+            return std::unexpected(storage_error("Unable to read a GZF import IAT lookup", database_));
+        }
+
+        /// Indexes an explicit GZF `__imp_*` symbol for imports whose FROM REFS relation was not serialized.
+        [[nodiscard]] core::Result<void> insert_import_iat_symbol(
+            std::string_view name, std::string_view namespace_id, std::string_view address_key) {
+            constexpr std::string_view sql{
+                "INSERT OR IGNORE INTO import_iat_symbols(name,namespace_id,address_key) VALUES(?,?,?);"};
+            if (!prepare_cached(import_iat_symbol_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF import-symbol index write", database_));
+            reset_statement(import_iat_symbol_insert_);
+            if (!bind_text(import_iat_symbol_insert_, 1, name) ||
+                !bind_text(import_iat_symbol_insert_, 2, namespace_id) ||
+                !bind_text(import_iat_symbol_insert_, 3, address_key) ||
+                sqlite3_step(import_iat_symbol_insert_) != SQLITE_DONE) {
+                const auto error = storage_error("Unable to index a GZF import symbol", database_);
+                reset_statement(import_iat_symbol_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(import_iat_symbol_insert_);
             return {};
         }
 
@@ -3797,20 +3871,18 @@ private:
         /// Adds one external target to the IAT slot that references it, ignoring unrelated references.
         /// @param external_key AddressMapDB key of the external reference target.
         /// @param source_key AddressMapDB key of the source slot.
-        /// @return Success after a matching `__imp_*` source is indexed, or a SQLite diagnostic.
+        /// @return Success after a Ghidra IAT data reference is indexed, or a SQLite diagnostic.
         [[nodiscard]] core::Result<void> insert_external_iat_mapping(
             std::string_view external_key, std::string_view source_key) {
             if (!write_transaction_open_)
                 return std::unexpected(storage_error("GZF import IAT mapping index is not writable", database_));
             constexpr std::string_view sql{
-                "INSERT OR IGNORE INTO external_iat_mappings(external_key,iat_key) "
-                "SELECT ?,? WHERE EXISTS(SELECT 1 FROM import_iat_slots WHERE address_key=?);"};
+                "INSERT OR IGNORE INTO external_iat_mappings(external_key,iat_key) VALUES(?,?);"};
             if (!prepare_cached(external_iat_mapping_insert_, sql))
                 return std::unexpected(storage_error("Unable to prepare a GZF external IAT mapping", database_));
             reset_statement(external_iat_mapping_insert_);
             if (!bind_text(external_iat_mapping_insert_, 1, external_key) ||
                 !bind_text(external_iat_mapping_insert_, 2, source_key) ||
-                !bind_text(external_iat_mapping_insert_, 3, source_key) ||
                 sqlite3_step(external_iat_mapping_insert_) != SQLITE_DONE) {
                 const auto error = storage_error("Unable to store a GZF external IAT mapping", database_);
                 reset_statement(external_iat_mapping_insert_);
@@ -3831,10 +3903,12 @@ private:
             return {};
         }
 
-        /// Resolves one imported external address to its corresponding `__imp_*` slot.
+        /// Resolves one imported external address to its Ghidra IAT data-reference source address.
         /// @param external_key Unsigned AddressMapDB key carried by Function Data's primary symbol.
-        /// @return IAT slot key, or no value when this external function has no known IAT reference.
-        [[nodiscard]] core::Result<std::optional<std::string>> external_iat_address(std::string_view external_key) {
+        /// @return IAT address key, or no value when this external function has no known IAT reference.
+        [[nodiscard]] core::Result<std::optional<std::string>> external_iat_address(
+            std::string_view external_key, std::string_view function_name = {},
+            std::string_view namespace_id = {}) {
             constexpr std::string_view sql{"SELECT iat_key FROM external_iat_mappings WHERE external_key=?;"};
             if (!prepare_cached(external_iat_mapping_lookup_, sql))
                 return std::unexpected(storage_error("Unable to prepare a GZF external IAT lookup", database_));
@@ -3846,7 +3920,30 @@ private:
             const auto step = sqlite3_step(external_iat_mapping_lookup_);
             if (step == SQLITE_DONE) {
                 reset_statement(external_iat_mapping_lookup_);
-                return std::optional<std::string>{};
+                if (function_name.empty())
+                    return std::optional<std::string>{};
+                constexpr std::string_view symbol_sql{
+                    "SELECT address_key FROM import_iat_symbols WHERE name=? "
+                    "ORDER BY CASE WHEN namespace_id=? THEN 0 ELSE 1 END,address_key LIMIT 1;"};
+                sqlite3_stmt* symbol_statement{};
+                if (sqlite3_prepare_v2(database_, symbol_sql.data(), static_cast<int>(symbol_sql.size()),
+                                       &symbol_statement, nullptr) != SQLITE_OK)
+                    return std::unexpected(storage_error("Unable to prepare a GZF import-symbol lookup", database_));
+                const std::string import_name{"__imp_" + std::string{function_name}};
+                const bool bound = bind_text(symbol_statement, 1, import_name) &&
+                                   bind_text(symbol_statement, 2, namespace_id);
+                const auto symbol_step = bound ? sqlite3_step(symbol_statement) : SQLITE_TOOBIG;
+                std::optional<std::string> address;
+                if (symbol_step == SQLITE_ROW)
+                    address = column_text(symbol_statement, 0);
+                sqlite3_finalize(symbol_statement);
+                if (!bound)
+                    return std::unexpected(storage_error("A GZF import-symbol lookup key exceeds SQLite limits"));
+                if (symbol_step != SQLITE_ROW && symbol_step != SQLITE_DONE)
+                    return std::unexpected(storage_error("Unable to read a GZF import-symbol mapping", database_));
+                if (symbol_step == SQLITE_ROW && !address)
+                    return std::unexpected(storage_error("A GZF import symbol has no IAT address"));
+                return address;
             }
             if (step != SQLITE_ROW) {
                 const auto error = storage_error("Unable to read a GZF external IAT mapping", database_);
@@ -5158,6 +5255,8 @@ private:
                 "CREATE TABLE entity_namespace_inference_data_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE named_data_symbol_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE import_iat_slots(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
+                "CREATE TABLE import_iat_symbols(name TEXT NOT NULL,namespace_id TEXT NOT NULL,address_key TEXT NOT NULL,"
+                "PRIMARY KEY(name,namespace_id,address_key)) WITHOUT ROWID; "
                 "CREATE TABLE external_iat_mappings(external_key TEXT PRIMARY KEY,iat_key TEXT NOT NULL) WITHOUT ROWID; "
                 "CREATE TABLE named_data_symbol_types(address_key TEXT PRIMARY KEY,type_identity TEXT NOT NULL) "
                 "WITHOUT ROWID; "
@@ -5208,7 +5307,9 @@ private:
                                      namespace_inference_data_address_lookup_,
                                      named_data_symbol_address_insert_,
                                      named_data_symbol_lookup_, named_symbol_data_type_insert_,
-                                     import_iat_slot_insert_, external_iat_mapping_insert_, external_iat_mapping_lookup_,
+                                     import_iat_slot_insert_,
+                                     import_iat_symbol_insert_,
+                                     external_iat_mapping_insert_, external_iat_mapping_lookup_,
                                      named_symbol_data_type_lookup_, function_range_insert_, source_scan_, nested_source_scan_,
                                      receiver_class_insert_, receiver_pointer_insert_, receiver_class_lookup_,
                                      receiver_pointer_lookup_,
@@ -5352,6 +5453,8 @@ private:
         sqlite3_stmt* named_data_symbol_lookup_{};
         /// Reused insert for staged `__imp_*` IAT addresses.
         sqlite3_stmt* import_iat_slot_insert_{};
+        /// Reused insert for explicit `__imp_*` names and their namespaces/address-map identities.
+        sqlite3_stmt* import_iat_symbol_insert_{};
         /// Reused insert for one FROM REFS external-address to IAT-slot relationship.
         sqlite3_stmt* external_iat_mapping_insert_{};
         /// Reused lookup for one external function's IAT slot.
@@ -9828,6 +9931,8 @@ private:
         const auto& address_value = selected_symbol_fields->values[1U];
         const auto& namespace_value = selected_symbol_fields->values[2U];
         const auto& symbol_flags_value = selected_symbol_fields->values[3U];
+        const auto symbol_source_flags = unsigned_value(symbol_flags_value).value_or(0U);
+        const bool imported_function = ghidra_symbol_source_name(symbol_source_flags) == "IMPORTED";
         const auto address = unsigned_value(address_value);
         if (!address)
             return std::unexpected(record_error(
@@ -9836,9 +9941,16 @@ private:
         const bool external_function = !source_entry.starts_with("0x");
         auto entry = source_entry;
         if (external_function) {
-            const auto iat_key = source_index.external_iat_address(std::to_string(*address));
+            const auto function_name = name.is_string() ? name.get<std::string>() : std::string{};
+            const auto namespace_id = unsigned_value(namespace_value);
+            const auto namespace_key = namespace_id ? std::to_string(*namespace_id) : std::string{};
+            const auto iat_key = source_index.external_iat_address(
+                std::to_string(*address), function_name, namespace_key);
             if (!iat_key)
                 return std::unexpected(iat_key.error());
+            if (!*iat_key && imported_function)
+                return std::unexpected(record_error(
+                    "Ghidra provided no IAT address for the imported function", "Function Data", function.key));
             if (*iat_key) {
                 std::uint64_t iat_address{};
                 const auto& key_text = **iat_key;
@@ -9863,7 +9975,6 @@ private:
                                             : core::Result<std::string>{std::string{}};
         if (!function_namespace)
             return std::unexpected(function_namespace.error());
-        const auto symbol_source_flags = unsigned_value(symbol_flags_value).value_or(0U);
         const bool infer_function_name = has_source_name && ghidra_symbol_source_name(symbol_source_flags) != "DEFAULT";
         const auto inferred_function = entity_namespace_plan.apply(
             infer_function_name ? std::string_view{function_name} : std::string_view{}, *function_namespace);
@@ -9917,9 +10028,24 @@ private:
                     "A GZF thunk target function has no usable entry address", "Thunk Functions", function.key));
             thunk_target_entry = address_decoder.decode(*target_address);
             if (!thunk_target_entry->starts_with("0x")) {
-                const auto iat_key = source_index.external_iat_address(std::to_string(*target_address));
+                const auto target_name_value = field_value(*target_symbol_fields, "Name");
+                const auto target_name = target_name_value.is_string()
+                                              ? target_name_value.get<std::string>()
+                                              : std::string{};
+                const auto target_namespace_id = unsigned_value(field_value(*target_symbol_fields, "Namespace"));
+                const auto target_namespace_key = target_namespace_id
+                                                      ? std::to_string(*target_namespace_id)
+                                                      : std::string{};
+                const auto iat_key = source_index.external_iat_address(
+                    std::to_string(*target_address), target_name, target_namespace_key);
                 if (!iat_key)
                     return std::unexpected(iat_key.error());
+                const auto target_symbol_flags =
+                    unsigned_value(field_value(*target_symbol_fields, "Flags")).value_or(0U);
+                if (!*iat_key && ghidra_symbol_source_name(target_symbol_flags) == "IMPORTED")
+                    return std::unexpected(record_error(
+                        "Ghidra provided no IAT address for the imported thunk target",
+                        "Function Data", function.key));
                 if (*iat_key) {
                     std::uint64_t iat_address{};
                     const auto& key_text = **iat_key;
@@ -10396,7 +10522,11 @@ private:
                 payload["name"] = "<unnamed symbol " + row.key + ">";
             payload["name_status"] = has_source_name ? "source_name" : "source_name_missing";
             payload["namespace"] = *namespace_path;
-            payload["symbol_type"] = type_name;
+            // Import pointer labels represent address-backed globals even when Ghidra saved the row as LABEL.
+            // Keeping them as GLOBAL_VAR makes them searchable through the ordinary global-symbol projection.
+            payload["symbol_type"] = has_source_name && name.get_ref<const std::string&>().starts_with("__imp_")
+                                          ? "GLOBAL_VAR"
+                                          : type_name;
             payload["source"] = ghidra_symbol_source_name(*flags);
             payload["primary"] = !primary.is_null();
             payload["external"] = address != payload.end() && address->is_string() &&

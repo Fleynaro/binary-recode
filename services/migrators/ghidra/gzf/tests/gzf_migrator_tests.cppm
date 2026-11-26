@@ -1126,6 +1126,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool global_namespace_thiscall_receiver_found{};
     bool imported_write_file_library_preserved{};
     std::string imported_write_file_entry;
+    bool imported_write_file_global_found{};
     bool one_byte_ret_body_range_found{};
     std::size_t default_return_sentinel_count{};
     bool generated_source_file_found{};
@@ -1161,6 +1162,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     nlohmann::json qsort_model;
     for (const auto& entity : entities) {
         counts[entity.kind] += entity.record_count();
+        if (entity.kind == "symbol") {
+            const auto payload = parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
+            imported_write_file_global_found |=
+                payload.value("name", std::string{}) == "__imp_WriteFile" &&
+                payload.value("address", std::string{}) == "0x14000c1a0" &&
+                payload.value("symbol_type", std::string{}) == "GLOBAL_VAR";
+        }
         if (entity.kind == "function") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1696,6 +1704,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << "The GZF External Manager library namespace must survive function normalization";
     EXPECT_EQ(imported_write_file_entry, "0x14000c1a0")
         << "An imported GZF FunctionSnapshot must use the corresponding __imp_WriteFile IAT slot";
+    EXPECT_TRUE(imported_write_file_global_found)
+        << "The __imp_WriteFile IAT slot must be promoted as a searchable global symbol";
     EXPECT_TRUE(one_byte_ret_body_range_found)
         << "Ghidra's one-byte RET function must retain its authoritative body range in the normalized snapshot";
     EXPECT_GT(default_return_sentinel_count, 0U)
@@ -2022,5 +2032,6 @@ TEST_F(GzfArchiveReaderTest, RejectsDirectorySources) {
     ASSERT_FALSE(inspected.has_value());
     EXPECT_NE(inspected.error().message.find("regular file"), std::string::npos);
 }
+
 
 } // namespace recode::services::migrators::ghidra::gzf::tests
