@@ -156,6 +156,37 @@ TEST(MasmMaterialization, CopiesFixedReadBytesFromExecutableSectionIntoPrivateDa
     EXPECT_EQ(output->content.find("__ImageBase +"), std::string::npos);
 }
 
+TEST(MasmMaterialization, RedirectsExactGlobalFallbackFromCopiedDataToTheGlobalSymbol) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[3U];
+    const core::Address vtable{instruction.address.space, 0x140003400U};
+    instruction.assembly = "LEA RAX, [140003400h]";
+    instruction.references = {{vtable, masm::ReferenceKind::local_data, "vtable fallback",
+                               "L_rdata_ram_140003400"}};
+    masm::ReadOnlyData fallback{vtable, "L_rdata_ram_140003400", {0U}, 1U};
+    fallback.exact_global_alias_link_name = "?vftable@@3PEAXEA";
+    input.read_only_data.push_back(std::move(fallback));
+    masm::ReadOnlyData holder{core::Address{instruction.address.space, 0x140003500U}, "L_rdata_ram_140003500",
+                              std::vector<std::uint8_t>(8U), 8U};
+    holder.relocations.push_back(
+        {0U, 8U, masm::MemoryRelocationEncoding::pointer,
+         {vtable, masm::ReferenceKind::local_data, "vtable fallback", "L_rdata_ram_140003400"}});
+    input.read_only_data.push_back(std::move(holder));
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_TRUE(output->diagnostics.empty());
+    EXPECT_NE(output->content.find("EXTERN ?vftable@@3PEAXEA:BYTE"), std::string::npos);
+    EXPECT_NE(output->content.find("LEA RAX, [?vftable@@3PEAXEA]"), std::string::npos);
+    EXPECT_NE(output->content.find("L_rdata_ram_140003500 LABEL BYTE\nDQ OFFSET ?vftable@@3PEAXEA\n"),
+              std::string::npos);
+    EXPECT_EQ(output->content.find("L_rdata_ram_140003400"), std::string::npos);
+    EXPECT_NE(output->content.find("recode_masm_rdata SEGMENT"), std::string::npos);
+    EXPECT_EQ(output->content.find("DB 1 DUP (0)"), std::string::npos);
+}
+
 /// Checks a dynamic copied array keeps its exact byte extent while replacing embedded VA, RVA, and section offsets.
 TEST(MasmMaterialization, PreservesCopiedArrayExtentAndRelocatesEmbeddedAddressFields) {
     auto input = mixed_input();

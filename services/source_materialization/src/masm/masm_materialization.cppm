@@ -74,6 +74,7 @@ struct ReadOnlyData final {
     std::uint32_t alignment{1U}; ///< Power-of-two alignment of the private label.
     std::vector<MemoryRelocation> relocations; ///< Non-overlapping fields ordered by byte offset.
     bool switch_table{}; ///< Proven DWORD dispatch table, rather than a byte-typed storage label.
+    std::string exact_global_alias_link_name; ///< Exact generated global identity when this range is only its local fallback.
 };
 
 /// Exact numeric token that names a referenced memory base in decoded x86 operands.
@@ -215,6 +216,7 @@ public:
         std::map<std::string, ReferenceKind, std::less<>> external_names;
         std::size_t read_only_data_bytes{};
         std::map<std::string, core::Address, std::less<>> read_only_data_addresses;
+        std::map<std::string, std::string, std::less<>> exact_global_aliases;
         std::set<core::Address> exported_instruction_labels;
         for (const auto& blob : input.read_only_data) {
             if (!valid_assembler_identifier(blob.label) || blob.bytes.empty() || blob.alignment == 0U ||
@@ -226,6 +228,13 @@ public:
                     core::DiagnosticCode::invalid_argument,
                     "A MASM read-only data range has an invalid label, alignment, extent, or duplicate identity"));
             read_only_data_bytes += blob.bytes.size();
+            if (!blob.exact_global_alias_link_name.empty()) {
+                if (!valid_symbol(blob.exact_global_alias_link_name) ||
+                    !exact_global_aliases.emplace(blob.label, blob.exact_global_alias_link_name).second)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "A MASM copied range has an invalid or duplicate exact-global alias identity"));
+            }
             std::size_t previous_end{};
             for (const auto& relocation : blob.relocations) {
                 if (relocation.width == 0U || relocation.offset < previous_end ||
@@ -309,9 +318,26 @@ public:
                      << (remaining_instruction_labels.erase(instruction.address) != 0U ? "::\n" : ":\n");
                 const bool local_branch_target = instruction.branch_target &&
                     std::ranges::binary_search(instruction_addresses, *instruction.branch_target);
+                std::optional<Instruction> alias_adjusted_instruction;
+                for (std::size_t reference_index{}; reference_index < instruction.references.size();
+                     ++reference_index) {
+                    const auto& reference = instruction.references[reference_index];
+                    if (reference.kind != ReferenceKind::local_data)
+                        continue;
+                    const auto alias = exact_global_aliases.find(reference.link_name);
+                    if (alias == exact_global_aliases.end())
+                        continue;
+                    if (!alias_adjusted_instruction)
+                        alias_adjusted_instruction = instruction;
+                    auto& adjusted = alias_adjusted_instruction->references[reference_index];
+                    adjusted.kind = ReferenceKind::global;
+                    adjusted.link_name = alias->second;
+                }
+                const auto& rendered_instruction = alias_adjusted_instruction
+                    ? *alias_adjusted_instruction : instruction;
                 std::vector<std::string_view> operand_symbols;
                 std::vector<std::uint64_t> relocated_reference_targets;
-                const auto rendered = render_instruction(instruction, local_branch_target,
+                const auto rendered = render_instruction(rendered_instruction, local_branch_target,
                                                           input.preferred_image_base, operand_symbols,
                                                           relocated_reference_targets);
                 for (const auto symbol : operand_symbols)
@@ -319,7 +345,7 @@ public:
                 if (std::ranges::contains(operand_symbols, std::string_view{"__ImageBase"}))
                     external_names.try_emplace("__ImageBase", ReferenceKind::global);
                 std::set<std::string, std::less<>> annotations;
-                for (const auto& reference : instruction.references) {
+                for (const auto& reference : rendered_instruction.references) {
                     if (reference.kind == ReferenceKind::local_label || reference.display_name.empty() ||
                         reference.display_name.find('?') != std::string::npos ||
                         reference.display_name.starts_with("Symbols:"))
@@ -338,7 +364,7 @@ public:
                 } else {
                     code << *rendered << '\n';
                 }
-                for (const auto& reference : instruction.references) {
+                for (const auto& reference : rendered_instruction.references) {
                     if (reference.kind == ReferenceKind::local_data)
                         continue;
                     // ml64 records even an unused EXTERN in COFF. Analysis-only edges (e.g. a switch table
@@ -357,9 +383,14 @@ public:
         }
 
         std::ostringstream read_only_data;
-        if (!input.read_only_data.empty()) {
+        const bool has_emitted_read_only_data = std::ranges::any_of(input.read_only_data, [](const auto& blob) {
+            return blob.exact_global_alias_link_name.empty();
+        });
+        if (has_emitted_read_only_data) {
             read_only_data << "recode_masm_rdata SEGMENT ALIGN(16) READ ALIAS(\".rdata\") 'CONST'\n";
             for (const auto& blob : input.read_only_data) {
+                if (!blob.exact_global_alias_link_name.empty())
+                    continue;
                 read_only_data << "ALIGN " << blob.alignment << '\n';
                 read_only_data << blob.label << (blob.switch_table ? " LABEL DWORD\n" : " LABEL BYTE\n");
                 const auto bytes = std::span<const std::uint8_t>{blob.bytes};
@@ -371,9 +402,17 @@ public:
                     if (target.kind == ReferenceKind::local_label &&
                         !remaining_instruction_labels.contains(target.target)) {
                         expression = label_for(target.target);
-                    } else if (target.kind == ReferenceKind::local_data &&
-                               read_only_data_addresses.contains(target.link_name)) {
-                        expression = target.link_name;
+                    } else if (target.kind == ReferenceKind::local_data) {
+                        if (const auto alias = exact_global_aliases.find(target.link_name);
+                            alias != exact_global_aliases.end()) {
+                            expression = assembler_name(alias->second);
+                            auto global_reference = target;
+                            global_reference.kind = ReferenceKind::global;
+                            global_reference.link_name = alias->second;
+                            add_external(global_reference, external_names, output.diagnostics);
+                        } else if (read_only_data_addresses.contains(target.link_name)) {
+                            expression = target.link_name;
+                        }
                     } else if (target.kind != ReferenceKind::local_data && target.kind != ReferenceKind::local_label &&
                                valid_symbol(target.link_name) &&
                                (field.width == 4U || field.width == 8U)) {
@@ -417,7 +456,7 @@ public:
         }
         assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
-        if (!input.read_only_data.empty())
+        if (has_emitted_read_only_data)
             assembly << read_only_data.str();
         assembly << "END\n";
         output.content = assembly.str();
