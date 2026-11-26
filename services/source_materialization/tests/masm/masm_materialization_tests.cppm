@@ -293,6 +293,22 @@ TEST(MasmMaterialization, DeclaresOnlyReferencesUsedByActualOperands) {
     EXPECT_EQ(output->content.find("EXTERN ?beta@@YAXXZ"), std::string::npos);
 }
 
+/// Imported function IAT cells use the undecorated linker symbol and pointer-width EXTERN declaration.
+TEST(MasmMaterialization, EmitsIndirectDllCallThroughQwordImportAddress) {
+    auto input = mixed_input();
+    auto& instruction = input.functions.front().instructions[2U];
+    instruction.assembly = "CALL QWORD PTR [140001ABCh]";
+    instruction.references = {{core::Address{instruction.address.space, 0x140001ABCU},
+                               masm::ReferenceKind::import_pointer, "GetTickCount", "__imp_GetTickCount"}};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("EXTERN __imp_GetTickCount:QWORD\n"), std::string::npos);
+    EXPECT_NE(output->content.find("CALL QWORD PTR [__imp_GetTickCount]"), std::string::npos);
+    EXPECT_EQ(output->content.find("?__imp_GetTickCount"), std::string::npos);
+}
+
 TEST(MasmMaterialization, KeepsBranchesOutsideTheCapturedFunctionAsNumericOperands) {
     auto input = mixed_input();
     const core::Address external_target{core::AddressSpaceId{"ram"}, 0x140002000U};

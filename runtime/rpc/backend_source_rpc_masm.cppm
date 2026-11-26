@@ -583,6 +583,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     const masm::MsvcNameMangler mangler;
     const auto global_link_name = [&](const GeneratedGlobalSymbol& global, std::string_view declaration) {
         const auto name = source::TypeRendering::source_qualified_function_name(global.name, global.namespace_name);
+        // MSVC import-address symbols are linker-provided IAT slots, not C++ globals. Keep their ABI spelling
+        // unchanged so MASM can reference `__imp_<function>` directly.
+        if (name.starts_with("__imp_"))
+            return core::Result<std::string>{std::string{name}};
         // MSVC treats the reserved global security cookie as a compiler ABI symbol, even when the generated
         // C++ definition uses ordinary linkage syntax. Assembly must name the same COFF identity as cl.exe.
         if (name == "__security_cookie" && !declaration.empty())
@@ -697,7 +701,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     for (std::size_t offset{}; offset < reference_target_ranges.size(); offset += reference_symbol_range_batch_size) {
         const auto count = std::min(reference_symbol_range_batch_size, reference_target_ranges.size() - offset);
         const auto ranges = std::span<const core::AddressRange>{reference_target_ranges}.subspan(offset, count);
-        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label, core::SymbolKind::external}) {
             const auto symbols = query->symbols_of_kind_in_address_ranges(kind, ranges);
             if (!symbols)
                 throw RpcError{-32001, "Unable to resolve address-backed MASM symbols: " + symbols.error().message};
@@ -706,7 +710,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                     continue;
                 reference_symbol_ids_by_address[*symbol.address].push_back(symbol.id.value());
                 reference_target_ids.push_back(symbol.id.value());
-                reference_global_symbol_ids.emplace(symbol.id.value());
+                if (kind != core::SymbolKind::external)
+                    reference_global_symbol_ids.emplace(symbol.id.value());
             }
         }
     }
@@ -881,13 +886,53 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         if (function.external || function.body.ranges().empty())
             external_function_ids.emplace(function.key.entity.value());
     for (const auto& symbol : referenced_symbols)
-        if (!external_function_ids.contains(symbol.id.value()) && symbol.kind != core::SymbolKind::label &&
-            symbol.kind != core::SymbolKind::data && valid_msvc_link_name(symbol.external_identity))
-            link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
+        if (!external_function_ids.contains(symbol.id.value())) {
+            if (symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
+                !symbol.name.empty()) {
+                std::string import_link_name{"__imp_"};
+                import_link_name += symbol.name;
+                link_names_by_entity.try_emplace(symbol.id.value(), std::move(import_link_name));
+            } else if (symbol.kind != core::SymbolKind::label && symbol.kind != core::SymbolKind::data &&
+                       valid_msvc_link_name(symbol.external_identity))
+                link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
+        }
     std::unordered_map<std::string, core::SymbolKind> referenced_symbol_kinds_by_id;
+    std::unordered_map<std::string, const core::Symbol*> referenced_symbols_by_id;
     referenced_symbol_kinds_by_id.reserve(referenced_symbols.size());
-    for (const auto& symbol : referenced_symbols)
+    referenced_symbols_by_id.reserve(referenced_symbols.size());
+    for (const auto& symbol : referenced_symbols) {
         referenced_symbol_kinds_by_id.emplace(symbol.id.value(), symbol.kind);
+        referenced_symbols_by_id.emplace(symbol.id.value(), std::addressof(symbol));
+    }
+    const auto is_import_symbol = [](const core::Symbol& symbol) {
+        return symbol.source == core::SymbolSource::import &&
+               (symbol.kind == core::SymbolKind::external ||
+                (symbol.kind == core::SymbolKind::data && symbol.name.starts_with("__imp_")));
+    };
+    const auto has_import_symbol_at = [&](const core::Address& address) {
+        const auto ids = reference_symbol_ids_by_address.find(address);
+        if (ids == reference_symbol_ids_by_address.end())
+            return false;
+        return std::ranges::any_of(ids->second, [&](const std::string& id) {
+            const auto symbol = referenced_symbols_by_id.find(id);
+            return symbol != referenced_symbols_by_id.end() && is_import_symbol(*symbol->second);
+        });
+    };
+    const auto unique_import_symbol_at = [&](const core::Address& address) -> const core::Symbol* {
+        const auto ids = reference_symbol_ids_by_address.find(address);
+        if (ids == reference_symbol_ids_by_address.end())
+            return nullptr;
+        const core::Symbol* result{};
+        for (const auto& id : ids->second) {
+            const auto symbol = referenced_symbols_by_id.find(id);
+            if (symbol == referenced_symbols_by_id.end() || !is_import_symbol(*symbol->second))
+                continue;
+            if (result != nullptr)
+                return nullptr;
+            result = symbol->second;
+        }
+        return result;
+    };
 
     std::map<core::Address, std::string> owned_global_ids_by_address;
     // A section-anchor label and a semantic global can occupy the same bytes. Only a source definition makes
@@ -1028,6 +1073,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 reference.location_name.find("switchdata") != std::string::npos)
                 continue;
             const auto exact_symbol_ids = reference_symbol_ids_by_address.find(*reference.target);
+            // PE import slots can reside in a read-only region and also have data/label symbols there. Their exact
+            // import identity must win over the private byte-copy fallback used for ordinary unmaterialized rdata.
+            if (has_import_symbol_at(*reference.target))
+                continue;
             const bool is_switch_table = exact_symbol_ids != reference_symbol_ids_by_address.end() &&
                 std::ranges::any_of(exact_symbol_ids->second, [&](const std::string& id) {
                     const auto global = referenced_globals_by_id.find(id);
@@ -1121,9 +1170,13 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 if (symbols != reference_symbol_ids_by_address.end() && !symbols->second.empty())
                     target_id = symbols->second.front();
             }
+            if (!local_branch && reference.target) {
+                if (const auto imported_symbol = unique_import_symbol_at(*reference.target))
+                    target_id = imported_symbol->id.value();
+            }
             std::uint64_t reference_addend{};
             if (!local_branch && !local_read_only_reference && reference.target &&
-                !is_function_reference(reference.kind)) {
+                !is_function_reference(reference.kind) && !has_import_symbol_at(*reference.target)) {
                 if (const auto owner = find_global_owner(*reference.target)) {
                     target_id = owner->first;
                     reference_addend = owner->second;
@@ -1149,10 +1202,16 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             }
             masm::ResolvedReference converted;
             converted.target = target_address;
-            converted.kind = local_branch ? masm::ReferenceKind::local_label
-                               : (local_read_only_reference ? masm::ReferenceKind::local_data
-                                  : is_function_reference(reference.kind) ? masm::ReferenceKind::function
-                                                                          : masm::ReferenceKind::global);
+            if (local_branch)
+                converted.kind = masm::ReferenceKind::local_label;
+            else if (local_read_only_reference)
+                converted.kind = masm::ReferenceKind::local_data;
+            else if (is_function_reference(reference.kind))
+                converted.kind = masm::ReferenceKind::function;
+            else if (effective_link_name.starts_with("__imp_"))
+                converted.kind = masm::ReferenceKind::import_pointer;
+            else
+                converted.kind = masm::ReferenceKind::global;
             if (const auto readable = readable_reference_names_by_id.find(target_id);
                 readable != readable_reference_names_by_id.end())
                 converted.display_name = readable->second;

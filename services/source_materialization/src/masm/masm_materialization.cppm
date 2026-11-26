@@ -8,7 +8,7 @@ import recode.core.diagnostics;
 
 export namespace recode::source_materialization::masm {
 
-enum class ReferenceKind : std::uint8_t { function, global, external, local_label, local_data };
+enum class ReferenceKind : std::uint8_t { function, global, import_pointer, external, local_label, local_data };
 
 /// One already-resolved project reference used for MASM declarations and readable address annotations.
 struct ResolvedReference final {
@@ -285,7 +285,10 @@ public:
         for (const auto& [name, kind] : external_names) {
             if (public_names.contains(name))
                 continue;
-            assembly << "EXTERN " << name << (kind == ReferenceKind::function ? ":PROC\n" : ":BYTE\n");
+            assembly << "EXTERN " << name
+                     << (kind == ReferenceKind::function ? ":PROC\n"
+                         : kind == ReferenceKind::import_pointer ? ":QWORD\n"
+                                                                 : ":BYTE\n");
         }
         assembly << "\n\n\n; Generated MASM companion from decoded instruction text; runtime equivalence is not asserted.\n";
         assembly << code.str();
@@ -296,11 +299,11 @@ public:
         if (output.content.size() > input.maximum_output_bytes)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                       "MASM output exceeds its per-file byte budget"));
-        // Diagnostics report references whose database facts did not provide a decorated identity. Their listing
+        // Diagnostics report references whose database facts did not provide a linker identity. Their listing
         // operands remain as decoded numeric values; callers can inspect these diagnostics without hiding bytes in
         // an instruction DB fallback.
         output.compile_ready = std::ranges::none_of(output.diagnostics, [](const std::string& diagnostic) {
-            return diagnostic.find("has no valid MSVC decorated name") != std::string::npos;
+            return diagnostic.find("has no valid linker name") != std::string::npos;
         });
         return output;
     }
@@ -469,7 +472,8 @@ private:
                 }
             } else if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
                 replace_address_literal(result, reference.target.offset, label_for(reference.target));
-            else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global) &&
+            else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global ||
+                      reference.kind == ReferenceKind::import_pointer) &&
                      valid_symbol(reference.link_name)) {
                 auto expression = assembler_name(reference.link_name);
                 if (reference.addend != 0U)
@@ -711,12 +715,18 @@ private:
             return;
         if (!valid_symbol(reference.link_name)) {
             diagnostics.push_back("Reference at " + address_text(reference.target) +
-                                  " has no valid MSVC decorated name; its decoded listing operand remains numeric.");
+                                  " has no valid linker name; its decoded listing operand remains numeric.");
             return;
         }
         const auto assembler_link_name = assembler_name(reference.link_name);
         const auto existing = external_names.find(assembler_link_name);
         if (existing != external_names.end() && existing->second != reference.kind) {
+            if (existing->second == ReferenceKind::import_pointer || reference.kind == ReferenceKind::import_pointer) {
+                diagnostics.push_back("Reference " + reference.link_name +
+                                      " is used as an import address and another symbol kind; emitted as QWORD data.");
+                existing->second = ReferenceKind::import_pointer;
+                return;
+            }
             diagnostics.push_back("Reference " + reference.link_name +
                                   " is used as both code and data; emitted as a generic external data symbol.");
             existing->second = ReferenceKind::external;
