@@ -1162,6 +1162,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     bool saw_overloaded_float_constants{};
     bool saw_bad_exception_constructor_report{};
     bool saw_exception_what_report{};
+    bool saw_recovered_memset_dispatch{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
     std::chrono::nanoseconds maximum_function_report_page_duration{};
@@ -1224,6 +1225,13 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                                              source.find("vftable + 2") == std::string_view::npos;
             }
             const std::string_view report_name = report.at("name").string();
+            if (report_name == "memset" && markdown.find("- **Entry address:** `0x140005C80`") !=
+                                                  std::string_view::npos) {
+                constexpr std::string_view failed_dispatch_warning{
+                    "Could not recover jumptable at 0x000140005e14"};
+                EXPECT_EQ(markdown.find(failed_dispatch_warning), std::string_view::npos) << markdown;
+                saw_recovered_memset_dispatch = markdown.find(failed_dispatch_warning) == std::string_view::npos;
+            }
             if (report_name == "overloaded_sum_float") {
                 const auto decompiled_c = markdown.find("## Decompiled C\n");
                 ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
@@ -1283,6 +1291,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         << "The bad-exception constructor report must keep its literal and its own vftable store";
     EXPECT_TRUE(saw_exception_what_report)
         << "The std::exception::what report must keep its unknown-exception literal";
+    EXPECT_TRUE(saw_recovered_memset_dispatch)
+        << "The memset dispatch at 0x140005e14 must not retain the failed-jumptable warning";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},

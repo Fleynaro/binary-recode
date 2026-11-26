@@ -988,6 +988,127 @@ void JumpBasic::analyzeGuards(BlockBasic* bl, int4 pathout) {
     bool usenzmask = !jumptable->isPartial();
 
     selectguards.clear();
+
+    // Resolve a boolean branch condition back to the value arriving on one input edge of a join.
+    // The normal guard analysis below handles a single predecessor path, while the unrolled-guard
+    // path handles identical conditions on every predecessor.  A join can also be guarded by
+    // different, compatible conditions on its incoming edges; only keep such a range when every
+    // edge proves a range for its exact MULTIEQUAL input and the edge ranges have a single union.
+    auto pullBackToJoinInput = [&](auto&& self, Varnode* condition, bool truth, Varnode* target, int4 depth,
+                                   CircleRange& result) -> bool {
+        if (depth > maxpullback + 2)
+            return false;
+        if (condition == target) {
+            result = CircleRange(truth);
+            return true;
+        }
+        if (!condition->isWritten())
+            return false;
+
+        PcodeOp* op = condition->getDef();
+        if (op->code() == CPUI_BOOL_NEGATE && op->numInput() == 1)
+            return self(self, op->getIn(0), !truth, target, depth + 1, result);
+
+        if ((op->code() == CPUI_BOOL_OR || op->code() == CPUI_BOOL_AND) && op->numInput() == 2) {
+            CircleRange leftRange;
+            CircleRange rightRange;
+            if (!self(self, op->getIn(0), truth, target, depth + 1, leftRange) ||
+                !self(self, op->getIn(1), truth, target, depth + 1, rightRange))
+                return false;
+
+            const bool isUnion = (op->code() == CPUI_BOOL_OR) == truth;
+            if (isUnion) {
+                if (leftRange.circleUnion(rightRange) != 0)
+                    return false;
+            } else if (leftRange.intersect(rightRange) != 0) {
+                return false;
+            }
+            result = leftRange;
+            return true;
+        }
+
+        switch (op->code()) {
+            case CPUI_INT_EQUAL:
+            case CPUI_INT_NOTEQUAL:
+            case CPUI_INT_LESS:
+            case CPUI_INT_LESSEQUAL:
+            case CPUI_INT_SLESS:
+            case CPUI_INT_SLESSEQUAL:
+                break;
+            default:
+                return false;
+        }
+
+        CircleRange range(truth);
+        Varnode* markup = (Varnode*)0;
+        Varnode* value = range.pullBack(op, &markup, usenzmask);
+        if (value == (Varnode*)0)
+            return false;
+
+        // A compare may guard a value after a short reversible calculation.  Pull back only a
+        // small, explicit chain and require it to end at this edge's exact MULTIEQUAL input.
+        int4 pullbackCount = 1;
+        while (value != target && pullbackCount < maxpullback + 1) {
+            if (!value->isWritten())
+                return false;
+            value = range.pullBack(value->getDef(), &markup, usenzmask);
+            if (value == (Varnode*)0)
+                return false;
+            ++pullbackCount;
+        }
+        if (value != target)
+            return false;
+        result = range;
+        return true;
+    };
+
+    auto analyzeMergedGuards = [&](BlockBasic* join) {
+        if (!selectguards.empty())
+            return;
+        for (list<PcodeOp*>::iterator iter = join->beginOp(); iter != join->endOp(); ++iter) {
+            PcodeOp* multiOp = *iter;
+            if (multiOp->code() != CPUI_MULTIEQUAL || multiOp->numInput() != join->sizeIn())
+                continue;
+
+            CircleRange mergedRange;
+            bool valid = true;
+            PcodeOp* representativeBranch = (PcodeOp*)0;
+            int4 representativePath = -1;
+            for (int4 input = 0; input < join->sizeIn(); ++input) {
+                BlockBasic* predecessor = (BlockBasic*)join->getIn(input);
+                PcodeOp* cbranch = predecessor->lastOp();
+                if (predecessor->sizeOut() != 2 || cbranch == (PcodeOp*)0 || cbranch->code() != CPUI_CBRANCH) {
+                    valid = false;
+                    break;
+                }
+                int4 edgePath = join->getInRevIndex(input);
+                bool toSwitch = (edgePath == 1);
+                if (cbranch->isBooleanFlip())
+                    toSwitch = !toSwitch;
+
+                CircleRange edgeRange;
+                if (!pullBackToJoinInput(pullBackToJoinInput, cbranch->getIn(1), toSwitch,
+                                         multiOp->getIn(input), 0, edgeRange)) {
+                    valid = false;
+                    break;
+                }
+                if (input == 0) {
+                    mergedRange = edgeRange;
+                    representativeBranch = cbranch;
+                    representativePath = predecessor->getFlipPath() ? 1 - edgePath : edgePath;
+                } else if (mergedRange.circleUnion(edgeRange) != 0) {
+                    valid = false;
+                    break;
+                }
+            }
+
+            if (valid && representativeBranch != (PcodeOp*)0) {
+                selectguards.push_back(GuardRecord(representativeBranch, representativeBranch, representativePath,
+                                                   mergedRange, multiOp->getOut(), true));
+            }
+        }
+    };
+
     BlockBasic* prevbl;
     Varnode* vn;
 
@@ -1001,8 +1122,10 @@ void JumpBasic::analyzeGuards(BlockBasic* bl, int4 pathout) {
             pathout = -1; // Make sure not to use pathout next time around
             for (;;) {
                 if (bl->sizeIn() != 1) {
-                    if (bl->sizeIn() > 1)
+                    if (bl->sizeIn() > 1) {
                         checkUnrolledGuard(bl, maxpullback, usenzmask);
+                        analyzeMergedGuards(bl);
+                    }
                     return;
                 }
                 // Only 1 flow path to the switch
