@@ -806,6 +806,12 @@ TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
         output.write(original_snapshot.data(), static_cast<std::streamsize>(original_snapshot.size()));
         ASSERT_TRUE(output.good());
     }
+    const auto sentinel_write_time = std::filesystem::file_time_type::clock::now() - std::chrono::hours{24};
+    std::error_code timestamp_error;
+    std::filesystem::last_write_time(snapshot_path, sentinel_write_time, timestamp_error);
+    ASSERT_FALSE(timestamp_error) << "Unable to set snapshot timestamp: " << timestamp_error.message();
+    const auto original_write_time = std::filesystem::last_write_time(snapshot_path, timestamp_error);
+    ASSERT_FALSE(timestamp_error) << "Unable to inspect snapshot timestamp: " << timestamp_error.message();
 
     const auto result = recode::tests::report_snapshots::verify_or_rewrite(
         generated_path, snapshot_path, "alpha\nbeta\n");
@@ -818,6 +824,10 @@ TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
         const std::string preserved{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
         EXPECT_EQ(preserved, original_snapshot);
     }
+    const auto preserved_write_time = std::filesystem::last_write_time(snapshot_path, timestamp_error);
+    EXPECT_FALSE(timestamp_error) << "Unable to inspect snapshot timestamp: " << timestamp_error.message();
+    EXPECT_EQ(preserved_write_time, original_write_time)
+        << "An equivalent snapshot should not be opened or rewritten";
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(root, cleanup_error);

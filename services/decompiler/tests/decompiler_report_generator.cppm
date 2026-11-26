@@ -23,6 +23,10 @@ struct FunctionReport {
     std::string decoder_context;
     /// Rendered ABI and type metadata installed before native analysis.
     std::string injected_inputs;
+    /// Enumerated symbols passed through the input provider, including a callback lookup for the root symbol.
+    std::string input_symbols;
+    /// Symbol records available to simplify P-Code and SSA labels.
+    std::vector<SymbolDescription> input_symbol_records;
     /// Numeric entry used to anchor the native function and its source input.
     std::uint64_t entry{};
     /// Complete bounded input image for machine-byte fixtures; empty for direct P-Code cases.
@@ -504,32 +508,277 @@ struct BasicBlock {
     return result;
 }
 
-/// Writes the exact input byte image with instruction-address anchors for human review.
+/// Writes only the exact input byte image, grouped into readable sixteen-byte lines.
 static void write_hex_input(std::ostream& output, const FunctionReport& report) {
-    output << "### Exact function bytes\n\n"
-           << "The bytes below are the bounded function image supplied to the decoder; read-ahead padding is "
-              "excluded.\n\n";
     if (report.result.raw_instructions.empty()) {
         output << "_No decoded instructions were produced._\n\n";
         return;
     }
+    output << "```text\n";
     for (std::size_t offset = 0; offset < report.bytes.size(); offset += 16U) {
-        output << address_text(report.entry + offset) << "  ";
         const std::size_t end = std::min(report.bytes.size(), offset + 16U);
         for (std::size_t index = offset; index < end; ++index) {
             if (index != offset)
                 output << ' ';
-            output << std::format("{:02x}", report.bytes[index]);
+            output << std::format("{:02x}", static_cast<unsigned int>(report.bytes[index]));
         }
         output << '\n';
     }
-    std::size_t consumed{};
-    for (const auto& instruction : report.result.raw_instructions)
-        consumed += instruction.bytes.size();
-    if (consumed != report.bytes.size())
-        output << "\n> Decoded instruction bytes cover " << consumed << " of " << report.bytes.size()
-               << " supplied function bytes.\n";
-    output << '\n';
+    output << "```\n\n";
+}
+
+/// Formats numeric values without the confusing address-width zero padding used in native diagnostic dumps.
+[[nodiscard]] static std::string compact_hex(std::uint64_t value) {
+    return std::format("0x{:x}", value);
+}
+
+/// Holds readable aliases while one function's Low-P-Code and SSA labels are rendered.
+struct PcodeFormatContext {
+    std::map<std::uint64_t, std::string> symbols;
+    std::map<std::uint64_t, std::string> functions;
+    std::map<std::uint64_t, std::string> unique_values;
+    bool use_x64_register_names{true};
+
+    [[nodiscard]] std::string symbol_name(std::uint64_t address) const {
+        const auto found = symbols.find(address);
+        return found == symbols.end() ? std::string{} : found->second;
+    }
+
+    [[nodiscard]] std::string function_name(std::uint64_t address) const {
+        const auto found = functions.find(address);
+        return found == functions.end() ? std::string{} : found->second;
+    }
+
+    [[nodiscard]] std::string unique_name(std::uint64_t offset) {
+        const auto [found, inserted] = unique_values.try_emplace(offset, "unique_" + std::to_string(unique_values.size() + 1U));
+        static_cast<void>(inserted);
+        return found->second;
+    }
+};
+
+/// Resolves the general-purpose x86-64 register file, common aliases, flags, and XMM rows.
+[[nodiscard]] static std::optional<std::string> x64_register_name(const Storage& storage) {
+    if (storage.space.name() != "register")
+        return std::nullopt;
+
+    static constexpr std::array<std::pair<std::string_view, std::uint64_t>, 16> general_registers{{
+        {"RAX", 0x00}, {"RCX", 0x08}, {"RDX", 0x10}, {"RBX", 0x18},
+        {"RSP", 0x20}, {"RBP", 0x28}, {"RSI", 0x30}, {"RDI", 0x38},
+        {"R8", 0x80}, {"R9", 0x88}, {"R10", 0x90}, {"R11", 0x98},
+        {"R12", 0xa0}, {"R13", 0xa8}, {"R14", 0xb0}, {"R15", 0xb8},
+    }};
+    for (std::size_t index = 0; index < general_registers.size(); ++index) {
+        const auto [name, base] = general_registers[index];
+        if (storage.offset != base && !(storage.size == 1U && index < 4U && storage.offset == base + 1U))
+            continue;
+        if (storage.size == 1U) {
+            if (storage.offset == base + 1U)
+                return std::string(std::array<std::string_view, 4>{"AH", "CH", "DH", "BH"}[index]);
+            if (index < 4U)
+                return std::string(std::array<std::string_view, 4>{"AL", "CL", "DL", "BL"}[index]);
+            if (index < 8U)
+                return std::string(std::array<std::string_view, 4>{"SPL", "BPL", "SIL", "DIL"}[index - 4U]);
+            return std::string(name) + "B";
+        }
+        if (storage.offset != base)
+            return std::nullopt;
+        if (storage.size == 2U) {
+            if (index < 4U)
+                return std::string(std::array<std::string_view, 4>{"AX", "CX", "DX", "BX"}[index]);
+            return std::string(name) + "W";
+        }
+        if (storage.size == 4U) {
+            if (index < 8U)
+                return std::string(
+                    std::array<std::string_view, 8>{"EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"}[
+                        index]);
+            return std::string(name) + "D";
+        }
+        if (storage.size == 8U)
+            return std::string(name);
+    }
+
+    if (storage.size == 1U) {
+        static const std::map<std::uint64_t, std::string_view> flags{{0x200, "CF"}, {0x202, "PF"},
+                                                                     {0x204, "AF"}, {0x206, "ZF"},
+                                                                     {0x207, "SF"}, {0x20a, "DF"},
+                                                                     {0x20b, "OF"}};
+        const auto flag = flags.find(storage.offset);
+        if (flag != flags.end())
+            return std::string(flag->second);
+    }
+    if (storage.offset == 0x100U && storage.size == 8U)
+        return "RIP";
+    if (storage.offset == 0x118U && storage.size == 8U)
+        return "GS_OFFSET";
+    if (storage.offset == 0x1094U && storage.size == 4U)
+        return "MXCSR";
+
+    if (storage.offset >= 0x1200U && storage.offset <= 0x15c0U && (storage.offset - 0x1200U) % 0x40U == 0U) {
+        const std::uint64_t index = (storage.offset - 0x1200U) / 0x40U;
+        if (storage.size == 16U)
+            return "XMM" + std::to_string(index);
+        if (storage.size == 8U && index < 4U)
+            return "XMM" + std::to_string(index) + "_Qa";
+        return "XMM" + std::to_string(index) + "_low" + std::to_string(storage.size * 8U);
+    }
+    return std::nullopt;
+}
+
+/// Renders one input or output varnode using registers, symbols, and stable scratch names where available.
+[[nodiscard]] static std::string format_pcode_storage(const Storage& storage, PcodeFormatContext& context) {
+    const std::string space = storage.space.name();
+    if (space == "const") {
+        const std::string symbol = context.symbol_name(storage.offset);
+        const std::string value = symbol.empty() ? compact_hex(storage.offset) : symbol;
+        return value + ":" + std::to_string(storage.size);
+    }
+    if (space == "unique")
+        return context.unique_name(storage.offset) + ":" + std::to_string(storage.size);
+    if (context.use_x64_register_names) {
+        if (const auto name = x64_register_name(storage))
+            return *name;
+    }
+    if (space == "ram") {
+        const std::string symbol = context.symbol_name(storage.offset);
+        return symbol.empty() ? "ram_" + compact_hex(storage.offset) + ":" + std::to_string(storage.size) : symbol;
+    }
+    return space + "_" + compact_hex(storage.offset) + ":" + std::to_string(storage.size);
+}
+
+/// Uses code-location labels for branch destinations instead of presenting them as data-memory addresses.
+[[nodiscard]] static std::string format_branch_target(const Storage& storage, PcodeFormatContext& context) {
+    const std::string space = storage.space.name();
+    if (space != "ram" && space != "program")
+        return format_pcode_storage(storage, context);
+    const std::string symbol = context.symbol_name(storage.offset);
+    if (!symbol.empty())
+        return symbol;
+    return "loc_" + compact_hex(storage.offset);
+}
+
+/// Formats one canonical Low-P-Code operation without native sequence and address decorations.
+[[nodiscard]] static std::string format_low_pcode_operation(const PcodeOperation& operation,
+                                                            const Instruction& instruction,
+                                                            PcodeFormatContext& context) {
+    std::ostringstream output;
+    if (operation.output)
+        output << format_pcode_storage(*operation.output, context) << " = ";
+    const std::string opcode(recode::core::pcode_opcode_name(operation.opcode));
+    const bool is_call = operation.opcode == recode::core::PcodeOpcode::call ||
+                         operation.opcode == recode::core::PcodeOpcode::call_ind;
+    std::string call_target_name;
+    if (is_call && !operation.inputs.empty()) {
+        call_target_name = operation.opcode == recode::core::PcodeOpcode::call
+                               ? context.function_name(operation.inputs.front().offset)
+                               : context.symbol_name(operation.inputs.front().offset);
+        if (call_target_name.empty() && instruction.flow.target)
+            call_target_name = context.function_name(instruction.flow.target->offset);
+    }
+    output << opcode;
+    if (operation.memory_space)
+        output << '<' << operation.memory_space->name() << '>';
+    output << '(';
+    for (std::size_t index = 0; index < operation.inputs.size(); ++index) {
+        if (index != 0U)
+            output << ", ";
+        const bool is_branch_target = index == 0U && !operation.inputs.empty() &&
+                                      (operation.opcode == recode::core::PcodeOpcode::branch ||
+                                       operation.opcode == recode::core::PcodeOpcode::cbranch);
+        output << (is_branch_target ? format_branch_target(operation.inputs[index], context)
+                                    : format_pcode_storage(operation.inputs[index], context));
+    }
+    output << ')';
+    if (!call_target_name.empty() && operation.opcode == recode::core::PcodeOpcode::call_ind)
+        output << " /* " << (context.function_name(instruction.flow.target ? instruction.flow.target->offset
+                                                                          : operation.inputs.front().offset)
+                                  .empty()
+                              ? "indirect via "
+                              : "resolves to ")
+               << call_target_name << " */";
+    return output.str();
+}
+
+/// Adds call names recovered by the C printer to the provider aliases when no input function symbol exists.
+static void add_native_call_names(PcodeFormatContext& context, const DecompilationResult& result) {
+    std::unordered_map<std::uint64_t, std::string> function_names_by_operation;
+    std::size_t search{};
+    while ((search = result.clang_markup.find("<funcname", search)) != std::string::npos) {
+        const std::size_t tag_end = result.clang_markup.find('>', search);
+        const std::size_t close_tag = tag_end == std::string::npos
+                                          ? std::string::npos
+                                          : result.clang_markup.find("</funcname>", tag_end + 1U);
+        if (tag_end == std::string::npos || close_tag == std::string::npos) {
+            search += std::string_view{"<funcname"}.size();
+            continue;
+        }
+        const std::string_view tag{result.clang_markup.data() + search, tag_end - search + 1U};
+        constexpr std::string_view opref_attribute{"opref=\""};
+        const std::size_t opref = tag.find(opref_attribute);
+        if (opref != std::string_view::npos) {
+            const std::size_t value_start = opref + opref_attribute.size();
+            const std::size_t value_end = tag.find('"', value_start);
+            if (value_end != std::string_view::npos) {
+                try {
+                    const std::uint64_t sequence =
+                        std::stoull(std::string(tag.substr(value_start, value_end - value_start)), nullptr, 0);
+                    const std::string name{result.clang_markup.substr(tag_end + 1U, close_tag - tag_end - 1U)};
+                    if (!name.empty())
+                        function_names_by_operation.try_emplace(sequence, name);
+                } catch (const std::exception&) {
+                    // Ignore malformed optional markup metadata; native provenance still supplies stable addresses.
+                }
+            }
+        }
+        search = close_tag + std::string_view{"</funcname>"}.size();
+    }
+
+    for (const Instruction& instruction : result.raw_instructions) {
+        for (const PcodeOperation& operation : instruction.pcode) {
+            const bool is_call = operation.opcode == recode::core::PcodeOpcode::call ||
+                                 operation.opcode == recode::core::PcodeOpcode::call_ind;
+            if (!is_call || operation.inputs.empty())
+                continue;
+            const auto native_operation = std::ranges::find_if(
+                result.pcode_provenance, [&](const PcodeOpProvenance& candidate) {
+                    return candidate.address == instruction.address &&
+                           std::ranges::equal(candidate.opcode, recode::core::pcode_opcode_name(operation.opcode),
+                                              [](char left, char right) {
+                                                  return std::tolower(static_cast<unsigned char>(left)) ==
+                                                         std::tolower(static_cast<unsigned char>(right));
+                                              });
+                });
+            if (native_operation == result.pcode_provenance.end())
+                continue;
+            if (native_operation->call_target_address) {
+                const auto name = function_names_by_operation.find(native_operation->sequence);
+                if (name != function_names_by_operation.end()) {
+                    context.functions.try_emplace(*native_operation->call_target_address, name->second);
+                    context.symbols.try_emplace(*native_operation->call_target_address, name->second);
+                    if (operation.opcode == recode::core::PcodeOpcode::call) {
+                        context.functions.try_emplace(operation.inputs.front().offset, name->second);
+                        context.symbols.try_emplace(operation.inputs.front().offset, name->second);
+                    }
+                }
+            }
+            for (const ClangMarkupNodeProvenance& node : result.clang_nodes) {
+                if (node.element != "funcname" || node.content.empty())
+                    continue;
+                const bool same_operation = node.primary_operation_ref == native_operation->sequence ||
+                                            std::ranges::find(node.operation_refs, native_operation->sequence) !=
+                                                node.operation_refs.end();
+                const bool listed_by_operation = std::ranges::find(native_operation->clang_node_ids, node.id) !=
+                                                 native_operation->clang_node_ids.end();
+                if (!same_operation && !listed_by_operation)
+                    continue;
+                const std::uint64_t target = native_operation->call_target_address.value_or(
+                    operation.inputs.front().offset);
+                context.functions.try_emplace(target, node.content);
+                context.symbols.try_emplace(target, node.content);
+                break;
+            }
+        }
+    }
 }
 
 /// Writes the complete SLEIGH instruction listing and its byte, length, p-code, and flow facts.
@@ -549,26 +798,53 @@ static void write_assembly_listing(std::ostream& output, const std::vector<Instr
 /// Writes each supplied provider operation in a compact destination/opcode/inputs form.
 /// @param output Markdown stream receiving the direct operation listing.
 /// @param instructions Provider instruction records that carry the hand-authored P-Code.
-static void write_direct_low_pcode_listing(std::ostream& output, const std::vector<Instruction>& instructions) {
+static void write_direct_low_pcode_listing(std::ostream& output, const std::vector<Instruction>& instructions,
+                                           PcodeFormatContext& context) {
     output << "### Direct Low P-Code listing\n\n"
            << "Each record below is submitted as canonical domain P-Code; no processor decoder translates it.\n\n";
     for (const Instruction& instruction : instructions) {
         output << "#### Source address `" << address_text(instruction.address) << "`\n\n```text\n";
-        for (const PcodeOperation& operation : instruction.pcode) {
-            if (operation.output)
-                output << storage_text(*operation.output) << " = ";
-            output << recode::core::pcode_opcode_name(operation.opcode);
-            if (operation.memory_space)
-                output << '<' << operation.memory_space->name() << '>';
-            output << '(';
-            for (std::size_t index = 0; index < operation.inputs.size(); ++index) {
-                if (index != 0)
-                    output << ", ";
-                output << storage_text(operation.inputs[index]);
-            }
-            output << ")\n";
-        }
+        for (const PcodeOperation& operation : instruction.pcode)
+            output << format_low_pcode_operation(operation, instruction, context) << '\n';
         output << "```\n\n";
+    }
+}
+
+/// Writes SLEIGH assembly and its readable native Low P-Code together, one expandable instruction at a time.
+static void write_instruction_low_pcode(std::ostream& output, const FunctionReport& report) {
+    const auto& instructions = report.result.raw_instructions;
+    PcodeFormatContext context;
+    context.use_x64_register_names = !report.direct_low_pcode;
+    for (const SymbolDescription& symbol : report.input_symbol_records) {
+        const std::string name = symbol.namespace_name.empty() ? symbol.name
+                                                               : symbol.namespace_name + "::" + symbol.name;
+        context.symbols.try_emplace(symbol.address, name);
+        if (symbol.kind == SymbolKind::function)
+            context.functions.try_emplace(symbol.address, name);
+    }
+    add_native_call_names(context, report.result);
+    if (report.direct_low_pcode) {
+        output << "No machine bytes or decoded ASM were supplied; the direct provider operations are shown as input.\n\n";
+        write_direct_low_pcode_listing(output, instructions, context);
+        return;
+    }
+
+    for (const Instruction& instruction : instructions) {
+        const std::string assembly = instruction.mnemonic +
+                                     (instruction.assembly.empty() ? "" : " " + instruction.assembly);
+        const std::size_t operation_count = instruction.pcode.size();
+        output << "<details>\n<summary><code>" << address_text(instruction.address) << "</code> &nbsp; <code>"
+               << markdown_cell(assembly) << "</code> &nbsp; &middot; &nbsp; " << operation_count
+               << " Low P-Code ops</summary>\n\n";
+        if (operation_count == 0U) {
+            output << "_No Low P-Code operations were materialized for this instruction._\n\n";
+        } else {
+            output << "```text\n";
+            for (const PcodeOperation& operation : instruction.pcode)
+                output << format_low_pcode_operation(operation, instruction, context) << '\n';
+            output << "```\n\n";
+        }
+        output << "</details>\n\n";
     }
 }
 
@@ -642,22 +918,55 @@ static void write_cfg(std::ostream& output, const std::vector<Instruction>& inst
 }
 
 /// Returns a storage and high-variable label for one native varnode identity.
-[[nodiscard]] static std::string varnode_label(const VarnodeProvenance& varnode, const VarnodeLocationLabels& labels) {
-    std::string label = std::format("v{} В· {} В· {} bytes", varnode.create_index,
-                                    stable_varnode_location(varnode, labels), varnode.size);
+[[nodiscard]] static std::string varnode_label(const VarnodeProvenance& varnode,
+                                                const VarnodeLocationLabels& labels,
+                                                PcodeFormatContext& format_context) {
+    const Storage storage{varnode.space, varnode.offset, varnode.size};
+    std::string location;
+    if (format_context.use_x64_register_names) {
+        if (const auto register_name = x64_register_name(storage))
+            location = *register_name;
+    }
+    if (location.empty() && (varnode.space == "const" || varnode.space == "ram")) {
+        const std::string symbol = format_context.symbol_name(varnode.offset);
+        if (!symbol.empty())
+            location = symbol;
+        else if (is_native_object_location(varnode))
+            location = stable_varnode_location(varnode, labels);
+        else
+            location = compact_hex(varnode.offset);
+    } else if (location.empty() && varnode.space == "unique") {
+        location = format_context.unique_name(varnode.offset);
+    } else if (location.empty() && is_native_object_location(varnode)) {
+        location = stable_varnode_location(varnode, labels);
+    } else if (location.empty()) {
+        location = varnode.space + ":" + compact_hex(varnode.offset);
+    }
+    std::string label = std::format("v{} В· {} В· {} bytes", varnode.create_index, location, varnode.size);
     if (!varnode.high_variable_name.empty())
         label += " В· " + varnode.high_variable_name;
     return label;
 }
 
 /// Writes the complete SSA operation graph with explicit input/output varnode edges.
-static void write_high_pcode_graph(std::ostream& output, const DecompilationResult& result) {
+static void write_high_pcode_graph(std::ostream& output, const DecompilationResult& result,
+                                   const std::vector<SymbolDescription>& symbols, bool use_x64_register_names) {
     std::vector<const VarnodeProvenance*> ordered_varnodes;
     ordered_varnodes.reserve(result.varnode_provenance.size());
     for (const auto& varnode : result.varnode_provenance)
         ordered_varnodes.push_back(&varnode);
     std::ranges::sort(ordered_varnodes, {}, [](const VarnodeProvenance* varnode) { return varnode->create_index; });
     const VarnodeLocationLabels location_labels = build_varnode_location_labels(ordered_varnodes);
+    PcodeFormatContext format_context;
+    format_context.use_x64_register_names = use_x64_register_names;
+    for (const SymbolDescription& symbol : symbols) {
+        const std::string name = symbol.namespace_name.empty() ? symbol.name
+                                                               : symbol.namespace_name + "::" + symbol.name;
+        format_context.symbols.try_emplace(symbol.address, name);
+        if (symbol.kind == SymbolKind::function)
+            format_context.functions.try_emplace(symbol.address, name);
+    }
+    add_native_call_names(format_context, result);
 
     std::vector<const PcodeOpProvenance*> ordered_operations;
     ordered_operations.reserve(result.pcode_provenance.size());
@@ -668,89 +977,41 @@ static void write_high_pcode_graph(std::ostream& output, const DecompilationResu
     std::unordered_map<std::uint32_t, const VarnodeProvenance*> varnodes;
     for (const auto& varnode : result.varnode_provenance)
         varnodes.emplace(varnode.create_index, &varnode);
-    /// Formats a possibly unavailable graph-local identity without converting unknown into a numeric sentinel.
-    /// @param value Optional block or edge identity to write into the readable regression report.
-    const auto optional_id = [](const auto& value) { return value ? std::to_string(*value) : std::string{"unknown"}; };
-    output << "#### Native High Control-Flow Graph\n\n"
-           << "This is the transformed native graph that owns SSA operations. It is reported separately from the "
-              "decoded machine CFG above because block boundaries and edge order can differ.\n\n"
-           << "```mermaid\nflowchart TD\n";
-    for (const auto& block : result.high_control_flow_blocks) {
-        const auto label = std::format("High block {} В· {}", block.id,
-                                       block.entry_address ? address_text(*block.entry_address) : "entry unknown");
-        output << "  high_block_" << block.id << "[\"" << mermaid_label(label) << "\"]\n";
-    }
-    for (const auto& edge : result.high_control_flow_edges) {
-        std::string label = std::format("out {} / in {}", edge.outgoing_ordinal, edge.incoming_ordinal);
-        if (edge.back_edge)
-            label += " В· back";
-        if (edge.loop_edge)
-            label += " В· loop";
-        if (edge.irreducible)
-            label += " В· irreducible";
-        if (edge.goto_edge)
-            label += " В· goto";
-        if (edge.loop_exit)
-            label += " В· loop exit";
-        if (edge.default_switch)
-            label += " В· switch default";
-        output << "  high_block_" << edge.source_block << " -->|\"" << mermaid_label(label) << "\"| high_block_"
-               << edge.target_block << '\n';
-    }
-    output << "```\n\n#### High CFG block inventory\n\n"
-           << "| Block | Address space | Entry address |\n"
-           << "| ---: | --- | --- |\n";
-    for (const auto& block : result.high_control_flow_blocks)
-        output << "| " << block.id << " | `" << markdown_cell(block.address_space) << "` | "
-               << (block.entry_address ? "`" + address_text(*block.entry_address) + "`" : "_unknown_") << " |\n";
-    if (result.high_control_flow_blocks.empty())
-        output << "| _none_ |  |  |\n";
-    output << "\n#### High CFG edge inventory\n\n"
-           << "| Source | Target | Outgoing slot | Incoming slot | Native flags |\n"
-           << "| ---: | ---: | ---: | ---: | --- |\n";
-    for (const auto& edge : result.high_control_flow_edges) {
-        std::vector<std::string_view> flags;
-        if (edge.back_edge)
-            flags.push_back("back");
-        if (edge.loop_edge)
-            flags.push_back("loop");
-        if (edge.irreducible)
-            flags.push_back("irreducible");
-        if (edge.goto_edge)
-            flags.push_back("goto");
-        if (edge.loop_exit)
-            flags.push_back("loop-exit");
-        if (edge.default_switch)
-            flags.push_back("switch-default");
-        std::string flag_text;
-        for (const auto flag : flags) {
-            if (!flag_text.empty())
-                flag_text += ", ";
-            flag_text += flag;
-        }
-        output << "| " << edge.source_block << " | " << edge.target_block << " | " << edge.outgoing_ordinal << " | "
-               << edge.incoming_ordinal << " | " << (flag_text.empty() ? "_none_" : flag_text) << " |\n";
-    }
-    if (result.high_control_flow_edges.empty())
-        output << "| _none_ |  |  |  |  |\n";
-    output << "\n";
-    output << "### High P-Code SSA graph\n\n"
-           << "Each operation is connected to its input and output Varnode. Node IDs are the native per-result "
-              "creation/sequence IDs; addresses identify the source instruction.\n\n"
-           << "```mermaid\nflowchart LR\n";
+    output << "```mermaid\nflowchart LR\n";
     for (const auto* varnode : ordered_varnodes) {
-        output << "  vn_" << varnode->create_index << "[\"" << mermaid_label(varnode_label(*varnode, location_labels))
-               << "\"]\n";
+        output << "  vn_" << varnode->create_index << "[\""
+               << mermaid_label(varnode_label(*varnode, location_labels, format_context)) << "\"]\n";
     }
     for (const auto* operation_pointer : ordered_operations) {
         const auto& operation = *operation_pointer;
-        const std::string label =
-            std::format("op {} В· {} В· {}", operation.sequence, operation.opcode, address_text(operation.address));
+        std::string label = std::format("op {} В· {} В· {}", operation.sequence, operation.opcode,
+                                        address_text(operation.address));
+        if (operation.call_target_address) {
+            const std::string name = format_context.function_name(*operation.call_target_address);
+            label += " В· calls " + (name.empty() ? compact_hex(*operation.call_target_address) : name);
+        }
+        if (operation.parent_block)
+            label += std::format(" В· block {}", *operation.parent_block);
         output << "  op_" << operation.sequence << "{\"" << mermaid_label(label) << "\"}\n";
         for (std::size_t index = 0; index < operation.input_varnodes.size(); ++index) {
             const std::uint32_t input = operation.input_varnodes[index];
-            if (varnodes.contains(input))
-                output << "  vn_" << input << " -->|in " << index << "| op_" << operation.sequence << '\n';
+            if (!varnodes.contains(input))
+                continue;
+            std::string edge_label = "in " + std::to_string(index);
+            for (const auto& phi_input : operation.phi_inputs) {
+                if (phi_input.operand_ordinal != index)
+                    continue;
+                edge_label += std::format(" from block {} / out {} / in {}",
+                                          phi_input.predecessor_block ? std::to_string(*phi_input.predecessor_block)
+                                                                      : "unknown",
+                                          phi_input.predecessor_outgoing_ordinal
+                                              ? std::to_string(*phi_input.predecessor_outgoing_ordinal)
+                                              : "unknown",
+                                          phi_input.incoming_ordinal ? std::to_string(*phi_input.incoming_ordinal)
+                                                                     : "unknown");
+            }
+            output << "  vn_" << input << " -->|\"" << mermaid_label(edge_label) << "\"| op_"
+                   << operation.sequence << '\n';
         }
         if (operation.output_varnode && varnodes.contains(*operation.output_varnode))
             output << "  op_" << operation.sequence << " -->|out| vn_" << *operation.output_varnode << '\n';
@@ -761,49 +1022,86 @@ static void write_high_pcode_graph(std::ostream& output, const DecompilationResu
         output << "  class vn_" << varnode->create_index << " varnode\n";
     for (const auto* operation : ordered_operations)
         output << "  class op_" << operation->sequence << " operation\n";
-    output << "```\n\n"
-           << "- **Operations:** " << result.pcode_provenance.size() << "\n"
-           << "- **Varnodes:** " << result.varnode_provenance.size() << "\n\n"
-           << "#### Operation inventory\n\n"
-           << "| Sequence | Origin address | Opcode | Parent block | Inputs / phi predecessor edges | Output |\n"
-           << "| ---: | --- | --- | ---: | --- | --- |\n";
-    for (const auto* operation_pointer : ordered_operations) {
-        const auto& operation = *operation_pointer;
-        std::string inputs;
-        for (const auto input : operation.input_varnodes) {
-            if (!inputs.empty())
-                inputs += ", ";
-            inputs += "v" + std::to_string(input);
+    output << "```\n\n";
+}
+
+/// Describes the complete enumerable symbol input plus a point lookup for callback-only root symbols.
+[[nodiscard]] static std::string describe_input_symbols(const ProviderContext& providers, std::uint64_t entry,
+                                                        const DecompilationResult& result,
+                                                        std::vector<SymbolDescription>& symbols) {
+    if (providers.symbols)
+        symbols = providers.symbols->symbols();
+    const auto add_lookup = [&](std::uint64_t address) {
+        if (!providers.symbols)
+            return;
+        const auto symbol = providers.symbols->symbol_at(address);
+        if (symbol && std::ranges::none_of(symbols, [&](const SymbolDescription& candidate) {
+                return candidate.address == symbol->address && candidate.name == symbol->name;
+            }))
+            symbols.push_back(*symbol);
+    };
+    if (providers.symbols) {
+        add_lookup(entry);
+        for (const Instruction& instruction : result.raw_instructions) {
+            if (instruction.flow.target)
+                add_lookup(instruction.flow.target->offset);
+            for (const PcodeOperation& operation : instruction.pcode) {
+                if ((operation.opcode == recode::core::PcodeOpcode::call ||
+                     operation.opcode == recode::core::PcodeOpcode::call_ind) &&
+                    !operation.inputs.empty() &&
+                    (operation.inputs.front().space.name() == "const" ||
+                     operation.inputs.front().space.name() == "ram"))
+                    add_lookup(operation.inputs.front().offset);
+            }
         }
-        std::string phi_routes;
-        for (const auto& phi_input : operation.phi_inputs) {
-            if (!phi_routes.empty())
-                phi_routes += ", ";
-            phi_routes += std::to_string(phi_input.operand_ordinal) + "<-b" + optional_id(phi_input.predecessor_block) +
-                          "/out" + optional_id(phi_input.predecessor_outgoing_ordinal) + "/in" +
-                          optional_id(phi_input.incoming_ordinal);
+        for (const PcodeOpProvenance& operation : result.pcode_provenance) {
+            if (operation.call_target_address)
+                add_lookup(*operation.call_target_address);
         }
-        if (!phi_routes.empty())
-            inputs += " (" + phi_routes + ")";
-        output << "| " << operation.sequence << " | `" << address_text(operation.address) << "` | `"
-               << markdown_cell(operation.opcode) << "` | " << optional_id(operation.parent_block) << " | "
-               << (inputs.empty() ? "_none_" : inputs) << " | "
-               << (operation.output_varnode ? "v" + std::to_string(*operation.output_varnode) : "_none_") << " |\n";
     }
-    output << "\n#### Varnode inventory\n\n"
-           << "| Varnode | Storage | Width | High variable | Defining operation |\n"
-           << "| ---: | --- | ---: | --- | ---: |\n";
-    for (const auto* varnode_pointer : ordered_varnodes) {
-        const auto& varnode = *varnode_pointer;
-        output << "| v" << varnode.create_index << " | `"
-               << markdown_cell(stable_varnode_location(varnode, location_labels)) << "` | " << varnode.size
-               << " bytes | "
-               << (varnode.high_variable_name.empty() ? "_temporary / unnamed_"
-                                                      : markdown_cell(varnode.high_variable_name))
-               << " | " << (varnode.defining_op ? std::to_string(*varnode.defining_op) : "_input / undefined_")
-               << " |\n";
+    std::ranges::sort(symbols, [](const SymbolDescription& left, const SymbolDescription& right) {
+        return std::tie(left.address, left.name, left.kind, left.space) <
+               std::tie(right.address, right.name, right.kind, right.space);
+    });
+    symbols.erase(std::unique(symbols.begin(), symbols.end(), [](const SymbolDescription& left,
+                                                                  const SymbolDescription& right) {
+                      return left.address == right.address && left.name == right.name && left.kind == right.kind &&
+                             left.space == right.space;
+                  }),
+                  symbols.end());
+
+    std::ostringstream output;
+    output << "### Input symbols\n\n"
+           << "| Address | Name | Namespace | Kind | Type / size | Attributes |\n"
+           << "| --- | --- | --- | --- | --- | --- |\n";
+    if (symbols.empty()) {
+        output << "| _none enumerable from the attached provider_ |  |  |  |  |  |\n";
+    } else {
+        for (const SymbolDescription& symbol : symbols) {
+            std::string attributes;
+            if (symbol.read_only)
+                attributes += "read-only; ";
+            if (symbol.type_is_authoritative)
+                attributes += "authoritative type; ";
+            if (symbol.referenced_data_target)
+                attributes += "referenced by function; ";
+            if (symbol.string_data)
+                attributes += "string data; ";
+            if (symbol.identity != 0U)
+                attributes += std::format("identity {}", symbol.identity);
+            if (attributes.empty())
+                attributes = "_none_";
+            const std::string kind = symbol.kind == SymbolKind::function ? "function" : "data";
+            std::string type_size = symbol.type_name.empty() ? "_unspecified_" : symbol.type_name;
+            if (symbol.size != 0U)
+                type_size += std::format(" ({} bytes)", symbol.size);
+            output << "| `" << address_text(symbol.address) << "` | " << markdown_cell(symbol.name) << " | "
+                   << (symbol.namespace_name.empty() ? "_global_" : markdown_cell(symbol.namespace_name)) << " | "
+                   << kind << " | " << markdown_cell(type_size) << " | " << markdown_cell(attributes) << " |\n";
+        }
     }
     output << '\n';
+    return output.str();
 }
 
 /// Formats a list of numeric provenance identities in stable sorted order.
@@ -954,129 +1252,68 @@ static void write_signature_summary(std::ostream& output, const DecompilationRes
 /// Generates the full human-readable Markdown report for exactly one decompiler integration fixture.
 /// @param report Input facts and native results to render into deterministic Markdown.
 [[nodiscard]] static std::string generate_report(const FunctionReport& report) {
-    std::ostringstream output;
-    output
-        << (report.direct_low_pcode ? "# Direct Low P-Code Decompiler Report\n\n"
-                                    : "# Real-Binary Decompiler Function Report\n\n")
-        << (report.direct_low_pcode
-                ? "> Hand-authored Low P-Code records bypass processor decoding and run through the native decompiler. "
-                  "This report preserves the operation input, control-flow structure, analyzed SSA graph, injected "
-                  "ABI/type inputs, and emitted C for human inspection.\n\n"
-                : "> Complete machine-code fixtures passed through the compiled x86-64 SLEIGH language and native "
-                  "decompiler. This report preserves the decoder input, low P-Code, control-flow structure, analyzed "
-                  "SSA "
-                  "graph, injected ABI/type inputs, and emitted C for human inspection.\n\n")
-        << "- **Function case:** `" << markdown_cell(report.test_name) << "`\n"
-        << (report.direct_low_pcode
-                ? "- **Input format:** direct Low P-Code provider records; Sleigh is bypassed\n"
-                : "- **Input format:** bounded function bytes; mapped SLEIGH read-ahead padding is excluded\n")
-        << "- **Normalization:** UTF-8 text, LF line endings, trailing line whitespace removed\n"
-        << (report.direct_low_pcode
-                ? "- **Native addresses:** process-owned object offsets are canonicalized; provider source addresses "
-                  "and Low P-Code values remain exact\n"
-                : "- **Native addresses:** process-owned object offsets are canonicalized; input bytes, decoded "
-                  "addresses, "
-                  "and low P-Code values remain exact\n")
-        << "- **Native High P-Code and data-flow text:** dump rows are sorted for stable comparison; the structured "
-           "graph and operation inventory retain their native sequence IDs\n"
-        << "- **Graphs:** Mermaid flowcharts are embedded in this Markdown document\n\n";
     const auto& result = report.result;
     const std::uint64_t instruction_count = result.raw_instructions.size();
     std::uint64_t low_pcode_count{};
     for (const auto& instruction : result.raw_instructions)
         low_pcode_count += instruction.pcode.size();
-    const auto cfg = build_cfg(result.raw_instructions);
     const std::uint64_t end_address =
         report.direct_low_pcode && !result.raw_instructions.empty()
             ? result.raw_instructions.back().address + result.raw_instructions.back().length
             : report.entry + report.bytes.size();
 
-    output << "## " << report.test_name << "\n\n"
+    std::ostringstream output;
+    output << "# " << report.test_name << "\n\n"
+           << "## Overview\n\n"
            << "> " << report.description << "\n\n"
-           << "### Overview\n\n"
            << "| Fact | Value |\n| --- | --- |\n"
-           << "| Function | `" << markdown_cell(report.test_name) << "` |\n"
            << "| Entry | `" << address_text(report.entry) << "` |\n"
            << "| Function interval (end exclusive) | `[" << address_text(report.entry) << ", "
            << address_text(end_address) << ")` |\n"
            << (report.direct_low_pcode ? "| Input size | " + std::to_string(low_pcode_count) + " P-Code operations |\n"
                                        : "| Input size | " + std::to_string(report.bytes.size()) + " bytes |\n")
-           << (report.direct_low_pcode ? "| Provider source records | " : "| Decoded instructions | ")
-           << instruction_count << " |\n"
-           << (report.direct_low_pcode ? "| Direct Low P-Code operations | " : "| SLEIGH P-Code operations | ")
-           << low_pcode_count << " |\n"
-           << "| Native SSA operations / Varnodes | " << result.pcode_provenance.size() << " / "
+           << (report.direct_low_pcode ? "| Input operations / provider records | "
+                                       : "| Decoded instructions / Low P-Code operations | ")
+           << instruction_count << " / " << low_pcode_count << " |\n"
+           << "| Native SSA operations / varnodes | " << result.pcode_provenance.size() << " / "
            << result.varnode_provenance.size() << " |\n"
-           << "| CFG blocks | " << cfg.size() << " |\n"
-           << (report.direct_low_pcode ? "| Input context | " : "| Decoder context | ")
-           << markdown_cell(report.decoder_context) << " |\n"
-           << "| C output size | " << result.c_source.size() << " characters |\n\n"
-           << "### INPUT\n\n";
-    if (report.direct_low_pcode) {
-        output << "#### Provider-supplied operation program\n\n"
-               << "- **Input provider:** direct `PcodeProvider`; no SLEIGH language or machine bytes are involved\n"
-               << "- **Function entry:** `" << address_text(report.entry) << "`\n"
-               << "- **Function interval (end exclusive):** `[" << address_text(report.entry) << ", "
-               << address_text(end_address) << ")`\n"
-               << "- **Provider context:** " << markdown_cell(report.decoder_context) << "\n\n";
-        write_direct_low_pcode_listing(output, result.raw_instructions);
-    } else {
-        output << "#### Decoder and bounded function image\n\n"
-               << "- **Processor language:** `x86-64.sla`\n"
-               << "- **SLEIGH context:** " << markdown_cell(report.decoder_context) << "\n"
-               << "- **Code entry:** `" << address_text(report.entry) << "`\n"
-               << "- **Mapped input bytes:** " << report.bytes.size() << " (the function's bounded range)\n\n";
+           << (report.direct_low_pcode ? "| Input mode | " : "| Decoder | ")
+           << markdown_cell(report.decoder_context) << " |\n\n"
+           << "## Exact function bytes\n\n<details>\n<summary>Show exact input bytes</summary>\n\n";
+    if (report.direct_low_pcode)
+        output << "_Not applicable: this fixture supplies Low P-Code directly and has no machine-code byte image._\n\n";
+    else
         write_hex_input(output, report);
-        write_assembly_listing(output, result.raw_instructions);
-    }
-    output << report.injected_inputs;
-
-    output << (report.direct_low_pcode ? "## Low P-Code (direct provider input)\n\n"
-                                       : "## Low P-Code (SLEIGH output)\n\n")
-           << (report.direct_low_pcode ? "This is the canonical provider input before native high-level analysis.\n\n"
-                                       : "This is the complete low-level P-Code materialized from the supplied "
-                                         "instruction bytes before native "
-                                         "high-level analysis.\n\n");
-    write_code_block(output, "text", result.raw_pcode);
-
-    output << "## Control-Flow Graph\n\n";
-    write_cfg(output, result.raw_instructions, result.control_flow, report.direct_low_pcode);
-
-    output << "## High P-Code (native SSA analysis)\n\n"
-           << "The SSA graph below uses the structured operation and Varnode provenance captured from the native "
-              "analysis. The full native Varnode inventory follows as text.\n\n";
-    write_high_pcode_graph(output, result);
-    output << "#### Native High P-Code listing\n\n";
-    const std::vector<const VarnodeProvenance*> ordered_varnodes = [&] {
-        std::vector<const VarnodeProvenance*> varnodes;
-        varnodes.reserve(result.varnode_provenance.size());
-        for (const auto& varnode : result.varnode_provenance)
-            varnodes.push_back(&varnode);
-        std::ranges::sort(varnodes, {}, [](const VarnodeProvenance* varnode) { return varnode->create_index; });
-        return varnodes;
-    }();
-    const VarnodeLocationLabels native_location_labels = build_varnode_location_labels(ordered_varnodes);
-    write_code_block(output, "text", canonical_native_listing(result.high_pcode, native_location_labels));
-
-    output << "## Decompiled C\n\n"
-           << "The following C text is the complete output of the native C printer for this fixture.\n\n";
+    output << "</details>\n\n"
+           << "## Decompiler input\n\n<details>\n<summary>Show symbols, signature, variables, types, and decoder context</summary>\n\n"
+           << "- **Input mode:** "
+           << (report.direct_low_pcode ? "hand-authored Low P-Code provider; Sleigh bypassed\n"
+                                       : "bounded x86-64 function bytes decoded with `x86-64.sla`\n")
+           << "- **Entry:** `" << address_text(report.entry) << "`\n"
+           << "- **Function end (exclusive):** `" << address_text(end_address) << "`\n"
+           << "- **Context:** " << markdown_cell(report.decoder_context) << "\n\n"
+           << report.input_symbols << report.injected_inputs;
+    output << "</details>\n\n"
+           << "## Low P-Code + ASM\n\n"
+           << "Each instruction expands to its decoded ASM and corresponding readable Low P-Code.\n\n"
+           << "<details>\n<summary>Show " << instruction_count << " instructions and " << low_pcode_count
+           << " Low P-Code operations</summary>\n\n";
+    write_instruction_low_pcode(output, report);
+    output << "</details>\n\n"
+           << "## Decompiled C\n\n";
     write_code_block(output, "c", result.c_source);
-
-    output << "## Additional analysis artifacts\n\n"
-           << "### Local range / native C-AST view\n\n";
-    write_code_block(output, "text", result.ast);
-    if (!result.data_flow.empty()) {
-        output << "### Native data-flow view\n\n"
-               << "The complete native data-flow dump supplements the structured SSA graph above.\n\n";
-        write_code_block(output, "text", canonical_native_listing(result.data_flow, native_location_labels));
-    }
-    write_signature_summary(output, result);
-    write_provenance(output, result);
-    if (!result.clang_markup.empty()) {
-        output << "#### Raw Clang markup\n\n";
+    output << "## High P-Code SSA graph\n\n"
+           << "Operation nodes include sequence, opcode, source address, and block; varnode nodes include storage, width, and high-variable name. Edges show input slots and phi predecessor routing.\n\n"
+           << "<details>\n<summary>Show Mermaid SSA graph</summary>\n\n";
+    write_high_pcode_graph(output, result, report.input_symbol_records, !report.direct_low_pcode);
+    output << "</details>\n\n"
+           << "## Raw clang markup\n\n<details>\n<summary>Show original XML markup</summary>\n\n";
+    if (result.clang_markup.empty())
+        output << "_No raw Clang markup was returned._\n\n";
+    else
         write_code_block(output, "xml", result.clang_markup);
-    }
-    output << "---\n\n";
+    output << "</details>\n\n";
+    output << "---\n";
     return canonical_text(output.str());
 }
 
@@ -1098,6 +1335,7 @@ export void verify_function_report(std::string test_name, std::string descriptio
     report.description = std::move(description);
     report.decoder_context = std::move(decoder_context);
     report.injected_inputs = describe_injected_inputs(providers, entry);
+    report.input_symbols = describe_input_symbols(providers, entry, result, report.input_symbol_records);
     report.entry = entry;
     report.bytes.assign(bytes.begin(), bytes.end());
     report.direct_low_pcode = direct_low_pcode;
