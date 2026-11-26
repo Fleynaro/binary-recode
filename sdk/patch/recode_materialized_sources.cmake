@@ -411,6 +411,7 @@ add_executable(ReCodeMaterializedSources
     ${RECODE_MATERIALIZED_HEADER_SOURCES}
     ${RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES}
 )
+set_property(TARGET ReCodeMaterializedSources PROPERTY LINKER_LANGUAGE CXX)
 
 # Build one MSVC import library for every project-generated DLL definition file and link those libraries into the
 # recovered executable. DEF files live beside their corresponding generated DLL headers under recode/libs/.

@@ -1,3 +1,4 @@
+// Captures indexed section bytes, symbols and relocation evidence for the standalone MASM PE data artifacts.
 module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
@@ -37,34 +38,13 @@ void truncate_masm_comment_text(std::string& value, std::size_t maximum_bytes) {
 }
 
 [[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
-    return value == "__security_cookie" || (!value.empty() && value.size() <= 240U && value.front() == '?' &&
+    return (!value.empty() && value.size() <= 4096U && value.front() == '?' &&
                                             std::ranges::all_of(value, [](unsigned char character) {
                                                 return (character >= 'a' && character <= 'z') ||
                                                        (character >= 'A' && character <= 'Z') ||
                                                        (character >= '0' && character <= '9') || character == '_' ||
                                                        character == '@' || character == '$' || character == '?';
                                             }));
-}
-
-[[nodiscard]] std::optional<std::string> section_pointer_return_spelling(std::string_view definition) {
-    auto convention = definition.find("__thiscall");
-    if (convention == std::string_view::npos)
-        convention = definition.find("__cdecl");
-    if (convention == std::string_view::npos)
-        convention = definition.find("__fastcall");
-    if (convention == std::string_view::npos || convention > 4096U)
-        return std::nullopt;
-    auto return_type = definition.substr(0U, convention);
-    if (return_type.starts_with("extern \"C\" "))
-        return_type.remove_prefix(std::string_view{"extern \"C\" "}.size());
-    if (return_type.find_first_of("*&") == std::string_view::npos ||
-        return_type.find_first_of("\r\n{};") != std::string_view::npos)
-        return std::nullopt;
-    const auto first = return_type.find_first_not_of(" \t");
-    const auto last = return_type.find_last_not_of(" \t");
-    if (first == std::string_view::npos || last == std::string_view::npos)
-        return std::nullopt;
-    return std::string{return_type.substr(first, last - first + 1U)};
 }
 
 } // namespace
@@ -104,7 +84,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     if (!current_region->has_value() || current_region->value().id != region.id ||
         current_region->value().range != region.range ||
         current_region->value().content_object_id != region.content_object_id || !region.initialized ||
-        !region.file_backed || !region.permissions.readable || region.permissions.executable ||
+        !region.permissions.readable || region.permissions.executable ||
         region.range.start.space != region.range.end.space || region.range.start.offset > region.range.end.offset)
         return fail(core::Error::make(core::DiagnosticCode::conflict,
                                       "MASM data-section task no longer matches an initialized data-like region"),
@@ -121,6 +101,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                       "MASM data section exceeds its 64 MiB working-set limit"),
                     "validate_section_size");
     const auto section_size = static_cast<std::size_t>(section_size_u64);
+    span.attribute("recode.source.masm.section.file_backed", region.file_backed);
 
     data_sections::Input input;
     input.section_name = std::string{artifact_name};
@@ -134,6 +115,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                      telemetry::SpanKind::internal, "source"};
     constexpr std::size_t data_object_page_size{512U};
     std::optional<core::Address> data_object_cursor;
+    std::size_t clipped_data_object_count{};
     for (;;) {
         if (stop.stop_requested())
             return fail(core::Error::make(core::DiagnosticCode::cancelled,
@@ -151,11 +133,15 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             if (object.selection != core::CandidateSelectionState::selected ||
                 object.range.start.space != region.range.start.space || object.range.end.space != region.range.start.space ||
                 object.range.start.offset < region.range.start.offset || object.range.start.offset > region.range.end.offset ||
-                object.range.end.offset < object.range.start.offset || object.range.end.offset > region.range.end.offset)
+                object.range.end.offset < object.range.start.offset)
                 return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
                                               "MASM DataObject page returned a root outside its selected section range"),
                             "validate_data_object_page");
-            const auto byte_count = object.range.end.offset - object.range.start.offset + 1U;
+            // The indexed query promises only that the root starts in this region. A recovered type can run
+            // past the mapped boundary; clamp its annotation, not the independently streamed section bytes.
+            const auto end = std::min(object.range.end.offset, region.range.end.offset);
+            clipped_data_object_count += end != object.range.end.offset;
+            const auto byte_count = end - object.range.start.offset + 1U;
             data_sections::DataObjectRoot root;
             root.offset = object.range.start.offset - region.range.start.offset;
             root.data_size = byte_count;
@@ -182,6 +168,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                         "validate_data_object_cursor");
         data_object_cursor = page->next_cursor;
     }
+    data_object_span.attribute("recode.source.masm.section.clipped_data_objects",
+                               static_cast<std::int64_t>(clipped_data_object_count));
     data_object_span.result("captured_indexed_pages");
 
     telemetry::Span symbol_span{"source.masm_data_section.capture_symbols", telemetry::current_operation_id(),
@@ -421,10 +409,11 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     const auto function_declarations = generated_masm_declarations(
         query, context_.project_state.descriptor.rootPath, function_ids, core::GeneratedSourceEntityKind::function);
 
+    /// Bounded handoff from declarator recovery to relocation rendering after the type closure is loaded.
     struct FunctionLinkCandidate final {
-        core::FunctionSnapshot snapshot;
-        core::FunctionSignature signature;
-        std::string declaration;
+        /// The ABI returned by the same path that names the function's PROC definition.
+        MasmFunctionSignature recovered;
+        /// Current namespace-qualified name for MSVC decoration and readable comments.
         std::string display_name;
     };
     std::map<core::Address, FunctionLinkCandidate> function_links;
@@ -454,20 +443,11 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         function.name = prototype.name;
         function.namespace_name = prototype.namespace_name;
         function.signature = prototype.signature;
-        std::optional<core::FunctionSignature> signature;
-        auto source_signature = function_signature_for_source(function, declaration->second, query, nullptr, true);
-        if (!source_signature)
+        auto recovered = recover_masm_function_signature(function, declaration->second, query);
+        if (!recovered)
             continue;
-        signature = std::move(*source_signature);
-        if (function.signature && signature->parameters.size() == function.signature->parameters.size())
-            for (std::size_t index{}; index < signature->parameters.size(); ++index)
-                signature->parameters[index].type = function.signature->parameters[index].type;
-        if (const auto return_type = section_pointer_return_spelling(declaration->second))
-            signature->return_type = core::DataTypeId{*return_type};
-        if (!signature)
-            continue;
-        add_type_id(signature->return_type.value());
-        for (const auto& parameter : signature->parameters)
+        add_type_id(recovered->signature.return_type.value());
+        for (const auto& parameter : recovered->signature.parameters)
             add_type_id(parameter.type.value());
         auto effective_name = function.name;
         if (const auto rename = context_.source_state.function_renames.find(id);
@@ -475,8 +455,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             effective_name = rename->second.second;
         const auto qualified_name = source::TypeRendering::source_qualified_function_name(
             effective_name, function.namespace_name, source_text_context.source_namespace_name);
-        function_links.emplace(entry, FunctionLinkCandidate{std::move(function), std::move(*signature),
-                                                            declaration->second, qualified_name});
+        function_links.emplace(entry, FunctionLinkCandidate{std::move(*recovered), qualified_name});
     }
     if (type_ids.size() > maximum_masm_data_section_type_descriptors)
         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -531,14 +510,20 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     }
     input.data_types = types;
 
-    const masm::MsvcNameMangler mangler;
     std::map<std::string, std::string, std::less<>> global_link_names;
     struct GlobalOwner final {
+        /// Stable identity retains deterministic ordering for exact-start aliases.
         std::string id;
+        /// Linker spelling computed from the managed storage declaration.
         std::string link_name;
+        /// Qualified source name used in section comments.
         std::string display_name;
+        /// Address space containing the mapped object.
         std::string space;
+        /// Exact start address; unknown-size symbols only resolve at this address.
         std::uint64_t address{};
+        /// Known storage extent, not the distance to the next global.
+        std::uint32_t size{};
     };
     std::vector<GlobalOwner> global_owners;
     global_owners.reserve(globals_by_id.size());
@@ -548,17 +533,14 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             continue;
         const auto qualified_name =
             source::TypeRendering::source_qualified_function_name(global.name, global.namespace_name);
-        core::Result<std::string> link_name =
-            qualified_name == "__security_cookie"
-                ? core::Result<std::string>{qualified_name}
-                : mangler.global(qualified_name, global.type_id, types, declaration->second);
+        const auto link_name = masm_global_link_name(qualified_name, global.type_id, types, declaration->second);
         if (!link_name || !valid_msvc_link_name(*link_name))
             continue;
         global_link_names.insert_or_assign(id, *link_name);
-        global_owners.push_back({id, *link_name, qualified_name, global.space, global.address});
+        global_owners.push_back({id, *link_name, qualified_name, global.space, global.address, global.size});
         if (core::Address{core::AddressSpaceId{global.space}, global.address}.space == region.range.start.space &&
             global.address >= region.range.start.offset && global.address <= region.range.end.offset) {
-            input.symbols.push_back({global.address - region.range.start.offset, *link_name,
+            input.symbols.push_back({global.address - region.range.start.offset, data_sections::assembler_link_name(*link_name),
                                      data_sections::SymbolKind::global, qualified_name, global.type_id, global.size});
         }
     }
@@ -575,20 +557,9 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     });
 
     std::map<core::Address, std::string> function_link_names;
-    for (const auto& [entry, candidate] : function_links) {
-        const auto declaration = std::string_view{candidate.declaration};
-        std::string link_name;
-        if (declaration.starts_with("extern \"C\" ") || candidate.display_name == "main") {
-            const auto scope = candidate.display_name.rfind("::");
-            link_name = candidate.display_name.substr(scope == std::string::npos ? 0U : scope + 2U);
-        } else {
-            const auto mangled = mangler.function(candidate.display_name, &candidate.signature, types);
-            if (!mangled || !valid_msvc_link_name(*mangled))
-                continue; // Keep the original pointer bytes when this ABI cannot be named safely.
-            link_name = *mangled;
-        }
-        function_link_names.insert_or_assign(entry, std::move(link_name));
-    }
+    for (const auto& [entry, candidate] : function_links)
+        function_link_names.emplace(entry, masm_function_link_name(entry, candidate.display_name,
+                                                                   &candidate.recovered, types));
 
     std::map<std::string, core::Symbol, std::less<>> external_symbols;
     for (std::size_t offset{}; offset < external_symbol_ids.size();
@@ -712,7 +683,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                                    metadata->second.name, metadata->second.namespace_name,
                                                    source_text_context.source_namespace_name);
                     input.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
-                                                 function->second, data_sections::SymbolKind::function, display, 0});
+                                                 data_sections::assembler_link_name(function->second),
+                                                 data_sections::SymbolKind::function, display, 0});
                 } else if (prototype != functions_by_entry.end() && !prototype->second.external) {
                     auto display_name = prototype->second.name;
                     const auto identity = prototype->second.identity.value();
@@ -735,14 +707,18 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                                             });
                     if (owner_end != global_owners.begin()) {
                         const auto& possible = *std::prev(owner_end);
-                        if (possible.space == first.target->space.name())
+                        const auto offset = first.target->offset - possible.address;
+                        // Keep unowned padding and code interiors as original bytes, not false relocations
+                        // through the closest preceding (and potentially unrelated) data declaration.
+                        if (possible.space == first.target->space.name() && (offset == 0U || offset < possible.size))
                             owner = std::addressof(possible);
                     }
                     if (owner && first.target->offset - owner->address <=
                                      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
                         const auto addend = static_cast<std::int64_t>(first.target->offset - owner->address);
                         input.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
-                                                     owner->link_name, data_sections::SymbolKind::global,
+                                                     data_sections::assembler_link_name(owner->link_name),
+                                                     data_sections::SymbolKind::global,
                                                      owner->display_name, addend});
                     }
                 }

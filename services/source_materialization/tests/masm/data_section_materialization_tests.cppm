@@ -624,6 +624,45 @@ TEST(MasmDataSectionMaterialization, KeepsOriginalBytesWhenALabelFallsInsideRelo
     EXPECT_NE(output->content.find("; Address: 0x140055004"), std::string::npos);
 }
 
+/// A symbolic pointer occupies an indivisible eight-byte field. Interior presentation boundaries must not
+/// prevent the following real bytes and an object at the first byte after the relocation from being emitted.
+TEST(MasmDataSectionMaterialization, AdvancesPastAnnotationsInsideRelocationStorage) {
+    data_sections::Input input;
+    input.section_name = ".rdata";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140020000U};
+    input.original_bytes.resize(16U, 0xabU);
+    input.relocations.push_back({0U, 8U, data_sections::RelocationEncoding::pointer, "?g_target@@3HA",
+                                 data_sections::SymbolKind::global, "target", 0});
+    data_sections::DataObjectRoot interior;
+    interior.offset = 2U;
+    interior.data_size = 3U;
+    input.data_objects.push_back(interior);
+    auto following = interior;
+    following.offset = 8U;
+    following.display_type_name = "following_data";
+    input.data_objects.push_back(following);
+    input.unresolved_reference_fields.push_back({4U, 4U, "interior annotation"});
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_EQ(output->relocation_count, 1U);
+    EXPECT_EQ(output->raw_byte_count, 8U);
+    EXPECT_NE(output->content.find("following_data"), std::string::npos);
+    EXPECT_EQ(output->content.find("interior annotation"), std::string::npos);
+}
+
+/// Section relocations and function companions must use the same portable spelling for a decorated name
+/// beyond MASM's identifier budget; ordinary C++ or DLL symbols keep their original identity.
+TEST(MasmDataSectionMaterialization, NormalizesLongLinkNamesWithoutChangingShortSymbols) {
+    const auto long_name = "?" + std::string(250U, 'x') + "@@YAXXZ";
+    const auto shortened = data_sections::assembler_link_name(long_name);
+    EXPECT_TRUE(shortened.starts_with("recode_masm_"));
+    EXPECT_EQ(shortened.size(), 28U);
+    EXPECT_NE(shortened, data_sections::assembler_link_name(long_name + 'a'));
+    EXPECT_EQ(data_sections::assembler_link_name("?target@@YAXXZ"), "?target@@YAXXZ");
+    EXPECT_EQ(data_sections::assembler_link_name("__imp_GetTickCount"), "__imp_GetTickCount");
+}
+
 TEST(MasmDataSectionMaterialization, RenderingIsDeterministicForUnorderedEquivalentFacts) {
     data_sections::Input input;
     input.section_name = ".data";

@@ -17,7 +17,7 @@ This C++23 module tree produces independent MSVC MASM artifacts. Runtime capture
 
 ## Section layout and compileability
 
-The renderer keeps the original section byte stream authoritative. Every `DB`, `DD`, and `DQ` statement has a trailing original-address comment. A local `CHECK_OFFSET` macro verifies named-global extents, typed anonymous-object extents, symbolic relocation ends, and final section size. Ordinary raw `DB` runs do not receive redundant checks. Storage statements split at object and type boundaries for readability, but annotations never add, remove, widen, reorder, or shift bytes.
+The renderer keeps the original section byte stream authoritative. Every `DB`, `DD`, and `DQ` statement has a trailing original-address comment. A local `CHECK_OFFSET` macro verifies named-global extents, typed anonymous-object extents, symbolic relocation ends, and final section size. Ordinary raw `DB` runs do not receive redundant checks. Storage statements split at object and type boundaries for readability. Interior annotation boundaries are skipped when a proven symbolic relocation already owns the field, so comments cannot split it or leave the byte cursor behind. A real link label inside a field still prevents lowering it to one relocation.
 
 Named globals retain `PUBLIC` and `LABEL`; anonymous `DataObject` roots add only type/layout comments and never invented labels. Structures, unions, nested aggregates, arrays, and arrays of structures use tab-indented field and element comments. Selected C and Unicode string DataObjects get escaped value comments and their own byte extents while preserving original storage. The same applies to PE `Headers` when the region is initialized, file-backed, readable, and non-executable.
 

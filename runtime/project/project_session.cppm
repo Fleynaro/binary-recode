@@ -1366,11 +1366,48 @@ struct RefreshMasmDataSectionInventoryTask final {
     std::uint64_t source_overlay_revision{};
 };
 
-/// Selects initialized mapped regions that can be reproduced as standalone MASM data segments.
-[[nodiscard]] bool is_masm_data_like_region(const recode::core::MemoryRegion& region) noexcept {
-    return region.initialized && region.file_backed && region.permissions.readable && !region.permissions.executable &&
+/// Checks the common memory eligibility for an assembler section provider.
+/// @param region Mapped range from the pinned memory catalog.
+/// @return Whether the range is initialized, readable, non-executable, named and well-formed.
+[[nodiscard]] bool is_masm_data_like_region(const core::MemoryRegion& region) noexcept {
+    return region.initialized && region.permissions.readable && !region.permissions.executable &&
            region.range.start.space == region.range.end.space &&
            region.range.start.offset <= region.range.end.offset && !region.name.empty();
+}
+
+/// Recognizes the initialized virtual tail after a file-backed PE data range, not synthetic archive memory.
+/// @param tail Candidate non-file-backed range.
+/// @param parent Neighbor that ends immediately before it in the same image section.
+/// @return True when the two compatible ranges form a contiguous section with retained bytes.
+[[nodiscard]] bool is_masm_data_region_tail(const core::MemoryRegion& tail, const core::MemoryRegion& parent) noexcept {
+    return !tail.file_backed && parent.file_backed && !parent.headers && is_masm_data_like_region(tail) &&
+           is_masm_data_like_region(parent) && tail.name == parent.name &&
+           tail.permissions.writable == parent.permissions.writable && tail.range.start.offset != 0U &&
+           tail.range.start.space == parent.range.end.space &&
+           parent.range.end.offset == tail.range.start.offset - 1U && !tail.content_object_id.empty();
+}
+
+/// Builds the bounded catalog index used to admit file-backed sections and their virtual tails.
+/// @param regions Stable mapped-region snapshot retained by the section scheduler.
+/// @return Selected regions sorted by their start address for dependency lookups.
+[[nodiscard]] std::vector<const core::MemoryRegion*> masm_data_regions(std::span<const core::MemoryRegion> regions) {
+    std::map<core::Address, const core::MemoryRegion*> file_backed_ends;
+    std::vector<const core::MemoryRegion*> selected;
+    for (const auto& region : regions) {
+        if (!region.file_backed || !is_masm_data_like_region(region))
+            continue;
+        file_backed_ends.try_emplace(region.range.end, &region);
+        selected.push_back(&region);
+    }
+    for (const auto& region : regions) {
+        if (region.file_backed || region.range.start.offset == 0U)
+            continue;
+        const auto parent = file_backed_ends.find({region.range.start.space, region.range.start.offset - 1U});
+        if (parent != file_backed_ends.end() && is_masm_data_region_tail(region, *parent->second))
+            selected.push_back(&region);
+    }
+    std::ranges::sort(selected, {}, [](const auto* region) { return region->range.start; });
+    return selected;
 }
 
 /// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
@@ -2205,8 +2242,9 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
                                                std::uint64_t project_revision) {
     const auto serialized = serialize_regenerate_masm_data_section_task(task);
     const auto resource = "masm-data-section-" + recode::core::sha256_digest_hex(task.region.id.value());
+    // Completed outputs from the former ownership/cursor rules must not coalesce with a requested regeneration.
     const auto fingerprint = recode::core::sha256_digest_hex(
-        "masm-data-section-input-v1;" + resource + ";" + std::to_string(project_revision) + ";" +
+        "masm-data-section-input-v2;" + resource + ";" + std::to_string(project_revision) + ";" +
         std::to_string(task.source_overlay_revision) + ";" +
         task.region.content_object_id + ";" + task.artifact_name + ";" +
         std::to_string(task.region.range.start.offset) + ";" +
@@ -2292,7 +2330,7 @@ make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revi
                          nlohmann::json{{"schemaVersion", 2},
                                         {"sourceOverlayRevision", source_overlay_revision}}.dump();
     const auto fingerprint = recode::core::sha256_digest_hex(
-        "masm-data-section-inventory-input-v1;" + std::string{identity} + ";" +
+        "masm-data-section-inventory-input-v2;" + std::string{identity} + ";" +
         std::to_string(project_revision) + ";" + std::to_string(source_overlay_revision));
     return {.queue_name = "masm_generation",
             .task_kind = "refresh_masm_data_section_inventory",
@@ -3411,9 +3449,8 @@ public:
                                                      "Mapped section catalog exceeds the PE section-table bound"));
         std::vector<std::string> selected_region_ids;
         selected_region_ids.reserve(regions.size());
-        for (const auto& region : regions)
-            if (project_session_detail::is_masm_data_like_region(region))
-                selected_region_ids.push_back(region.id.value());
+        for (const auto* region : project_session_detail::masm_data_regions(regions))
+            selected_region_ids.push_back(region->id.value());
         return enqueue_masm_data_section_regions(regions, selected_region_ids, project_revision,
                                                  source_overlay_revision);
     }
@@ -3466,14 +3503,7 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Mapped section catalog exceeds the PE section-table bound"));
 
-        std::vector<const core::MemoryRegion*> data_regions;
-        data_regions.reserve(regions.size());
-        for (const auto& region : regions)
-            if (project_session_detail::is_masm_data_like_region(region))
-                data_regions.push_back(&region);
-        std::ranges::sort(data_regions, [](const auto* left, const auto* right) {
-            return left->range.start < right->range.start;
-        });
+        const auto data_regions = project_session_detail::masm_data_regions(regions);
         const auto region_for_address = [&data_regions](const core::Address& target)
             -> const core::MemoryRegion* {
             const auto after = std::ranges::upper_bound(
@@ -7147,6 +7177,17 @@ private:
             span.result("section_removed_or_no_longer_data_like");
             return task_queue::TaskHandlerResult{"masm_data_section_superseded", false};
         }
+        // Revalidate the adjoining parent after a revision change without walking the region catalog in this task.
+        if (!(**current_region).file_backed) {
+            const auto start = (**current_region).range.start;
+            if (start.offset == 0U)
+                return task_queue::TaskHandlerResult{"masm_data_section_superseded", false};
+            const auto parent = live_query->memory_region_at({start.space, start.offset - 1U});
+            if (!parent)
+                return std::unexpected(parent.error());
+            if (!*parent || !project_session_detail::is_masm_data_region_tail(**current_region, **parent))
+                return task_queue::TaskHandlerResult{"masm_data_section_superseded", false};
+        }
         const auto current_task = project_session_detail::RegenerateMasmDataSectionTask{
             current_region->value(), parsed->artifact_name, parsed->source_overlay_revision};
         const auto current_request = project_session_detail::make_regenerate_masm_data_section_task_request(
@@ -9390,21 +9431,22 @@ private:
         selected_region_ids.erase(std::unique(selected_region_ids.begin(), selected_region_ids.end()),
                                   selected_region_ids.end());
         std::map<std::string, std::size_t, std::less<>> same_name_counts;
-        for (const auto& region : regions)
-            if (project_session_detail::is_masm_data_like_region(region))
-                ++same_name_counts[region.name];
+        const auto eligible = project_session_detail::masm_data_regions(regions);
+        for (const auto* region : eligible)
+            if (region->file_backed)
+                ++same_name_counts[region->name];
 
         constexpr std::size_t enqueue_page_size{128U};
         std::vector<task_queue::TaskRequest> requests;
         requests.reserve(enqueue_page_size);
         std::size_t queued{};
-        for (const auto& region : regions) {
-            if (!project_session_detail::is_masm_data_like_region(region) ||
-                !std::ranges::binary_search(selected_region_ids, region.id.value()))
+        for (const auto* eligible_region : eligible) {
+            const auto& region = *eligible_region;
+            if (!std::ranges::binary_search(selected_region_ids, region.id.value()))
                 continue;
             auto task = project_session_detail::RegenerateMasmDataSectionTask{
                 region, region.name, source_overlay_revision};
-            if (same_name_counts[region.name] > 1U)
+            if (!region.file_backed || same_name_counts[region.name] > 1U)
                 task.artifact_name += "_rva_" + std::format("{:x}", region.range.start.offset);
             requests.push_back(project_session_detail::make_regenerate_masm_data_section_task_request(
                 task, project_revision));

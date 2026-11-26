@@ -3,6 +3,7 @@
 export module recode.source_materialization.masm;
 
 import std;
+import recode.source_materialization.masm.data_sections;
 import recode.core.address;
 import recode.core.diagnostics;
 
@@ -309,22 +310,10 @@ public:
     }
 
 private:
-    static constexpr std::size_t maximum_masm_identifier_bytes{240U};
     static constexpr std::size_t maximum_read_only_data_bytes{16U * 1024U * 1024U};
 
     [[nodiscard]] static std::string assembler_name(std::string_view link_name) {
-        if (link_name.size() <= maximum_masm_identifier_bytes)
-            return std::string{link_name};
-
-        // Stable FNV-1a keeps independent `.asm` files in one build using the same short linker-facing name.
-        std::uint64_t hash{14695981039346656037ULL};
-        for (const unsigned char character : link_name) {
-            hash ^= character;
-            hash *= 1099511628211ULL;
-        }
-        std::ostringstream result;
-        result << "recode_masm_" << std::uppercase << std::hex << std::setfill('0') << std::setw(16) << hash;
-        return result.str();
+        return data_sections::assembler_link_name(link_name);
     }
 
     [[nodiscard]] static std::string jump_table_label(const core::Address& address) {

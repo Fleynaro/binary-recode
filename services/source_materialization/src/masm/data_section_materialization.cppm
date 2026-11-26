@@ -9,6 +9,21 @@ import recode.core.diagnostics;
 
 export namespace recode::source_materialization::masm::data_sections {
 
+/// Chooses the portable MASM spelling for a COFF name in both section and function objects.
+/// @param link_name Original COFF name, which may exceed the assembler's identifier limit.
+/// @return The name itself or its stable FNV-1a short form used in every generated assembly object.
+[[nodiscard]] inline std::string assembler_link_name(std::string_view link_name) {
+    constexpr std::size_t maximum_masm_identifier_bytes{240U};
+    if (link_name.size() <= maximum_masm_identifier_bytes)
+        return std::string{link_name};
+    std::uint64_t hash{14695981039346656037ULL};
+    for (const unsigned char character : link_name) {
+        hash ^= character;
+        hash *= 1099511628211ULL;
+    }
+    return std::format("recode_masm_{:016X}", hash);
+}
+
 enum class SectionKind : std::uint8_t { writable, read_only };
 enum class SymbolKind : std::uint8_t { global, function };
 enum class RelocationEncoding : std::uint8_t { pointer, image_relative };
@@ -894,6 +909,18 @@ public:
                     (cursor + item.width < section_size && !assembly.append('\n')))
                     return output_limit_error();
                 cursor += item.width;
+                // One COFF relocation is indivisible. Analysis annotations can begin or end in its interior;
+                // consume those boundaries so they cannot strand the streaming cursor behind the written bytes.
+                // Real linker labels inside the field were rejected when selecting the relocation above.
+                while (typed_root_end_position != typed_root_ends.end() && *typed_root_end_position < cursor)
+                    ++typed_root_end_position;
+                while (data_object_position != data_objects_at.end() && data_object_position->first < cursor)
+                    ++data_object_position;
+                while (layout_position != layout_comments_at.end() && layout_position->first < cursor)
+                    ++layout_position;
+                while (unresolved_reference_position != unresolved_references_at.end() &&
+                       unresolved_reference_position->first < cursor)
+                    ++unresolved_reference_position;
                 separator_before_next_block = cursor < section_size;
                 ++output.relocation_count;
                 ++relocation_position;

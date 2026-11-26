@@ -20,7 +20,9 @@ The first successful project load captures the selected executable as a `binary-
 `.recode/runtime/objects/`, using the streaming writer and the source SHA-256 as its content address. The versioned
 [`input_manifest.cppm`](input_manifest.cppm) manifest at `.recode/runtime/input-manifest.v1` binds the logical artifact,
 informational original path, digest, size, object reference, PE loader rules, preferred base, entry RVA, relocation
-metadata, and section mappings. Section records separate file-backed bytes from PE zero-fill tails; the current offline
+metadata, and section mappings. Section records separate file-backed bytes from PE zero-fill tails; the MASM data
+inventory includes an initialized tail with retained bytes only when it directly follows a compatible file-backed
+region with the same section name. An indexed predecessor lookup revalidates it at worker execution. The current offline
 loader records relocations but does not apply them, and the manifest explicitly records zero applied project patches.
 The event's locator remains provenance, while loader reads, compatibility analysis, and artifact currentness use an
 8 MiB paged materialization restored from the verified object store. A portable project can therefore reopen, analyze,

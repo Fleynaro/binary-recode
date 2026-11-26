@@ -1699,8 +1699,20 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     ASSERT_TRUE(snapshot);
     const auto expected_revision = snapshot->current_revision().value;
     const auto regions = snapshot->memory_regions();
-    const auto is_data_like = [](const core::MemoryRegion& region) {
-        return region.initialized && region.file_backed && region.permissions.readable && !region.permissions.executable;
+    // Native loaders can represent the zero-fill end of a PE data section as a second mapped range. Expect it
+    // only if it has captured bytes and is immediately adjacent to its same-name file-backed parent.
+    const auto is_data_like = [&regions](const core::MemoryRegion& region) {
+        if (!region.initialized || !region.permissions.readable || region.permissions.executable)
+            return false;
+        if (region.file_backed)
+            return true;
+        return region.range.start.offset != 0U && !region.content_object_id.empty() &&
+               std::ranges::any_of(regions, [&](const auto& parent) {
+                   return parent.file_backed && parent.initialized && parent.permissions.readable &&
+                          !parent.permissions.executable && !parent.headers && parent.name == region.name &&
+                          parent.permissions.writable == region.permissions.writable &&
+                          parent.range.end == core::Address{region.range.start.space, region.range.start.offset - 1U};
+               });
     };
     const auto expected_sections = static_cast<std::size_t>(std::ranges::count_if(regions, is_data_like));
     ASSERT_GT(expected_sections, 0U) << "The PE fixture should contain initialized non-code sections";
@@ -1713,6 +1725,8 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
             std::string_view fingerprint, std::stop_token stop) {
             EXPECT_TRUE(is_data_like(region));
             EXPECT_FALSE(artifact_name.empty());
+            if (!region.file_backed)
+                EXPECT_EQ(artifact_name, region.name + "_rva_" + std::format("{:x}", region.range.start.offset));
             EXPECT_EQ(revision, expected_revision);
             EXPECT_FALSE(fingerprint.empty());
             EXPECT_FALSE(stop.stop_requested());

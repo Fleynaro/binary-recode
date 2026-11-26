@@ -967,6 +967,41 @@ public:
                                   bool has_hidden_return_parameter = false,
                                   std::string* declaration_name = nullptr,
                                   bool* declaration_has_c_linkage = nullptr) const;
+    /// ABI inputs shared by subsection relocations and the companion that defines the actual function.
+    struct MasmFunctionSignature final {
+        /// Source-facing ABI including any reconstructed hidden parameters.
+        core::FunctionSignature signature;
+        /// Identifier recovered from the managed declarator, for existing C-linkage definitions.
+        std::string declaration_name;
+        /// True only when the source already specifies C linkage; no new bridge is emitted.
+        bool c_linkage{};
+    };
+    /// Resolves the common MASM ABI before the caller loads the bounded canonical type closure.
+    /// @param function Archive or native function metadata that owns the address.
+    /// @param declaration Current managed C++ declarator, which may be unavailable for a function reference.
+    /// @param query Pinned project snapshot used for type recovery.
+    /// @return The source-facing ABI, or no value when it cannot be recovered.
+    [[nodiscard]] std::optional<MasmFunctionSignature>
+    recover_masm_function_signature(const core::FunctionSnapshot& function, std::string_view declaration,
+                                    const std::shared_ptr<const core::contracts::IProjectQuery>& query) const;
+    /// Names the same implementation for code definitions, calls and section relocations.
+    /// @param entry Stable address used for the existing assembly-only fallback spelling.
+    /// @param qualified_name C++ identity after project namespace and rename overlays.
+    /// @param recovered Optional recovered ABI and original linkage of the managed declarator.
+    /// @param types Indexed type closure for the recovered signature.
+    /// @return COFF spelling selected before MASM identifier length normalization.
+    [[nodiscard]] static std::string masm_function_link_name(
+        const core::Address& entry, std::string_view qualified_name, const MasmFunctionSignature* recovered,
+        std::span<const core::DataTypeDescriptor> types);
+    /// Names recovered global storage consistently across section definitions and assembly consumers.
+    /// @param qualified_name Source-facing global identifier including its namespace, if any.
+    /// @param type_id Canonical type identity used when a declarator omits ABI information.
+    /// @param types Bounded transitive type closure for this source artifact.
+    /// @param declaration Managed C++ declarator, used solely to recover type spelling.
+    /// @return COFF identity, or a diagnostic when the MSVC data encoding is unsupported.
+    [[nodiscard]] static core::Result<std::string> masm_global_link_name(
+        std::string_view qualified_name, std::string_view type_id, std::span<const core::DataTypeDescriptor> types,
+        std::string_view declaration);
     /// Selects source persisted in a native artifact or its newer generated presentation for bounded ABI recovery.
     /// @param envelope Parsed durable function artifact.
     /// @return Generated source retained by the envelope, preferring the RPC presentation when available.
