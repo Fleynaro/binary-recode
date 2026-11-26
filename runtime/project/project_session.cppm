@@ -2244,7 +2244,7 @@ make_regenerate_masm_data_section_task_request(const RegenerateMasmDataSectionTa
     const auto resource = "masm-data-section-" + recode::core::sha256_digest_hex(task.region.id.value());
     // Completed outputs from the former ownership/cursor rules must not coalesce with a requested regeneration.
     const auto fingerprint = recode::core::sha256_digest_hex(
-        "masm-data-section-input-v2;" + resource + ";" + std::to_string(project_revision) + ";" +
+        "masm-data-section-input-v3;" + resource + ";" + std::to_string(project_revision) + ";" +
         std::to_string(task.source_overlay_revision) + ";" +
         task.region.content_object_id + ";" + task.artifact_name + ";" +
         std::to_string(task.region.range.start.offset) + ";" +
@@ -2330,7 +2330,7 @@ make_refresh_masm_data_section_inventory_task_request(std::uint64_t project_revi
                          nlohmann::json{{"schemaVersion", 2},
                                         {"sourceOverlayRevision", source_overlay_revision}}.dump();
     const auto fingerprint = recode::core::sha256_digest_hex(
-        "masm-data-section-inventory-input-v2;" + std::string{identity} + ";" +
+        "masm-data-section-inventory-input-v3;" + std::string{identity} + ";" +
         std::to_string(project_revision) + ";" + std::to_string(source_overlay_revision));
     return {.queue_name = "masm_generation",
             .task_kind = "refresh_masm_data_section_inventory",

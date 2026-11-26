@@ -77,6 +77,47 @@ TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) 
     EXPECT_EQ(output->content.find("INCLUDE"), std::string::npos);
 }
 
+/// Recursive direct calls need no external symbol or named Listing edge to reach the procedure's own label.
+/// The same resolved flow target on an indirect call must not change how the address is loaded from memory.
+TEST(MasmMaterialization, LowersDirectRecursiveCallWithoutRewritingAnIndirectOperand) {
+    auto input = mixed_input();
+    auto& instructions = input.functions.front().instructions;
+    instructions[2U].branch_target = instructions.front().address;
+    instructions[2U].assembly = "CALL 0x140001000";
+    instructions[2U].references.clear();
+    instructions[3U].branch_target = instructions.front().address;
+    instructions[3U].assembly = "CALL QWORD PTR [RAX]";
+    instructions[3U].references.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("CALL L_ram_140001000\n"), std::string::npos);
+    EXPECT_NE(output->content.find("CALL QWORD PTR [RAX]\n"), std::string::npos);
+    EXPECT_EQ(output->content.find("EXTERN"), std::string::npos);
+}
+
+/// An indexed edge into a mapped section can name the region even without a covering global. Preserve
+/// the actual indirect load and leave a same-value immediate or register expression untouched.
+TEST(MasmMaterialization, UsesSectionAnchorOnlyForTheExactBracketedAddress) {
+    auto input = mixed_input();
+    auto& instructions = input.functions.front().instructions;
+    const masm::ResolvedReference pointer_slot{{core::AddressSpaceId{"ram"}, 0x14001a0a0U},
+        masm::ReferenceKind::section_offset, "pointer slot", "recode_section_14001a000_72616d", 0xa0U};
+    instructions[2U].assembly = "MOV R10, qword ptr [0x14001a0a0]";
+    instructions[2U].references = {pointer_slot};
+    instructions[3U].assembly = "MOV RAX, 0x14001a0a0";
+    instructions[3U].references = {pointer_slot};
+    instructions[4U].assembly = "MOV RAX, qword ptr [RBX + 0x14001a0a0]";
+    instructions[4U].references = {pointer_slot};
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_NE(output->content.find("EXTERN recode_section_14001a000_72616d:BYTE\n"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV R10, qword ptr [recode_section_14001a000_72616d + 0a0h]"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV RAX, 14001A0A0h"), std::string::npos);
+    EXPECT_NE(output->content.find("MOV RAX, qword ptr [RBX + 14001A0A0h]"), std::string::npos);
+}
+
 TEST(MasmMaterialization, EmitsACompilableEmptyCompanionForGlobalOnlyCppFiles) {
     masm::Input input;
     input.implementation_relative_path = "globals/default.cpp";

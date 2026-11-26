@@ -663,6 +663,22 @@ TEST(MasmDataSectionMaterialization, NormalizesLongLinkNamesWithoutChangingShort
     EXPECT_EQ(data_sections::assembler_link_name("__imp_GetTickCount"), "__imp_GetTickCount");
 }
 
+/// A file-backed extent and a virtual extent may share a name without sharing a COFF provider. The
+/// address-derived identity is deterministic and aliases the beginning of the actual emitted bytes.
+TEST(MasmDataSectionMaterialization, ExportsOneAnchorForTheExactMappedAddress) {
+    data_sections::Input input;
+    input.section_name = ".data";
+    input.start = {core::AddressSpaceId{"ram"}, 0x140017c00U};
+    input.original_bytes = {0xaaU, 0xbbU};
+
+    const auto output = data_sections::MaterializationService{}.materialize(input);
+    ASSERT_TRUE(output) << output.error().message;
+    const auto anchor = data_sections::section_address_anchor(input.start);
+    EXPECT_EQ(anchor, "recode_section_140017c00_72616d");
+    EXPECT_NE(output->content.find("PUBLIC " + anchor + '\n' + anchor + " LABEL BYTE\n"), std::string::npos);
+    EXPECT_NE(anchor, data_sections::section_address_anchor({core::AddressSpaceId{"other"}, input.start.offset}));
+}
+
 TEST(MasmDataSectionMaterialization, RenderingIsDeterministicForUnorderedEquivalentFacts) {
     data_sections::Input input;
     input.section_name = ".data";

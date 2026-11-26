@@ -9,16 +9,25 @@ import recode.core.diagnostics;
 
 export namespace recode::source_materialization::masm {
 
-enum class ReferenceKind : std::uint8_t { function, global, import_pointer, external, local_label, local_data };
+/// Defines how a captured target can appear in an assembler operand and external declaration.
+enum class ReferenceKind : std::uint8_t {
+    function,       ///< A code symbol with a real function or local implementation owner.
+    global,         ///< A named data object with a known storage owner.
+    import_pointer, ///< An IAT slot defined by the matching DLL import library.
+    external,      ///< A generic link-time dependency with no more specific operand type.
+    local_label,   ///< An instruction label in the current assembly object.
+    local_data,    ///< A private copied data blob or a local table owned by this object.
+    section_offset ///< An exact mapped address without an owning data symbol; usable only in brackets.
+};
 
 /// One already-resolved project reference used for MASM declarations and readable address annotations.
 struct ResolvedReference final {
     core::Address target;
     ReferenceKind kind{ReferenceKind::external};
     std::string display_name;
-    /// Exact MSVC decorated linker identity. Empty references remain visible as diagnostics.
+    /// Exact COFF identity or local label. Empty references remain visible as diagnostics.
     std::string link_name;
-    /// Byte offset from the referenced global's start for proven interior addresses.
+    /// Byte offset from the proven global or mapped-section start.
     std::uint64_t addend{};
 };
 
@@ -393,10 +402,20 @@ private:
         // Keeping the alias conversion here preserves the real instruction instead of emitting raw bytes.
         if (normalized_mnemonic == "INT3")
             return "INT 3";
-        if (local_branch_target && instruction.branch_target &&
-            (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
-             is_conditional_branch(normalized_mnemonic)))
-            return normalized_mnemonic + " " + label_for(*instruction.branch_target);
+        if (local_branch_target && instruction.branch_target) {
+            // A direct local call (including recursion) needs a label even if Listing has no named edge.
+            // Replace only a concrete direct address token; an indirect call must keep its operand intact.
+            if (normalized_mnemonic == "CALL" || normalized_mnemonic == "CALLQ") {
+                const auto operand_offset = operation.size();
+                if (result.find_first_of("[]", operand_offset) == std::string::npos &&
+                    replace_address_literal(result, instruction.branch_target->offset,
+                                            label_for(*instruction.branch_target)))
+                    return "CALL" + result.substr(operand_offset);
+            } else if (normalized_mnemonic == "JMP" || normalized_mnemonic == "JMPQ" ||
+                       is_conditional_branch(normalized_mnemonic)) {
+                return normalized_mnemonic + " " + label_for(*instruction.branch_target);
+            }
+        }
 
         if (normalized_mnemonic == "LEA" && preferred_image_base != 0U &&
             std::ranges::any_of(instruction.references, [preferred_image_base](const ResolvedReference& reference) {
@@ -459,6 +478,35 @@ private:
                 } else if (replace_address_literal(result, reference.target.offset, reference.link_name)) {
                     relocated_reference_targets.push_back(reference.target.offset);
                 }
+            } else if (reference.kind == ReferenceKind::section_offset && valid_symbol(reference.link_name)) {
+                // No data declaration owns this access. Match the entire bracket expression before lowering
+                // it through the mapped section; never rewrite the same number in an immediate or expression.
+                const auto begin = result.find('[');
+                const auto end = begin == std::string::npos ? std::string::npos : result.find(']', begin + 1U);
+                if (end == std::string::npos)
+                    continue;
+                const auto contents = std::string_view{result}.substr(begin + 1U, end - begin - 1U);
+                const auto first = contents.find_first_not_of(" \t");
+                if (first == std::string_view::npos)
+                    continue;
+                const auto token = contents.substr(first, contents.find_last_not_of(" \t") - first + 1U);
+                auto digits = token;
+                if (digits.starts_with("0x") || digits.starts_with("0X"))
+                    digits.remove_prefix(2U);
+                else if (digits.ends_with('h') || digits.ends_with('H'))
+                    digits.remove_suffix(1U);
+                else
+                    continue;
+                std::uint64_t address{};
+                const auto [next, error] = std::from_chars(digits.data(), digits.data() + digits.size(), address, 16);
+                if (error != std::errc{} || next != digits.data() + digits.size() || address != reference.target.offset)
+                    continue;
+                auto expression = assembler_name(reference.link_name);
+                if (reference.addend != 0U)
+                    expression += " + 0" + hex(reference.addend) + 'h';
+                result.replace(begin + 1U + first, token.size(), expression);
+                operand_symbols.emplace_back(reference.link_name);
+                relocated_reference_targets.push_back(address);
             } else if (reference.kind == ReferenceKind::local_label && valid_symbol(reference.link_name))
                 replace_address_literal(result, reference.target.offset, label_for(reference.target));
             else if ((reference.kind == ReferenceKind::function || reference.kind == ReferenceKind::global ||

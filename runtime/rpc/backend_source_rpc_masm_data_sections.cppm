@@ -9,7 +9,6 @@ namespace {
 namespace masm = recode::source_materialization::masm;
 namespace data_sections = recode::source_materialization::masm::data_sections;
 
-constexpr std::size_t maximum_masm_data_section_bytes{64U * 1024U * 1024U};
 constexpr std::size_t maximum_masm_data_section_symbols{131'072U};
 constexpr std::size_t maximum_masm_data_section_data_objects{131'072U};
 constexpr std::size_t maximum_masm_data_section_references{262'144U};
@@ -95,7 +94,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                                       "MASM data section byte extent overflows 64-bit addressing"),
                     "validate_section_size");
     const auto section_size_u64 = section_byte_delta + 1U;
-    if (section_size_u64 > maximum_masm_data_section_bytes ||
+    if (section_size_u64 > data_sections::maximum_section_bytes ||
         section_size_u64 > std::numeric_limits<std::size_t>::max())
         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                       "MASM data section exceeds its 64 MiB working-set limit"),

@@ -15,10 +15,18 @@ Launch `dev:extension:migration`, decompile every function in the migrated proje
 - 2026-11-26 01:02 UTC: Configured the materialized-source CMake target with Ninja and MSVC x64. CMake confirmed 393 selected inputs and zero `.h/.cpp` inputs.
 - 2026-11-26 01:03 UTC: Built all 393 MASM objects and generated `kernel32.lib` and `user32.lib` from the two `.def` files. The C++ linker driver then reported 138 unresolved symbols in 289 LNK diagnostics; the complete diagnostic list is appended below.
 - 2026-11-26 01:07 UTC: Verified the response file includes both import libraries, no unresolved `__imp_*` symbols remain, and no `.exe` was produced. Recorded all linker diagnostics and passed `git diff --check`.
+- 2026-11-26 01:56:03 UTC: Began iteration 2 as a validator only. Confirmed there was no active Ninja or new profile command, verified PID 13488 was the authorized isolated `C:\RE\re\build\recode-backend.exe`, stopped only that process, and coordinated pass ownership on the shared board.
+- 2026-11-26 01:56-01:58 UTC: The first migration-profile invocation used the named pass-1 project directory. The launcher recognized its existing `.recode/project.json` and switched to ready/reopen mode; this invocation is excluded from pass-2 migration validation. The first profile's build succeeded and its backend was left running.
+- 2026-11-26 01:59 UTC: Started a second `pnpm run dev:extension:migration` without `--project-dir`. It created fresh destination `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL` from the bundled GZF fixture. The selected migration backend was PID 32052.
+- 2026-11-26 02:02:22 UTC: `project/status` reported ready, and `taskQueue/status` showed 356 eligible functions with 355 pending artifacts. Started the documented `taskQueue/startDecompileAll` coordinator (task 667).
+- 2026-11-26 02:07 UTC: Confirmed the coordinator completed 355/355 with zero failures. Read-only SQLite reported all 366 MASM tasks completed: 1 section-inventory refresh, 356 function companions, and 9 mapped data sections. Physical counts matched: 356 function `.asm`, nine mapped section `.asm`, and 29 global `.asm` files.
+- 2026-11-26 02:08:51-02:08:56 UTC: Configured a fresh Ninja/MSVC x64 tree. CMake selected 395 MASM inputs (including the staged fallback entry) and explicitly stated no `.h` or `.cpp` files would compile.
+- 2026-11-26 02:09:29-02:09:31 UTC: The iteration-2 build stopped during MASM compilation at `FUN_140001150.asm:43` with A2076. The linker was not reached; the `.exe` does not exist. The full output is retained in the fresh project's `build/iteration-2-build.log` and reproduced below.
 
 ## Implementation Details
 
 - Configured the generated project's `sdk/patch/materialized_sources.json.in` and `build/materialized_sources.json` for MASM-only selection. The selected paths were `asm`, `functions`, `globals`, and `types` where present, each restricted to `.asm`; `includeAllHeaders` was `false`. The separate SDK template under the repository was not changed.
+- Iteration 2 made no repository implementation changes. On the fresh bundled-GZF project, both generated manifests used mode `selected`, `includeAllHeaders=false`, and `.asm`-only recursive rules for `asm`, `functions`, `classes`, `globals`, and `types`. The nine mapped section inputs were `Headers.asm`, `_RDATA.asm`, `data.asm`, `data_rva_140017c00.asm`, `fptable.asm`, `pdata.asm`, `rdata.asm`, `reloc.asm`, and `rsrc.asm`; the documented fallback `recode_materialized_entry.asm` was staged separately, not counted as a mapped section.
 - The MASM-only executable had previously selected MASM as its own linker language, which invokes `ml64` with link options. Set the read-only executable's `LINKER_LANGUAGE` to `CXX` for all selections in [`sdk/patch/recode_materialized_sources.cmake`](../sdk/patch/recode_materialized_sources.cmake). This keeps assembly compilation on `ml64` and routes the final object set through MSVC `link.exe` and CRT startup. Updated [`sdk/patch/README.md`](../sdk/patch/README.md) to document the driver selection.
 - The existing CMake rule scans `libs/*.def`, creates an import library for each file, and links the generated libraries into `ReCodeMaterializedSources`. This run generated `kernel32.lib` and `user32.lib`; both were present in the response file.
 
@@ -28,6 +36,8 @@ Launch `dev:extension:migration`, decompile every function in the migrated proje
 - The final link failed with 138 unique unresolved external symbols (289 error diagnostics, including repeats and the final LNK1120 summary). The import libraries were generated and linked; no unresolved `__imp_*` symbol was reported. The unresolved set includes project globals referenced by function assembly but defined in excluded `.cpp` files, PE metadata/section symbols, and other data/vftable symbols. See the complete diagnostic appendix below.
 - Compilation produced no MASM errors. No executable was produced because of the unresolved externals.
 - Automatic command review rejected deleting the temporary build log and launch scripts after their diagnostics were copied into this report. Those small files remain in the system temporary directory.
+- Iteration 2's first profile command reopened the pass-1 project instead of rerunning migration because the destination contained a valid project marker. The mode switch was confirmed in launcher code/logs, and a fresh no-argument migration was launched without deleting or modifying the pass-1 project.
+- Iteration 2's Ninja build stopped on generated `CALL 140001150h` in `functions/_global/FUN_140001150/FUN_140001150.asm`; ML64 A2076 requires a label as the call destination. No implementation or generated function source was changed and the build was not retried, because the assignment was validation-only. No linker diagnostics were produced in pass 2.
 
 ## Validation
 
@@ -39,6 +49,11 @@ Launch `dev:extension:migration`, decompile every function in the migrated proje
 - Build command: `cmake --build <migration-root>/recode/build/.ninja-masm-only --target ReCodeMaterializedSources --parallel 4`. It assembled 393 objects, generated two import libraries, and reached `link.exe`; the link failed with LNK2001/LNK2019 and LNK1120, detailed in the appendix.
 - The linker response file contained `generated_import_libraries/kernel32.lib` and `generated_import_libraries/user32.lib`. The generated executable does not exist after the failed link.
 - `git diff --check`: passed.
+- Iteration 2 used the fresh destination `...\re-real-migration-EQaKsL`; logging prerequisites were verified before RPC (`RECODE_LOG_LEVEL` and TRACE component overrides from dotenv, confirmed by startup telemetry sources). `taskQueue/status` completed task 667 at 355/355 with zero failures; SQLite queue counts were decompilation 1,724 completed and MASM 366 completed, with no pending, running, retry, or failed work. `source/tree/status` was idle with no reported errors.
+- Iteration-2 generated assembly counts were 356 function files, 9 mapped section files, 29 global files, and one staged entry shim (395 selected `.asm` total). The `classes` directory did not exist; `types` had zero `.asm` files. The manifests still contain `.asm`-only rules for both families. `kernel32.def` and `user32.def` produced their import libraries in the Ninja build log.
+- Iteration-2 configure command, in the Visual Studio 2026 x64 developer environment: `cmake -S "<fresh-root>\recode\build" -B "<fresh-root>\recode\build\.ninja-masm-only" -G Ninja -DRECODE_BUILD_READONLY_SOURCES_ONLY=ON`. CMake selected 395 inputs and confirmed no `.h` or `.cpp` compilation. Full log: `<fresh-root>\recode\build\iteration-2-configure.log` (2,424 bytes; log span 4.56 seconds).
+- Iteration-2 build command: `cmake --build "<fresh-root>\recode\build\.ninja-masm-only" --target ReCodeMaterializedSources --parallel 4`. ML64 failed on `...\functions\_global\FUN_140001150\FUN_140001150.asm(43): error A2076: jump destination must specify a label`; Ninja stopped before `link.exe`. Full log: `<fresh-root>\recode\build\iteration-2-build.log` (52,446 bytes; log span 1.60 seconds). No pass-2 LNK diagnostics exist. The target's expected path, `...\recode\build\bin\ReCodeMaterializedSources.exe`, is absent.
+- Focused source-materialization data-section, RPC MASM, project queue, and `NativeFunctionReportGeneration` E2E tests were not run in iteration 2 because its validation plan required a successful link before those checks.
 
 ## Performance and Process Reflection
 
@@ -46,11 +61,15 @@ Launch `dev:extension:migration`, decompile every function in the migrated proje
 - The migration profile and full decompilation were each run once. CMake configure was run twice: first to inspect the manifest selection, then after copying the generic C++ linker-driver fix into the generated SDK. The complete materialized-source build was run once. No compile retry was needed.
 - The Ninja generator was chosen because the generated Visual Studio project had previously failed before MASM compilation while creating nested object output paths. Ninja completed all assembly steps, so the observed final errors are genuine linker diagnostics rather than assembler/generator failures.
 - No parallel agents or worktrees were used. For similar tasks, using a short, task-specific build tree and capturing the full linker output to a log before parsing would reduce path/tooling retries and avoid truncating diagnostics in chat.
+- Iteration 2 lasted approximately 15 minutes 18 seconds (01:56:03-02:11:21 UTC at final inspection). The task coordinator ran once and drained within the single 25-second wait window. CMake configure ran once (4.56-second log span); the actual Ninja build ran once and failed in 1.60 seconds of captured log time. The migration profile command ran twice: the first was a ready-mode misroute caught before validation, and the second created the fresh migration. Report/manifest editing and investigation together took an estimated 5 minutes; profile startup/migration and queue waiting took about 4 minutes; configure/build took under 10 seconds; the remainder was spent reading outputs, checking exact queue/file counts, coordinating, and updating the reports.
+- Iteration-2 tooling retries/failures: `Wait-Process -Id 35748 -Timeout 600` returned immediately because the launcher PID had already exited (recovered by checking the tracked process); a direct Python `-c` SQLite query was malformed by PowerShell quoting (recovered with a base64-encoded read-only query); one `taskQueue/runs` call was rejected with usage text due nested-JSON quoting (the completed status was independently confirmed through `taskQueue/status` and SQLite); terminal `rg` was not installed (Glob plus read-only file-count queries supplied counts); an initial PowerShell count enumerated strings instead of an array and was corrected; the first Ninja preflight matched its own PowerShell command line and exited 3 before starting Ninja, then succeeded after excluding its own PID. Each was a short tooling/setup failure under 10 seconds; none altered source or build inputs.
+- No focused tests ran in iteration 2 because compilation failed before linking. The task's rule made those tests conditional on a successful link. The pass-1 full linker audit was not repeated.
 
 ## Final Outcome
 
 - All 356 functions were decompiled and all 393 selected `.asm` files compiled successfully. The two `.def` files generated import `.lib` files and those libraries were passed to the linker.
 - Linking failed with 138 unresolved symbols, so no `.exe` was created. There were no compilation errors. The full 289-line LNK diagnostic list follows this report's summary.
+- Iteration 2 verified a fresh 356-function migration and the additional virtual-tail section, selected 395 assembly files including the documented fallback entry, and generated both `.def` import libraries. Compilation failed at `FUN_140001150.asm:43` with ML64 A2076 before linking, so this pass has no LNK diagnostics and no executable. The tests conditioned on successful linking were not run. The recovered-source entrypoint caveat remains: this fixture has no recovered `main`; the selected MASM fallback only supports a link-only validation artifact, which must not be run as a behavior-equivalent executable.
 
 ## Complete Linker Error Diagnostics
 
@@ -352,7 +371,151 @@ FUN_140008A64.asm.obj : error LNK2019: unresolved external symbol "char const * 
 
 ### Preliminary queue check before fresh migration
 
-- The prior live migration project is `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-0sZnkN`. It is an older import and does not expose PE section/MASM generation work in its task list, so it will not be treated as validation of the current section renderer.
+- The prior live migration project is `<prior-migration-root>`. It is an older import and does not expose PE section/MASM generation work in its task list, so it will not be treated as validation of the current section renderer.
 - `taskQueue/status` operation `op_531f552a6c674999ba93035dbb62cf74` / trace `25c8e8928b6cb3efff390516fd35394b` reported 1,724 completed tasks, zero pending/running/failed, zero active workers, 356 eligible functions, and the project decompile coordinator at 355/355. `taskQueue/list` with `status=running` returned no rows. A `MASM` task-name query returned no rows; a `section` query found only two unrelated decompile tasks for `_FindPESection` and `acrt::InitializeCriticalSectionEx`.
-- Current remaining link diagnostics are not yet measured. The original 393-input / 138-unresolved / 289-LNK-line baseline and its complete diagnostic appendix above are unchanged. A fresh migration is being prepared to run the latest renderer and PE-section identity changes against newly generated artifacts.
-- The idle prior profile currently holds the shared `C:\RE\re\build\recode-backend.exe`; C: free space was 27.6 GiB before the fresh profile rebuild. That isolated old host will be closed before rebuilding to release the executable lock. The frontend launcher is `pnpm run dev:extension:migration` in `C:\RE\re-vscode`; it uses the bundled GZF fixture by default and prepares a new temp migration project.
+- The original 393-input / 138-unresolved / 289-LNK-line baseline and its complete diagnostic appendix above remain unchanged. Current fresh-project link results and every remaining diagnostic are recorded below.
+- The old idle profile was stopped to release the shared backend executable. The migration profile was launched from `C:\RE\re-vscode` against a fresh bundled-GZF import; process evidence confirms its project opened. C: had 27.6 GiB free before profile build and 27.3 GiB before assembly-only configure.
+
+### Fresh Migration MASM-Only Link: First Iteration
+
+- Built the current backend/profile at approximately 2026-11-26 01:27:18 UTC. This binary includes the renderer fixes and the first PE-section declarator/ABI-helper batch; the main's later pass-2 edits were reported after the profile build started and are not included in this first link result.
+- Fresh migrated fixture project: `<fresh-migration-root>`; imported binary: `.recode/runtime/test_analyzers_integration.exe`. `project/status` operation `op_2a621c8bad4b4d0eb33152e534a4a68b` / trace `98fe7f86afcdd16f9367674b611a6314` reported `state=open`, `analysisStatus=ready`, 356 fixture functions.
+- `taskQueue/status` after `taskQueue/startDecompileAll` task 666 drained: 1,724 completed tasks; zero pending, running, failed, and active workers; 356 eligible functions and coordinator progress 355/355. All 8 generated PE section files were present under `recode/asm`: `Headers.asm`, `_RDATA.asm`, `data.asm`, `fptable.asm`, `pdata.asm`, `rdata.asm`, `reloc.asm`, and `rsrc.asm`. The manifest-selected SDK fallback `recode_materialized_entry.asm` was staged into `recode/asm`.
+- During the initial asynchronous source phase, 14 active workers were listed under `decompilation-dispatcher`; after the decompilation queue drained, `taskQueue/list status=running` was empty and `activeWorkers=0`. Because the public RPC task-list handler returns only the `decompilation` queue, a read-only grouped query of `<fresh-migration-root>/.recode/runtime/runtime.sqlite` was used to inspect the actual `masm_generation` lane: 365 tasks total, all completed, with no pending/running/retry/failed/cancelled/superseded rows. This comprised one `refresh_masm_data_section_inventory` task (ID 3), eight `regenerate_masm_data_section` tasks (IDs 4-11), and 356 `regenerate_masm_companion` tasks (IDs 1734-2089). The generated eight PE-section `.asm` files and all 394 successful MASM object steps establish that section outputs were included in this link. `source/tree/status` separately reported `idle`/0 of 356 at its sample and was not used as the completion criterion.
+- Applied the preserved selected manifest to both `sdk/patch/materialized_sources.json.in` and `build/materialized_sources.json`: `mode=selected`, `includeAllHeaders=false`, and `.asm`-only `asm`, `functions`, `globals`, and `types` rules. No C++ source or header was selected.
+- CMake configure command: `cmake -S <fresh-migration-root>/recode/build -B <fresh-migration-root>/recode/build/.ninja-masm-only -G Ninja -DRECODE_BUILD_READONLY_SOURCES_ONLY=ON`. MSVC x64 19.34 / MASM `ml64` configured successfully in 3.7 seconds; output said `Selected 394 read-only .h/.cpp/.asm files` and explicitly `MASM-only; ... compile no .h or .cpp files`.
+- Build command: `cmake --build <fresh-migration-root>/recode/build/.ninja-masm-only --target ReCodeMaterializedSources --parallel 4`. Started 2026-11-26 01:45:21.516 UTC; finished in approximately 23 seconds. Ninja completed 394/394 `ASM_MASM` objects without assembly diagnostics and generated `kernel32.lib` and `user32.lib`. It attempted the link at step 397/398 and failed with exit code 1120.
+- Exact diagnostics: 58 LNK2001, 23 LNK2019, one LNK2005 duplicate definition, and one LNK1120 summary (83 linker-diagnostic lines total). There are 29 unresolved externals, down from the preserved baseline's 138 (109 fewer, approximately 79% reduction), plus the separate duplicate `__security_cookie` definition. The complete output was captured for this report. No `ReCodeMaterializedSources.exe` exists after the failed link.
+
+#### Exact Remaining Linker Diagnostics
+
+```text
+MSVCRTD.lib(gs_cookie.obj) : error LNK2005: __security_cookie already defined in data.asm.obj
+data.asm.obj : error LNK2001: unresolved external symbol "wchar_t * acrt::lconv_static_W_null" (?lconv_static_W_null@acrt@@3PA_WA)
+data.asm.obj : error LNK2001: unresolved external symbol "signed char * acrt::lconv_static_null" (?lconv_static_null@acrt@@3PACA)
+FUN_140001630.asm.obj : error LNK2001: unresolved external symbol "unsigned int switchD::n_1400011f9::switchdataD_140001234" (?switchdataD_140001234@n_1400011f9@switchD@@3IA)
+pdata.asm.obj : error LNK2001: unresolved external symbol "unsigned int switchD::n_1400011f9::switchdataD_140001234" (?switchdataD_140001234@n_1400011f9@switchD@@3IA)
+rdata.asm.obj : error LNK2001: unresolved external symbol "unsigned int switchD::n_1400011f9::switchdataD_140001234" (?switchdataD_140001234@n_1400011f9@switchD@@3IA)
+FUN_140006690.asm.obj : error LNK2001: unresolved external symbol "unsigned int switchD::n_1400011f9::switchdataD_140001234" (?switchdataD_140001234@n_1400011f9@switchD@@3IA)
+FUN_140007214.asm.obj : error LNK2001: unresolved external symbol "unsigned int switchD::n_1400011f9::switchdataD_140001234" (?switchdataD_140001234@n_1400011f9@switchD@@3IA)
+rdata.asm.obj : error LNK2001: unresolved external symbol "struct _CONTEXT_ GS_ContextRecord" (?GS_ContextRecord@@3U_CONTEXT_@@A)
+FUN_140008D50.asm.obj : error LNK2001: unresolved external symbol "struct _CONTEXT_ GS_ContextRecord" (?GS_ContextRecord@@3U_CONTEXT_@@A)
+rdata.asm.obj : error LNK2001: unresolved external symbol "struct EXCEPTION::RECORD_conflict GS_ExceptionRecord" (?GS_ExceptionRecord@@3URECORD_conflict@EXCEPTION@@A)
+FUN_140008D50.asm.obj : error LNK2001: unresolved external symbol "struct EXCEPTION::RECORD_conflict GS_ExceptionRecord" (?GS_ExceptionRecord@@3URECORD_conflict@EXCEPTION@@A)
+FUN_140005430.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140005450.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_1400053F0.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140005B80.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140005BD0.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140005400.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140003560.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_1400035E0.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140003630.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140004CB0.asm.obj : error LNK2001: unresolved external symbol "void * acrt::heap" (?heap@acrt@@3PEAXEA)
+FUN_140004074.asm.obj : error LNK2019: unresolved external symbol "int fSystemSet" (?fSystemSet@@3HA) referenced in function "int __cdecl getSystemCP(int)" (?getSystemCP@@YAHH@Z)
+FUN_140004728.asm.obj : error LNK2001: unresolved external symbol "int fSystemSet" (?fSystemSet@@3HA)
+FUN_140005300.asm.obj : error LNK2019: unresolved external symbol "struct crt::state_management::dual::state::global_int____cdecl_unsigned___int64_ acrt::new_handler" (?new_handler@acrt@@3Uglobal_int____cdecl_unsigned___int64_@state@dual@state_management@crt@@A) referenced in function "struct func::__cdecl_int_ulong64 * __cdecl _query_new_handler(void)" (?_query_new_handler@@YAPEAU__cdecl_int_ulong64@func@@XZ)
+FUN_140005340.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global_int____cdecl_unsigned___int64_ acrt::new_handler" (?new_handler@acrt@@3Uglobal_int____cdecl_unsigned___int64_@state@dual@state_management@crt@@A)
+FUN_1400052F0.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global_int____cdecl_unsigned___int64_ acrt::new_handler" (?new_handler@acrt@@3Uglobal_int____cdecl_unsigned___int64_@state@dual@state_management@crt@@A)
+FUN_1400053B0.asm.obj : error LNK2019: unresolved external symbol "struct crt::state_management::dual::state::global_long_ acrt::global_new_mode" (?global_new_mode@acrt@@3Uglobal_long_@state@dual@state_management@crt@@A) referenced in function "int __cdecl _query_new_mode(void)" (?_query_new_mode@@YAHXZ)
+FUN_1400053C0.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global_long_ acrt::global_new_mode" (?global_new_mode@acrt@@3Uglobal_long_@state@dual@state_management@crt@@A)
+FUN_140005C80.asm.obj : error LNK2019: unresolved external symbol "int __favor" (?__favor@@3HA) referenced in function "void __cdecl memset(void)" (?memset@@YAXXZ)
+FUN_140006A70.asm.obj : error LNK2001: unresolved external symbol "int __favor" (?__favor@@3HA)
+Hint on symbols that are defined and could potentially match:
+    __favor
+FUN_140007358.asm.obj : error LNK2019: unresolved external symbol "void * (__cdecl* __WinRTOutOfMemoryExceptionCallback)(void)" (?__WinRTOutOfMemoryExceptionCallback@@3P6APEAXXZEA) referenced in function "int __cdecl BuildCatchObjectHelperInternal___FrameHandler3(struct EHExceptionRecord_ *,void *,struct _s_HandlerType *,struct _s_CatchableType *)" (?BuildCatchObjectHelperInternal___FrameHandler3@@YAHPEAUEHExceptionRecord_@@PEAXPEAU_s_HandlerType@@PEAU_s_CatchableType@@@Z)
+FUN_1400088CC.asm.obj : error LNK2019: unresolved external symbol "void * * function_pointers_" (?function_pointers_@@3PAPEAXA) referenced in function "void * __cdecl try_get_function(enum anon::n_14174AEA::function_id,signed char *,enum anon::n_14174AEA::module_id *,enum anon::n_14174AEA::module_id *)" (?try_get_function@@YAPEAXW4function_id@n_14174AEA@anon@@PEACPEAW4module_id@23@2@Z)
+FUN_1400088CC.asm.obj : error LNK2019: unresolved external symbol "struct HINSTANCE__ * * module_handles_2" (?module_handles_2@@3PAPEAUHINSTANCE__@@A) referenced in function "void * __cdecl try_get_function(enum anon::n_14174AEA::function_id,signed char *,enum anon::n_14174AEA::module_id *,enum anon::n_14174AEA::module_id *)" (?try_get_function@@YAPEAXW4function_id@n_14174AEA@anon@@PEACPEAW4module_id@23@2@Z)
+FUN_140009170.asm.obj : error LNK2019: unresolved external symbol "struct _Mbstatet_ internal_state" (?internal_state@@3U_Mbstatet_@@A) referenced in function "int __cdecl _mbtowc_internal(unsigned short *,signed char *,unsigned __int64,struct crt::cached_ptd_host_ *)" (?_mbtowc_internal@@YAHPEAGPEAC_KPEAUcached_ptd_host_@crt@@@Z)
+FUN_1400098B8.asm.obj : error LNK2019: unresolved external symbol "struct crt::stdio_stream_data * * __piob" (?__piob@@3PEAPEAUstdio_stream_data@crt@@EA) referenced in function "int __cdecl _fcloseall(void)" (?_fcloseall@@YAHXZ)
+FUN_140009708.asm.obj : error LNK2001: unresolved external symbol "struct crt::stdio_stream_data * * __piob" (?__piob@@3PEAPEAUstdio_stream_data@crt@@EA)
+FUN_140009828.asm.obj : error LNK2001: unresolved external symbol "struct crt::stdio_stream_data * * __piob" (?__piob@@3PEAPEAUstdio_stream_data@crt@@EA)
+FUN_140009A08.asm.obj : error LNK2001: unresolved external symbol "struct crt::stdio_stream_data * * __piob" (?__piob@@3PEAPEAUstdio_stream_data@crt@@EA)
+FUN_1400098B8.asm.obj : error LNK2019: unresolved external symbol "int _nstream" (?_nstream@@3HA) referenced in function "int __cdecl _fcloseall(void)" (?_fcloseall@@YAHXZ)
+FUN_140009708.asm.obj : error LNK2001: unresolved external symbol "int _nstream" (?_nstream@@3HA)
+FUN_140009A08.asm.obj : error LNK2001: unresolved external symbol "int _nstream" (?_nstream@@3HA)
+FUN_14000A09C.asm.obj : error LNK2019: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A) referenced in function recode_masm_50DB9D80A6128037
+FUN_14000AFB4.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_140009708.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_140009D58.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_140009D80.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000AE38.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A9E8.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000AB08.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000B02C.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000B0F0.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A1BC.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A650.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A758.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A874.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_140009CF8.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_140009DA8.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_140009E64.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A128.asm.obj : error LNK2001: unresolved external symbol "struct crt::lowio_handle_data * * __pioinfo" (?__pioinfo@@3PAPEAUlowio_handle_data@crt@@A)
+FUN_14000A9E8.asm.obj : error LNK2019: unresolved external symbol "int _nhandle" (?_nhandle@@3HA) referenced in function "int __cdecl _write_internal(int,void *,unsigned int,struct crt::cached_ptd_host_ *)" (?_write_internal@@YAHHPEAXIPEAUcached_ptd_host_@crt@@@Z)
+FUN_14000B02C.asm.obj : error LNK2001: unresolved external symbol "int _nhandle" (?_nhandle@@3HA)
+FUN_140009CF8.asm.obj : error LNK2001: unresolved external symbol "int _nhandle" (?_nhandle@@3HA)
+FUN_140009DA8.asm.obj : error LNK2001: unresolved external symbol "int _nhandle" (?_nhandle@@3HA)
+FUN_140009E64.asm.obj : error LNK2001: unresolved external symbol "int _nhandle" (?_nhandle@@3HA)
+FUN_14000A128.asm.obj : error LNK2001: unresolved external symbol "int _nhandle" (?_nhandle@@3HA)
+FUN_14000AEF0.asm.obj : error LNK2019: unresolved external symbol "enum crt::app_type acrt::app_type" (?app_type@acrt@@3W40crt@@A) referenced in function "enum crt::app_type __cdecl _query_app_type(void)" (?_query_app_type@@YA?AW4app_type@crt@@XZ)
+FUN_140003044.asm.obj : error LNK2019: unresolved external symbol "struct _onexit_table_t acrt::at_quick_exit_table" (?at_quick_exit_table@acrt@@3U_onexit_table_t@@A) referenced in function "void __cdecl _lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__(void *)" (?operator__@_lambda_6e4b09c48022b2350581041d5f6b0c4c@@YAXPEAX@Z)
+FUN_140003044.asm.obj : error LNK2019: unresolved external symbol "struct _onexit_table_t acrt::atexit_table" (?atexit_table@acrt@@3U_onexit_table_t@@A) referenced in function "void __cdecl _lambda_6e4b09c48022b2350581041d5f6b0c4c::operator__(void *)" (?operator__@_lambda_6e4b09c48022b2350581041d5f6b0c4c@@YAXPEAX@Z)
+FUN_1400046AC.asm.obj : error LNK2019: unresolved external symbol "struct crt::state_management::dual::state::global_unsigned_char__ _mbcasemap" (?_mbcasemap@@3Uglobal_unsigned_char__@state@dual@state_management@crt@@A) referenced in function "bool __cdecl acrt::initialize_multibyte(void)" (?initialize_multibyte@acrt@@YA_NXZ)
+FUN_140003E08.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global_unsigned_char__ _mbcasemap" (?_mbcasemap@@3Uglobal_unsigned_char__@state@dual@state_management@crt@@A)
+FUN_1400046AC.asm.obj : error LNK2019: unresolved external symbol "struct crt::state_management::dual::state::global_unsigned_char__ _mbctype" (?_mbctype@@3Uglobal_unsigned_char__@state@dual@state_management@crt@@A) referenced in function "bool __cdecl acrt::initialize_multibyte(void)" (?initialize_multibyte@acrt@@YA_NXZ)
+FUN_140003E08.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global_unsigned_char__ _mbctype" (?_mbctype@@3Uglobal_unsigned_char__@state@dual@state_management@crt@@A)
+FUN_1400046AC.asm.obj : error LNK2019: unresolved external symbol "struct crt::state_management::dual::state::global___crt_multibyte_data__ acrt::current_multibyte_data" (?current_multibyte_data@acrt@@3Uglobal___crt_multibyte_data__@state@dual@state_management@crt@@A) referenced in function "bool __cdecl acrt::initialize_multibyte(void)" (?initialize_multibyte@acrt@@YA_NXZ)
+FUN_14000470C.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global___crt_multibyte_data__ acrt::current_multibyte_data" (?current_multibyte_data@acrt@@3Uglobal___crt_multibyte_data__@state@dual@state_management@crt@@A)
+FUN_140004FD0.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global___crt_multibyte_data__ acrt::current_multibyte_data" (?current_multibyte_data@acrt@@3Uglobal___crt_multibyte_data__@state@dual@state_management@crt@@A)
+FUN_140005004.asm.obj : error LNK2001: unresolved external symbol "struct crt::state_management::dual::state::global___crt_multibyte_data__ acrt::current_multibyte_data" (?current_multibyte_data@acrt@@3Uglobal___crt_multibyte_data__@state@dual@state_management@crt@@A)
+FUN_1400046AC.asm.obj : error LNK2019: unresolved external symbol "bool initialized" (?initialized@@3_NA) referenced in function "bool __cdecl acrt::initialize_multibyte(void)" (?initialize_multibyte@acrt@@YA_NXZ)
+FUN_14000AF00.asm.obj : error LNK2019: unresolved external symbol "int __fma3_is_available" (?__fma3_is_available@@3HA) referenced in function "int __cdecl acrt::initialize_fma3(void)" (?initialize_fma3@acrt@@YAHXZ)
+FUN_14000AF00.asm.obj : error LNK2019: unresolved external symbol "int __use_fma3_lib" (?__use_fma3_lib@@3HA) referenced in function "int __cdecl acrt::initialize_fma3(void)" (?initialize_fma3@@YAHXZ)
+FUN_140008F40.asm.obj : error LNK2019: unresolved external symbol "int scrt::debugger_hook_flag" (?debugger_hook_flag@scrt@@3HA) referenced in function "void __cdecl crt::debugger_hook(int)" (?debugger_hook@crt@@YAXH@Z)
+FUN_140009320.asm.obj : error LNK2019: unresolved external symbol "struct _Mbstatet_ internal_pst" (?internal_pst@@3U_Mbstatet_@@A) referenced in function "unsigned __int64 __cdecl crt::mbstring::__mbrtoc32_utf8(unsigned int *,signed char *,unsigned __int64,struct _Mbstatet *,struct crt::cached_ptd_host_ *)" (?__mbrtoc32_utf8@mbstring@crt@@YA_KPEAIPEAC_KPEAU_Mbstatet@@PEAUcached_ptd_host_@2@@Z)
+<fresh-migration-root>\recode\build\bin\ReCodeMaterializedSources.exe : fatal error LNK1120: 29 unresolved externals
+```
+
+## Iteration 2 Full Compile Diagnostics
+
+Pass 2 used a fresh bundled-GZF migration at `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL`. Its `.asm`-only manifest selected 395 inputs: 356 function companions, 29 globals, nine mapped sections, and the one link-only entry fallback. CMake explicitly confirmed it would compile no `.h` or `.cpp` files. `kernel32.def` and `user32.def` were included and generated their import libraries before assembly began.
+
+The Ninja build stopped at the first MASM error before invoking the linker. The full retained output is `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\build\iteration-2-build.log`; the configure log is beside it as `iteration-2-configure.log`. The only compiler diagnostic was:
+
+```text
+C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\functions\_global\FUN_140001150\FUN_140001150.asm(43) : error A2076:jump destination must specify a label
+```
+
+The relevant generated lines are:
+
+```asm
+L_ram_140001168:
+DEC ECX
+
+L_ram_14000116a:
+CALL 140001150h
+```
+
+ML64 rejected the numeric call destination because it requires a label. No linker was run, so iteration 2 produced no LNK diagnostics. The expected artifact `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\build\bin\ReCodeMaterializedSources.exe` does not exist. The exact standard Ninja build command was used without force-link or unresolved-symbol suppression flags; the assembly-source failure was not retried under the validator-only scope.
+
+## Iteration 3 Full Compile Diagnostics
+
+Pass 3 reused the existing fully migrated `EQaKsL` project. The tracked migration-profile rebuild succeeded (`RelWithDebInfo`) and reopened the project in ready mode. Backend startup telemetry reported the global and component TRACE configuration from `dotenv`. The generated-source refresh was admitted through `taskQueue/enqueueFunctions` with `functionIds=["FUN_140001150"]` and `republishGeneratedSource=true`; its RPC operation is `op_b74c490ab2184eeabc05c22c4cd52527` and trace is `e3a610e6be1440f71ea459ef4e4a7053`. It returned `acceptedCount=1`, `skippedExternalCount=0`, and `unknownFunctionCount=0`. Function task 680, regenerated `.cpp`/`.h` tasks 1107/1108, and MASM companion task 1777 completed. The regenerated companion contains `CALL L_ram_140001150` at line 43; the direct-call fix compiles past that function.
+
+Iteration-3 CMake configure selected all 395 `.asm` inputs and confirmed no `.h` or `.cpp` compilation. The generated Ninja link target includes both `generated_import_libraries/kernel32.lib` and `generated_import_libraries/user32.lib`, produced from `kernel32.def` and `user32.def`; no force-link or unresolved-symbol suppression flag was used. The generated target uses the Ninja `Debug` configuration. Configure log: `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\build\iteration-3-configure.log` (1,352 bytes; command-reported elapsed time 2.599 seconds).
+
+The iteration-3 build stopped at `[186/342]` during MASM compilation, before invoking the linker. Full log: `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\build\iteration-3-build.log` (163,834 bytes; file timestamp span 2.535 seconds). The only compiler diagnostic was:
+
+```text
+C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\functions\acrt\FUN_140003CB0\FUN_140003CB0.asm(33) : error A2070:invalid instruction operands
+```
+
+The rejected generated instruction is:
+
+```asm
+L_ram_140003cc4:
+MOV R10, qword ptr [14001A090h]
+```
+
+No linker diagnostics or executable were produced. The expected executable is `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-EQaKsL\recode\build\bin\ReCodeMaterializedSources.exe`; it is absent. Since linking failed, the four focused source-materialization, project-queue, RPC MASM, and native end-to-end suites were not run. This pass changed no implementation or generated function source and used no force flags.

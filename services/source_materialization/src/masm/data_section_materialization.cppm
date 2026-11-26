@@ -9,6 +9,9 @@ import recode.core.diagnostics;
 
 export namespace recode::source_materialization::masm::data_sections {
 
+/// Maximum captured bytes in one independently materialized PE data region.
+inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
+
 /// Chooses the portable MASM spelling for a COFF name in both section and function objects.
 /// @param link_name Original COFF name, which may exceed the assembler's identifier limit.
 /// @return The name itself or its stable FNV-1a short form used in every generated assembly object.
@@ -22,6 +25,16 @@ export namespace recode::source_materialization::masm::data_sections {
         hash *= 1099511628211ULL;
     }
     return std::format("recode_masm_{:016X}", hash);
+}
+
+/// Identifies one mapped region independently of its name, ordinal, and artifact filename.
+/// @param start Exact region start and address space shared by capture and companion generation.
+/// @return COFF label for recovering a section-relative address without inventing a data object.
+[[nodiscard]] inline std::string section_address_anchor(const core::Address& start) {
+    auto identity = std::format("recode_section_{:x}_", start.offset);
+    for (const unsigned char character : start.space.name())
+        std::format_to(std::back_inserter(identity), "{:02x}", static_cast<unsigned>(character));
+    return assembler_link_name(identity);
 }
 
 enum class SectionKind : std::uint8_t { writable, read_only };
@@ -674,8 +687,12 @@ public:
                                                                         : "READ WRITE ALIAS(\".data\") 'DATA'\n");
         if (!assembly.append(segment_name))
             return output_limit_error();
-        // Function companions use this stable public anchor for image VAs whose Listing reference was not indexed.
-        if (!assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
+        // The original name label supports readable offset checks. The address identity also distinguishes
+        // sections with multiple captured extents or the same sanitized artifact name.
+        const auto section_address_label = section_address_anchor(input.start);
+        if (!assembly.append("PUBLIC ") || !assembly.append(section_address_label) || !assembly.append('\n') ||
+            !assembly.append(section_address_label) || !assembly.append(" LABEL BYTE\n") ||
+            !assembly.append("PUBLIC ") || !assembly.append(section_start_label) || !assembly.append('\n') ||
             !assembly.append(section_start_label) || !assembly.append(" LABEL BYTE\n"))
             return output_limit_error();
         std::size_t cursor{};

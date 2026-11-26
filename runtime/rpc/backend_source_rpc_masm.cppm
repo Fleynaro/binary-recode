@@ -1116,6 +1116,7 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
         copied_read_only_bytes += requested_size;
     }
 
+    std::size_t mapped_section_reference_count{};
     for (const auto& [address, references] : references_by_address) {
         const auto instruction = instruction_locations.find(address);
         for (const auto& reference : references) {
@@ -1171,9 +1172,23 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 }
             }
             const auto target_link = link_names_by_entity.find(target_id);
+            // A real mapped PE section can own indexed memory operands that fall outside all declared objects.
+            // The renderer additionally requires a standalone bracketed address before using this fallback.
+            const auto region = target_memory_regions.find(target_address);
+            const bool use_section_offset = !local_branch && !local_read_only_reference && reference.target &&
+                !reference.external && reference.location_kind == core::ReferenceLocationKind::memory &&
+                !is_function_reference(reference.kind) && !has_import_symbol_at(target_address) &&
+                target_link == link_names_by_entity.end() && region != target_memory_regions.end() &&
+                region->second.file_backed && region->second.initialized && region->second.permissions.readable &&
+                !region->second.permissions.executable && !region->second.name.empty() &&
+                region->second.range.end.offset - region->second.range.start.offset < data_sections::maximum_section_bytes;
             std::string effective_link_name;
             if (target_link != link_names_by_entity.end()) {
                 effective_link_name = target_link->second;
+            } else if (use_section_offset) {
+                effective_link_name = data_sections::section_address_anchor(region->second.range.start);
+                reference_addend = target_address.offset - region->second.range.start.offset;
+                ++mapped_section_reference_count;
             } else if (!local_branch && reference.target && is_function_reference(reference.kind)) {
                 const auto [stub, inserted] = unresolved_function_stubs.try_emplace(*reference.target);
                 if (inserted) {
@@ -1194,6 +1209,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 converted.kind = masm::ReferenceKind::local_label;
             else if (local_read_only_reference)
                 converted.kind = masm::ReferenceKind::local_data;
+            else if (use_section_offset)
+                converted.kind = masm::ReferenceKind::section_offset;
             else if (exact_function_owner || is_function_reference(reference.kind))
                 converted.kind = masm::ReferenceKind::function;
             else if (effective_link_name.starts_with("__imp_"))
@@ -1294,6 +1311,8 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
     masm_span.attribute("recode.source.masm.reference_count", static_cast<std::int64_t>(captured_references));
     masm_span.attribute("recode.source.masm.function_declaration_count",
                         static_cast<std::int64_t>(referenced_function_declarations.size()));
+    masm_span.attribute("recode.source.masm.mapped_section_reference_candidates",
+                        static_cast<std::int64_t>(mapped_section_reference_count));
     masm_span.result("published");
 }
 
