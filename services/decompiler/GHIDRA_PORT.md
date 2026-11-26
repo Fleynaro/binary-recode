@@ -267,6 +267,35 @@ This does not infer slot order from incomplete references, and a table without a
 existing conservative trivial fallback. The compiled native engine does not yet reproduce every Java override-label
 serialization detail outside this bounded selector path.
 
+## Path-Local Guards at Jump-Table Joins
+
+**Status: partial compatibility; ReCode extends the upstream C++ guard analysis for representable per-edge ranges.**
+Upstream [`JumpBasic::analyzeGuards` and `checkUnrolledGuard`](../../Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.cc)
+recognize guards on a single incoming path and identical guard conditions shared by all paths through a join.
+[`CircleRange::pullBack`, `circleUnion`, and `intersect`](../../Ghidra/Features/Decompiler/src/decompile/cpp/rangeutil.cc)
+provide the range operations used by that analysis. In `memset` at `0x140005C80`, the switch block at
+`0x140005e14` joins one edge guarded by `R8 <= 0x100` with another edge guarded by the remainder `< 0x100` after
+repeated `0x100`-byte chunks. Because the expressions and branch polarity differ, the original common-guard
+recognizer produces an unbounded range and refuses the table.
+
+ReCode's [`JumpBasic::analyzeGuards`](src/jumptable.cppm) now checks a multi-input block after the existing
+unrolled-guard recognizer. For each candidate `MULTIEQUAL`, it requires every incoming predecessor to end in a
+conditional branch, resolves the taken/fallthrough truth value, pulls supported comparison ranges through a short
+constant-only chain to that exact phi input, and unions the edge ranges only when the result is one representable
+`CircleRange`. `BOOL_NEGATE` flips the path truth; `BOOL_OR` and `BOOL_AND` use union or intersection according to
+the requested truth value. Unsupported opcodes, mismatched phi inputs, incomplete predecessor coverage, chains
+longer than the existing small pullback budget, or multi-piece results add no guard. The architecture table limit
+is unchanged at 1,024 entries by default; the recovered `memset` model contains 257 bounded selector values and
+the table recovery span completes in about 21 ms in the captured E2E trace.
+
+This is a ReCode-specific extension, not a claim of full Ghidra equivalence. It does not solve general path-sensitive
+dataflow, loops with unbounded recurrences, boolean formulas beyond the supported operations, or range unions that
+cannot be represented by one interval. Coverage is in the backend report regression
+[`FunctionReportGenerationWritesAllOracleStyleFiles`](../../tests/integration/end_to_end_tests.cppm) and the regenerated
+[`FUN_140005C80.md`](../../tests/integration/reports/native-function-report-generation/FUN_140005C80.md). The separate
+table at `0x140005fc8` now also has a bounded model, but its targets still produce function-out-of-bounds warnings;
+resolving those function-body boundaries is follow-up work outside this guard-range change.
+
 ## Native Interface Organization
 
 The converted-header facade has been decomposed without changing the provider contract or lifted p-code behavior. Complete source groups are exported through twelve dependency-ordered partitions: [`interface_foundation.cppm`](src/interface_foundation.cppm), [`interface_serialization.cppm`](src/interface_serialization.cppm), [`interface_address.cppm`](src/interface_address.cppm), [`interface_pcode.cppm`](src/interface_pcode.cppm), [`interface_memory.cppm`](src/interface_memory.cppm), [`interface_datatypes.cppm`](src/interface_datatypes.cppm), [`interface_rendering.cppm`](src/interface_rendering.cppm), [`interface_dataflow.cppm`](src/interface_dataflow.cppm), [`interface_prototypes.cppm`](src/interface_prototypes.cppm), [`interface_analysis.cppm`](src/interface_analysis.cppm), [`interface_runtime.cppm`](src/interface_runtime.cppm), and [`interface_actions.cppm`](src/interface_actions.cppm). The facade is [`src/ghidra_decompiler.cppm`](src/ghidra_decompiler.cppm), and module ownership is in [`CMakeLists.txt`](CMakeLists.txt). Source groups derive from the original Ghidra C++ contracts under `Ghidra/Features/Decompiler/src/decompile/cpp/`, including types/errors/opcodes, XML/marshal, address/translation/p-code, datatypes/constant pools, symbols/SSA, ABI/prototypes, analysis/jump tables, blocks, printing, architecture/function state, and actions/rules.
