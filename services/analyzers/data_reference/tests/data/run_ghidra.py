@@ -36,6 +36,7 @@ def configure_analysis(project, program, include_target: bool) -> list[str]:
     data_options = analysis_properties.getOptions(ANALYZER)
     data_options.setBoolean("References to Pointers", True)
     data_options.setBoolean("Ascii String References", True)
+    data_options.setBoolean("Unicode String References", True)
     # The harness exposes the fixture's real pointer-target objects with standard Ghidra data
     # commands. The relocation guide would reject that not-yet-defined destination before pointer
     # recognition, so the target-specific option is disabled for this prepared data case.
@@ -47,15 +48,23 @@ def configure_analysis(project, program, include_target: bool) -> list[str]:
 
 
 def data_reference_facts(program):
-    """Extract only references whose source code unit is data and the resulting data type."""
+    """Extract data-origin references and the resulting pointer or string target datatype.
+
+    Args:
+        program: Analyzed Ghidra program whose Listing and ReferenceManager are inspected.
+
+    Returns:
+        Sorted unique source, target, datatype, and extent rows for the fixture's data pointer arrays.
+    """
     listing = program.getListing()
     source_addresses = set()
     pointer_size = program.getDefaultPointerSize()
-    for symbol in program.getSymbolTable().getGlobalSymbols("fixture_pointer_data"):
-        base = symbol.getAddress()
-        source_data = listing.getDataContaining(base)
-        length = max(source_data.getLength() if source_data is not None else 0, pointer_size * 2)
-        source_addresses.update(base.add(offset) for offset in range(0, length, pointer_size))
+    for name, minimum_slots in (("fixture_pointer_data", 2), ("fixture_unicode_pointer_data", 1)):
+        for symbol in program.getSymbolTable().getGlobalSymbols(name):
+            base = symbol.getAddress()
+            source_data = listing.getDataContaining(base)
+            length = max(source_data.getLength() if source_data is not None else 0, pointer_size * minimum_slots)
+            source_addresses.update(base.add(offset) for offset in range(0, length, pointer_size))
     rows = []
     reference_manager = program.getReferenceManager()
     for source in sorted(source_addresses, key=lambda address: int(address.getOffset())):
@@ -69,7 +78,14 @@ def data_reference_facts(program):
 
 
 def prepare_pointer_data(program) -> None:
-    """Define the relocation-bearing C++ pointer array with Ghidra's standard pointer command."""
+    """Define fixture pointer sources with Ghidra's standard pointer datatype.
+
+    Args:
+        program: Imported fixture program whose relocation-backed slots will be made explicit.
+
+    Raises:
+        RuntimeError: If a required pointer symbol is missing or Ghidra cannot define a pointer slot.
+    """
     from ghidra.app.cmd.data import CreateDataCmd
     from ghidra.program.model.data import PointerDataType
 
@@ -94,6 +110,15 @@ def prepare_pointer_data(program) -> None:
                 slot, PointerDataType()
             ).applyTo(program):
                 raise RuntimeError(f"Ghidra could not define pointer slot at offset {offset}")
+
+        unicode_table = next(iter(program.getSymbolTable().getGlobalSymbols("fixture_unicode_pointer_data")), None)
+        if unicode_table is None:
+            raise RuntimeError("The fixture_unicode_pointer_data export was not imported")
+        unicode_slot = unicode_table.getAddress()
+        if program.getListing().getDefinedDataAt(unicode_slot) is None and not CreateDataCmd(
+            unicode_slot, PointerDataType()
+        ).applyTo(program):
+            raise RuntimeError("Ghidra could not define the UTF-16 pointer slot")
         committed = True
     finally:
         program.endTransaction(transaction, committed)
@@ -181,7 +206,7 @@ def report(input_path: Path, enabled: list[str], before, after) -> str:
     lines.extend(["", "## After target analysis", "", "| Data source | Referenced address | Resulting data type | Length |", "| --- | --- | --- | ---: |"])
     lines.extend(f"| `{source}` | `{target}` | `{datatype}` | `{length}` |"
                  for source, target, datatype, length in after)
-    lines.extend(["", "## Fixture Assertions", "", f"- **Data-origin references before target analysis:** `{len(before)}`", f"- **Data-origin references after target analysis:** `{len(after)}`", "- The rows are real data-origin references consumed by Data Reference; no empty result is accepted.", ""])
+    lines.extend(["", "## Fixture Assertions", "", f"- **Data-origin references before target analysis:** `{len(before)}`", f"- **Data-origin references after target analysis:** `{len(after)}`", "- The rows are real data-origin references consumed by Data Reference; no empty result is accepted.", "- The UTF-16 locale target is expected to be defined as `unicode` by the inherited reference-string probe.", ""])
     lines.extend(delta_lines(before, after))
     return "\n".join(lines)
 
@@ -237,6 +262,12 @@ def main() -> int:
         if dependency_enabled != list(DEPENDENCIES):
             raise RuntimeError(f"Unexpected prerequisite analysis options: {dependency_enabled}")
         project.analyze(program)
+        locale_symbol = next(iter(program.getSymbolTable().getGlobalSymbols("fixture_unicode_locale")), None)
+        if locale_symbol is None:
+            raise RuntimeError("The fixture_unicode_locale export was not imported")
+        locale_before_target = program.getListing().getDataAt(locale_symbol.getAddress())
+        if locale_before_target is not None and str(locale_before_target.getDataType().getName()) == "unicode":
+            raise RuntimeError("The Reference prerequisite created the locale string before Data Reference ran")
         # Reference may define the pointer targets while materializing its prerequisite facts;
         # clear those target controls so the before snapshot is the actual Data Reference boundary.
         clear_pointer_targets(program)
@@ -263,6 +294,42 @@ def main() -> int:
         after = data_reference_facts(program)
         if not after:
             raise RuntimeError(f"Data Reference produced no fixture-specific data-origin result: before={before}, after={after}")
+        locale_data = program.getListing().getDataAt(locale_symbol.getAddress())
+        if (locale_data is None or str(locale_data.getDataType().getName()) != "unicode"
+                or int(locale_data.getLength()) != 12):
+            unicode_table = next(
+                iter(program.getSymbolTable().getGlobalSymbols("fixture_unicode_pointer_data")), None
+            )
+            unicode_source = unicode_table.getAddress() if unicode_table is not None else None
+            source_references = []
+            incoming_references = []
+            source_data = None
+            if unicode_source is not None:
+                source_data = program.getListing().getDataContaining(unicode_source)
+                source_references = [
+                    (str(reference.getFromAddress()), str(reference.getToAddress()),
+                     str(reference.getReferenceType()), str(reference.getSource()),
+                     bool(reference.isMemoryReference()))
+                    for reference in list(program.getReferenceManager().getReferencesFrom(unicode_source))[:8]
+                ]
+                incoming_references = [
+                    (str(reference.getFromAddress()), str(reference.getToAddress()),
+                     str(reference.getReferenceType()), str(reference.getSource()),
+                     bool(reference.isMemoryReference()))
+                    for reference in list(program.getReferenceManager().getReferencesTo(unicode_source))[:8]
+                ]
+            locale_state = None if locale_data is None else {
+                "type": str(locale_data.getDataType().getName()),
+                "length": int(locale_data.getLength()),
+                "value": str(locale_data.getValue()),
+            }
+            raise RuntimeError(
+                f"Data Reference did not create the expected 12-byte UTF-16 locale: "
+                f"state={locale_state}, source={None if unicode_source is None else address_text(unicode_source)}, "
+                f"source_unit={None if source_data is None else (str(source_data.getDataType()), int(source_data.getLength()))}, "
+                f"source_references={source_references}, incoming_references={incoming_references}, "
+                f"data_row_count={len(after)}"
+            )
         output_path.write_text(report(input_path, enabled, before, after), encoding="utf-8", newline="\n")
         project.save(program)
         print(f"[+] Wrote {output_path}")

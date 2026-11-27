@@ -124,6 +124,19 @@ private:
     return function.body.contains(address);
 }
 
+/// Rejects a recovered dispatch whose executable destinations escape the owning function's body envelope.
+/// @param context Analysis state that maps executable ranges and current function bodies.
+/// @param function Candidate owner whose switch case blocks may extend only inside its existing body envelope.
+/// @param table Native recovered targets for one indirect branch.
+/// @return True if at least one executable destination would otherwise be silently discarded as foreign code.
+[[nodiscard]] bool has_executable_switch_target_outside_body(
+    const AnalysisContext& context, const Function& function,
+    const recode::decompiler::RecoveredJumpTableDescription& table) {
+    return std::ranges::any_of(table.target_addresses, [&](Address target) {
+        return context.image().is_executable(target) && !lies_in_body_envelope(function, target);
+    });
+}
+
 /// Checks exact byte membership for one instruction under compact or expanded function-body storage.
 /// @param function Function whose normalized ranges or legacy byte set define exact membership.
 /// @param address Instruction address checked before switch analysis consumes it as part of the body.
@@ -136,23 +149,88 @@ private:
     return function.body.contains(address);
 }
 
-/// Runs native flow and switch recovery up to the interval containing one indirect branch.
+/// Builds an exact fallback only when the shared sparse branch index exceeded its explicit safety bound.
+/// @param context Analysis context whose index was saturated and whose instruction map remains canonical.
+/// @param branch_addresses Output vector replaced with every listed indirect branch in address order.
+/// @param instruction_records_examined Cumulative count of records inspected in this rare correctness fallback.
+/// @return No value; the fallback retains the previous analyzer's exact Listing semantics.
+/// @sideeffects Performs one O(N) scan only when the two-million-entry sparse index is incomplete.
+void rebuild_saturated_indirect_branch_fallback(const AnalysisContext& context,
+                                                std::vector<Address>& branch_addresses,
+                                                std::uint64_t& instruction_records_examined) {
+    branch_addresses.clear();
+    for (const auto& [address, record] : context.instructions()) {
+        ++instruction_records_examined;
+        if (record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch)
+            branch_addresses.push_back(address);
+    }
+}
+
+/// Appends indexed indirect branches contained by a function's exact body intervals.
+/// @param context Analysis context exposing the incremental, bounded indirect-branch index.
+/// @param function Function whose compact ranges, or legacy body fallback, define exact membership.
+/// @param saturated_fallback Address-sorted scan result, populated only when the shared index reached its bound.
+/// @param result Reusable destination vector replaced with sorted, duplicate-free matching branch addresses.
+/// @param branch_records_examined Cumulative number of indexed branch records visited inside body intervals.
+/// @return No value; matching branch starts are written into `result` in ascending address order.
+/// @sideeffects Queries only indexed branches in body ranges, or uses the exact Listing fallback if saturated.
+void append_indirect_branches_in_body(const AnalysisContext& context, const Function& function,
+                                      std::span<const Address> saturated_fallback, std::vector<Address>& result,
+                                      std::uint64_t& branch_records_examined) {
+    result.clear();
+    std::vector<AddressRange> legacy_range;
+    std::span<const AddressRange> ranges = function.body_ranges;
+    if (function.body_ranges.empty()) {
+        // Legacy byte sets have no compact intervals; retain exact membership after querying their outer envelope.
+        if (function.body.empty()) {
+            return;
+        }
+        legacy_range.push_back(AddressRange{*function.body.begin(), *function.body.rbegin()});
+        ranges = legacy_range;
+    }
+
+    if (context.indirect_branch_index_complete()) {
+        result = context.indirect_branch_addresses_in_ranges(ranges);
+        branch_records_examined += result.size();
+    } else {
+        // The saturated exact fallback is built once per callback, never once per candidate function.
+        for (const Address branch : saturated_fallback) {
+            ++branch_records_examined;
+            if (contains_body_address(function, branch)) {
+                result.push_back(branch);
+            }
+        }
+    }
+
+    if (function.body_ranges.empty()) {
+        std::erase_if(result, [&](Address address) { return !function.body.contains(address); });
+    }
+}
+
+/// Runs native flow and switch recovery up to an exclusive function boundary.
 /// @param context Accumulated instruction and memory providers.
 /// @param function Function identity and analyzed body intervals.
-/// @param branch Address of the indirect branch whose table destinations are requested.
+/// @param end Exclusive maximum address supplied to the decompiler frontend.
 /// @return Native flow artifacts, or no value when the selected branch interval cannot be bounded.
-[[nodiscard]] std::optional<recode::decompiler::DecompilationResult> decompile(const AnalysisContext& context,
-                                                                               const Function& function,
-                                                                               Address branch) {
-    const auto end = end_of_branch_interval(function, branch);
-    if (!end || *end <= function.entry)
+[[nodiscard]] std::optional<recode::decompiler::DecompilationResult>
+decompile_until(const AnalysisContext& context, const Function& function, std::uint64_t end) {
+    if (end <= function.entry)
         return std::nullopt;
     recode::decompiler::Decompiler frontend(architecture(), std::make_shared<Pcode>(context),
                                             std::make_shared<Memory>(context));
     recode::decompiler::FunctionDescription description;
     description.name = function.name;
     description.entry = function.entry;
-    description.end = *end;
+    description.end = end;
+    description.body_ranges.reserve(function.body_ranges.size());
+    for (const auto& range : function.body_ranges) {
+        if (range.start >= end)
+            break;
+        const auto range_end = range.end == std::numeric_limits<Address>::max() ? end : range.end + 1U;
+        const auto bounded_end = std::min(end, range_end);
+        if (range.start < bounded_end)
+            description.body_ranges.push_back({range.start, bounded_end});
+    }
     return frontend.decompile(description);
 }
 
@@ -231,14 +309,14 @@ std::vector<Address> decompiler_control_flow_addresses(std::string_view control_
     return result;
 }
 
-/// Returns the native switch analyzer scheduling contract.
+/// Returns Ghidra's instruction-event subscription and CODE_ANALYSIS priority.
 AnalyzerDescriptor DecompilerSwitchAnalysisAnalyzer::descriptor() const {
-    return {"Decompiler Switch Analysis", 902, {EventKind::function_added, EventKind::function_changed}, {}};
+    return {"Decompiler Switch Analysis", 400, {EventKind::code_added, EventKind::flow_changed}, {}};
 }
 
-/// Runs the frontend only for functions changed in this event batch, then records reported switch destinations.
-/// @param context Accumulated function bodies, decoded instructions, references, and decompiler providers.
-/// @param events Coalesced function-add/change events whose addresses identify the candidates for this pass.
+/// Resolves affected owners from the delivered instruction set, then records switch destinations for those branches.
+/// @param context Accumulated function bodies, decoded instructions, sparse branch index, references, and providers.
+/// @param events Coalesced code-defined or flow-change addresses from the instruction analyzer event channel.
 /// @param cancellation Cooperative stop signal checked between candidate decompilations.
 /// @return No value; recovered switch labels, references, and completion flags are written into `context`.
 void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
@@ -253,9 +331,13 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t already_recovered_exclusions{};
     std::size_t duplicate_candidates{};
     std::size_t no_indirect_branch_evidence_exclusions{};
+    std::size_t ownerless_branch_exclusions{};
     std::size_t decompile_attempts{};
     std::size_t decompile_unavailable{};
     std::size_t no_switch_results{};
+    std::size_t full_function_bound_retry_count{};
+    std::size_t full_function_bound_retry_success_count{};
+    std::size_t switch_tables_rejected_for_out_of_body_targets{};
     std::size_t indirect_branches{};
     std::size_t resolved_switch_targets{};
     std::size_t switch_instructions_decoded{};
@@ -263,6 +345,10 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t bodies_repaired{};
     std::size_t recovered_functions{};
     std::size_t failed_candidates{};
+    std::size_t candidate_functions_examined{};
+    std::size_t saturated_index_fallback_count{};
+    std::uint64_t instruction_records_examined{};
+    std::uint64_t branch_records_examined{};
     bool cancelled = false;
     if (!context.options().decompiler_switch_analysis) {
         span.result("disabled");
@@ -271,23 +357,57 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         return;
     }
     std::vector<Address> entries;
+    std::vector<Address> saturated_fallback;
+    if (!context.indirect_branch_index_complete()) {
+        rebuild_saturated_indirect_branch_fallback(context, saturated_fallback, instruction_records_examined);
+        ++saturated_index_fallback_count;
+    }
     for (const auto& event : events) {
-        if (event.kind != EventKind::function_added && event.kind != EventKind::function_changed)
+        if (event.kind != EventKind::code_added && event.kind != EventKind::flow_changed)
             continue;
         ++relevant_events;
-        for (const Address address : event.addresses) {
-            ++candidate_addresses;
-            const auto* function = context.function_at(address);
-            if (function != nullptr && function->external) {
-                ++external_exclusions;
-                continue;
+        std::vector<Address> sorted_storage;
+        std::span<const Address> addresses = event.addresses;
+        if (!std::ranges::is_sorted(addresses)) {
+            sorted_storage = event.addresses;
+            std::ranges::sort(sorted_storage);
+            addresses = sorted_storage;
+        }
+        candidate_addresses += addresses.size();
+        constexpr std::size_t address_chunk_size = 1024U;
+        for (std::size_t first = 0U; first < addresses.size(); first += address_chunk_size) {
+            const auto chunk = addresses.subspan(first, std::min(address_chunk_size, addresses.size() - first));
+            const std::array<AddressRange, 1> range{{{chunk.front(), chunk.back()}}};
+            std::vector<Address> branches;
+            if (context.indirect_branch_index_complete()) {
+                branches = context.indirect_branch_addresses_in_ranges(range);
+            } else {
+                // A saturated index preserves exact event-set membership using the bounded prebuilt fallback list.
+                auto branch = std::ranges::lower_bound(saturated_fallback, chunk.front());
+                while (branch != saturated_fallback.end() && *branch <= chunk.back()) {
+                    branches.push_back(*branch++);
+                }
             }
-            if (function != nullptr && function->switch_recovered) {
-                ++already_recovered_exclusions;
-                continue;
-            }
-            if (function != nullptr)
+            branch_records_examined += branches.size();
+            for (const Address branch : branches) {
+                if (!std::ranges::binary_search(chunk, branch)) {
+                    continue;
+                }
+                const auto* function = context.function_containing(branch);
+                if (function == nullptr) {
+                    ++ownerless_branch_exclusions;
+                    continue;
+                }
+                if (function->external) {
+                    ++external_exclusions;
+                    continue;
+                }
+                if (function->switch_recovered) {
+                    ++already_recovered_exclusions;
+                    continue;
+                }
                 entries.push_back(function->entry);
+            }
         }
     }
     // Different event kinds are delivered separately, so deduplicate a function that was both created and changed.
@@ -295,6 +415,21 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     const auto unique_end = std::unique(entries.begin(), entries.end());
     duplicate_candidates = static_cast<std::size_t>(entries.end() - unique_end);
     entries.erase(unique_end, entries.end());
+    auto last_progress_report = std::chrono::steady_clock::now();
+    const auto report_function_progress = [&](bool force) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - last_progress_report < std::chrono::seconds{1})
+            return;
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Decompiler Switch Analysis",
+            .phase = "checking candidate function bodies",
+            .completed = candidate_functions_examined,
+            .total = entries.size(),
+            .instructions_examined = instruction_records_examined + branch_records_examined,
+            .functions_examined = candidate_functions_examined});
+        last_progress_report = now;
+    };
+    report_function_progress(true);
     telemetry::Span decompile_span{"analyzer.decompiler_switch_analysis.decompile", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "analyzer"};
     decompile_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
@@ -303,12 +438,17 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
             cancelled = true;
             break;
         }
+        ++candidate_functions_examined;
+        report_function_progress(false);
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
         // Analyze every listed indirect branch in the exact body. A prior table can repair the body and mark the
         // function recovered, but that completion flag must not hide later dispatch tables in the same function.
         std::set<Address> processed_branches;
+        std::vector<Address> function_branch_addresses;
+        append_indirect_branches_in_body(context, *function, saturated_fallback, function_branch_addresses,
+                                         branch_records_examined);
         bool recovered_function = false;
         bool candidate_failed = false;
         while (true) {
@@ -319,19 +459,40 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
             function = context.function_at(entry);
             if (!function)
                 break;
-            const auto next_branch = std::ranges::find_if(context.instructions(), [&](const auto& instruction) {
-                return instruction.second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch &&
-                       contains_body_address(*function, instruction.first) &&
-                       !processed_branches.contains(instruction.first);
+            const auto next_branch = std::ranges::find_if(function_branch_addresses, [&](Address branch_address) {
+                return contains_body_address(*function, branch_address) && !processed_branches.contains(branch_address);
             });
-            if (next_branch == context.instructions().end())
+            if (next_branch == function_branch_addresses.end())
                 break;
-            const Address branch = next_branch->first;
+            const Address branch = *next_branch;
             processed_branches.insert(branch);
             ++indirect_branches;
             try {
-                ++decompile_attempts;
-                const auto result = decompile(context, *function, branch);
+                const auto dispatch_end = end_of_branch_interval(*function, branch);
+                const auto function_end = end_of(*function);
+                std::optional<recode::decompiler::DecompilationResult> result;
+                if (dispatch_end) {
+                    ++decompile_attempts;
+                    result = decompile_until(context, *function, *dispatch_end);
+                }
+                const auto has_matching_table = [branch](const auto& candidate) {
+                    return candidate && std::ranges::any_of(candidate->recovered_jump_tables,
+                                                            [branch](const auto& table) {
+                                                                return table.branch_address == branch;
+                                                            });
+                };
+                // Ghidra decompiles the entire function before it processes JumpTables. A complex switch case may
+                // need control flow beyond the current disjoint body fragment before the native decompiler can
+                // recognize its table. Preserve the cheap per-fragment attempt first, then retry that candidate
+                // once with the known full-function bound when the fragment result contains no matching table.
+                if (!has_matching_table(result) && dispatch_end && function_end && *function_end > *dispatch_end &&
+                    function->body_ranges.size() > 1U) {
+                    ++full_function_bound_retry_count;
+                    ++decompile_attempts;
+                    result = decompile_until(context, *function, *function_end);
+                    if (has_matching_table(result))
+                        ++full_function_bound_retry_success_count;
+                }
                 if (!result) {
                     ++decompile_unavailable;
                     continue;
@@ -345,12 +506,22 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     ++no_switch_results;
                     continue;
                 }
+                // Java skips the entire switch command when decompilation is incomplete. A native table can still
+                // contain plausible local cases after its speculative selector walk escapes into unrelated executable
+                // bytes; reject that mixed table instead of repairing the body from only the surviving local targets.
+                if (has_executable_switch_target_outside_body(context, *function, *recovered_table)) {
+                    ++switch_tables_rejected_for_out_of_body_targets;
+                    continue;
+                }
                 const auto targets = switch_targets(context, *function, *result, branch, 0U);
+                bool instruction_listing_changed = false;
                 for (const Address target : targets) {
                     ++resolved_switch_targets;
                     // The native flow view may know case bytes that the listing has not decoded yet; disassemble
                     // each validated destination before its computed reference expands the owning function.
-                    switch_instructions_decoded += context.disassemble_flow(target);
+                    const auto decoded = context.disassemble_flow(target);
+                    switch_instructions_decoded += decoded;
+                    instruction_listing_changed = instruction_listing_changed || decoded != 0U;
                     references_added += context.add_reference(
                                             Reference{branch, target, ReferenceKind::computed_jump, std::nullopt,
                                                       std::nullopt, FlowOverride::none, true, std::nullopt, std::nullopt,
@@ -364,6 +535,20 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     // Rebuild after each table so later branch probes use the newly authoritative body fragments.
                     bodies_repaired += context.rebuild_function_body(entry) ? 1U : 0U;
                     recovered_function = true;
+                }
+                if (instruction_listing_changed) {
+                    // Newly decoded case code updates the shared index at insertion; only rebuild on saturation.
+                    if (!context.indirect_branch_index_complete()) {
+                        rebuild_saturated_indirect_branch_fallback(context, saturated_fallback,
+                                                                   instruction_records_examined);
+                        ++saturated_index_fallback_count;
+                    }
+                }
+                if (!targets.empty() || instruction_listing_changed) {
+                    function = context.function_at(entry);
+                    if (function != nullptr)
+                        append_indirect_branches_in_body(context, *function, saturated_fallback,
+                                                         function_branch_addresses, branch_records_examined);
                 }
             } catch (...) {
                 // One unsupported table must not prevent independent dispatches in the same function from running.
@@ -379,13 +564,27 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         if (processed_branches.empty()) {
             ++no_indirect_branch_evidence_exclusions;
         }
+        report_function_progress(false);
         if (cancelled)
             break;
     }
+    report_function_progress(true);
+    decompile_span.attribute("recode.analyzer.candidate_functions_examined",
+                             static_cast<std::int64_t>(candidate_functions_examined));
+    decompile_span.attribute("recode.analyzer.instruction_records_examined",
+                             static_cast<std::int64_t>(instruction_records_examined + branch_records_examined));
+    decompile_span.attribute("recode.analyzer.saturated_branch_index_fallback_count",
+                             static_cast<std::int64_t>(saturated_index_fallback_count));
     decompile_span.attribute("recode.analyzer.decompile_attempt_count", static_cast<std::int64_t>(decompile_attempts));
+    decompile_span.attribute("recode.analyzer.full_function_bound_retry_count",
+                             static_cast<std::int64_t>(full_function_bound_retry_count));
+    decompile_span.attribute("recode.analyzer.full_function_bound_retry_success_count",
+                             static_cast<std::int64_t>(full_function_bound_retry_success_count));
     decompile_span.attribute("recode.analyzer.decompile_unavailable_count",
                              static_cast<std::int64_t>(decompile_unavailable));
     decompile_span.attribute("recode.analyzer.no_switch_count", static_cast<std::int64_t>(no_switch_results));
+    decompile_span.attribute("recode.analyzer.switch_tables_rejected_for_out_of_body_targets",
+                             static_cast<std::int64_t>(switch_tables_rejected_for_out_of_body_targets));
     decompile_span.attribute("recode.analyzer.no_indirect_branch_evidence_exclusions",
                              static_cast<std::int64_t>(no_indirect_branch_evidence_exclusions));
     decompile_span.attribute("recode.analyzer.indirect_branch_count", static_cast<std::int64_t>(indirect_branches));
@@ -422,6 +621,11 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                               telemetry::Field{"recode.analyzer.switch_target_count",
                                                    static_cast<std::int64_t>(resolved_switch_targets)}});
     }
+    if (switch_tables_rejected_for_out_of_body_targets != 0U)
+        telemetry::log(telemetry::Severity::warning, "analyzer",
+                       "Rejected switch tables with executable targets outside the owner body",
+                       std::array{telemetry::Field{"recode.analyzer.switch_tables_rejected_for_out_of_body_targets",
+                                                   static_cast<std::int64_t>(switch_tables_rejected_for_out_of_body_targets)}});
 }
 
 } // namespace recode::analyzer

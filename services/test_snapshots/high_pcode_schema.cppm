@@ -1142,8 +1142,12 @@ HighPcodeSnapshotService::prepare(const core::Decompilation& decompilation,
     namespace detail = high_pcode_schema_detail;
     if (decompilation.status != core::DecompilationStatus::complete || decompilation.pcode_provenance.empty() ||
         decompilation.varnode_provenance.empty())
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "Snapshot schema generation requires complete High-Pcode SSA provenance."));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            std::format("Snapshot schema generation requires complete High-Pcode SSA provenance "
+                        "(status={}, operations={}, varnodes={}, blocks={}).",
+                        static_cast<unsigned>(decompilation.status), decompilation.pcode_provenance.size(),
+                        decompilation.varnode_provenance.size(), decompilation.high_control_flow_blocks.size())));
     if (context.module.empty() || context.recording.target_key.empty() || context.recording.target.module.empty() ||
         context.recording.abi.pointer_bytes == 0U || context.recording.limits.default_array_elements == 0U)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,

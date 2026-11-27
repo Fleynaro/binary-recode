@@ -268,7 +268,8 @@ TEST(GlobalInitializerPlanner, PreservesBytesForUnusualNonNativePointerWidth) {
     });
 
     ASSERT_TRUE(plan.complete) << "diagnostic count: " << plan.diagnostics.size();
-    EXPECT_EQ(plan.expression, "{{0x10U, 0x20U, 0x30U}}");
+    EXPECT_EQ(plan.expression,
+              "{{::std::byte{0x10}, ::std::byte{0x20}, ::std::byte{0x30}}}");
 }
 
 TEST(GlobalInitializerPlanner, RecursesIntoStructureFieldsAndResolvesFunctionPointerArrays) {

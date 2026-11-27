@@ -13,7 +13,8 @@ if(BUILD_TESTING)
     target_compile_features(architecture_end_to_end_tests PRIVATE cxx_std_23)
     target_compile_definitions(architecture_end_to_end_tests PRIVATE
         RECODE_INTEGRATION_ROOT="${CMAKE_SOURCE_DIR}"
-        RECODE_INTEGRATION_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/full_pipeline_report.md"
+        # The report generator clears its output parent, so keep this test isolated from parallel report writers.
+        RECODE_INTEGRATION_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/full-pipeline/full_pipeline_report.md"
         RECODE_INTEGRATION_NATIVE_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/native-function-report-generation"
         RECODE_INTEGRATION_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/reports/FullPeRuntimePipelineProducesProjectionAndReport.md"
     )

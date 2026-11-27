@@ -1,0 +1,27 @@
+{
+  "$schema": "./analyzer_config.schema.json",
+  "profile": "default",
+  "description": "Differential baseline using only Disassemble Entry Points, Subroutine References, and Function Start Search.",
+  "repeat_count": 1,
+  "allowed_oracle_errors": 1000000,
+  "require_all_functions": true,
+  "progress_json": "analyzer_progress.json",
+  "summary_json": "summary.json",
+  "analyzers": [
+    "disassemble_entry_points",
+    "function_start_search",
+    "subroutine_references"
+  ],
+  "options": {
+    "respect_execute_flag": true,
+    "restrict_disassembly_to_execute_memory": false,
+    "seed_provider_functions": true,
+    "create_analysis_bookmarks": false,
+    "allow_shared_function_body": false,
+    "create_only_thunks": false,
+    "create_thunks_early": false,
+    "maximum_disassembly_instructions": 1500000000,
+    "maximum_events": 1500000000,
+    "pattern_root": ""
+  }
+}

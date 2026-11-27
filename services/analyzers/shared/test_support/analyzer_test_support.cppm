@@ -1,3 +1,6 @@
+// Module purpose: This module supplies real PE fixtures and reusable setup for analyzer integration tests.
+// It keeps production PE/Sleigh decoding separate from the analyzer passes under test, matching Ghidra harnesses that
+// explicitly disassemble fixture bytes before scheduling a single target analyzer.
 module;
 
 #include <gtest/gtest.h>
@@ -17,18 +20,51 @@ import std;
 
 export namespace recode::analyzer::tests {
 
-/// Loads a checked-in x64 fixture through the production PE/Sleigh providers.
-///
-/// The `ANALYZER_FIXTURE_DIR` definition is supplied by the analyzer CMake
-/// target and points at the directory containing all feature fixtures.
-[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture) {
-    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / fixture / "tests" / "data" /
-                      ("test_" + std::string(fixture) + ".exe");
+/// Loads a named executable from one analyzer's fixture directory without copying it to shared test data.
+/// @param fixture Analyzer directory name whose `tests/data` folder owns the executable.
+/// @param executable_name File name within that fixture directory; it must be a file name, not a path.
+/// @return An analysis context backed by the parsed PE image and the x86-64 language specification.
+/// @throws std::runtime_error When the executable cannot be loaded.
+[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture,
+                                                                                std::string_view executable_name) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / std::string(fixture) / "tests" / "data" /
+                      std::string(executable_name);
     auto image = pe::PeLoader::load_file(path);
     if (!image) {
         throw std::runtime_error(image.error().message);
     }
     return AnalysisContext(std::move(*image), "x86-64.sla");
+}
+
+/// Loads the conventional checked-in x64 fixture through the production PE/Sleigh providers.
+/// @param fixture Analyzer directory name whose `tests/data` folder owns the executable.
+/// @return An analysis context backed by the parsed PE image and the x86-64 language specification.
+/// @throws std::runtime_error When the conventional fixture cannot be loaded.
+[[nodiscard]] GHIDRA_ANALYZER_TEST_MODULE_EXPORT AnalysisContext load_fixture(std::string_view fixture) {
+    const std::string executable_name = "test_" + std::string(fixture) + ".exe";
+    return load_fixture(fixture, executable_name);
+}
+
+/// Materializes every executable byte before running a Ghidra-equivalent analyzer fixture.
+/// @param context PE-backed analysis context whose executable ranges should be decoded in place.
+/// @return No direct value; decoded instructions and flow references become available to later analyzer passes.
+/// @pre The context has a mapped executable image and a configured Sleigh language.
+/// @post Every executable byte has been offered to the decoder while loader-created function bodies remain unchanged.
+GHIDRA_ANALYZER_TEST_MODULE_EXPORT void prepare_fixture_listing(AnalysisContext& context) {
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.executable || region.size == 0U) {
+            // The Ghidra fixture scripts pass executable memory only, leaving readable data bytes unclassified.
+            continue;
+        }
+        const Address end = region.start + region.size - 1U;
+        for (Address address = region.start;; ++address) {
+            static_cast<void>(context.disassemble(address));
+            if (address == end) {
+                // Stop before incrementing the final valid address, which could wrap at the address-space boundary.
+                break;
+            }
+        }
+    }
 }
 
 /// Loads a fixture owned by the shared analyzer-infrastructure tests.
@@ -107,9 +143,9 @@ public:
 /// Observes add/remove lifecycle dispatch and the manager end callback.
 class LifecycleAnalyzer final : public Analyzer {
 public:
-    /// Returns a function-change-triggered lifecycle descriptor.
+    /// Returns a function-add/change descriptor so lifecycle tests observe both entity creation and later edits.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
-        return {"lifecycle", 100, {EventKind::function_changed}, {}};
+        return {"lifecycle", 100, {EventKind::function_added, EventKind::function_changed}, {}};
     }
 
     /// Records ordinary changed-state delivery.

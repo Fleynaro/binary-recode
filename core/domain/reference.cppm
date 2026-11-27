@@ -98,6 +98,8 @@ enum class ReferenceLocationKind : std::uint8_t {
     register_location,
     /// External symbol or library location, possibly without an in-image address.
     external,
+    /// Ghidra parameter-storage relation that ties a propagated argument value to a call site.
+    parameter,
 };
 
 /// Records the direction of a memory access when a producer can establish it.

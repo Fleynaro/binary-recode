@@ -10,6 +10,28 @@ Exercise recovery of computed switch dispatch, case references, labels, and repa
 ## Test Scenario
 A dense eight-case switch is the positive case and a sparse switch is a negative boundary; the script extracts labels and computed references.
 
+The companion `test_switch_map_fixture.asm` adds a selector table with 445 byte-map entries and three relative
+destinations: the first write block, its internal return continuation, and the default block. It mirrors the GTA5
+`0x14069A0B0` instruction and RVA layout on a standalone PE, so switch recovery and repaired body ranges can be
+compared without repeating a GTA5 analysis.
+The map bytes are copied from that one GTA5 function. `rebase_switch_fixture.py` moves only `.text` to the matching RVA,
+keeps PE metadata directories mapped at their linker-produced addresses, and extends the executable virtual range so
+the decompiler can reproduce the speculative out-of-body table targets that make Ghidra reject this dispatch.
+
+`test_switch_call_gap.asm` is a complementary positive case: the indirect dispatch occupies a short initial body
+range, while eight case blocks live in separate code after the jump. One recovered case contains a direct call. The
+Ghidra report confirms the decompiler completes, adds all eight case references, and expands the entry body to include
+the call-bearing case. Native analysis is expected to produce the same case references, body coverage, and call
+reference; this specifically guards against bounding exploratory decompilation at the end of the dispatch fragment.
+
+`generate_switch_call_gap_127.py` creates a second positive case with the GTA5 table cardinality: 127 entries, 126
+unique code targets, and one call-bearing case. Each case contains local conditional control flow and converges on a
+shared return block. The table is embedded in executable memory like the GTA5 switch. Ghidra's entry-flow run reports
+a completed decompilation and one table with 126 case references. The native test checks the same case-reference set
+cardinality, repaired body coverage, and a call reference in the recovered body. The synthetic table currently
+recovers on the first bounded native pass; the exact GTA5 control-flow graph required the full-body retry described
+in the analyzer port notes.
+
 ## Why This C++ Code Was Chosen
 Optimized dense integral cases encourage a real jump table while the sparse case documents that ordinary conditional chains are not switches.
 
@@ -34,10 +56,38 @@ Compiler lowering may choose a conditional chain, producing no honest switch dis
 ## Navigation
 
 - [`test_decompiler_switch_analysis.cpp`](test_decompiler_switch_analysis.cpp) defines dense and sparse switch functions.
+- [`test_switch_map_fixture.asm`](test_switch_map_fixture.asm) defines the compact selector-map regression fixture.
+- [`test_switch_call_gap.asm`](test_switch_call_gap.asm) defines the positive fragmented-body switch case containing a call.
+- [`generate_switch_call_gap_127.py`](generate_switch_call_gap_127.py) generates the 127-entry switch and call-bearing case fixture source.
+- [`rebase_switch_fixture.py`](rebase_switch_fixture.py) rebases the generated PE to the GTA5 code/table RVAs without moving PE metadata sections.
 - [`build.bat`](build.bat) uses deterministic MSVC x64 optimized lowering to encourage a dense jump table.
 - [`run_ghidra.py`](run_ghidra.py) prepares functions, runs only Decompiler Switch Analysis, and extracts labels/references.
 - `test_decompiler_switch_analysis.exe` and `test_decompiler_switch_analysis.md` are generated artifacts when tools are available.
 - [`../README.md`](../README.md) is the analyzer fixture collection guide.
+
+## Reproduction
+
+From the repository root, run `services\analyzers\decompiler_switch_analysis\tests\data\build.bat`, then run
+`scripts\run_ghidra_python.bat services\analyzers\decompiler_switch_analysis\tests\data\run_ghidra.py`
+with the generated executable and a report path. For the positive call-bearing case, run:
+
+```powershell
+scripts\run_ghidra_python.bat services\analyzers\decompiler_switch_analysis\tests\data\run_ghidra.py `
+  services\analyzers\decompiler_switch_analysis\tests\data\test_switch_call_gap.exe `
+  build\switch_call_gap_ghidra.md
+```
+
+The `--entry-flow` option records whether Ghidra completed the target decompilation and the before/after function
+ranges; it is used for the incomplete-flow regression.
+
+For the 127-entry fixture, add `--entry-flow` so unowned case blocks and the executable table remain untouched before
+the target analyzer runs:
+
+```powershell
+scripts\run_ghidra_python.bat services\analyzers\decompiler_switch_analysis\tests\data\run_ghidra.py `
+  services\analyzers\decompiler_switch_analysis\tests\data\test_switch_call_gap_127.exe `
+  build\switch_call_gap_127_ghidra.md --entry-flow
+```
 
 ## Fixture Design
 

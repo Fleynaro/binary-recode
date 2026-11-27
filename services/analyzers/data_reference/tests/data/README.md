@@ -8,7 +8,7 @@ Exercise data-origin reference processing without creating functions from pointe
 `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/DataOperandReferenceAnalyzer.java`, using `OperandReferenceAnalyzer.java`.
 
 ## Test Scenario
-Two strings are pointed to by relocation-bearing data and a third is unreferenced. The entry function reads a pointer slot itself so the `Reference` prerequisite materializes a real pointer-data source; the script reports only data-origin references newly observable after analysis.
+Two ASCII strings are reached through relocation-bearing pointer data, a UTF-16 locale string is reached only from a data pointer, and one ASCII string is unreferenced. The entry function reads pointer slots so the `Reference` prerequisite materializes real pointer-data sources; the script reports data-origin references and the resulting target data types.
 
 ## Why This C++ Code Was Chosen
 Const pointers in `.rdata` provide relocations, and the explicit pointer-slot load gives the `Reference` prerequisite a genuine code-to-data edge without Python-created references or source-level database injection.
@@ -20,10 +20,14 @@ MSVC x64 and the linker as invoked by `build.bat`.
 The PE loader, `Reference` prerequisite, and `scripts/run_ghidra_python.bat` are required; no CRT or manual symbol database is used.
 
 ## Ghidra Analysis Options
-Retain `Reference`, enable `Data Reference`, and disable unrelated boolean analyzers.
+Retain `Reference`, enable `Data Reference`, disable unrelated boolean analyzers, and explicitly set the nested
+`Data Reference` option `Unicode String References` to `true`. This explicit setting keeps the fixture independent of
+the imported program's stored analyzer options.
 
 ## Expected Results
-The generated report must contain at least one data-origin reference with a defined pointer target. The unreferenced string remains a negative control, and the script fails rather than accepting a zero-row result.
+The generated report must contain three data-origin references with defined pointer targets, including the 12-byte
+`unicode` target at `fixture_unicode_locale`. The unreferenced string remains a negative control, and the script fails
+rather than accepting a zero-row result.
 
 ## Generated Markdown
 `test_data_reference.md` is generated from before/after snapshots of the reference manager and data listing, with an explicit target delta.
@@ -33,15 +37,15 @@ Relocation markup and string recognition are loader/version dependent. The exist
 
 ## Navigation
 
-- [`test_data_reference.cpp`](test_data_reference.cpp) defines relocatable data pointers to referenced and unreferenced strings.
+- [`test_data_reference.cpp`](test_data_reference.cpp) defines relocatable data pointers to ASCII and UTF-16 strings plus an unreferenced control.
 - [`build.bat`](build.bat) builds the deterministic CRT-free MSVC x64 PE.
-- [`run_ghidra.py`](run_ghidra.py) preserves `Reference`, enables `Data Reference`, snapshots source data before/after analysis, and extracts only newly observed data-origin references.
+- [`run_ghidra.py`](run_ghidra.py) preserves `Reference`, enables `Data Reference` and its nested Unicode-reference option, snapshots source data before/after analysis, and extracts only newly observed data-origin references.
 - `test_data_reference.exe` and `test_data_reference.md` are generated artifacts when the required tools exist.
 - [`../README.md`](../README.md) is the analyzer fixture collection guide.
 
 ## Fixture Design
 
-The `.rdata` pointer array points to two real pointer-data objects, while a third string is deliberately unreferenced. The entry load forces the normal Reference prerequisite to retain the pointer slots; standard Ghidra pointer definitions make the C++ pointer objects explicit, and Data Reference consumes their real data-origin references. The negative string prevents the report from confusing generic string discovery with this analyzer's behavior.
+The `.rdata` pointer array points to two real pointer-data objects; a second data pointer points directly to a UTF-16 locale name; and a third ASCII string is deliberately unreferenced. The entry loads force the normal Reference prerequisite to retain the pointer slots. Standard Ghidra pointer definitions make the C++ pointer objects explicit, and Data Reference consumes their real data-origin references. The locale target verifies the inherited Unicode probe, while the unreferenced string prevents the report from confusing generic scanning with this analyzer's behavior.
 
 ## Ghidra Java Contract
 

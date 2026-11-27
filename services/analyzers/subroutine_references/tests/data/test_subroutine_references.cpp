@@ -2,7 +2,7 @@
 //
 // This deliberately uses ordinary machine-code constructs rather than a mock
 // reference table. The harness disassembles the PE first, then enables only
-// FunctionAnalyzer's "Subroutine References" option. Expected function, body,
+// "Subroutine References" with its nested default-on early-thunk pass. Expected function, body,
 // and reference state is copied from the generated Ghidra Delta into the C++
 // tests; the tests never parse that report at runtime.
 //

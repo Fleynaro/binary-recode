@@ -1,6 +1,7 @@
-// Module purpose: Finds embedded media signatures in initialized PE memory, validates each container with bounded
-// format-specific parsers, and records only complete ranges that the shared listing can accept. The analyzer owns
-// parser and length rules while leaving data ownership, bookmarks, and reanalysis to AnalysisContext.
+// Module purpose: Finds embedded media signatures in initialized PE memory, checks candidates with bounded
+// format-specific parsers, and records ranges that the shared listing can accept. The analyzer owns parser and length
+// rules, including documented format limitations, while leaving data ownership, bookmarks, and reanalysis to
+// AnalysisContext.
 
 export module analyzer_embedded_media;
 
@@ -17,10 +18,30 @@ public:
     /// @return True when the length does not exceed Ghidra's 10 MiB limit.
     [[nodiscard]] static bool is_png_chunk_length_supported(std::uint32_t length) noexcept;
 
+    /// Matches the minimum byte signatures registered by Ghidra's media searcher.
+    /// @param bytes Candidate bytes beginning at a possible media signature.
+    /// @return True when at least one original fixed or masked search pattern matches.
+    [[nodiscard]] static bool matches_media_search_signature(std::span<const std::uint8_t> bytes) noexcept;
+
+    /// Converts the raw PE-language AIFF size field to Ghidra's positive dynamic total length.
+    /// @param raw_size Unsigned bit pattern read little-endian from the AIFF FORM size field.
+    /// @return The signed-int-compatible FORM size plus its eight-byte header, or no value if Ghidra rejects it.
+    [[nodiscard]] static std::optional<std::uint32_t> checked_aiff_total_length(std::uint32_t raw_size) noexcept;
+
+    /// Computes the WAVE dynamic length from a candidate beginning at a WAVE signature.
+    /// @param bytes Candidate bytes, including the complete WAVE search signature and size field.
+    /// @return The positive signed-int-compatible RIFF length plus its eight-byte header, if it fits the span.
+    [[nodiscard]] static std::optional<std::uint32_t> wave_dynamic_length(std::span<const std::uint8_t> bytes);
+
+    /// Computes the AIFF dynamic length from a candidate beginning at an AIFF/AIFC signature.
+    /// @param bytes Candidate bytes, including the complete FORM header and declared payload.
+    /// @return The valid dynamic length, or no value when the field or its backing span is invalid.
+    [[nodiscard]] static std::optional<std::uint32_t> aiff_dynamic_length(std::span<const std::uint8_t> bytes);
+
     /// Returns the EmbeddedMediaAnalyzer name and block-analysis priority.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Searches loaded initialized memory for validated media containers.
+    /// Searches loaded initialized memory for media candidates accepted by the local format parsers.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
 } // namespace recode::analyzer
@@ -176,10 +197,13 @@ struct MediaMatch {
     return std::nullopt;
 }
 
-/// Validates the marker and bounded segment structure of a JPEG/JFIF stream.
+/// Returns the JPEG marker-derived extent while retaining the documented gap from ImageIO decoding.
+/// @param bytes Candidate suffix beginning at a JFIF search match.
+/// @return Bytes through the first EOI after SOS, or no value if that marker sequence is absent.
 [[nodiscard]] std::optional<std::uint32_t> jpeg_length(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < 11U || bytes[0] != 0xffU || bytes[1] != 0xd8U || bytes[2] != 0xffU || bytes[6] != 'J' ||
-        bytes[7] != 'F' || bytes[8] != 'I' || bytes[9] != 'F' || bytes[10] != 0U) {
+    // The analyzer's masked JFIF search does not constrain bytes 2..5; ImageIO validates the stream later.
+    if (bytes.size() < 11U || bytes[0] != 0xffU || bytes[1] != 0xd8U || bytes[6] != 'J' || bytes[7] != 'F' ||
+        bytes[8] != 'I' || bytes[9] != 'F' || bytes[10] != 0U) {
         return std::nullopt;
     }
     bool scan_seen = false;
@@ -196,17 +220,26 @@ struct MediaMatch {
     return std::nullopt;
 }
 
-/// Validates a RIFF/WAVE header and its declared little-endian total length.
+/// Applies WAVE's signed little-endian Java-int size calculation and validates the available range.
+/// @param bytes Candidate suffix beginning at the WAVE signature.
+/// @return Positive dynamic length if the Java int result fits the span; otherwise no value.
 [[nodiscard]] std::optional<std::uint32_t> wave_length(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < 16U || std::memcmp(bytes.data(), "RIFF", 4U) != 0 ||
+    if (bytes.size() < 15U || std::memcmp(bytes.data(), "RIFF", 4U) != 0 ||
         std::memcmp(bytes.data() + 8U, "WAVEfmt", 7U) != 0) {
         return std::nullopt;
     }
-    const auto payload = read_le32(bytes, 4U);
-    if (!payload || *payload > bytes.size() - 8U) {
+    const auto raw_payload = read_le32(bytes, 4U);
+    if (!raw_payload) {
         return std::nullopt;
     }
-    return *payload + 8U;
+    const auto payload = std::bit_cast<std::int32_t>(*raw_payload);
+    const auto total = static_cast<std::int64_t>(payload) + 8;
+    // CodeManager rejects a non-positive dynamic length; widening first prevents Java-int wraparound.
+    if (total <= 0 || total > std::numeric_limits<std::int32_t>::max() ||
+        static_cast<std::uint64_t>(total) > bytes.size()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(total);
 }
 
 /// Computes the dynamic length using Ghidra's track-count scan and bounded chunk traversal.
@@ -262,24 +295,29 @@ struct MediaMatch {
 }
 
 /// Validates an AIFF/AIFC FORM header using the active PE language's field byte order.
+/// @param bytes Candidate suffix beginning at an AIFF/AIFC signature.
+/// @return Signed-int-compatible positive total length if it fits the span; otherwise no value.
 [[nodiscard]] std::optional<std::uint32_t> aiff_length(std::span<const std::uint8_t> bytes) {
     if (bytes.size() < 12U || std::memcmp(bytes.data(), "FORM", 4U) != 0 ||
         (std::memcmp(bytes.data() + 8U, "AIFF", 4U) != 0 && std::memcmp(bytes.data() + 8U, "AIFC", 4U) != 0)) {
         return std::nullopt;
     }
-    // Ghidra's AIFFDataType reads this field through MemBuffer.getInt(), which
-    // follows program-language endianness; imported PE programs are little-endian.
-    const auto length = read_le32(bytes, 4U);
-    if (!length || *length == 0U || *length > bytes.size() - 8U) {
+    // Ghidra's AIFFDataType reads a signed language-endian int; this PE port's language is little-endian.
+    const auto raw_length = read_le32(bytes, 4U);
+    if (!raw_length) {
         return std::nullopt;
     }
-    return *length + 8U;
+    const auto total = EmbeddedMediaAnalyzer::checked_aiff_total_length(*raw_length);
+    if (!total || *total > bytes.size()) {
+        return std::nullopt;
+    }
+    return total;
 }
 
 /// Quickly rejects byte positions that cannot begin any supported media container.
 /// @param bytes Candidate suffix beginning at the current mapped address.
-/// @return True when at least one format parser's required header signature matches.
-[[nodiscard]] bool has_media_signature(std::span<const std::uint8_t> bytes) noexcept {
+/// @return True when at least one Ghidra search pattern's exact minimum signature matches.
+[[nodiscard]] bool media_search_signature_matches(std::span<const std::uint8_t> bytes) noexcept {
     constexpr std::array<std::uint8_t, 8> png_signature{0x89U, 0x50U, 0x4eU, 0x47U, 0x0dU, 0x0aU, 0x1aU, 0x0aU};
     if (bytes.size() >= 6U &&
         (std::memcmp(bytes.data(), "GIF87a", 6U) == 0 || std::memcmp(bytes.data(), "GIF89a", 6U) == 0)) {
@@ -288,11 +326,13 @@ struct MediaMatch {
     if (bytes.size() >= png_signature.size() && std::equal(png_signature.begin(), png_signature.end(), bytes.begin())) {
         return true;
     }
-    if (bytes.size() >= 11U && bytes[0] == 0xffU && bytes[1] == 0xd8U && bytes[2] == 0xffU && bytes[6] == 'J' &&
-        bytes[7] == 'F' && bytes[8] == 'I' && bytes[9] == 'F' && bytes[10] == 0U) {
+    // Ghidra masks JPEG bytes 2..5; only SOI and the fixed JFIF marker bytes participate in this search.
+    if (bytes.size() >= 11U && bytes[0] == 0xffU && bytes[1] == 0xd8U && bytes[6] == 'J' && bytes[7] == 'F' &&
+        bytes[8] == 'I' && bytes[9] == 'F' && bytes[10] == 0U) {
         return true;
     }
-    if (bytes.size() >= 16U && std::memcmp(bytes.data(), "RIFF", 4U) == 0 &&
+    // WAVE's registered signature is fifteen bytes; the following byte belongs to dynamic-length data.
+    if (bytes.size() >= 15U && std::memcmp(bytes.data(), "RIFF", 4U) == 0 &&
         std::memcmp(bytes.data() + 8U, "WAVEfmt", 7U) == 0) {
         return true;
     }
@@ -300,14 +340,15 @@ struct MediaMatch {
         std::memcmp(bytes.data() + 14U, "MTrk", 4U) == 0) {
         return true;
     }
-    if (bytes.size() >= 12U && std::memcmp(bytes.data(), ".snd", 4U) == 0) {
+    // AU search matches its four-byte magic; the datatype reads its length fields separately.
+    if (bytes.size() >= 4U && std::memcmp(bytes.data(), ".snd", 4U) == 0) {
         return true;
     }
     return bytes.size() >= 12U && std::memcmp(bytes.data(), "FORM", 4U) == 0 &&
            (std::memcmp(bytes.data() + 8U, "AIFF", 4U) == 0 || std::memcmp(bytes.data() + 8U, "AIFC", 4U) == 0);
 }
 
-/// Returns every media validation that succeeds at one mapped address.
+/// Returns every native media parser result at one mapped address; JPEG results are not ImageIO-equivalent.
 [[nodiscard]] std::vector<MediaMatch> identify_media(std::span<const std::uint8_t> bytes) {
     std::vector<MediaMatch> matches;
     const auto add = [&](std::string type, std::string name, std::optional<std::uint32_t> length) {
@@ -352,12 +393,45 @@ bool EmbeddedMediaAnalyzer::is_png_chunk_length_supported(std::uint32_t length) 
     return length <= maximum_chunk_size;
 }
 
+/// Provides the exact registered search predicate to analyzer code and bounded unit tests.
+/// @param bytes Candidate bytes beginning at a possible media signature.
+/// @return True when a registered fixed or masked signature matches.
+bool EmbeddedMediaAnalyzer::matches_media_search_signature(std::span<const std::uint8_t> bytes) noexcept {
+    return media_search_signature_matches(bytes);
+}
+
+/// Converts a Java-language signed AIFF field into the total length without overflowing signed arithmetic.
+/// @param raw_size Unsigned bit pattern from the little-endian AIFF FORM field.
+/// @return Total size when Java's positive int range permits it; otherwise no value.
+std::optional<std::uint32_t> EmbeddedMediaAnalyzer::checked_aiff_total_length(std::uint32_t raw_size) noexcept {
+    const auto signed_size = std::bit_cast<std::int32_t>(raw_size);
+    // AIFFDataType rejects signed non-positive sizes; CodeManager rejects a wrapped/non-positive int length.
+    if (signed_size <= 0 || signed_size > std::numeric_limits<std::int32_t>::max() - 8) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(signed_size + 8);
+}
+
+/// Exposes the pure WAVE length rule to focused parser tests and analyzer-side callers.
+/// @param bytes Candidate suffix beginning at a WAVE signature.
+/// @return Dynamic data length when the signed field and backing span are valid.
+std::optional<std::uint32_t> EmbeddedMediaAnalyzer::wave_dynamic_length(std::span<const std::uint8_t> bytes) {
+    return wave_length(bytes);
+}
+
+/// Exposes the pure AIFF length rule to focused parser tests and analyzer-side callers.
+/// @param bytes Candidate suffix beginning at an AIFF/AIFC signature.
+/// @return Dynamic data length when the signed field and backing span are valid.
+std::optional<std::uint32_t> EmbeddedMediaAnalyzer::aiff_dynamic_length(std::span<const std::uint8_t> bytes) {
+    return aiff_length(bytes);
+}
+
 /// Returns the Embedded Media analyzer priority and memory-event contract.
 AnalyzerDescriptor EmbeddedMediaAnalyzer::descriptor() const {
     return {"Embedded Media", 200, {EventKind::memory_added}, {}};
 }
 
-/// Scans each initialized PE region once and applies validated media containers without copying every suffix.
+/// Scans each initialized PE region once and applies locally accepted media candidates without copying each suffix.
 /// @param context Mutable analysis listing that owns mapped memory and receives accepted media records.
 /// @param events Events that triggered this pass; ignored because detection scans every initialized region.
 /// @param cancellation Cooperative stop token checked during each region scan.
@@ -423,7 +497,7 @@ void EmbeddedMediaAnalyzer::analyze(AnalysisContext& context, std::span<const An
             ++visited_addresses;
             const auto candidate_bytes = bytes.subspan(offset);
             // Format parsers only need to run at exact signatures; this keeps the byte scan linear in region size.
-            if (!has_media_signature(candidate_bytes)) {
+            if (!EmbeddedMediaAnalyzer::matches_media_search_signature(candidate_bytes)) {
                 continue;
             }
             ++recognizer_attempts;

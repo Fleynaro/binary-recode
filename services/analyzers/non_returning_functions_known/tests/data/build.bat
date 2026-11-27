@@ -17,7 +17,7 @@ if errorlevel 1 (
 
 cl /nologo /c test_non_returning_functions_known.cpp /Fo:test_non_returning_functions_known.obj /O1 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /W4 /WX /Brepro
 if errorlevel 1 exit /b 1
-link /nologo test_non_returning_functions_known.obj /OUT:test_non_returning_functions_known.exe /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro
+link /nologo test_non_returning_functions_known.obj kernel32.lib /OUT:test_non_returning_functions_known.exe /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro
 if errorlevel 1 exit /b 1
 del /q test_non_returning_functions_known.obj test_non_returning_functions_known.lib test_non_returning_functions_known.exp >nul 2>&1
 echo Built test_non_returning_functions_known.exe

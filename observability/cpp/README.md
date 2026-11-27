@@ -41,6 +41,10 @@ snapshots retain opaque propagation state so asynchronous workers can restore a
 parent trace without sharing SDK internals across module boundaries. Backend
 tracer/logger/meter instrumentation scope is `recode.backend`; the existing
 `recode.runtime.*` operation metric names remain stable for query compatibility.
+The first `telemetry::initialize` call may disable all three providers for a
+process-local benchmark that should preserve local progress while bypassing
+collector backpressure; later calls cannot re-enable providers in that process.
+
 `SpanCaptureScope` keeps a 4,096-record cap for tests and accepts either one
 exact span-name filter or a set of exact names. High-volume integration tests
 can retain selected operation boundaries and query spans without allowing

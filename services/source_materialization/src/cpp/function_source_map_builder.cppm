@@ -676,6 +676,44 @@ public:
             return std::nullopt;
         };
 
+        // A source rewrite can change a Clang child token's spelling while leaving its enclosing markup intact.
+        // Resolve such a node to its nearest enclosing statement anchor or mapped ancestor. Bound parent traversal
+        // independently of input size so malformed/cyclic provenance cannot turn source mapping into an unbounded
+        // walk. The nearest mapped ancestor is retained only as a fallback when no statement-level owner exists.
+        const auto source_range_for_node_or_ancestor = [&](std::size_t node_index)
+            -> std::optional<core::SourceMaterializationTextRange> {
+            constexpr std::size_t maximum_parent_depth = 64U;
+            std::array<std::uint64_t, maximum_parent_depth> visited{};
+            std::size_t visited_count{};
+            std::optional<core::SourceMaterializationTextRange> nearest_mapped_ancestor;
+            auto current_index = node_index;
+            for (std::size_t depth{}; depth < maximum_parent_depth; ++depth) {
+                const auto& node = request.nodes[current_index];
+                if (visited_count == visited.size() ||
+                    std::ranges::find(std::span{visited}.first(visited_count), node.node_id) !=
+                        std::span{visited}.first(visited_count).end())
+                    break;
+                visited[visited_count++] = node.node_id;
+
+                if (node.statement_id)
+                    if (const auto statement_range = source_anchor(*node.statement_id))
+                        return statement_range;
+                if (resolved_node_locations[current_index]) {
+                    if (node.element == "statement")
+                        return resolved_node_locations[current_index];
+                    if (current_index != node_index && !nearest_mapped_ancestor)
+                        nearest_mapped_ancestor = resolved_node_locations[current_index];
+                }
+                if (!node.parent_id)
+                    break;
+                const auto parent = node_indices.find(*node.parent_id);
+                if (parent == node_indices.end())
+                    break;
+                current_index = parent->second;
+            }
+            return nearest_mapped_ancestor;
+        };
+
         struct ExactOperationRange final {
             std::uint64_t sequence{};
             core::SourceMaterializationTextRange range;
@@ -750,10 +788,9 @@ public:
                 continue;
             const auto node_index = node_indices.find(node.node_id);
             if (node_index == node_indices.end() || !resolved_node_locations[node_index->second]) {
-                if (node.statement_id) {
-                    if (const auto statement_range = source_anchor(*node.statement_id))
-                        offer_exact_operation_range(*operation->second, *statement_range, node.parent_id);
-                }
+                if (node_index != node_indices.end())
+                    if (const auto enclosing_range = source_range_for_node_or_ancestor(node_index->second))
+                        offer_exact_operation_range(*operation->second, *enclosing_range, node.parent_id);
                 continue;
             }
             offer_exact_operation_range(*operation->second, *resolved_node_locations[node_index->second],
@@ -787,10 +824,8 @@ public:
                     if (node_index == node_indices.end())
                         continue;
                     const auto& node = request.nodes[node_index->second];
-                    if (!node.statement_id)
-                        continue;
-                    if (const auto statement_range = source_anchor(*node.statement_id)) {
-                        offer_exact_operation_range(operation, *statement_range, node.parent_id);
+                    if (const auto enclosing_range = source_range_for_node_or_ancestor(node_index->second)) {
+                        offer_exact_operation_range(operation, *enclosing_range, node.parent_id);
                         break;
                     }
                 }

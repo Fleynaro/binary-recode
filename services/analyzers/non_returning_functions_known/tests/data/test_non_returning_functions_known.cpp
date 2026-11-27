@@ -1,22 +1,19 @@
 // MSVC x64 PE integration fixture for NoReturnFunctionAnalyzer.java.
 //
 // Authoritative Java sources:
-// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java
-// and Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NonReturningFunctionNames.java,
-// together
-// with Ghidra/Features/Base/data/noReturnFunctionConstraints.xml and
-// PEFunctionsThatDoNotReturn. The analyzer loads the PE-constrained name list,
-// strips leading underscores, creates a function for a matching label when
-// needed, sets Function.setNoReturn(true), and creates a bookmark by default.
+// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NoReturnFunctionAnalyzer.java,
+// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/NonReturningFunctionNames.java, and
+// Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/FindNoReturnFunctionsAnalyzer.java.
 //
-// Artifact rationale and expected observable result:
-// This CRT-free PE exports a local function named exactly "abort", which is a
-// real name in PEFunctionsThatDoNotReturn. The script extracts the matching
-// function's no-return flag and Non-Returning Function bookmark from Ghidra's
-// saved listing. The function returns in fixture code because the analyzer's
-// contract is name-based metadata, not execution; the harness never runs it.
-
+// This CRT-free PE exports local catalog names and includes an imported ExitProcess caller with observable code after
+// its IAT call. Ghidra retains a READ-only slot reference and keeps the indirect instruction as a computed call; the
+// native fixture verifies that its imported operand does not become a call edge when the external function is marked
+// no-return. The fixture runner never executes this binary.
 extern "C" volatile unsigned int non_returning_known_sink = 0;
+
+/// Declares the imported API without a noreturn annotation so its post-call continuation remains in the PE.
+/// @param exit_code Value passed to the Windows process-exit API; the fixture never executes this call.
+extern "C" __declspec(dllimport) void __stdcall ExitProcess(unsigned int exit_code);
 
 // The exact exported name is the authoritative PE no-return database match.
 extern "C" __declspec(dllexport) __declspec(noinline) void abort() {
@@ -37,9 +34,17 @@ extern "C" __declspec(dllexport) __declspec(noinline) void returning_control() {
     non_returning_known_sink = 0xcd;
 }
 
-// References both functions so they remain in the standalone executable.
+// Keep observable bytes after an imported IAT call so the analyzer can verify that the computed-call fall-through
+// remains in the caller body while the IAT operand is represented by a separate READ reference.
+extern "C" __declspec(dllexport) __declspec(noinline) void exit_process_import_caller() {
+    ExitProcess(0U);
+    non_returning_known_sink += 1U;
+}
+
+// References all fixture functions so the standalone executable retains their code and import slot.
 extern "C" __declspec(noinline) void fixture_entry() {
     abort();
     _abort();
     returning_control();
+    exit_process_import_caller();
 }

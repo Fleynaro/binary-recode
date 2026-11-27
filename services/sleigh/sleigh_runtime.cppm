@@ -31,6 +31,21 @@ enum class DecoderRuntimeSharing {
     isolated,
 };
 
+/// Compatibility spelling retained by analyzer workers that predate the storage decoder API.
+using RuntimeSharingPolicy = DecoderRuntimeSharing;
+
+/// Carries only byte-level instruction identity for hash scans that do not need operands or p-code.
+struct InstructionShape final {
+    /// Address at which the shaped instruction begins.
+    std::uint64_t address{};
+    /// Number of bytes occupied by the instruction.
+    std::size_t length{};
+    /// Exact instruction bytes copied from the caller's bounded input window.
+    std::vector<std::uint8_t> bytes;
+    /// Bit mask selecting constructor-fixed bytes, matching full decode metadata.
+    std::vector<std::uint8_t> instruction_mask;
+};
+
 /// Owns a compiled SLA runtime and decodes bounded instruction windows.
 class Decoder final {
 public:
@@ -64,6 +79,15 @@ public:
     /// accepted. Extra bytes are rejected instead of being silently truncated.
     [[nodiscard]] std::expected<Instruction, DecodeError>
     decode(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context = {});
+
+    /// Decodes the byte shape and fixed-bit mask without emitting p-code or materializing operands.
+    /// @param address Preferred address of the instruction.
+    /// @param bytes Bounded byte window supplied by the caller; at most 16 bytes are accepted.
+    /// @param context Processor context values used to select the same constructor as full decode.
+    /// @return Exact instruction identity fields, or a checked decode error.
+    [[nodiscard]] std::expected<InstructionShape, DecodeError>
+    decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes,
+                 const ProcessorContext& context = {});
 
     /// Returns the loaded language's user-defined p-code operation names in their stable SLA index order.
     /// @return Names indexed by the numeric CALLOTHER selector, with empty entries preserved when present.

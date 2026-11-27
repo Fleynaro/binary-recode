@@ -6,11 +6,21 @@ module;
 export module analyzer_decompiler_switch_analysis_tests;
 
 import analyzer_decompiler_switch_analysis;
+import analyzer_manager;
 import analyzer_test_support;
 import decompiler;
+import sleigh_runtime;
 import std;
 
 namespace {
+
+/// Verifies switch recovery runs at Ghidra's CODE_ANALYSIS priority before late speculative byte analysis.
+TEST(DecompilerSwitchAnalysis, UsesGhidraCodeAnalysisPriority) {
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    EXPECT_EQ(analyzer.descriptor().priority, 400);
+    EXPECT_EQ(analyzer.descriptor().triggers,
+              (std::set{recode::analyzer::EventKind::code_added, recode::analyzer::EventKind::flow_changed}));
+}
 
 /// Supplies analyzed PE bytes to a direct native decompiler probe in switch recovery tests.
 class AnalysisContextMemory final : public recode::decompiler::MemoryProvider {
@@ -120,6 +130,28 @@ private:
     const recode::analyzer::AnalysisContext& context_;
 };
 
+/// Builds the bounded INSTRUCTION event used by Ghidra's DecompilerSwitchAnalyzer after a function is decoded.
+/// @param context Listing with the target function and its incrementally indexed indirect branches.
+/// @param entry Exact function entry whose switch branches are represented in the test callback set.
+/// @return A code-added event containing only this function's current indirect-branch instruction starts.
+[[nodiscard]] recode::analyzer::AnalysisEvent code_event_for_indirect_branches(
+    const recode::analyzer::AnalysisContext& context, recode::analyzer::Address entry) {
+    const auto* function = context.function_at(entry);
+    if (function == nullptr) {
+        return {recode::analyzer::EventKind::code_added, {}, 1U, false};
+    }
+    std::vector<recode::analyzer::AddressRange> fallback_range;
+    std::span<const recode::analyzer::AddressRange> ranges = function->body_ranges;
+    if (ranges.empty() && !function->body.empty()) {
+        fallback_range.push_back(
+            recode::analyzer::AddressRange{*function->body.begin(), *function->body.rbegin()});
+        ranges = fallback_range;
+    }
+    auto branches = context.indirect_branch_addresses_in_ranges(ranges);
+    std::erase_if(branches, [&](recode::analyzer::Address branch) { return !function->body.contains(branch); });
+    return {recode::analyzer::EventKind::code_added, std::move(branches), 1U, false};
+}
+
 } // namespace
 
 /// Verifies stable parsing of native control-flow addresses used by switch recovery.
@@ -132,7 +164,7 @@ TEST(DecompilerSwitchAnalysis, ParsesControlFlowAddresses) {
     EXPECT_EQ(addresses[2], 0x140001021ULL);
 }
 
-/// Verifies recovery persists all eight case references and expands the owning body to include each case block.
+/// Verifies recovery persists all case references, expands the owner body, and publishes bounded candidate progress.
 TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     auto context = recode::analyzer::tests::load_fixture("decompiler_switch_analysis");
     context.options().decompiler_switch_analysis = true;
@@ -140,10 +172,11 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     ASSERT_TRUE(context.create_function(0x140001000ULL, "switch_target"));
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    // Direct analyzer tests must provide the event the runtime scheduler normally emits after function creation.
-    const recode::analyzer::AnalysisEvent function_added{
-        recode::analyzer::EventKind::function_added, {0x140001000ULL}, 1U, false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    // The instruction analyzer receives switch instruction addresses, not a function-add notification.
+    const auto code_added = code_event_for_indirect_branches(context, 0x140001000ULL);
+    std::vector<recode::analyzer::AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler([&](const auto& snapshot) { progress.push_back(snapshot); });
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_TRUE(function->switch_recovered);
@@ -156,6 +189,170 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     EXPECT_EQ(actual, expected);
     for (const auto target : expected)
         EXPECT_TRUE(function->body.contains(target)) << std::hex << target;
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().analyzer, "Decompiler Switch Analysis");
+    EXPECT_EQ(progress.back().phase, "checking candidate function bodies");
+    EXPECT_EQ(progress.back().completed, 1U);
+    EXPECT_EQ(progress.back().total, 1U);
+    EXPECT_EQ(progress.back().functions_examined, 1U);
+    EXPECT_GT(progress.back().instructions_examined, 0U);
+}
+
+/// Verifies a short dispatch body can recover a separate switch case that contains a call.
+TEST(DecompilerSwitchAnalysis, RecoversSwitchCaseCallOutsideDispatchBodyRange) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "decompiler_switch_analysis" / "tests" / "data" /
+                      "test_switch_call_gap.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().decompiler_switch_analysis = true;
+
+    constexpr recode::analyzer::Address entry = 0x140001000ULL;
+    constexpr recode::analyzer::Address dispatch = 0x140001019ULL;
+    constexpr recode::analyzer::Address call_case = 0x140001033ULL;
+    constexpr recode::analyzer::Address case_call = 0x140001037ULL;
+    constexpr recode::analyzer::Address call_target = 0x14000105BULL;
+    const auto decoded_before = context.disassemble_flow(entry);
+    ASSERT_GT(decoded_before, 0U);
+    if (context.function_at(entry) == nullptr)
+        ASSERT_TRUE(context.create_function(entry, "switch_call_gap_entry"));
+
+    const auto* before = context.function_at(entry);
+    ASSERT_NE(before, nullptr);
+    const auto dispatch_range = std::ranges::find_if(before->body_ranges, [dispatch](const auto& range) {
+        return range.contains(dispatch);
+    });
+    ASSERT_NE(dispatch_range, before->body_ranges.end());
+    EXPECT_EQ(dispatch_range->end, dispatch + 1U);
+    EXPECT_FALSE(before->body.contains(call_case));
+    EXPECT_FALSE(context.instructions().contains(case_call));
+
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
+
+    const auto* after = context.function_at(entry);
+    ASSERT_NE(after, nullptr);
+    EXPECT_TRUE(after->switch_recovered);
+    EXPECT_TRUE(after->body.contains(call_case));
+    EXPECT_TRUE(context.instructions().contains(case_call));
+    const auto call_reference = std::ranges::find_if(context.references(), [=](const auto& reference) {
+        return reference.source == case_call && reference.target == call_target &&
+               reference.kind == recode::analyzer::ReferenceKind::unconditional_call;
+    });
+    EXPECT_NE(call_reference, context.references().end());
+
+    const std::set<recode::analyzer::Address> expected_cases{
+        0x14000101BULL, 0x140001021ULL, 0x140001027ULL, 0x14000102DULL,
+        0x140001033ULL, 0x140001046ULL, 0x14000104CULL, 0x140001052ULL};
+    std::set<recode::analyzer::Address> actual_cases;
+    for (const auto& reference : context.references())
+        if (reference.source == dispatch && reference.kind == recode::analyzer::ReferenceKind::computed_jump)
+            actual_cases.insert(reference.target);
+    EXPECT_EQ(actual_cases, expected_cases);
+}
+
+/// Verifies a GTA5-sized switch table recovers all unique targets and the call-bearing case beyond dispatch flow.
+TEST(DecompilerSwitchAnalysis, Recovers127EntrySwitchCaseCallThroughManagerQueue) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "decompiler_switch_analysis" / "tests" / "data" /
+                      "test_switch_call_gap_127.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().decompiler_switch_analysis = true;
+    const auto entry_symbol = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name == "switch_call_gap_127_entry" && !symbol.forwarded;
+    });
+    ASSERT_NE(entry_symbol, context.image().exported_symbols().end());
+    const recode::analyzer::Address entry = entry_symbol->address_va;
+
+    ASSERT_GT(context.disassemble_flow(entry), 0U);
+    if (context.function_at(entry) == nullptr)
+        ASSERT_TRUE(context.create_function(entry, "switch_call_gap_127_entry"));
+    const auto* before = context.function_at(entry);
+    ASSERT_NE(before, nullptr);
+    const auto dispatch_instruction = std::ranges::find_if(context.instructions(), [before](const auto& item) {
+        return before->body.contains(item.first) &&
+               item.second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch;
+    });
+    ASSERT_NE(dispatch_instruction, context.instructions().end());
+    const recode::analyzer::Address dispatch = dispatch_instruction->first;
+    const auto dispatch_range = std::ranges::find_if(before->body_ranges, [dispatch](const auto& range) {
+        return range.contains(dispatch);
+    });
+    ASSERT_NE(dispatch_range, before->body_ranges.end());
+    EXPECT_EQ(dispatch_range->end, dispatch + 1U);
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [](const auto& reference) {
+        return reference.kind == recode::analyzer::ReferenceKind::unconditional_call;
+    }));
+
+    recode::analyzer::AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<recode::analyzer::DecompilerSwitchAnalysisAnalyzer>());
+    const auto analysis = manager.analyze(std::span<const recode::analyzer::Address>{});
+    ASSERT_TRUE(analysis.completed) << (analysis.errors.empty() ? "" : analysis.errors.front());
+    EXPECT_NE(std::ranges::find(analysis.executed_analyzers, "Decompiler Switch Analysis"),
+              analysis.executed_analyzers.end());
+
+    const auto* after = context.function_at(entry);
+    ASSERT_NE(after, nullptr);
+    EXPECT_TRUE(after->switch_recovered);
+    std::set<recode::analyzer::Address> switch_targets;
+    for (const auto& reference : context.references())
+        if (reference.source == dispatch && reference.kind == recode::analyzer::ReferenceKind::computed_jump)
+            switch_targets.insert(reference.target);
+    EXPECT_EQ(switch_targets.size(), 126U);
+    EXPECT_TRUE(std::ranges::all_of(switch_targets, [after](auto target) { return after->body.contains(target); }));
+
+    const auto call_reference = std::ranges::find_if(context.references(), [after](const auto& reference) {
+        return reference.kind == recode::analyzer::ReferenceKind::unconditional_call &&
+               after->body.contains(reference.source);
+    });
+    ASSERT_NE(call_reference, context.references().end());
+    EXPECT_TRUE(context.instructions().contains(call_reference->source));
+    EXPECT_TRUE(context.image().is_executable(call_reference->target));
+}
+
+/// Preserves Ghidra's body when its decompiler rejects the GTA5-shaped selector map as incomplete.
+TEST(DecompilerSwitchAnalysis, RejectsIncompleteGtaSwitchMapFixture) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "decompiler_switch_analysis" / "tests" / "data" /
+                      "test_switch_map_fixture.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().decompiler_switch_analysis = true;
+    constexpr recode::analyzer::Address entry = 0x14069A0B0ULL;
+    constexpr recode::analyzer::Address dispatch = 0x14069A0DEULL;
+    ASSERT_GT(context.disassemble_flow(entry), 0U);
+    if (context.function_at(entry) == nullptr)
+        ASSERT_TRUE(context.create_function(entry, "fixture_entry"));
+
+    const auto* before = context.function_at(entry);
+    ASSERT_NE(before, nullptr);
+    ASSERT_EQ(before->body_ranges.size(), 2U);
+    ASSERT_EQ(before->body_ranges[0].start, entry);
+    ASSERT_EQ(before->body_ranges[0].end, 0x14069A0DFULL);
+    ASSERT_EQ(before->body_ranges[1].start, 0x14069A0EBULL);
+    ASSERT_EQ(before->body_ranges[1].end, 0x14069A0EDULL);
+    const auto expected_body_ranges = before->body_ranges;
+
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    // The CLI scheduler supplies code-defined instruction addresses to this instruction-type analyzer.
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
+
+    const auto* after = context.function_at(entry);
+    ASSERT_NE(after, nullptr);
+    EXPECT_FALSE(after->switch_recovered);
+    ASSERT_EQ(after->body_ranges.size(), expected_body_ranges.size());
+    for (std::size_t index = 0; index < expected_body_ranges.size(); ++index) {
+        EXPECT_EQ(after->body_ranges[index].start, expected_body_ranges[index].start);
+        EXPECT_EQ(after->body_ranges[index].end, expected_body_ranges[index].end);
+    }
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [dispatch](const auto& reference) {
+        return reference.source == dispatch && reference.kind == recode::analyzer::ReferenceKind::computed_jump;
+    }));
 }
 
 /// Verifies every indirect jump table in a fragmented CRT helper adds its case blocks to the owning function body.
@@ -220,9 +417,8 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const recode::analyzer::AnalysisEvent function_added{recode::analyzer::EventKind::function_added, {entry}, 1U,
-                                                         false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
@@ -257,6 +453,110 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
         if (reference.source == second_branch && reference.kind == recode::analyzer::ReferenceKind::computed_jump)
             actual_second_table.insert(reference.target);
     EXPECT_EQ(actual_second_table, expected_second_table);
+}
+
+/// Verifies oracle-owned blocks remain present and native recovery adopts two independently verified PE jump tables.
+/// Ghidra reports these two dispatches as unrecoverable, while the actual RVA arrays enumerate executable case starts.
+TEST(DecompilerSwitchAnalysis, PreservesOracleBodyAndAdoptsVerifiedNativeJumpTablesForIntegrationFunctions) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().decompiler_switch_analysis = true;
+    // The real manager seeds PE exception-table entries before analyzers run; this neighboring entry must fence
+    // memcpy's switch-body walk from the preceding memcpy_repmovs function in the focused context.
+    ASSERT_TRUE(context.create_function(0x140006A50ULL, "memcpy_repmovs"));
+
+    const std::vector<std::pair<recode::analyzer::Address, std::vector<recode::analyzer::AddressRange>>>
+        expected_functions{
+            {0x1400011E0ULL, {{0x1400011E0ULL, 0x140001230ULL}}},
+            {0x140006A70ULL,
+             {{0x140006A70ULL, 0x140006A9EULL},
+              {0x140006AA0ULL, 0x140006ADEULL},
+              {0x140006AE0ULL, 0x140006B1EULL},
+              {0x140006B20ULL, 0x140006B8EULL},
+              {0x140006B90ULL, 0x140006CE4ULL},
+              {0x140006D70ULL, 0x140006EA0ULL},
+              {0x140006EB0ULL, 0x140006F88ULL},
+              {0x140007000ULL, 0x140007042ULL},
+              {0x140007050ULL, 0x1400070E4ULL}}}};
+
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    for (const auto& [entry, expected_ranges] : expected_functions) {
+        ASSERT_GT(context.disassemble_flow(entry), 0U);
+        if (context.function_at(entry) == nullptr)
+            ASSERT_TRUE(context.create_function(entry));
+        const auto* initial_function = context.function_at(entry);
+        ASSERT_NE(initial_function, nullptr);
+        const auto initial_entry = initial_function->entry;
+        std::string initial_ranges;
+        for (const auto& range : initial_function->body_ranges) {
+            if (!initial_ranges.empty())
+                initial_ranges += ", ";
+            initial_ranges += std::format("[0x{:X}-0x{:X}]", range.start, range.end);
+        }
+
+        const auto code_added = code_event_for_indirect_branches(context, entry);
+        analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
+
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr);
+        std::string actual_ranges;
+        for (const auto& range : function->body_ranges) {
+            if (!actual_ranges.empty())
+                actual_ranges += ", ";
+            actual_ranges += std::format("[0x{:X}-0x{:X}]", range.start, range.end);
+        }
+        std::string computed_targets;
+        for (const auto& reference : context.references()) {
+            if (reference.kind != recode::analyzer::ReferenceKind::computed_jump)
+                continue;
+            if (!computed_targets.empty())
+                computed_targets += ", ";
+            computed_targets += std::format("0x{:X}->0x{:X}", reference.source, reference.target);
+        }
+        SCOPED_TRACE(std::format("Ghidra function entry 0x{:X}; selected entry 0x{:X}; initial ranges: {}; "
+                                 "native ranges: {}; computed targets: {}",
+                                 entry, initial_entry, initial_ranges, actual_ranges, computed_targets));
+        ASSERT_TRUE(function->switch_recovered);
+        for (std::size_t index = 0; index < expected_ranges.size(); ++index) {
+            const auto& expected = expected_ranges[index];
+            EXPECT_TRUE(std::ranges::any_of(function->body_ranges, [&](const auto& actual) {
+                return actual.start <= expected.start && actual.end >= expected.end;
+            })) << "The native result must retain Ghidra's established interval " << index;
+        }
+        if (entry == 0x140006A70ULL) {
+            // These tables are stored as nine 32-bit RVAs at image RVAs 0x1B0F0 and 0x1B114. Ghidra's
+            // decompiler declines both with "Too many branches"; the native result is accepted only when every
+            // emitted edge matches the executable case starts encoded by those PE tables.
+            const std::array<std::pair<recode::analyzer::Address,
+                                       std::array<recode::analyzer::Address, 9>>,
+                              2> verified_tables{{
+                {0x140006CE2ULL,
+                 {0x140006CE5ULL, 0x140006CF9ULL, 0x140006D0DULL, 0x140006D21ULL, 0x140006D35ULL,
+                  0x140006D43ULL, 0x140006D51ULL, 0x140006D5FULL, 0x140006D66ULL}},
+                {0x140006E12ULL,
+                 {0x140006E15ULL, 0x140006E29ULL, 0x140006E3DULL, 0x140006E51ULL, 0x140006E65ULL,
+                  0x140006E73ULL, 0x140006E81ULL, 0x140006E8FULL, 0x140006E96ULL}},
+            }};
+            for (const auto& [branch, expected_targets] : verified_tables) {
+                std::set<recode::analyzer::Address> actual_targets;
+                for (const auto& reference : context.references())
+                    if (reference.source == branch && reference.kind == recode::analyzer::ReferenceKind::computed_jump)
+                        actual_targets.emplace(reference.target);
+                EXPECT_EQ(actual_targets,
+                          std::set<recode::analyzer::Address>(expected_targets.begin(), expected_targets.end()))
+                    << "The native edges must exactly match the fixture's readonly RVA table at branch 0x"
+                    << std::format("{:X}", branch);
+                for (const recode::analyzer::Address target : expected_targets)
+                    EXPECT_TRUE(function->body.contains(target))
+                        << "Verified executable case 0x" << std::format("{:X}", target)
+                        << " must be included in the recovered function body";
+            }
+        }
+    }
 }
 
 /// Verifies that an executable IAT destination outside a function's body envelope is not adopted as a switch case.
@@ -310,9 +610,8 @@ TEST(DecompilerSwitchAnalysis, DoesNotClaimExternalTailCallAsSwitchCase) {
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const recode::analyzer::AnalysisEvent function_added{recode::analyzer::EventKind::function_added, {entry}, 1U,
-                                                         false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
@@ -343,3 +642,4 @@ TEST(DecompilerSwitchAnalysis, IsolatesUnsupportedIntegrationBodies) {
     EXPECT_NO_THROW(analyzer.analyze(context, {}, cancellation));
     EXPECT_FALSE(context.functions().empty());
 }
+

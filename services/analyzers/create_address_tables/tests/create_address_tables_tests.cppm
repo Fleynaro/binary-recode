@@ -44,9 +44,12 @@ TEST(CreateAddressTablesRulesTest, AppliesShiftTo32BitPointerValuesOnly) {
     EXPECT_FALSE(CreateAddressTablesAnalyzer::resolve_pointer_target(context.image(), stored_value, 8U, 2U));
 }
 
-/// Verifies the four-entry PE32+ table, retained secondary index, pointer data, and Address Table bookmark.
+/// Verifies the relocation-indexed four-entry PE32+ table, retained secondary index, pointer data, and bookmark.
 TEST(CreateAddressTablesIntegrationTest, RecognizesFixturePointerRun) {
     auto context = load_fixture("create_address_tables");
+    // The fixture begins without decoded code so this test exercises the flow callback that incrementally updates
+    // later candidate-conflict checks after each table target is disassembled.
+    ASSERT_TRUE(context.instructions().empty());
     context.options().create_address_tables = true;
     context.options().address_table_minimum_entries = 0U;
     context.options().address_table_alignment = 8U;
@@ -60,6 +63,12 @@ TEST(CreateAddressTablesIntegrationTest, RecognizesFixturePointerRun) {
     ASSERT_EQ(context.address_tables().size(), 1U);
     const auto& table = context.address_tables().front();
     EXPECT_EQ(table.address, 0x140002038ULL);
+    EXPECT_TRUE(std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
+                            [&](const pe::RelocationBlock& block) {
+                                return std::any_of(block.entries.begin(), block.entries.end(), [&](const auto& entry) {
+                                    return entry.target_va == table.address;
+                                });
+                            })) << "the fixture must keep this pointer table on the relocation-indexed scan path";
     EXPECT_EQ(table.entry_size, 8U);
     EXPECT_EQ(table.targets.size(), 4U);
     ASSERT_EQ(table.secondary_index_address, std::optional<Address>{0x140002058ULL});
@@ -84,6 +93,109 @@ TEST(CreateAddressTablesIntegrationTest, RecognizesFixturePointerRun) {
     EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
         return bookmark.address == table.address && bookmark.comment == "Address table[4] created";
     }));
+}
+
+/// Verifies a pointer run stops before a target that is inside a preexisting defined data code unit.
+TEST(CreateAddressTablesIntegrationTest, TruncatesPointerRunAtDataOffcutTarget) {
+    auto context = load_fixture("create_address_tables", "test_create_address_tables_offcut.exe");
+    const auto table_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "fixture_offcut_table"; });
+    const auto target_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "fixture_offcut_target_data"; });
+    const auto first_target_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "offcut_target_one"; });
+    const auto second_target_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "offcut_target_two"; });
+    ASSERT_NE(table_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(target_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(first_target_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(second_target_symbol, context.image().exported_symbols().end());
+
+    // Java's AddressTableAnalyzer.checkTable rejects a target in the middle of any existing CodeUnit. The PE fixture
+    // deliberately leaves this byte array undefined, so seed the same explicit Listing unit Ghidra uses in the probe.
+    ASSERT_TRUE(context.add_data(DataObject{target_symbol->address_va, 14U, "byte_array", "offcut-target"}));
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 4U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    context.options().address_table_allow_offcuts = false;
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto table = std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                                    [&](const AddressTableRecord& candidate) {
+                                        return candidate.address == table_symbol->address_va;
+                                    });
+    ASSERT_NE(table, context.address_tables().end());
+    EXPECT_EQ(table->targets.size(), 2U);
+    EXPECT_EQ(table->targets[0], first_target_symbol->address_va);
+    EXPECT_EQ(table->targets[1], second_target_symbol->address_va);
+}
+
+/// Verifies the explicit allow-offcuts option preserves a target inside an already defined data unit.
+TEST(CreateAddressTablesIntegrationTest, AllowsPointerRunThroughDataOffcutWhenConfigured) {
+    auto context = load_fixture("create_address_tables", "test_create_address_tables_offcut.exe");
+    const auto table_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "fixture_offcut_table"; });
+    const auto target_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const auto& symbol) { return symbol.name && *symbol.name == "fixture_offcut_target_data"; });
+    ASSERT_NE(table_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(target_symbol, context.image().exported_symbols().end());
+
+    // Enabling offcuts is an exposed compatibility setting, so its behavior must remain distinct from the default.
+    ASSERT_TRUE(context.add_data(DataObject{target_symbol->address_va, 14U, "byte_array", "offcut-target"}));
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 4U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    context.options().address_table_allow_offcuts = true;
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto table = std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                                    [&](const AddressTableRecord& candidate) {
+                                        return candidate.address == table_symbol->address_va;
+                                    });
+    ASSERT_NE(table, context.address_tables().end());
+    EXPECT_EQ(table->targets.size(), 4U);
+    EXPECT_EQ(table->targets[2], target_symbol->address_va + 1U);
+}
+
+/// Verifies the initial table-range snapshot prevents reanalysis from claiming pointer cells already owned by a table.
+TEST(CreateAddressTablesIntegrationTest, SkipsPreviouslyAcceptedTableBodyWithoutBookmark) {
+    auto context = load_fixture("create_address_tables");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 4U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    context.options().address_table_create_bookmarks = false;
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+    ASSERT_EQ(context.address_tables().size(), 1U);
+    ASSERT_TRUE(context.bookmarks().empty());
+    const auto reference_count = context.references().size();
+
+    // A second full scan has no bookmark marker, so only the retained table-body range can prevent duplicate claims.
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(context.address_tables().size(), 1U);
+    EXPECT_EQ(context.references().size(), reference_count);
+    EXPECT_TRUE(context.bookmarks().empty());
 }
 
 /// Verifies disabling this analyzer's default-on bookmark option leaves table materialization intact.
@@ -173,6 +285,7 @@ TEST(CreateAddressTablesIntegrationTest, SkipsCandidateWithExistingAddressTableB
     constexpr Address table_start = 0x140002038ULL;
     ASSERT_TRUE(context.add_bookmark(Bookmark{table_start, "Address Table", "Existing table"}));
     const std::size_t bookmark_count = context.bookmarks().size();
+    const std::size_t data_count = context.data().size();
 
     CancellationToken cancellation;
     CreateAddressTablesAnalyzer analyzer;
@@ -180,7 +293,8 @@ TEST(CreateAddressTablesIntegrationTest, SkipsCandidateWithExistingAddressTableB
 
     EXPECT_TRUE(context.address_tables().empty());
     EXPECT_EQ(context.bookmarks().size(), bookmark_count);
-    EXPECT_TRUE(context.data().empty());
+    EXPECT_EQ(context.data().size(), data_count)
+        << "The loader's existing .pdata rows are valid baseline data; the rejected table must add no pointer cells";
 }
 
 /// Verifies an earlier long instruction remains a conflict when a later overlapping instruction ends before the candidate.
@@ -379,7 +493,7 @@ TEST(CreateAddressTablesIntegrationTest, StopsAtReferencedCellInsidePointerRun) 
                              [](const Bookmark& bookmark) { return bookmark.category == "Address Table"; }));
 }
 
-/// Verifies Ghidra splits a run at an interior reference and starts a second table at the referenced entry.
+/// Verifies Ghidra splits a run at an interior reference even when destinations arrive out of address order.
 TEST(CreateAddressTablesIntegrationTest, SplitsPointerRunAtReferencedCell) {
     auto context = load_fixture("create_address_tables");
     context.options().create_address_tables = true;
@@ -387,7 +501,10 @@ TEST(CreateAddressTablesIntegrationTest, SplitsPointerRunAtReferencedCell) {
     context.options().address_table_alignment = 8U;
     context.options().address_table_pointer_alignment = 1U;
     context.options().address_table_relocation_guide = true;
-    ASSERT_TRUE(context.add_reference(Reference{0x140001000ULL, 0x140002048ULL, ReferenceKind::unconditional_jump,
+    // Deliberately add later destinations first so the analyzer must order its incremental boundary index.
+    ASSERT_TRUE(context.add_reference(Reference{0x140001000ULL, 0x140002080ULL, ReferenceKind::unconditional_jump,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{0x140001008ULL, 0x140002048ULL, ReferenceKind::unconditional_jump,
                                                 std::nullopt, std::nullopt, FlowOverride::none, false}));
 
     AutoAnalysisManager manager(context);
@@ -399,6 +516,155 @@ TEST(CreateAddressTablesIntegrationTest, SplitsPointerRunAtReferencedCell) {
     EXPECT_EQ(context.address_tables()[0].targets.size(), 2U);
     EXPECT_EQ(context.address_tables()[1].address, 0x140002048ULL);
     EXPECT_EQ(context.address_tables()[1].targets.size(), 2U);
+}
+
+/// Verifies a pointer table's newly emitted data reference splits a later candidate in the same analyzer pass.
+TEST(CreateAddressTablesIntegrationTest, RefreshesIncomingReferencesAfterTableMaterialization) {
+    auto context = load_fixture("create_address_tables", "test_create_address_tables_reference_boundary.exe");
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto source_symbol = find_export("fixture_source_table");
+    const auto candidate_symbol = find_export("fixture_candidate_table");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+
+    // The first table points into the third cell of the second; Ghidra sees that data edge before scanning the later run.
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto find_table = [&](Address address) {
+        return std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                            [&](const AddressTableRecord& table) { return table.address == address; });
+    };
+    const auto source_table = find_table(source_symbol->address_va);
+    const auto candidate_table = find_table(candidate_symbol->address_va);
+    const Address candidate_tail = candidate_symbol->address_va + 2U * sizeof(std::uint64_t);
+    const auto tail_table = find_table(candidate_tail);
+    ASSERT_NE(source_table, context.address_tables().end());
+    ASSERT_NE(candidate_table, context.address_tables().end());
+    ASSERT_NE(tail_table, context.address_tables().end());
+    EXPECT_EQ(source_table->targets.size(), 3U);
+    EXPECT_EQ(candidate_table->targets.size(), 2U);
+    EXPECT_EQ(tail_table->targets.size(), 2U);
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source_symbol->address_va + 2U * sizeof(std::uint64_t) &&
+               reference.target == candidate_tail && reference.kind == ReferenceKind::data;
+    }));
+}
+
+/// Verifies cached reference indexes observe table-created edges across separate event-scoped callbacks.
+TEST(CreateAddressTablesIntegrationTest, ReusesRunIndexesAcrossEventScopedCallbacks) {
+    auto context = load_fixture("create_address_tables", "test_create_address_tables_reference_boundary.exe");
+    // The exported symbols give stable addresses for the source table and the later candidate run.
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto source_symbol = find_export("fixture_source_table");
+    const auto candidate_symbol = find_export("fixture_candidate_table");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+
+    // Restrict each direct call to known candidate addresses so the second invocation must use incremental indexes.
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    const Address source_address = source_symbol->address_va;
+    const AnalysisEvent source_event{EventKind::code_added, {source_address}, 1U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&source_event, 1U}, cancellation);
+
+    // Creating the source table adds a data reference to the later run's third cell before this callback begins.
+    const Address candidate_address = candidate_symbol->address_va;
+    const Address candidate_tail = candidate_address + 2U * sizeof(std::uint64_t);
+    const std::array candidate_events{
+        AnalysisEvent{EventKind::code_added, {candidate_address}, 2U, false},
+        AnalysisEvent{EventKind::code_added, {candidate_tail}, 3U, false},
+    };
+    analyzer.analyze(context, candidate_events, cancellation);
+
+    // Matching the full-pass Ghidra fixture requires both two-entry pieces around the referenced interior cell.
+    const auto find_table = [&](Address address) {
+        return std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                            [&](const AddressTableRecord& table) { return table.address == address; });
+    };
+    const auto candidate_head = find_table(candidate_address);
+    const auto candidate_suffix = find_table(candidate_tail);
+    ASSERT_NE(candidate_head, context.address_tables().end());
+    ASSERT_NE(candidate_suffix, context.address_tables().end());
+    EXPECT_EQ(candidate_head->targets.size(), 2U);
+    EXPECT_EQ(candidate_suffix->targets.size(), 2U);
+}
+
+/// Verifies CTA indexes direct READ operands from code it decodes through an earlier all-code pointer table.
+TEST(CreateAddressTablesIntegrationTest, SplitsLaterTableAtReachedInstructionRead) {
+    auto context = load_fixture("create_address_tables", "test_create_address_tables_reference_boundary.exe");
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto reader_symbol = find_export("reference_boundary_read_interior_cell");
+    const auto source_symbol = find_export("fixture_instruction_source_table");
+    const auto candidate_symbol = find_export("fixture_instruction_candidate_table");
+    ASSERT_NE(reader_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+
+    // The sorted scan must decode the reader from source_symbol before evaluating the later candidate table.
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const Address candidate_tail = candidate_symbol->address_va + 2U * sizeof(std::uint64_t);
+    const auto find_table = [&](Address address) {
+        return std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                            [&](const AddressTableRecord& table) { return table.address == address; });
+    };
+    const auto candidate_head = find_table(candidate_symbol->address_va);
+    const auto candidate_suffix = find_table(candidate_tail);
+    std::string reader_diagnostics;
+    for (auto instruction = context.instructions().lower_bound(reader_symbol->address_va);
+         instruction != context.instructions().end() && instruction->first < reader_symbol->address_va + 0x30U;
+         ++instruction) {
+        reader_diagnostics += std::format("\n0x{:X}: {}", instruction->first, instruction->second.instruction.mnemonic);
+        for (const auto& operand : instruction->second.instruction.operands) {
+            reader_diagnostics += std::format(" [{} kind={} value={}]", operand.text,
+                                              static_cast<unsigned>(operand.kind),
+                                              operand.value ? std::format("0x{:X}", *operand.value) : "none");
+        }
+    }
+    reader_diagnostics += std::format("\nreader=0x{:X} candidate=0x{:X} tail=0x{:X}", reader_symbol->address_va,
+                                      candidate_symbol->address_va, candidate_tail);
+    ASSERT_NE(candidate_head, context.address_tables().end());
+    ASSERT_NE(candidate_suffix, context.address_tables().end()) << reader_diagnostics;
+    EXPECT_EQ(candidate_head->targets.size(), 2U);
+    EXPECT_EQ(candidate_suffix->targets.size(), 2U);
+    const std::string rendered_candidate_tail = std::format("{:#x}", candidate_tail);
+    EXPECT_TRUE(std::ranges::any_of(context.instructions(), [&](const auto& entry) {
+        const auto& instruction = entry.second.instruction;
+        return std::ranges::any_of(instruction.operands, [&](const auto& operand) {
+            return operand.kind == sleigh_runtime::OperandKind::memory &&
+                   (operand.value == candidate_tail || operand.text.find(rendered_candidate_tail) != std::string::npos);
+        });
+    })) << "The table-reached reader must be decoded before CTA evaluates its target table";
 }
 
 /// Verifies an existing symbol truncates a candidate and the later aligned run can become its own table.
@@ -512,5 +778,242 @@ TEST(CreateAddressTablesIntegrationTest, StopsAtSentinel) {
     EXPECT_FALSE(context.data().contains(0x140002058ULL));
 }
 
+/// Verifies concurrent snapshot construction preserves every table-driven mutation made by the serial baseline.
+TEST(CreateAddressTablesIntegrationTest, ParallelSnapshotIndexBuildMatchesSerialOutput) {
+    auto serial_context = load_fixture("create_address_tables");
+    auto parallel_context = load_fixture("create_address_tables");
+    serial_context.options().create_address_tables = true;
+    serial_context.options().address_table_minimum_entries = 4U;
+    serial_context.options().address_table_alignment = 8U;
+    serial_context.options().address_table_pointer_alignment = 1U;
+    serial_context.options().address_table_relocation_guide = true;
+    serial_context.options().address_table_index_workers = 1U;
+    parallel_context.options().create_address_tables = true;
+    parallel_context.options().address_table_minimum_entries = 4U;
+    parallel_context.options().address_table_alignment = 8U;
+    parallel_context.options().address_table_pointer_alignment = 1U;
+    parallel_context.options().address_table_relocation_guide = true;
+    parallel_context.options().address_table_index_workers = 2U;
+
+    CreateAddressTablesAnalyzer serial_analyzer;
+    CreateAddressTablesAnalyzer parallel_analyzer;
+    CancellationToken serial_cancellation;
+    CancellationToken parallel_cancellation;
+    serial_analyzer.analyze(serial_context, {}, serial_cancellation);
+    parallel_analyzer.analyze(parallel_context, {}, parallel_cancellation);
+
+    ASSERT_EQ(serial_context.address_tables().size(), parallel_context.address_tables().size());
+    for (std::size_t index = 0U; index < serial_context.address_tables().size(); ++index) {
+        const auto& serial_table = serial_context.address_tables()[index];
+        const auto& parallel_table = parallel_context.address_tables()[index];
+        EXPECT_EQ(serial_table.address, parallel_table.address);
+        EXPECT_EQ(serial_table.entry_size, parallel_table.entry_size);
+        EXPECT_EQ(serial_table.targets, parallel_table.targets);
+        EXPECT_EQ(serial_table.relative, parallel_table.relative);
+        EXPECT_EQ(serial_table.relocation_backed, parallel_table.relocation_backed);
+        EXPECT_EQ(serial_table.split, parallel_table.split);
+        EXPECT_EQ(serial_table.secondary_index_address, parallel_table.secondary_index_address);
+        EXPECT_EQ(serial_table.secondary_index_values, parallel_table.secondary_index_values);
+    }
+
+    ASSERT_EQ(serial_context.references().size(), parallel_context.references().size());
+    for (std::size_t index = 0U; index < serial_context.references().size(); ++index) {
+        const auto& serial_reference = serial_context.references()[index];
+        const auto& parallel_reference = parallel_context.references()[index];
+        EXPECT_EQ(serial_reference.source, parallel_reference.source);
+        EXPECT_EQ(serial_reference.target, parallel_reference.target);
+        EXPECT_EQ(serial_reference.kind, parallel_reference.kind);
+        EXPECT_EQ(serial_reference.operand_index, parallel_reference.operand_index);
+        EXPECT_EQ(serial_reference.fallthrough, parallel_reference.fallthrough);
+        EXPECT_EQ(serial_reference.flow_override, parallel_reference.flow_override);
+        EXPECT_EQ(serial_reference.analysis_source, parallel_reference.analysis_source);
+        EXPECT_EQ(serial_reference.stack_offset, parallel_reference.stack_offset);
+        EXPECT_EQ(serial_reference.flow_original_kind, parallel_reference.flow_original_kind);
+        EXPECT_EQ(serial_reference.flow_original_fallthrough, parallel_reference.flow_original_fallthrough);
+        EXPECT_EQ(serial_reference.access, parallel_reference.access);
+    }
+
+    ASSERT_EQ(serial_context.data().size(), parallel_context.data().size());
+    for (const auto& [address, serial_data] : serial_context.data()) {
+        const auto parallel_data = parallel_context.data().find(address);
+        ASSERT_NE(parallel_data, parallel_context.data().end());
+        EXPECT_EQ(serial_data.size, parallel_data->second.size);
+        EXPECT_EQ(serial_data.type, parallel_data->second.type);
+        EXPECT_EQ(serial_data.value, parallel_data->second.value);
+        EXPECT_EQ(serial_data.read_only, parallel_data->second.read_only);
+        EXPECT_EQ(serial_data.alignment, parallel_data->second.alignment);
+        EXPECT_EQ(serial_data.string_data, parallel_data->second.string_data);
+        EXPECT_EQ(serial_data.character_width, parallel_data->second.character_width);
+        EXPECT_EQ(serial_data.referenced_address, parallel_data->second.referenced_address);
+    }
+    EXPECT_EQ(serial_context.instructions().size(), parallel_context.instructions().size());
+    EXPECT_EQ(serial_context.bookmarks().size(), parallel_context.bookmarks().size());
+    EXPECT_EQ(serial_context.symbols().size(), parallel_context.symbols().size());
+    EXPECT_EQ(serial_context.functions().size(), parallel_context.functions().size());
+}
+
+/// Verifies an unrelocated code event leaves state unchanged when relocation guidance proves no table start can match.
+TEST(CreateAddressTablesIntegrationTest, SkipsChangedRangeWithoutRelocationCandidate) {
+    auto context = load_fixture("create_address_tables");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 4U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_relocation_guide = true;
+    constexpr Address changed_code = 0x140001001ULL;
+    for (const auto& block : context.image().relocations()) {
+        for (const auto& relocation : block.entries) {
+            ASSERT_NE(relocation.target_va, changed_code);
+        }
+    }
+    const auto instruction_count = context.instructions().size();
+    const auto data_count = context.data().size();
+    const auto reference_count = context.references().size();
+    const auto function_count = context.functions().size();
+    const std::array changed_event{AnalysisEvent{EventKind::code_added, {changed_code}}};
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+
+    analyzer.analyze(context, changed_event, cancellation);
+
+    EXPECT_TRUE(context.address_tables().empty());
+    EXPECT_EQ(context.instructions().size(), instruction_count);
+    EXPECT_EQ(context.data().size(), data_count);
+    EXPECT_EQ(context.references().size(), reference_count);
+    EXPECT_EQ(context.functions().size(), function_count);
+}
+
+/// Verifies that relocation-shaped fields inside the PE Load Config CodeUnit are not mistaken for an address table.
+TEST(CreateAddressTablesIntegrationTest, DoesNotClaimPeLoadConfigDirectoryAsAddressTable) {
+    // The shared PE fixture carries a real Load Config directory whose fields include relocated pointer values.
+    const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+    const auto directory = std::ranges::find(context.image().data_directories(), pe::DirectoryIndex::load_config,
+                                             &pe::DataDirectory::index);
+    ASSERT_NE(directory, context.image().data_directories().end());
+    ASSERT_GT(directory->size, 0U);
+    const auto load_config_start = context.image().rva_to_va(directory->rva);
+    ASSERT_TRUE(load_config_start.has_value());
+    ASSERT_TRUE(context.image().load_config().has_value());
+    ASSERT_EQ(context.image().load_config()->available_size, 0x140U);
+    ASSERT_GT(context.image().load_config()->available_size, 0U);
+    ASSERT_TRUE(context.image().find_memory_region(*load_config_start, context.image().load_config()->available_size));
+
+    context.options().create_address_tables = true;
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // Ghidra 12.3's IMAGE_LOAD_CONFIG_DIRECTORY64 CodeUnit spans the complete 0x140-byte declared record.
+    const Address load_config_end = *load_config_start + context.image().load_config()->available_size - 1U;
+    EXPECT_FALSE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
+                             [&](const AddressTableRecord& table) {
+                                 return table.address >= *load_config_start && table.address <= load_config_end;
+                             })) << "the Load Config fields are already owned by Ghidra's loader-defined CodeUnit";
+    EXPECT_FALSE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
+                             [&](const AddressTableRecord& table) {
+                                 return table.address == *load_config_start + 0x118U;
+                             })) << "the PE32+ Load Config record owns its +0x118 field in Ghidra 12.3";
+}
+
+/// Verifies CTA uses the PE loader's relocation-derived references before Data Reference defines their source data.
+TEST(CreateAddressTablesIntegrationTest, RejectsRunSplitByRelocatedInteriorReference) {
+    const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+
+    constexpr Address load_config_field = 0x140013958ULL;
+    constexpr Address interior_table_cell = 0x14000C1F0ULL;
+    constexpr Address false_table_start = 0x14000C1E8ULL;
+    const bool source_relocated = std::ranges::any_of(context.image().relocations(), [&](const auto& block) {
+        return std::ranges::any_of(block.entries, [](const auto& relocation) {
+            return relocation.type == 10U && relocation.target_va == load_config_field;
+        });
+    });
+    ASSERT_TRUE(source_relocated) << "the load-config table pointer must have a DIR64 relocation";
+    const auto pointer_bytes = context.image().read_memory(load_config_field, 8U);
+    ASSERT_TRUE(pointer_bytes.has_value()) << pointer_bytes.error().message;
+    std::uint64_t pointer_target{};
+    for (std::size_t index = 0; index < pointer_bytes->size(); ++index) {
+        pointer_target |= static_cast<std::uint64_t>((*pointer_bytes)[index]) << (index * 8U);
+    }
+    ASSERT_EQ(pointer_target, interior_table_cell);
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == load_config_field && reference.target == interior_table_cell;
+    })) << "the native PE import has not materialized this loader-owned reference yet";
+
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(std::ranges::any_of(context.address_tables(), [&](const AddressTableRecord& table) {
+        return table.address == false_table_start || table.address == interior_table_cell;
+    })) << "Ghidra's imported reference into the run prevents either aligned suffix from meeting the minimum";
+}
+
+/// Verifies a relocated pointer CodeUnit can be retained as one cell of a Ghidra-observed address table.
+TEST(CreateAddressTablesIntegrationTest, AcceptsRelocatedPointerDataInTableBody) {
+    auto context = load_fixture("create_address_tables");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 4U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    ASSERT_TRUE(context.add_data(DataObject{0x140002040ULL, 8U, "relocated pointer"}));
+    ASSERT_TRUE(context.add_reference(Reference{0x140001000ULL, 0x140002038ULL, ReferenceKind::data,
+                                                std::nullopt, std::nullopt, FlowOverride::none, true}));
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto table = std::ranges::find(context.address_tables(), 0x140002038ULL, &AddressTableRecord::address);
+    ASSERT_NE(table, context.address_tables().end())
+        << "Ghidra permits pointer-compatible data cells while materializing the address table";
+    EXPECT_EQ(table->targets.size(), 4U);
+}
+
+/// Verifies the oracle's 23-cell PE table is not split at a fully relocated pointer whose target is not code.
+TEST(CreateAddressTablesIntegrationTest, KeepsRelocatedUnicodeTargetInAddressTable) {
+    // Ghidra's isolated Create Address Tables run accepts the complete table from 0x14000CC90 through 0x14000CD40.
+    const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 4U;
+    context.options().address_table_relocation_guide = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    ASSERT_TRUE(manager.analyze().completed);
+
+    const auto relocation_exists = std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
+                                               [](const pe::RelocationBlock& block) {
+                                                   return std::any_of(block.entries.begin(), block.entries.end(),
+                                                                      [](const auto& relocation) {
+                                                                          return relocation.target_va ==
+                                                                                 0x14000CCC8ULL;
+                                                                      });
+                                               });
+    ASSERT_TRUE(relocation_exists) << "the boundary cell has the relocation accepted by Ghidra's loader";
+    const auto table = std::ranges::find(context.address_tables(), 0x14000CC90ULL, &AddressTableRecord::address);
+    ASSERT_NE(table, context.address_tables().end());
+    EXPECT_EQ(table->targets.size(), 23U)
+        << "the target at 0x14000CF30 is a valid Unicode-data start, not an invalid table entry";
+    ASSERT_GT(table->targets.size(), 7U);
+    EXPECT_EQ(table->targets[7], 0x14000CF30ULL);
+}
 } // namespace
 } // namespace recode::analyzer::tests

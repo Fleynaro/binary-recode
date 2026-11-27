@@ -19,9 +19,71 @@ import analyzer_cli_config;
 import analyzer_cli_oracle;
 import analyzer_context;
 import analyzer_types;
+import sleigh_runtime;
 import std;
 
 export namespace recode::analyzer::cli {
+
+/// Formats one native reference kind for address-scoped progress traces.
+/// @param kind Flow, call, or data relationship attached to a decoded instruction.
+/// @return Stable English label suitable for the human-readable progress JSON contract.
+[[nodiscard]] std::string_view trace_reference_kind_label(ReferenceKind kind) noexcept {
+    switch (kind) {
+        case ReferenceKind::fallthrough:
+            return "fallthrough";
+        case ReferenceKind::conditional_jump:
+            return "conditional_jump";
+        case ReferenceKind::unconditional_jump:
+            return "unconditional_jump";
+        case ReferenceKind::conditional_call:
+            return "conditional_call";
+        case ReferenceKind::unconditional_call:
+            return "unconditional_call";
+        case ReferenceKind::computed_jump:
+            return "computed_jump";
+        case ReferenceKind::computed_call:
+            return "computed_call";
+        case ReferenceKind::data:
+            return "data";
+        case ReferenceKind::scalar:
+            return "scalar";
+        case ReferenceKind::stack:
+            return "stack";
+        case ReferenceKind::external:
+            return "external";
+        case ReferenceKind::parameter:
+            return "parameter";
+        case ReferenceKind::indirection:
+            return "indirection";
+    }
+    return "unknown";
+}
+
+/// Formats one flow override so a trace can explain why an instruction stopped following its original edge.
+/// @param override_kind Native flow override stored on a source-to-destination reference.
+/// @return Stable English label suitable for the human-readable progress JSON contract.
+[[nodiscard]] std::string_view trace_flow_override_label(FlowOverride override_kind) noexcept {
+    switch (override_kind) {
+        case FlowOverride::none:
+            return "none";
+        case FlowOverride::call_return:
+            return "CALL_RETURN";
+    }
+    return "unknown";
+}
+
+/// Formats a memory-access direction for reference rows retained in address-scoped traces.
+/// @param access Access-direction evidence attached to a native listing reference.
+/// @return Stable English label suitable for progress JSON consumers.
+[[nodiscard]] std::string_view trace_reference_access_label(ReferenceAccess access) noexcept {
+    switch (access) {
+        case ReferenceAccess::unspecified: return "unspecified";
+        case ReferenceAccess::read: return "read";
+        case ReferenceAccess::write: return "write";
+        case ReferenceAccess::read_write: return "read_write";
+    }
+    return "unknown";
+}
 
 /// Renders analyzer and oracle progress to an interactive terminal and a JSON progress file.
 class ProgressMonitor final {
@@ -35,7 +97,9 @@ public:
           configuration_path_(configuration.configuration_path.string()),
           profile_name_(configuration.profile_name),
           oracle_path_(configuration.oracle_enabled ? configuration.oracle_path.string() : std::string{}),
+          strings_oracle_path_(configuration.strings_oracle_path.string()),
           oracle_allowed_errors_(configuration.allowed_oracle_errors),
+          analysis_time_limit_(configuration.analysis_time_limit),
           maximum_disassembly_instructions_(configuration.analysis_options.maximum_disassembly_instructions),
           maximum_events_(configuration.analysis_options.maximum_events),
           oracle_enabled_(configuration.oracle_enabled),
@@ -71,17 +135,26 @@ public:
             analyzer_work_progress_.reset();
             artifact_counts_.clear();
             progress_history_.clear();
+            trace_checkpoint_keys_.clear();
+            trace_checkpoint_key_order_.clear();
             function_event_history_.clear();
+            trace_event_history_.clear();
             live_body_candidate_entries_.clear();
+            live_no_return_candidate_entries_.clear();
+            live_call_fixup_candidate_entries_.clear();
             errors_.clear();
             dropped_history_count_ = 0U;
             oracle_expected_count_ = 0U;
             oracle_exact_count_ = 0U;
             oracle_provisional_count_ = 0U;
             oracle_body_mismatch_count_ = 0U;
+            oracle_no_return_mismatch_count_ = 0U;
+            oracle_call_fixup_mismatch_count_ = 0U;
             oracle_missing_count_ = 0U;
             oracle_error_count_ = 0U;
             oracle_reported_errors_ = 0U;
+            strings_oracle_summary_ = nlohmann::json(nullptr);
+            analyzer_phase_cache_ = {{"enabled", false}, {"state", "disabled"}};
             append_progress_event_locked("preparing", message_, std::nullopt);
             write_progress_locked();
             render_locked();
@@ -104,6 +177,15 @@ public:
         stage_ = progress.stage;
         message_ = progress.message;
         analyzer_rows_ = progress.analyzers;
+        analyzer_phase_cache_ = {
+            {"enabled", progress.phase_cache_enabled},
+            {"state", progress.phase_cache_restored ? "restored"
+                                                     : progress.phase_cache_stored ? "stored" : "active"},
+            {"key", progress.phase_cache_key},
+            {"cacheable_invocation_count", progress.phase_cache_invocation_count},
+            {"restore_milliseconds", progress.phase_cache_restore_milliseconds},
+            {"write_milliseconds", progress.phase_cache_write_milliseconds},
+        };
         update_active_analyzer_elapsed_locked();
         artifact_counts_ = collect_artifact_counts(context);
         if (oracle != nullptr) {
@@ -151,8 +233,19 @@ public:
         std::scoped_lock lock{mutex_};
         const bool analyzer_changed = !analyzer_work_progress_ ||
                                       analyzer_work_progress_->analyzer != progress.analyzer;
+        const bool trace_checkpoint = progress.phase.starts_with("TRACE ");
+        const bool important_trace_checkpoint = progress.phase.starts_with("TRACE candidate");
+        if (trace_checkpoint && !remember_trace_checkpoint_locked(progress.phase)) {
+            // Repeated callback snapshots with only a new scheduler sequence do not add decision evidence. Keep the
+            // latest live counters while leaving the bounded history and disk writer alone.
+            analyzer_work_progress_ = progress;
+            update_elapsed_locked();
+            write_progress_throttled_locked(false);
+            return;
+        }
         constexpr auto minimum_publish_interval = std::chrono::seconds{1};
-        if (!analyzer_changed && last_analyzer_work_publish_ != std::chrono::steady_clock::time_point{} &&
+        if (!progress.is_final && !trace_checkpoint && !analyzer_changed &&
+            last_analyzer_work_publish_ != std::chrono::steady_clock::time_point{} &&
             observed_at - last_analyzer_work_publish_ < minimum_publish_interval) {
             // Keep the latest counters visible to the periodic renderer, but avoid formatting and history work for
             // every instruction or candidate in a high-volume analyzer loop.
@@ -178,7 +271,219 @@ public:
         }
         append_progress_event_locked(stage_, message_, progress.analyzer);
         update_elapsed_locked();
-        write_progress_throttled_locked(false);
+        // Final candidate decisions are persisted immediately. Scope/callback snapshots still enter the bounded
+        // history, but follow the normal file-write interval so a wide trace-address selection cannot force thousands
+        // of full progress-document rewrites on a large binary.
+        write_progress_throttled_locked(progress.is_final || important_trace_checkpoint);
+    }
+
+    /// Retains focused context mutations for configured addresses without logging every instruction insertion.
+    /// @param context Current analysis state used to attach instruction and function-body facts to the mutation.
+    /// @param mutation Committed event whose source or directly affected address is selected in the JSON profile.
+    /// @param originating_analyzer Active analyzer name, or `analysis_setup` before scheduler dispatch begins.
+    /// @param matched_reference_target Optional configured destination reached by a reference mutation whose event
+    ///                                 address identifies the source instead of the destination.
+    /// @return No direct value; the bounded trace event is written to the live progress document.
+    /// @sideeffects Appends one sanitized event record to the progress trace history and rewrites its JSON snapshot.
+    void on_trace_event(const AnalysisContext& context, const AnalysisMutation& mutation,
+                        std::string_view originating_analyzer,
+                        std::optional<Address> matched_reference_target = std::nullopt) {
+        std::scoped_lock lock{mutex_};
+        nlohmann::json record{
+            {"time_utc", timestamp_utc()},
+            {"event", event_kind_name(mutation.kind)},
+            {"address", address_text(mutation.address)},
+            {"sequence", mutation.sequence},
+            {"removed", mutation.removed},
+            {"originating_analyzer", originating_analyzer.empty() ? "analysis_setup"
+                                                                    : std::string{originating_analyzer}},
+        };
+        if (mutation.kind == EventKind::code_added) {
+            if (const auto instruction = context.instructions().find(mutation.address);
+                instruction != context.instructions().end()) {
+                const auto& flow = instruction->second.instruction.flow;
+                record["instruction_length"] = instruction->second.instruction.length;
+                record["flow_fallthrough"] = flow.has_fallthrough;
+                nlohmann::json pcode = nlohmann::json::array();
+                for (const auto& operation : instruction->second.instruction.pcode) {
+                    nlohmann::json encoded{{"opcode", sleigh_runtime::opcode_name(operation.opcode)}};
+                    if (operation.output) {
+                        encoded["output_space"] = operation.output->space;
+                    }
+                    pcode.push_back(std::move(encoded));
+                }
+                record["pcode"] = std::move(pcode);
+                if (flow.target) {
+                    record["flow_target_space"] = flow.target->space;
+                    record["flow_target"] = address_text(flow.target->offset);
+                }
+            }
+        }
+        if (mutation.kind == EventKind::flow_changed) {
+            if (const auto instruction = context.instructions().find(mutation.address);
+                instruction != context.instructions().end()) {
+                // A flow-change trace is requested only for selected addresses, so it can retain exact edge identity
+                // and the function classification behind a CALL_RETURN decision without adding hot-loop log volume.
+                constexpr std::size_t outgoing_reference_sample_limit = 8U;
+                const auto& reference_indices = instruction->second.reference_indices;
+                nlohmann::json outgoing_references = nlohmann::json::array();
+                for (const std::size_t reference_index : reference_indices) {
+                    if (reference_index >= context.references().size()) {
+                        // Trace rendering must remain safe if corrupted diagnostic state contains a stale index.
+                        continue;
+                    }
+                    const Reference& reference = context.references()[reference_index];
+                    if (outgoing_references.size() < outgoing_reference_sample_limit) {
+                        nlohmann::json encoded{
+                            {"target", address_text(reference.target)},
+                            {"kind", std::string{trace_reference_kind_label(reference.kind)}},
+                            {"flow_override", std::string{trace_flow_override_label(reference.flow_override)}},
+                        };
+                        if (reference.fallthrough) {
+                            encoded["fallthrough"] = address_text(*reference.fallthrough);
+                        }
+                        if (reference.flow_original_kind) {
+                            encoded["original_kind"] =
+                                std::string{trace_reference_kind_label(*reference.flow_original_kind)};
+                        }
+                        if (reference.flow_original_fallthrough) {
+                            encoded["original_fallthrough"] = address_text(*reference.flow_original_fallthrough);
+                        }
+                        if (const auto* target_function = context.function_at(reference.target);
+                            target_function != nullptr) {
+                            encoded["target_function_entry"] = address_text(target_function->entry);
+                            encoded["target_function_name"] = target_function->name;
+                            encoded["target_function_no_return"] = target_function->no_return;
+                        } else if (const auto* target_owner = context.function_containing(reference.target);
+                                   target_owner != nullptr) {
+                            encoded["target_body_owner_entry"] = address_text(target_owner->entry);
+                            encoded["target_body_owner_no_return"] = target_owner->no_return;
+                        }
+                        if (const auto external = std::find_if(
+                                context.external_symbols().begin(), context.external_symbols().end(),
+                                [&](const ExternalSymbol& symbol) { return symbol.iat_address == reference.target; });
+                            external != context.external_symbols().end()) {
+                            // Selected flow traces need the import identity because IAT calls have no local function
+                            // object, yet a mistaken imported no-return fact can prune the caller's body immediately.
+                            encoded["target_external_library"] = external->library;
+                            encoded["target_external_name"] = external->name;
+                            encoded["target_external_no_return"] = external->no_return;
+                            encoded["target_external_is_function"] = external->function;
+                        }
+                        outgoing_references.push_back(std::move(encoded));
+                    }
+                }
+                record["outgoing_reference_count"] = reference_indices.size();
+                record["outgoing_references"] = std::move(outgoing_references);
+                record["outgoing_reference_sample_limit"] = outgoing_reference_sample_limit;
+            }
+        }
+        if (mutation.kind == EventKind::data_added) {
+            // A selected interior byte may inherit a CodeUnit that began earlier, so resolve the owning data start
+            // instead of reporting only an empty address-level event.
+            if (const auto data_object = data_object_trace_json(context, mutation.address)) {
+                record["data_object"] = *data_object;
+            }
+        }
+        if (mutation.kind == EventKind::address_table_added) {
+            // Table creation events are emitted at the primary start; retain a bounded row sample to show which
+            // pointer targets survived validation and reference-based trimming.
+            constexpr std::size_t address_table_target_sample_limit = 16U;
+            const auto table = std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                                            [&](const AddressTableRecord& candidate) {
+                                                return candidate.address == mutation.address;
+                                            });
+            if (table != context.address_tables().end()) {
+                nlohmann::json targets = nlohmann::json::array();
+                for (std::size_t index = 0U;
+                     index < std::min(table->targets.size(), address_table_target_sample_limit); ++index) {
+                    targets.push_back(address_text(table->targets[index]));
+                }
+                record["address_table"] = {
+                    {"entry_size", table->entry_size},
+                    {"target_count", table->targets.size()},
+                    {"target_sample", std::move(targets)},
+                    {"target_sample_limit", address_table_target_sample_limit},
+                    {"relative", table->relative},
+                    {"relocation_backed", table->relocation_backed},
+                    {"split", table->split},
+                };
+                const Address table_bytes = static_cast<Address>(table->targets.size()) * table->entry_size;
+                if (table_bytes <= std::numeric_limits<Address>::max() - table->address) {
+                    const Address following_cell = table->address + table_bytes;
+                    record["address_table"]["following_cell_address"] = address_text(following_cell);
+                    if (const auto following_data = data_object_trace_json(context, following_cell)) {
+                        record["address_table"]["following_cell_data"] = *following_data;
+                    }
+                }
+            }
+        }
+        if (matched_reference_target) {
+            // Keep both sides of a selected edge: the destination explains why an analyzer accepted a candidate,
+            // while the source shows which instruction or data object introduced that destination.
+            constexpr std::size_t reference_sample_limit = 8U;
+            record["matched_reference_target"] = address_text(*matched_reference_target);
+            if (const auto target_data = data_object_trace_json(context, *matched_reference_target)) {
+                record["target_data_object"] = *target_data;
+            }
+            nlohmann::json incoming_references = nlohmann::json::array();
+            const auto* incoming_indices = context.reference_indices_to(*matched_reference_target);
+            if (incoming_indices != nullptr) {
+                for (const std::size_t reference_index : *incoming_indices) {
+                    if (reference_index >= context.references().size()) {
+                        // Diagnostic serialization must remain safe if an index was invalidated by faulty state.
+                        continue;
+                    }
+                    if (incoming_references.size() < reference_sample_limit) {
+                        incoming_references.push_back(reference_trace_json(context.references()[reference_index]));
+                    }
+                }
+                record["incoming_reference_count"] = incoming_indices->size();
+            } else {
+                record["incoming_reference_count"] = 0U;
+            }
+            record["incoming_references"] = std::move(incoming_references);
+            record["incoming_reference_sample_limit"] = reference_sample_limit;
+
+            nlohmann::json outgoing_references = nlohmann::json::array();
+            const auto* outgoing_indices = context.reference_indices_from(mutation.address);
+            if (outgoing_indices != nullptr) {
+                for (const std::size_t reference_index : *outgoing_indices) {
+                    if (reference_index >= context.references().size()) {
+                        // Keep the trace bounded and robust even if a source index is stale.
+                        continue;
+                    }
+                    if (outgoing_references.size() < reference_sample_limit) {
+                        outgoing_references.push_back(reference_trace_json(context.references()[reference_index]));
+                    }
+                }
+                record["outgoing_reference_count"] = outgoing_indices->size();
+            } else {
+                record["outgoing_reference_count"] = 0U;
+            }
+            record["outgoing_references"] = std::move(outgoing_references);
+            record["outgoing_reference_sample_limit"] = reference_sample_limit;
+        }
+        if (const auto* function = context.function_at(mutation.address); function != nullptr) {
+            record["function_instruction_count"] = function->instruction_starts.size();
+            // Expose automatic thunk classification alongside the range snapshot because thunk creation intentionally
+            // stores only the wrapper entry instruction and can explain a truncated-looking tail-jump body.
+            record["function_is_thunk"] = function->thunk;
+            if (function->thunk_target) {
+                record["thunk_target"] = address_text(*function->thunk_target);
+            }
+            nlohmann::json ranges = nlohmann::json::array();
+            for (const auto& range : function->body_ranges) {
+                ranges.push_back({{"start", address_text(range.start)}, {"end", address_text(range.end)}});
+            }
+            record["function_body_ranges"] = std::move(ranges);
+        }
+        if (const auto* owner = context.function_containing(mutation.address); owner != nullptr) {
+            record["body_owner_entry"] = address_text(owner->entry);
+        }
+        append_history_locked(trace_event_history_, std::move(record));
+        update_elapsed_locked();
+        write_progress_locked();
     }
 
     /// Records one function mutation after its real-time oracle comparison.
@@ -186,8 +491,11 @@ public:
     /// @param oracle Oracle index used to validate the event.
     /// @param mutation Function-added or function-changed mutation observed by the context callback.
     /// @param accepted True when the oracle mismatch budget still permits analysis to continue.
+    /// @param originating_analyzer Active scheduler analyzer responsible for the synchronous mutation.
+    /// @param analyzer_work_progress Latest bounded work checkpoint, used only when it belongs to the same analyzer.
     void on_oracle_event(const AnalysisContext& context, const OracleIndex& oracle, const AnalysisMutation& mutation,
-                        bool accepted) {
+                        bool accepted, std::string_view originating_analyzer,
+                        const AnalyzerWorkProgressSnapshot* analyzer_work_progress) {
         std::scoped_lock lock{mutex_};
         const std::size_t previously_reported_errors = oracle_reported_errors_;
         update_oracle_counts_locked(oracle);
@@ -196,6 +504,8 @@ public:
         const Address address = mutation.address;
         const auto* function = context.function_at(address);
         const auto body_mismatch = oracle.pending_body_mismatches().find(address);
+        const auto no_return_mismatch = oracle.pending_no_return_mismatches().find(address);
+        const auto call_fixup_mismatch = oracle.pending_call_fixup_mismatches().find(address);
         // A later exact or provisional body event closes the earlier candidate without adding a confirmed error.
         const bool resolved_body_mismatch = body_mismatch == oracle.pending_body_mismatches().end() &&
                                             live_body_candidate_entries_.erase(address) > 0U;
@@ -204,25 +514,75 @@ public:
             // Exact/provisional mutations are represented by aggregate counters; retain only the first drift event.
             new_body_mismatch_candidate = live_body_candidate_entries_.insert(address).second;
         }
-        if (new_oracle_error || new_body_mismatch_candidate || resolved_body_mismatch || !accepted) {
+        // Heuristic no-return flags may be retracted by later analyzer events, so keep them as candidates until final
+        // reconciliation just like body-range drift.
+        const bool resolved_no_return_mismatch = no_return_mismatch == oracle.pending_no_return_mismatches().end() &&
+                                                 live_no_return_candidate_entries_.erase(address) > 0U;
+        bool new_no_return_mismatch_candidate = false;
+        if (no_return_mismatch != oracle.pending_no_return_mismatches().end()) {
+            new_no_return_mismatch_candidate = live_no_return_candidate_entries_.insert(address).second;
+        }
+        // Compiler-spec fixups can arrive after a function is created, so retain only the first live discrepancy.
+        const bool resolved_call_fixup_mismatch =
+            call_fixup_mismatch == oracle.pending_call_fixup_mismatches().end() &&
+            live_call_fixup_candidate_entries_.erase(address) > 0U;
+        bool new_call_fixup_mismatch_candidate = false;
+        if (call_fixup_mismatch != oracle.pending_call_fixup_mismatches().end()) {
+            new_call_fixup_mismatch_candidate = live_call_fixup_candidate_entries_.insert(address).second;
+        }
+        if (new_oracle_error || new_body_mismatch_candidate || resolved_body_mismatch ||
+            new_no_return_mismatch_candidate || resolved_no_return_mismatch || new_call_fixup_mismatch_candidate ||
+            resolved_call_fixup_mismatch || !accepted) {
             // The aggregate counters cover every successful check, while the bounded history keeps actionable
             // diagnostics without constructing a timestamped JSON object for each of hundreds of thousands of hits.
             nlohmann::json record{
                 {"time_utc", timestamp_utc()},
                 {"event", event_kind_name(mutation.kind)},
                 {"address", address_text(address)},
+                {"originating_analyzer", originating_analyzer.empty() ? "analysis_setup"
+                                                                        : std::string{originating_analyzer}},
                 {"body_range_count", function == nullptr ? 0U : function->body_ranges.size()},
                 {"oracle_check", !accepted ? "error_limit_exceeded"
                                             : new_oracle_error ? "confirmed_mismatch"
                                                                : body_mismatch != oracle.pending_body_mismatches().end()
                                                                      ? "body_mismatch_pending_reconciliation"
-                                                                     : "body_mismatch_resolved"},
+                                                                     : no_return_mismatch !=
+                                                                               oracle.pending_no_return_mismatches().end()
+                                                                           ? "no_return_mismatch_pending_reconciliation"
+                                                                           : call_fixup_mismatch !=
+                                                                                     oracle.pending_call_fixup_mismatches().end()
+                                                                                 ? "call_fixup_mismatch_pending_reconciliation"
+                                                                                 : resolved_body_mismatch
+                                                                                       ? "body_mismatch_resolved"
+                                                                                       : resolved_no_return_mismatch
+                                                                                             ? "no_return_mismatch_resolved"
+                                                                                             : resolved_call_fixup_mismatch
+                                                                                                   ? "call_fixup_mismatch_resolved"
+                                                                                                   : "verified"},
                 {"error_count", oracle.error_count()},
             };
+            if (analyzer_work_progress != nullptr &&
+                analyzer_work_progress->analyzer == originating_analyzer) {
+                // Preserve the source witness for a synchronous mutation so a bounded error-stop run can explain
+                // which candidate jump created an unexpected entry even when dashboard sampling skipped that tick.
+                record["analyzer_work_phase"] = analyzer_work_progress->phase;
+                record["analyzer_work_completed"] = analyzer_work_progress->completed;
+                record["analyzer_work_total"] = analyzer_work_progress->total;
+            }
             if (new_body_mismatch_candidate) {
                 record["body_mismatch_candidate"] = body_mismatch->second;
             } else if (resolved_body_mismatch) {
                 record["body_mismatch_resolved"] = true;
+            }
+            if (new_no_return_mismatch_candidate) {
+                record["no_return_mismatch_candidate"] = no_return_mismatch->second;
+            } else if (resolved_no_return_mismatch) {
+                record["no_return_mismatch_resolved"] = true;
+            }
+            if (new_call_fixup_mismatch_candidate) {
+                record["call_fixup_mismatch_candidate"] = call_fixup_mismatch->second;
+            } else if (resolved_call_fixup_mismatch) {
+                record["call_fixup_mismatch_resolved"] = true;
             }
             append_history_locked(function_event_history_, std::move(record));
         }
@@ -249,6 +609,25 @@ public:
         std::scoped_lock lock{mutex_};
         update_oracle_counts_locked(oracle);
         sync_oracle_errors_locked(oracle);
+        write_progress_locked();
+        render_locked();
+    }
+
+    /// Publishes a bounded live string comparison after each string-data mutation.
+    /// @param oracle Ghidra string inventory index already updated for the current native data event.
+    /// @sideeffects Updates the progress JSON and interactive dashboard without retaining native string payloads.
+    void on_string_oracle_event(const StringOracleIndex& oracle) {
+        std::scoped_lock lock{mutex_};
+        strings_oracle_summary_ = oracle.summary();
+        write_progress_throttled_locked(false);
+    }
+
+    /// Publishes final or timeout-incomplete string comparison totals.
+    /// @param oracle Ghidra string inventory index after final reconciliation, or the last live state after timeout.
+    /// @sideeffects Rewrites the progress JSON and refreshes the terminal dashboard.
+    void refresh_string_oracle(const StringOracleIndex& oracle) {
+        std::scoped_lock lock{mutex_};
+        strings_oracle_summary_ = oracle.summary();
         write_progress_locked();
         render_locked();
     }
@@ -305,26 +684,19 @@ public:
         render_locked();
     }
 
-    /// Persists a final timeout checkpoint and terminates when an analyzer ignores cooperative cancellation.
+    /// Persists a bounded failure summary and terminates when an analyzer ignores cooperative cancellation.
     /// @param message Diagnostic explaining that the bounded cancellation grace expired.
-    /// @remarks This method is called from the watchdog while analyzer code may still be running. It only reads
-    /// monitor-owned snapshots under `mutex_`, flushes both JSON artifacts, then uses `_Exit` to enforce the hard cap.
+    /// @remarks This method is called from the watchdog while analyzer code and the renderer may still be running.
+    /// It deliberately avoids `mutex_`: a non-cooperative analyzer can hold that lock indirectly through a progress
+    /// callback, so waiting for it would defeat the wall-clock cap. The last detailed progress snapshot remains on
+    /// disk; this compact summary records the timeout outcome without racing mutable monitor state.
     [[noreturn]] void force_timeout_and_exit(std::string message) noexcept {
         try {
-            std::scoped_lock lock{mutex_};
-            status_ = "failed";
-            stage_ = "failed";
-            message_ = std::move(message);
-            update_elapsed_locked();
-            errors_.emplace_back("timeout", message_);
-            append_progress_event_locked(stage_, message_, std::nullopt);
-            write_progress_locked();
-            write_forced_timeout_summary_locked();
-            render_locked();
-            std::cout.flush();
+            write_forced_timeout_summary(message);
+            std::cerr << "FAILED: " << message << '\n';
             std::cerr.flush();
         } catch (...) {
-            std::cerr << "FAILED: Analyzer CLI exceeded its 15-minute limit and could not finish cancellation.\n";
+            std::cerr << "FAILED: Analyzer CLI exceeded its 50-minute limit and could not finish cancellation.\n";
             std::cerr.flush();
         }
         std::_Exit(1);
@@ -375,13 +747,92 @@ private:
         return output.str();
     }
 
+    /// Encodes one committed reference with enough provenance to explain an address-table or string candidate.
+    /// @param reference Source-to-destination relation selected by the configured trace target.
+    /// @return Bounded JSON fields describing endpoints, classification, provenance, and optional edge metadata.
+    [[nodiscard]] static nlohmann::json reference_trace_json(const Reference& reference) {
+        nlohmann::json encoded{
+            {"source", address_text(reference.source)},
+            {"target", address_text(reference.target)},
+            {"kind", std::string{trace_reference_kind_label(reference.kind)}},
+            {"access", std::string{trace_reference_access_label(reference.access)}},
+            {"analysis_source", reference.analysis_source},
+            {"added_sequence", reference.reference_added_sequence},
+            {"flow_override", std::string{trace_flow_override_label(reference.flow_override)}},
+        };
+        if (reference.operand_index) {
+            encoded["operand_index"] = *reference.operand_index;
+        }
+        if (reference.stack_offset) {
+            encoded["stack_offset"] = *reference.stack_offset;
+        }
+        if (reference.fallthrough) {
+            encoded["fallthrough"] = address_text(*reference.fallthrough);
+        }
+        if (reference.flow_original_kind) {
+            encoded["original_kind"] = std::string{trace_reference_kind_label(*reference.flow_original_kind)};
+        }
+        if (reference.flow_original_fallthrough) {
+            encoded["original_fallthrough"] = address_text(*reference.flow_original_fallthrough);
+        }
+        return encoded;
+    }
+
+    /// Finds the Listing data CodeUnit covering a diagnostic address and describes it without copying its content.
+    /// @param context Analysis state whose ordered data map contains native Listing data objects.
+    /// @param address Exact address whose owning CodeUnit is requested; it may be an interior byte.
+    /// @return Bounded datatype and ownership metadata, or no value when the byte is not covered by data.
+    [[nodiscard]] static std::optional<nlohmann::json> data_object_trace_json(const AnalysisContext& context,
+                                                                               Address address) {
+        auto item = context.data().upper_bound(address);
+        if (item == context.data().begin()) {
+            return std::nullopt;
+        }
+        --item;
+        const DataObject& object = item->second;
+        const Address length = static_cast<Address>(object.size);
+        if (length == 0U || length - 1U > std::numeric_limits<Address>::max() - object.address ||
+            address > object.address + length - 1U) {
+            return std::nullopt;
+        }
+        nlohmann::json encoded{{"start", address_text(object.address)},
+                              {"size", object.size},
+                              {"type", object.type},
+                              {"read_only", object.read_only},
+                              {"alignment", object.alignment},
+                              {"string_data", object.string_data},
+                              {"character_width", object.character_width}};
+        if (object.referenced_address) {
+            encoded["referenced_address"] = address_text(*object.referenced_address);
+        }
+        return encoded;
+    }
+
     /// Returns a stable name for function mutation events stored in the progress JSON.
     /// @param kind Event kind emitted by AnalysisContext.
     /// @return Function event name, or unknown when the event is outside the function lifecycle.
     [[nodiscard]] static std::string_view event_kind_name(EventKind kind) noexcept {
         switch (kind) {
+            case EventKind::memory_added: return "memory_added";
+            case EventKind::external_added: return "external_added";
+            case EventKind::external_changed: return "external_changed";
+            case EventKind::external_entry_added: return "external_entry_added";
+            case EventKind::code_added: return "code_added";
+            case EventKind::data_added: return "data_added";
+            case EventKind::data_archive_added: return "data_archive_added";
+            case EventKind::address_table_added: return "address_table_added";
+            case EventKind::embedded_media_added: return "embedded_media_added";
+            case EventKind::symbol_added: return "symbol_added";
+            case EventKind::pdb_symbol_added: return "pdb_symbol_added";
+            case EventKind::pdb_type_added: return "pdb_type_added";
+            case EventKind::reference_added: return "reference_added";
             case EventKind::function_added: return "function_added";
             case EventKind::function_changed: return "function_changed";
+            case EventKind::function_body_changed: return "function_body_changed";
+            case EventKind::function_modifier_changed: return "function_modifier_changed";
+            case EventKind::flow_changed: return "flow_changed";
+            case EventKind::constant_added: return "constant_added";
+            case EventKind::function_name_changed: return "function_name_changed";
             default: return "other";
         }
     }
@@ -406,11 +857,7 @@ private:
     /// @return Named artifact cardinalities for the progress file and dashboard.
     [[nodiscard]] static std::map<std::string, std::size_t, std::less<>>
     collect_artifact_counts(const AnalysisContext& context) {
-        std::size_t stack_variables{};
-        for (const auto& [entry, function] : context.functions()) {
-            static_cast<void>(entry);
-            stack_variables += function.stack_variables.size();
-        }
+        const auto& statistics = context.artifact_statistics();
         return {
             {"instructions", context.instructions().size()},
             {"functions", context.functions().size()},
@@ -418,7 +865,7 @@ private:
             {"data_items", context.data().size()},
             {"strings", context.strings().size()},
             {"symbols", context.symbols().size()},
-            {"stack_variables", stack_variables},
+            {"stack_variables", statistics.stack_variables},
             {"constants", context.constant_facts().size()},
             {"bookmarks", context.bookmarks().size()},
             {"address_tables", context.address_tables().size()},
@@ -505,7 +952,10 @@ private:
         const auto counts = oracle.progress_counts();
         oracle_exact_count_ = counts[0];
         oracle_provisional_count_ = counts[1];
+        // OracleIndex orders these cached counts as exact, provisional, body mismatch, then unseen.
         oracle_body_mismatch_count_ = counts[2];
+        oracle_no_return_mismatch_count_ = oracle.no_return_mismatch_count();
+        oracle_call_fixup_mismatch_count_ = oracle.call_fixup_mismatch_count();
         oracle_missing_count_ = counts[3];
     }
 
@@ -535,6 +985,32 @@ private:
         append_history_locked(progress_history_, std::move(event));
     }
 
+    /// Remembers one unique trace state while ignoring the callback sequence that changes on identical replays.
+    /// @param phase Address-scoped trace snapshot emitted by an analyzer.
+    /// @return True for a new state; false when an identical state was already retained this pass.
+    bool remember_trace_checkpoint_locked(std::string_view phase) {
+        std::string key{phase};
+        constexpr std::string_view sequence_marker{"callback-seq="};
+        const auto sequence_position = key.find(sequence_marker);
+        if (sequence_position != std::string::npos) {
+            const auto value_start = sequence_position + sequence_marker.size();
+            const auto value_end = key.find(' ', value_start);
+            const auto end = value_end == std::string::npos ? key.size() : value_end;
+            key.replace(sequence_position, end - sequence_position, "callback-seq=*");
+        }
+        if (trace_checkpoint_keys_.contains(key)) {
+            return false;
+        }
+        constexpr std::size_t maximum_trace_checkpoint_keys = 5000U;
+        if (trace_checkpoint_key_order_.size() >= maximum_trace_checkpoint_keys) {
+            trace_checkpoint_keys_.erase(trace_checkpoint_key_order_.front());
+            trace_checkpoint_key_order_.pop_front();
+        }
+        trace_checkpoint_key_order_.push_back(key);
+        trace_checkpoint_keys_.insert(std::move(key));
+        return true;
+    }
+
     /// Adds one structured event to bounded history while counting discarded oldest entries.
     /// @param history JSON history collection to update.
     /// @param item Complete JSON object retained for the next progress-file serialization.
@@ -561,107 +1037,68 @@ private:
     /// @param urgent True when an oracle mismatch exceeded its allowance and must be visible immediately.
     void write_progress_throttled_locked(bool urgent) noexcept {
         const auto now = std::chrono::steady_clock::now();
-        // The renderer and periodic JSON refresh both target 1 Hz, so sub-second full-history rewrites only compete
-        // with the analyzer without making the visible progress meaningfully fresher.
-        constexpr auto minimum_interval = std::chrono::seconds{1};
+        // Full-history JSON snapshots are limited to five seconds while the dashboard remains responsive at 1 Hz.
+        // Error-budget failures still bypass the interval so an urgent stop is recorded immediately.
+        constexpr auto minimum_interval = std::chrono::seconds{5};
         if (urgent || !has_written_progress_ || now - last_progress_write_ >= minimum_interval) {
             write_progress_locked();
         }
     }
 
-    /// Writes a compact failed benchmark summary from the latest synchronized monitor checkpoint.
-    /// @remarks The watchdog calls this only when analysis ignores cancellation. It reads monitor-owned snapshots,
-    /// omits artifact payloads, and marks the pass incomplete before the process is forcefully stopped.
-    void write_forced_timeout_summary_locked() {
+    /// Writes a compact failed benchmark summary without touching monitor state owned by the analysis thread.
+    /// @param diagnostic Human-readable timeout reason also stored in the error list.
+    /// @remarks The in-progress JSON snapshot still contains detailed counts and timing as of its last checkpoint.
+    /// This summary intentionally uses null for live values that cannot be read safely during forced termination.
+    void write_forced_timeout_summary(std::string_view diagnostic) const {
         const auto parent = summary_path_.parent_path();
         if (!parent.empty()) {
             std::filesystem::create_directories(parent);
         }
-        nlohmann::json artifacts = nlohmann::json::object();
-        for (const auto& [name, count] : artifact_counts_) {
-            artifacts[name] = count;
-        }
-        nlohmann::json diagnostics = nlohmann::json::array();
-        for (const auto& [category, message] : errors_) {
-            diagnostics.push_back({{"category", category}, {"message", message}});
-        }
-        nlohmann::json executed_analyzers = nlohmann::json::array();
-        nlohmann::json analyzer_averages = nlohmann::json::array();
-        for (const auto& analyzer : analyzer_rows_) {
-            if (analyzer.invocation_count != 0U) {
-                executed_analyzers.push_back(analyzer.name);
-            }
-            const double average_microseconds = analyzer.invocation_count == 0U
-                                                    ? 0.0
-                                                    : static_cast<double>(analyzer.elapsed_microseconds) /
-                                                          analyzer.invocation_count;
-            analyzer_averages.push_back({
-                {"id", analyzer.id},
-                {"average_microseconds", average_microseconds},
-                {"average_milliseconds", average_microseconds / 1000.0},
-                {"measurement_count", analyzer.invocation_count},
-                {"per_run", nlohmann::json::array({{{"run", run_index_},
-                                                     {"elapsed_microseconds", analyzer.elapsed_microseconds},
-                                                     {"elapsed_milliseconds",
-                                                      static_cast<double>(analyzer.elapsed_microseconds) / 1000.0}}})},
-            });
-        }
-        nlohmann::json analyzer_work = nullptr;
-        if (analyzer_work_progress_) {
-            const auto& work = *analyzer_work_progress_;
-            analyzer_work = {
-                {"analyzer", work.analyzer},
-                {"phase", work.phase},
-                {"completed", work.completed},
-                {"total", work.total},
-                {"instructions_examined", work.instructions_examined},
-                {"references_examined", work.references_examined},
-                {"functions_examined", work.functions_examined},
-            };
-        }
-        nlohmann::json disassembly_work = nullptr;
-        if (disassembly_progress_) {
-            const auto& work = *disassembly_progress_;
-            disassembly_work = {
-                {"seeds_completed", work.seeds_completed},
-                {"seed_count", work.seed_count},
-                {"reused_seed_flows", work.reused_seed_flows},
-                {"seeds_with_new_instructions", work.seeds_with_new_instructions},
-                {"current_seed", address_text(work.current_seed)},
-                {"flow_addresses_examined", work.addresses_examined},
-                {"current_seed_flow_addresses_examined", work.current_seed_addresses_examined},
-                {"current_seed_instructions_decoded", work.current_seed_instructions_decoded},
-                {"pending_worklist_addresses", work.pending_addresses},
-            };
-        }
+        const auto bounded_elapsed = analysis_time_limit_ +
+                                     analysis_result_finalization_grace_duration +
+                                     analysis_cancellation_grace_duration;
+        const nlohmann::json diagnostics = nlohmann::json::array({
+            {{"category", "timeout"}, {"message", diagnostic}},
+        });
         const nlohmann::json oracle_summary{
             {"enabled", oracle_enabled_},
-            {"expected_functions", oracle_expected_count_},
+            {"expected_functions", nullptr},
             {"allowed_errors", oracle_allowed_errors_},
-            {"errors_detected", oracle_error_count_},
+            {"errors_detected", nullptr},
             {"require_all_functions", oracle_required_},
-            {"exact_functions", oracle_exact_count_},
-            {"provisional_functions", oracle_provisional_count_},
-            {"body_mismatch_functions", oracle_body_mismatch_count_},
-            {"missing_or_pending_functions", oracle_missing_count_},
+            {"exact_functions", nullptr},
+            {"provisional_functions", nullptr},
+            {"body_mismatch_functions", nullptr},
+            {"no_return_mismatch_functions", nullptr},
+            {"call_fixup_mismatch_functions", nullptr},
+            {"missing_or_pending_functions", nullptr},
+        };
+        const nlohmann::json strings_oracle_summary{
+            {"enabled", !strings_oracle_path_.empty()},
+            {"oracle_path", strings_oracle_path_.empty() ? nlohmann::json(nullptr)
+                                                          : nlohmann::json(strings_oracle_path_)},
+            {"comparison_complete", false},
+            {"exact", false},
+            {"mismatch_count", nullptr},
         };
         const nlohmann::json run{
             {"run", run_index_},
             {"status", "failed"},
             {"started_at_utc", run_started_at_utc_},
-            {"elapsed_milliseconds", elapsed_milliseconds_},
-            {"analysis_time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+            {"elapsed_milliseconds", bounded_elapsed.count()},
+            {"analysis_time_limit_milliseconds", analysis_time_limit_.count()},
             {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
             {"timed_out", true},
             {"analysis_completed", false},
             {"cancelled", true},
-            {"executed_analyzer_count", executed_analyzers.size()},
-            {"executed_analyzers", executed_analyzers},
-            {"artifacts", artifacts},
+            {"executed_analyzer_count", nullptr},
+            {"executed_analyzers", nlohmann::json::array()},
+            {"artifacts", nullptr},
             {"oracle", oracle_summary},
-            {"disassembly_work", std::move(disassembly_work)},
-            {"analyzer_work", std::move(analyzer_work)},
-            {"analyzers", analyzer_rows_json()},
+            {"strings_oracle", strings_oracle_summary},
+            {"disassembly_work", nullptr},
+            {"analyzer_work", nullptr},
+            {"analyzers", nlohmann::json::array()},
             {"errors", diagnostics},
         };
         const nlohmann::json summary{
@@ -669,7 +1106,7 @@ private:
             {"status", "failed"},
             {"started_at_utc", run_started_at_utc_},
             {"finished_at_utc", timestamp_utc()},
-            {"elapsed_milliseconds", elapsed_milliseconds_},
+            {"elapsed_milliseconds", bounded_elapsed.count()},
             {"target_executable", target_path_},
             {"configuration", configuration_path_},
             {"profile", profile_name_},
@@ -682,20 +1119,22 @@ private:
             {"repeat_count_requested", run_count_},
             {"completed_run_count", 1U},
             {"analysis_limits", {
-                {"maximum_analysis_time_milliseconds", maximum_analysis_pass_duration.count()},
+                {"maximum_analysis_time_milliseconds", analysis_time_limit_.count()},
+                {"result_finalization_grace_milliseconds", analysis_result_finalization_grace_duration.count()},
                 {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
                 {"maximum_disassembly_instructions", maximum_disassembly_instructions_},
                 {"maximum_events", maximum_events_},
             }},
             {"runs", nlohmann::json::array({run})},
-            {"analyzer_averages", std::move(analyzer_averages)},
-            {"average_artifact_counts", std::move(artifacts)},
+            {"analyzer_averages", nlohmann::json::array()},
+            {"average_artifact_counts", nlohmann::json::object()},
+            {"strings_oracle", strings_oracle_summary},
         };
         std::ofstream output(summary_path_, std::ios::binary | std::ios::trunc);
         if (!output) {
             throw std::runtime_error("Could not write timeout summary JSON.");
         }
-        output << summary.dump(2) << '\n';
+        output << summary.dump(0) << '\n';
         if (!output) {
             throw std::runtime_error("Timeout summary JSON write was incomplete.");
         }
@@ -720,6 +1159,10 @@ private:
             for (const auto& event : function_event_history_) {
                 function_events.push_back(event);
             }
+            nlohmann::json trace_events = nlohmann::json::array();
+            for (const auto& event : trace_event_history_) {
+                trace_events.push_back(event);
+            }
             nlohmann::json errors = nlohmann::json::array();
             for (const auto& [category, message] : errors_) {
                 errors.push_back({{"category", category}, {"message", message}});
@@ -735,6 +1178,7 @@ private:
                     {"instructions_examined", work.instructions_examined},
                     {"references_examined", work.references_examined},
                     {"functions_examined", work.functions_examined},
+                    {"is_final", work.is_final},
                 };
             } else if (disassembly_progress_) {
                 const auto& work = *disassembly_progress_;
@@ -753,7 +1197,8 @@ private:
                     {"instructions_in_context", instruction_count == artifact_counts_.end()
                                                         ? 0U
                                                         : instruction_count->second},
-                    {"time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+                    {"time_limit_milliseconds", analysis_time_limit_.count()},
+                    {"result_finalization_grace_milliseconds", analysis_result_finalization_grace_duration.count()},
                     {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
                 };
             }
@@ -769,9 +1214,11 @@ private:
                 {"stage", stage_},
                 {"message", message_},
                 {"elapsed_milliseconds", elapsed_milliseconds_},
-                {"analysis_time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+                {"analysis_time_limit_milliseconds", analysis_time_limit_.count()},
+                {"result_finalization_grace_milliseconds", analysis_result_finalization_grace_duration.count()},
                 {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
                 {"active_work", std::move(active_work)},
+                {"analyzer_phase_cache", analyzer_phase_cache_},
                 {"artifacts", std::move(artifacts)},
                 {"analyzers", analyzer_rows_json()},
                 {"oracle", {
@@ -781,14 +1228,18 @@ private:
                     {"exact_functions", oracle_exact_count_},
                     {"provisional_functions", oracle_provisional_count_},
                     {"body_mismatch_functions", oracle_body_mismatch_count_},
+                    {"no_return_mismatch_functions", oracle_no_return_mismatch_count_},
+                    {"call_fixup_mismatch_functions", oracle_call_fixup_mismatch_count_},
                     {"missing_or_pending_functions", oracle_missing_count_},
                     {"errors_detected", oracle_error_count_},
                     {"allowed_errors", oracle_allowed_errors_},
                     {"require_all_functions", oracle_required_},
                 }},
+                {"strings_oracle", strings_oracle_summary_},
                 {"errors", std::move(errors)},
                 {"progress_history", std::move(progress_events)},
                 {"function_event_history", std::move(function_events)},
+                {"trace_events", std::move(trace_events)},
                 {"dropped_history_event_count", dropped_history_count_},
             };
             // Keep the temporary beside the destination so replacement stays on one volume and readers see a whole
@@ -803,7 +1254,7 @@ private:
                 }
                 return;
             }
-            output << document.dump(2) << '\n';
+            output << document.dump(0) << '\n';
             output.flush();
             if (!output) {
                 if (!progress_write_failed_) {
@@ -850,17 +1301,25 @@ private:
         }
         if (!interactive_console_) {
             std::cout << "[run " << run_index_ << '/' << run_count_ << "] " << stage_ << " | " << message_
-                      << " | " << format_duration(elapsed_milliseconds_) << '\n';
+                      << " | " << format_duration(elapsed_milliseconds_);
+            if (analyzer_phase_cache_.value("enabled", false)) {
+                std::cout << " | cache " << analyzer_phase_cache_.value("state", std::string{"active"})
+                          << " / " << analyzer_phase_cache_.value("cacheable_invocation_count", 0U) << " calls";
+            }
+            std::cout << '\n';
             std::cout.flush();
             return;
         }
 
         // ANSI clear-and-home keeps the dashboard in one terminal viewport instead of appending noisy log lines.
-        std::cout << "\x1b[2J\x1b[H";
+        std::cout << "\x1b[0J\x1b[H";
         std::cout << "╭─ RECODE ANALYZER LAB ─────────────────────────────────────────────────────────╮\n";
         std::cout << "│ Pass " << run_index_ << '/' << run_count_ << "   " << std::left << std::setw(12) << status_
                   << "   elapsed " << format_duration(elapsed_milliseconds_) << " / "
-                  << format_duration(static_cast<std::uint64_t>(maximum_analysis_pass_duration.count())) << '\n';
+                  << (analysis_time_limit_ == std::chrono::milliseconds::zero()
+                          ? std::string{"unbounded"}
+                          : format_duration(static_cast<std::uint64_t>(analysis_time_limit_.count())))
+                  << '\n';
         std::cout << "│ Profile: " << profile_name_ << '\n';
         std::cout << "│ Target:  " << target_path_ << '\n';
         std::cout << "├──────────────────────────────────────────────────────────────────────────────┤\n";
@@ -879,7 +1338,7 @@ private:
         std::cout << "│ Stage: " << message_ << '\n';
         std::cout << "├─ ENTITY COUNTS ──────────────────────────────────────────────────────────────┤\n";
         print_artifact_line("instructions", "functions", "references", "data_items");
-        print_artifact_line("strings", "symbols", "stack_variables");
+        print_artifact_line("strings", "symbols", "stack_variables", "constants");
         if (disassembly_progress_) {
             const auto& work = *disassembly_progress_;
             std::cout << "│ DISASSEMBLY  seeds " << work.seeds_completed << '/' << work.seed_count
@@ -937,13 +1396,40 @@ private:
         if (oracle_enabled_) {
             std::cout << "├─ ORACLE ─────────────────────────────────────────────────────────────────────┤\n";
             std::cout << "│ exact " << oracle_exact_count_ << "   provisional " << oracle_provisional_count_
-                      << "   body drift " << oracle_body_mismatch_count_ << "   missing " << oracle_missing_count_
+                      << "   body drift " << oracle_body_mismatch_count_
+                      << "   no-return drift " << oracle_no_return_mismatch_count_
+                      << "   call-fixup drift " << oracle_call_fixup_mismatch_count_
+                      << "   missing " << oracle_missing_count_
                       << "   errors " << oracle_error_count_ << '/'
                       // The sentinel means unlimited, so avoid wrapping its raw integer in the dashboard.
                       << (oracle_allowed_errors_ == std::numeric_limits<std::size_t>::max()
                               ? "unlimited"
                               : std::to_string(oracle_allowed_errors_))
                       << " allowed\n";
+        }
+        if (!strings_oracle_path_.empty()) {
+            if (strings_oracle_summary_.is_object()) {
+                const auto expected = strings_oracle_summary_.value("expected_delta_count", 0U);
+                const auto matched = strings_oracle_summary_.value("matched_added_or_changed_strings", 0U);
+                const auto mismatches = strings_oracle_summary_.value("mismatch_count", 0U);
+                std::cout << "│ STRING ORACLE " << matched << '/' << expected << " matched   " << mismatches
+                          << " mismatches   "
+                          << (strings_oracle_summary_.value("comparison_complete", false) ? "complete" : "live")
+                          << '\n';
+                const auto final_inventory =
+                    strings_oracle_summary_.value("final_inventory", nlohmann::json::object());
+                if (final_inventory.value("comparison_complete", false)) {
+                    std::cout << "  FINAL STRINGS: native "
+                              << final_inventory.value("native_defined_strings", 0U) << " / Ghidra "
+                              << final_inventory.value("ghidra_defined_strings", 0U) << "; analyzer mismatches "
+                              << final_inventory.value("analyzer_output_mismatch_count", 0U) << "; baseline differences "
+                              << final_inventory.value("baseline_mismatch_count", 0U) << '\n';
+                } else {
+                    std::cout << "  FINAL STRINGS: inventory reconciliation pending\n";
+                }
+            } else {
+                std::cout << "│ STRING ORACLE loading inventory\n";
+            }
         }
         std::cout << "├──────────────────────────────────────────────────────────────────────────────┤\n";
         if (!errors_.empty()) {
@@ -1003,7 +1489,7 @@ private:
                 if (dashboard_enabled_) {
                     render_locked();
                 }
-                if (std::chrono::steady_clock::now() - last_progress_write_ >= std::chrono::seconds{1}) {
+                if (std::chrono::steady_clock::now() - last_progress_write_ >= std::chrono::seconds{5}) {
                     write_progress_locked();
                 }
             }
@@ -1030,6 +1516,8 @@ private:
     std::string profile_name_;
     /// Oracle path, or an empty string when verification is disabled.
     std::string oracle_path_;
+    /// Ghidra string inventory path, or an empty string when entity comparison is disabled.
+    std::string strings_oracle_path_;
     /// Latest analyzer rows reported by the manager.
     std::vector<AnalyzerProgressEntry> analyzer_rows_;
     /// Start time of each analyzer callback batch currently active in the scheduler.
@@ -1044,12 +1532,25 @@ private:
     std::map<std::string, std::size_t, std::less<>> artifact_counts_;
     /// Structured stage history, capped so repeated analyzer updates stay bounded without reparsing JSON text.
     std::deque<nlohmann::json> progress_history_;
+    /// Unique address-scoped trace states retained for the current pass; the key FIFO bounds memory at 5,000 items.
+    std::unordered_set<std::string> trace_checkpoint_keys_;
+    std::deque<std::string> trace_checkpoint_key_order_;
     /// Structured function-added/function-changed audit events retained for the live progress report.
     std::deque<nlohmann::json> function_event_history_;
+    /// Structured instruction/function mutations for only user-selected diagnostic addresses.
+    std::deque<nlohmann::json> trace_event_history_;
     /// Entries with a live body candidate, used to record when later analyzer mutations repair it.
     std::set<Address> live_body_candidate_entries_;
+    /// Entries with a live no-return candidate, used to record later callback resolution in bounded history.
+    std::set<Address> live_no_return_candidate_entries_;
+    /// Entries with a live call-fixup candidate, used to record later callback resolution in bounded history.
+    std::set<Address> live_call_fixup_candidate_entries_;
     /// Categorized diagnostics written to the progress JSON and dashboard.
     std::vector<std::pair<std::string, std::string>> errors_;
+    /// Latest bounded per-address string comparison summary for live progress and timeout reporting.
+    nlohmann::json strings_oracle_summary_{nullptr};
+    /// Current phase-cache status, key, skipped callback count, and serialization timings.
+    nlohmann::json analyzer_phase_cache_{{"enabled", false}, {"state", "disabled"}};
     /// Current user-facing stage message.
     std::string message_{"Preparing analysis"};
     /// Stable stage key from the most recent progress update.
@@ -1080,6 +1581,10 @@ private:
     std::size_t oracle_provisional_count_{};
     /// Oracle entries whose current body differs but may still be repaired before the pass ends.
     std::size_t oracle_body_mismatch_count_{};
+    /// Oracle-backed functions whose native no-return property currently differs from the oracle.
+    std::size_t oracle_no_return_mismatch_count_{};
+    /// Oracle-backed functions whose native compiler-spec call-fixup currently differs from the oracle.
+    std::size_t oracle_call_fixup_mismatch_count_{};
     /// Oracle entries not yet seen in the current context.
     std::size_t oracle_missing_count_{};
     /// Mismatch count retained by the active OracleIndex.
@@ -1090,6 +1595,8 @@ private:
     std::size_t dropped_history_count_{};
     /// Per-pass allowed oracle mismatch count.
     std::size_t oracle_allowed_errors_{};
+    /// Active per-pass deadline; zero means the watchdog is disabled for this run.
+    std::chrono::milliseconds analysis_time_limit_{};
     /// Instruction cap copied for a self-contained forced-timeout summary.
     std::uint64_t maximum_disassembly_instructions_{};
     /// Manager event cap copied for a self-contained forced-timeout summary.

@@ -59,6 +59,15 @@
                                             "default":  "summary.json",
                                             "description":  "Path to the final per-pass and averaged summary JSON."
                                         },
+                       "trace_addresses":  {
+                                                 "type":  "array",
+                                                 "uniqueItems":  true,
+                                                 "items":  {
+                                                               "type":  "string",
+                                                               "pattern":  "^(0[xX])?[0-9a-fA-F]{1,16}$"
+                                                           },
+                                                 "description":  "Optional hexadecimal addresses whose code/function mutations are recorded in trace_events; reference_added events are also selected when one of their destination addresses matches this list. Selected reference events include bounded incoming and outgoing reference samples."
+                                             },
                        "analyzers":  {
                                          "oneOf":  [
                                                        {
@@ -84,9 +93,9 @@
                                                                                       "external_entry_references",
                                                                                       "function_id",
                                                                                       "function_start_search",
+                                                                                      "function_start_pre_search",
                                                                                       "function_start_after_code",
                                                                                       "function_start_after_data",
-                                                                                      "non_returning_functions",
                                                                                       "non_returning_functions_known",
                                                                                       "non_returning_functions_discovered",
                                                                                       "pdb_msdia",
@@ -179,6 +188,10 @@
                                                                                                             "type":  "boolean",
                                                                                                             "description":  "Whether Function Start Search is enabled for the analysis."
                                                                                                         },
+                                                                              "function_start_pre_search":  {
+                                                                                                                 "type":  "boolean",
+                                                                                                                 "description":  "Whether the separately selectable Function Start Pre Search analyzer is enabled."
+                                                                                                             },
                                                                               "function_start_after_code":  {
                                                                                                                 "type":  "boolean",
                                                                                                                 "description":  "Whether Function Start After Code is enabled for the analysis."
@@ -187,10 +200,6 @@
                                                                                                                 "type":  "boolean",
                                                                                                                 "description":  "Whether Function Start After Data is enabled for the analysis."
                                                                                                             },
-                                                                              "non_returning_functions":  {
-                                                                                                              "type":  "boolean",
-                                                                                                              "description":  "Whether Non Returning Functions is enabled for the analysis."
-                                                                                                          },
                                                                               "non_returning_functions_known":  {
                                                                                                                     "type":  "boolean",
                                                                                                                     "description":  "Whether Non Returning Functions Known is enabled for the analysis."
@@ -256,8 +265,20 @@
                                                                                        "title":  "Respect Execute Flag",
                                                                                        "default":  true,
                                                                                        "type":  "boolean",
-                                                                                       "description":  "Boolean AnalysisOptions setting for Respect Execute Flag. true enables this setting; false disables it."
+                                                                                       "description":  "EntryPointAnalyzer option controlling executable-memory validation for suspect and delayed entry seeds."
                                                                                    },
+                                                          "restrict_disassembly_to_execute_memory":  {
+                                                                                                          "title":  "Restrict Disassembly to Execute Memory",
+                                                                                                          "default":  false,
+                                                                                                          "type":  "boolean",
+                                                                                                          "description":  "Program Disassembler option. When true, decoded instruction flow is limited to executable regions; Ghidra defaults this to false."
+                                                                                                      },
+                                                          "retain_decoded_pcode":  {
+                                                                                         "title":  "Retain Decoded P-code",
+                                                                                         "default":  true,
+                                                                                         "type":  "boolean",
+                                                                                         "description":  "Keep each instruction's full p-code in the listing. Set false only for memory-bounded CLI profiles whose selected analyzers support on-demand decoding; Reference and thunk checks do."
+                                                                                     },
                                                           "disassemble_entry_points":  {
                                                                                            "title":  "Disassemble Entry Points",
                                                                                            "default":  true,
@@ -270,6 +291,12 @@
                                                                                         "type":  "boolean",
                                                                                         "description":  "Boolean AnalysisOptions setting for Function Start Search. true enables this setting; false disables it."
                                                                                     },
+                                                          "function_start_pre_search":  {
+                                                                                           "title":  "Function Start Pre Search",
+                                                                                           "default":  true,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "Separately controls Ghidra's pre-disassembly byte-pattern scan. Set false when the oracle selection omits Function Start Pre Search."
+                                                                                       },
                                                           "function_start_after_code":  {
                                                                                             "title":  "Function Start After Code",
                                                                                             "default":  false,
@@ -294,6 +321,36 @@
                                                                             "type":  "boolean",
                                                                             "description":  "Boolean AnalysisOptions setting for Reference. true enables this setting; false disables it."
                                                                         },
+                                                          "reference_ascii_strings":  {
+                                                                                           "title":  "Reference ASCII Strings",
+                                                                                           "default":  true,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "OperandReferenceAnalyzer option for creating ASCII string data at instruction-reference targets; independent from the standalone ASCII Strings analyzer."
+                                                                                       },
+                                                          "reference_unicode_strings":  {
+                                                                                             "title":  "Reference Unicode Strings",
+                                                                                             "default":  true,
+                                                                                             "type":  "boolean",
+                                                                                             "description":  "OperandReferenceAnalyzer option for creating Unicode string data at instruction-reference targets; independent from the standalone ASCII Strings analyzer."
+                                                                                         },
+                                                          "reference_pointer_references":  {
+                                                                                                 "title":  "Reference Pointer References",
+                                                                                                 "default":  true,
+                                                                                                 "type":  "boolean",
+                                                                                                 "description":  "Ghidra Reference option for creating pointer data at referenced pointer cells; independent from the separate Data Reference analyzer."
+                                                                                             },
+                                                          "reference_relocation_guide":  {
+                                                                                              "title":  "Reference Relocation Guide",
+                                                                                              "default":  true,
+                                                                                              "type":  "boolean",
+                                                                                              "description":  "When enabled, restricts pointer creation to PE relocation cells if the image contains relocations, matching Ghidra's Reference option."
+                                                                                          },
+                                                          "reference_align_strings":  {
+                                                                                          "title":  "Reference Align Strings",
+                                                                                          "default":  false,
+                                                                                          "type":  "boolean",
+                                                                                          "description":  "Ghidra Reference option to align ASCII string extents to processor alignment; defaults to false."
+                                                                                      },
                                                           "data_reference":  {
                                                                                  "title":  "Data Reference",
                                                                                  "default":  true,
@@ -319,10 +376,10 @@
                                                                                        "description":  "Boolean AnalysisOptions setting for Constant Propagation. true enables this setting; false disables it."
                                                                                    },
                                                           "non_returning_functions":  {
-                                                                                          "title":  "Non Returning Functions",
+                                                                                          "title":  "Non-Returning Analysis Gate",
                                                                                           "default":  true,
                                                                                           "type":  "boolean",
-                                                                                          "description":  "Boolean AnalysisOptions setting for Non Returning Functions. true enables this setting; false disables it."
+                                                                                          "description":  "Compatibility gate shared by the Known and Discovered phases. Leave enabled when selecting either split analyzer."
                                                                                       },
                                                           "known_non_returning_functions":  {
                                                                                                 "title":  "Known Non Returning Functions",
@@ -336,6 +393,12 @@
                                                                                                      "type":  "boolean",
                                                                                                      "description":  "Boolean AnalysisOptions setting for Discovered Non Returning Functions. true enables this setting; false disables it."
                                                                                                  },
+                                                          "non_returning_repair_flow_damage":  {
+                                                                                                   "title":  "Repair Flow Damage",
+                                                                                                   "default":  true,
+                                                                                                   "type":  "boolean",
+                                                                                                   "description":  "Mirrors Ghidra's Discovered no-return Repair Flow Damage option. When enabled, repairs caller flow and removes default-source PE provider functions invalidated by newly non-returning paths."
+                                                                                               },
                                                           "create_analysis_bookmarks":  {
                                                                                             "title":  "Create Analysis Bookmarks",
                                                                                             "default":  true,
@@ -360,6 +423,12 @@
                                                                                      "type":  "boolean",
                                                                                      "description":  "Boolean AnalysisOptions setting for Create Only Thunks. true enables this setting; false disables it."
                                                                                  },
+                                                          "create_thunks_early":  {
+                                                                                      "title":  "Create Thunks Early",
+                                                                                      "default":  true,
+                                                                                      "type":  "boolean",
+                                                                                      "description":  "Runs Ghidra's priority-202 thunk-only pass before ordinary Subroutine References."
+                                                                                  },
                                                           "create_stack_parameters":  {
                                                                                           "title":  "Create Stack Parameters",
                                                                                           "default":  false,
@@ -374,6 +443,14 @@
                                                                                        "maximum":  4294967295,
                                                                                        "description":  "Non-negative integer value for Non Return Threshold, limited by the corresponding AnalysisOptions storage type."
                                                                                    },
+                                                          "non_returning_evidence_workers":  {
+                                                                                                   "title":  "Non-Returning Evidence Workers",
+                                                                                                   "default":  1,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  1,
+                                                                                                   "maximum":  64,
+                                                                                                   "description":  "Number of workers for the read-only discovered no-return evidence scan. Use 1 for the deterministic serial baseline; values above 1 enable parallel scanning and are capped by hardware concurrency."
+                                                                                               },
                                                           "maximum_disassembly_instructions":  {
                                                                                                    "title":  "Maximum Disassembly Instructions",
                                                                                                    "default":  100000,
@@ -432,6 +509,23 @@
                                                                                        "type":  "boolean",
                                                                                        "description":  "Boolean AnalysisOptions setting for Call Fixup Installer. true enables this setting; false disables it."
                                                                                    },
+                                                          "call_fixup_rules":  {
+                                                                                   "title":  "Call Fixup Rules",
+                                                                                   "default":  [],
+                                                                                   "type":  "array",
+                                                                                   "description":  "Explicit compiler-spec target-to-payload mappings supplied to Call-Fixup Installer.",
+                                                                                   "items":  {
+                                                                                                 "type":  "object",
+                                                                                                 "properties":  {
+                                                                                                                    "target_name":  {"type":  "string", "minLength":  1},
+                                                                                                                    "fixup_name":  {"type":  "string", "minLength":  1},
+                                                                                                                    "no_return":  {"type":  "boolean"},
+                                                                                                                    "fallthrough":  {"type":  "boolean"}
+                                                                                                                },
+                                                                                                 "required":  ["target_name", "fixup_name", "no_return", "fallthrough"],
+                                                                                                 "additionalProperties":  false
+                                                                                             }
+                                                                               },
                                                           "condense_filler_bytes":  {
                                                                                         "title":  "Condense Filler Bytes",
                                                                                         "default":  true,
@@ -488,9 +582,9 @@
                                                                         },
                                                           "pdb_universal":  {
                                                                                 "title":  "Pdb Universal",
-                                                                                "default":  false,
+                                                                                "default":  true,
                                                                                 "type":  "boolean",
-                                                                                "description":  "Boolean AnalysisOptions setting for Pdb Universal. true enables this setting; false disables it."
+                                                                                "description":  "Enables identity-checked PDB loading by default; an empty pdb_path searches for a matching adjacent PDB."
                                                                             },
                                                           "shared_return_calls":  {
                                                                                       "title":  "Shared Return Calls",
@@ -566,6 +660,14 @@
                                                                                       "maximum":  4294967295,
                                                                                       "description":  "Non-negative integer value for Ascii End Alignment, limited by the corresponding AnalysisOptions storage type."
                                                                                   },
+                                                          "reference_minimum_string_length":  {
+                                                                                                   "title":  "Reference Minimum String Length",
+                                                                                                   "default":  5,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  0,
+                                                                                                   "maximum":  4294967295,
+                                                          "description":  "Minimum visible character count for ASCII strings inferred from Reference operands; Ghidra defaults to five. The Unicode probe follows Ghidra's fixed requirement of more than three visible code units."
+                                                                                               },
                                                           "ascii_require_null_termination":  {
                                                                                                  "title":  "Ascii Require Null Termination",
                                                                                                  "default":  true,
@@ -584,6 +686,14 @@
                                                                                                   "type":  "boolean",
                                                                                                   "description":  "Boolean AnalysisOptions setting for Ascii Allow Existing Substrings. true enables this setting; false disables it."
                                                                                               },
+                                                          "reference_pointer_alignment":  {
+                                                                                                 "title":  "Reference Pointer Alignment",
+                                                                                                 "default":  1,
+                                                                                                 "type":  "integer",
+                                                                                                 "minimum":  1,
+                                                                                                 "maximum":  4294967295,
+                                                                                                 "description":  "Positive byte alignment required for pointer values checked by Reference; Ghidra defaults to one and this is separate from Create Address Tables table-start alignment."
+                                                                                             },
                                                           "ascii_search_accessible_memory":  {
                                                                                                  "title":  "Ascii Search Accessible Memory",
                                                                                                  "default":  true,
@@ -678,6 +788,14 @@
                                                                                                  "maximum":  4294967295,
                                                                                                  "description":  "Non-negative integer value for Address Table Maximum Distance, limited by the corresponding AnalysisOptions storage type."
                                                                                              },
+                                                          "address_table_index_workers":  {
+                                                                                               "title":  "Address Table Index Workers",
+                                                                                               "default":  1,
+                                                                                               "type":  "integer",
+                                                                                               "minimum":  1,
+                                                                                               "maximum":  2,
+                                                                                               "description":  "Worker limit for independent read-only reference and listing snapshot indexes. One keeps the serial baseline; two builds those snapshots concurrently before ordered table processing."
+                                                                                           },
                                                           "address_table_create_bookmarks":  {
                                                                                                  "title":  "Address Table Create Bookmarks",
                                                                                                  "default":  true,
@@ -704,7 +822,7 @@
                                                                                           },
                                                           "function_id_minimum_instructions":  {
                                                                                                    "title":  "Function Id Minimum Instructions",
-                                                                                                   "default":  10,
+                                                                                                   "default":  4,
                                                                                                    "type":  "integer",
                                                                                                    "minimum":  0,
                                                                                                    "maximum":  4294967295,
@@ -718,6 +836,18 @@
                                                                                               "maximum":  4294967295,
                                                                                               "description":  "Non-negative integer value for Function Id Maximum Matches, limited by the corresponding AnalysisOptions storage type."
                                                                                           },
+                                                          "function_id_ignore_database_filters":  {
+                                                                                                      "title":  "Function Id Ignore Database Filters",
+                                                                                                      "default":  false,
+                                                                                                      "type":  "boolean",
+                                                                                                      "description":  "Ghidra Function ID option. When true, match libraries without checking their compiler and source-language filters."
+                                                                                                  },
+                                                          "function_id_always_apply_labels":  {
+                                                                                                  "title":  "Function Id Always Apply Labels",
+                                                                                                  "default":  false,
+                                                                                                  "type":  "boolean",
+                                                                                                  "description":  "Ghidra Function ID option. When true, apply FID symbols and bookmarks even when imported or user-defined symbols exist at the function entry."
+                                                                                              },
                                                           "decompiler_timeout_ms":  {
                                                                                         "title":  "Decompiler Timeout Ms",
                                                                                         "default":  30000,
@@ -754,7 +884,7 @@
                                                                            "title":  "Pdb Path",
                                                                            "default":  "",
                                                                            "type":  "string",
-                                                                           "description":  "Filesystem path value for Pdb Path."
+                                                                           "description":  "Optional explicit PDB path. When empty, a file-loaded PE searches its directory by CodeView basename and then executable basename."
                                                                        },
                                                           "pdb_function_rvas":  {
                                                                                     "title":  "Pdb Function Rvas",

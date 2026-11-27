@@ -256,40 +256,6 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 110656
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 80
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "callee.23680.global_memory.1",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
-              "relativeAddress": 110728
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 80
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "callee.23680.global_memory.2",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
               "relativeAddress": 96240
             },
             "steps": []
@@ -302,7 +268,7 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.3",
+          "id": "callee.23680.global_memory.1",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -319,7 +285,7 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.4",
+          "id": "callee.23680.global_memory.2",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -336,7 +302,7 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.5",
+          "id": "callee.23680.global_memory.3",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -402,33 +368,33 @@
           "elementWidth": 4,
           "stride": 4,
           "repeat": {
-            "kind": "configured",
-            "maximumCount": 20
+            "kind": "fixed",
+            "count": 1
           },
           "encoding": "bytes",
           "read": true,
-          "write": false
+          "write": true
         },
         {
           "id": "callee.23680.global_memory.1.cell.0",
           "objectId": "callee.23680.global_memory.1",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
-            "kind": "configured",
-            "maximumCount": 20
+            "kind": "fixed",
+            "count": 1
           },
           "encoding": "bytes",
           "read": true,
-          "write": false
+          "write": true
         },
         {
           "id": "callee.23680.global_memory.2.cell.0",
           "objectId": "callee.23680.global_memory.2",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -440,34 +406,6 @@
         {
           "id": "callee.23680.global_memory.3.cell.0",
           "objectId": "callee.23680.global_memory.3",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": true,
-          "write": true
-        },
-        {
-          "id": "callee.23680.global_memory.4.cell.0",
-          "objectId": "callee.23680.global_memory.4",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": true,
-          "write": true
-        },
-        {
-          "id": "callee.23680.global_memory.5.cell.0",
-          "objectId": "callee.23680.global_memory.5",
           "offset": 0,
           "elementWidth": 1,
           "stride": 1,
@@ -487,6 +425,40 @@
       "phase": "after_call",
       "objects": [
         {
+          "id": "callee.23680.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.23680.enter",
+              "objectId": "callee.23680.global_memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 4
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "callee.23680.global_memory.1",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.23680.enter",
+              "objectId": "callee.23680.global_memory.1"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
           "id": "callee.23680.global_memory.2",
           "base": {
             "root": {
@@ -498,7 +470,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 4
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -515,40 +487,6 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 8
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "callee.23680.global_memory.4",
-          "base": {
-            "root": {
-              "kind": "bound_object",
-              "schemaId": "callee.23680.enter",
-              "objectId": "callee.23680.global_memory.4"
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 8
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "callee.23680.global_memory.5",
-          "base": {
-            "root": {
-              "kind": "bound_object",
-              "schemaId": "callee.23680.enter",
-              "objectId": "callee.23680.global_memory.5"
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
             "bytes": 1
           },
           "alignment": 1,
@@ -558,8 +496,8 @@
       "bindings": [],
       "cells": [
         {
-          "id": "callee.23680.global_memory.2.cell.0",
-          "objectId": "callee.23680.global_memory.2",
+          "id": "callee.23680.global_memory.0.cell.0",
+          "objectId": "callee.23680.global_memory.0",
           "offset": 0,
           "elementWidth": 4,
           "stride": 4,
@@ -572,36 +510,36 @@
           "write": true
         },
         {
+          "id": "callee.23680.global_memory.1.cell.0",
+          "objectId": "callee.23680.global_memory.1",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "callee.23680.global_memory.2.cell.0",
+          "objectId": "callee.23680.global_memory.2",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
           "id": "callee.23680.global_memory.3.cell.0",
           "objectId": "callee.23680.global_memory.3",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": false,
-          "write": true
-        },
-        {
-          "id": "callee.23680.global_memory.4.cell.0",
-          "objectId": "callee.23680.global_memory.4",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": false,
-          "write": true
-        },
-        {
-          "id": "callee.23680.global_memory.5.cell.0",
-          "objectId": "callee.23680.global_memory.5",
           "offset": 0,
           "elementWidth": 1,
           "stride": 1,
@@ -941,40 +879,6 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 110656
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 80
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.3",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
-              "relativeAddress": 110728
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 80
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.4",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
               "relativeAddress": 49632
             },
             "steps": []
@@ -987,7 +891,7 @@
           "onNull": "absent"
         },
         {
-          "id": "target.memory.5",
+          "id": "target.memory.3",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -1004,7 +908,7 @@
           "onNull": "absent"
         },
         {
-          "id": "target.memory.6",
+          "id": "target.memory.4",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -1021,7 +925,7 @@
           "onNull": "absent"
         },
         {
-          "id": "target.memory.7",
+          "id": "target.memory.5",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -1038,7 +942,7 @@
           "onNull": "absent"
         },
         {
-          "id": "target.memory.8",
+          "id": "target.memory.6",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -1055,7 +959,7 @@
           "onNull": "absent"
         },
         {
-          "id": "target.memory.9",
+          "id": "target.memory.7",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -1383,11 +1287,11 @@
           "id": "target.memory.2.cell.0",
           "objectId": "target.memory.2",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
-            "kind": "configured",
-            "maximumCount": 20
+            "kind": "fixed",
+            "count": 1
           },
           "encoding": "bytes",
           "read": true,
@@ -1397,11 +1301,11 @@
           "id": "target.memory.3.cell.0",
           "objectId": "target.memory.3",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
-            "kind": "configured",
-            "maximumCount": 20
+            "kind": "fixed",
+            "count": 1
           },
           "encoding": "bytes",
           "read": true,
@@ -1411,8 +1315,8 @@
           "id": "target.memory.4.cell.0",
           "objectId": "target.memory.4",
           "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
+          "elementWidth": 4,
+          "stride": 4,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1439,8 +1343,8 @@
           "id": "target.memory.6.cell.0",
           "objectId": "target.memory.6",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1452,34 +1356,6 @@
         {
           "id": "target.memory.7.cell.0",
           "objectId": "target.memory.7",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": true,
-          "write": true
-        },
-        {
-          "id": "target.memory.8.cell.0",
-          "objectId": "target.memory.8",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": true,
-          "write": true
-        },
-        {
-          "id": "target.memory.9.cell.0",
-          "objectId": "target.memory.9",
           "offset": 0,
           "elementWidth": 1,
           "stride": 1,
@@ -1544,7 +1420,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 80
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1561,7 +1437,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 80
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1578,7 +1454,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 8
+            "bytes": 4
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1612,7 +1488,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 4
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1624,40 +1500,6 @@
               "kind": "bound_object",
               "schemaId": "target.enter",
               "objectId": "target.memory.7"
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 8
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.8",
-          "base": {
-            "root": {
-              "kind": "bound_object",
-              "schemaId": "target.enter",
-              "objectId": "target.memory.8"
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 8
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.9",
-          "base": {
-            "root": {
-              "kind": "bound_object",
-              "schemaId": "target.enter",
-              "objectId": "target.memory.9"
             },
             "steps": []
           },
@@ -1927,11 +1769,11 @@
           "id": "target.memory.2.cell.0",
           "objectId": "target.memory.2",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
-            "kind": "configured",
-            "maximumCount": 20
+            "kind": "fixed",
+            "count": 1
           },
           "encoding": "bytes",
           "read": false,
@@ -1941,11 +1783,11 @@
           "id": "target.memory.3.cell.0",
           "objectId": "target.memory.3",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
-            "kind": "configured",
-            "maximumCount": 20
+            "kind": "fixed",
+            "count": 1
           },
           "encoding": "bytes",
           "read": false,
@@ -1955,8 +1797,8 @@
           "id": "target.memory.4.cell.0",
           "objectId": "target.memory.4",
           "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
+          "elementWidth": 4,
+          "stride": 4,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1983,8 +1825,8 @@
           "id": "target.memory.6.cell.0",
           "objectId": "target.memory.6",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1996,34 +1838,6 @@
         {
           "id": "target.memory.7.cell.0",
           "objectId": "target.memory.7",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": false,
-          "write": true
-        },
-        {
-          "id": "target.memory.8.cell.0",
-          "objectId": "target.memory.8",
-          "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
-          "repeat": {
-            "kind": "fixed",
-            "count": 1
-          },
-          "encoding": "bytes",
-          "read": false,
-          "write": true
-        },
-        {
-          "id": "target.memory.9.cell.0",
-          "objectId": "target.memory.9",
           "offset": 0,
           "elementWidth": 1,
           "stride": 1,

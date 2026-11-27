@@ -65,13 +65,19 @@
       },
       {
         "id": "target.memory.2",
-        "byteSize": 152,
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.3",
+        "byteSize": 8,
         "alignment": 1,
         "ownership": "arena"
       },
       {
         "id": "target.memory.4",
-        "byteSize": 8,
+        "byteSize": 4,
         "alignment": 1,
         "ownership": "arena"
       },
@@ -83,24 +89,12 @@
       },
       {
         "id": "target.memory.6",
-        "byteSize": 4,
+        "byteSize": 8,
         "alignment": 1,
         "ownership": "arena"
       },
       {
         "id": "target.memory.7",
-        "byteSize": 8,
-        "alignment": 1,
-        "ownership": "arena"
-      },
-      {
-        "id": "target.memory.8",
-        "byteSize": 8,
-        "alignment": 1,
-        "ownership": "arena"
-      },
-      {
-        "id": "target.memory.9",
         "byteSize": 1,
         "alignment": 1,
         "ownership": "arena"
@@ -109,23 +103,23 @@
     "aliases": [
       {
         "id": "callee.11040.enter.callee.11040.global_memory.0",
-        "objectId": "target.memory.4",
+        "objectId": "target.memory.2",
         "offset": 0
       },
       {
         "id": "callee.11040.leave.callee.11040.global_memory.0",
-        "objectId": "target.memory.4",
+        "objectId": "target.memory.2",
         "offset": 0
       },
       {
         "id": "callee.23680.enter.callee.23680.global_memory.0",
-        "objectId": "target.memory.2",
+        "objectId": "target.memory.4",
         "offset": 0
       },
       {
         "id": "callee.23680.enter.callee.23680.global_memory.1",
-        "objectId": "target.memory.2",
-        "offset": 72
+        "objectId": "target.memory.5",
+        "offset": 0
       },
       {
         "id": "callee.23680.enter.callee.23680.global_memory.2",
@@ -138,13 +132,13 @@
         "offset": 0
       },
       {
-        "id": "callee.23680.enter.callee.23680.global_memory.4",
-        "objectId": "target.memory.8",
+        "id": "callee.23680.leave.callee.23680.global_memory.0",
+        "objectId": "target.memory.4",
         "offset": 0
       },
       {
-        "id": "callee.23680.enter.callee.23680.global_memory.5",
-        "objectId": "target.memory.9",
+        "id": "callee.23680.leave.callee.23680.global_memory.1",
+        "objectId": "target.memory.5",
         "offset": 0
       },
       {
@@ -158,23 +152,13 @@
         "offset": 0
       },
       {
-        "id": "callee.23680.leave.callee.23680.global_memory.4",
-        "objectId": "target.memory.8",
-        "offset": 0
-      },
-      {
-        "id": "callee.23680.leave.callee.23680.global_memory.5",
-        "objectId": "target.memory.9",
-        "offset": 0
-      },
-      {
         "id": "callee.46144.enter.callee.46144.global_memory.0",
-        "objectId": "target.memory.5",
+        "objectId": "target.memory.3",
         "offset": 0
       },
       {
         "id": "callee.46144.leave.callee.46144.global_memory.0",
-        "objectId": "target.memory.5",
+        "objectId": "target.memory.3",
         "offset": 0
       },
       {
@@ -214,8 +198,8 @@
       },
       {
         "id": "target.enter.target.memory.3",
-        "objectId": "target.memory.2",
-        "offset": 72
+        "objectId": "target.memory.3",
+        "offset": 0
       },
       {
         "id": "target.enter.target.memory.4",
@@ -238,16 +222,6 @@
         "offset": 0
       },
       {
-        "id": "target.enter.target.memory.8",
-        "objectId": "target.memory.8",
-        "offset": 0
-      },
-      {
-        "id": "target.enter.target.memory.9",
-        "objectId": "target.memory.9",
-        "offset": 0
-      },
-      {
         "id": "target.leave.target.memory.0",
         "objectId": "target.memory.0",
         "offset": 0
@@ -264,8 +238,8 @@
       },
       {
         "id": "target.leave.target.memory.3",
-        "objectId": "target.memory.2",
-        "offset": 72
+        "objectId": "target.memory.3",
+        "offset": 0
       },
       {
         "id": "target.leave.target.memory.4",
@@ -285,16 +259,6 @@
       {
         "id": "target.leave.target.memory.7",
         "objectId": "target.memory.7",
-        "offset": 0
-      },
-      {
-        "id": "target.leave.target.memory.8",
-        "objectId": "target.memory.8",
-        "offset": 0
-      },
-      {
-        "id": "target.leave.target.memory.9",
-        "objectId": "target.memory.9",
         "offset": 0
       }
     ],
@@ -501,20 +465,20 @@
         "id": "target.memory.2.cell.0",
         "objectId": "target.memory.2",
         "offset": 0,
-        "elementWidth": 4,
-        "count": 20,
-        "stride": 4,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
         "encoding": "bytes",
         "read": true,
         "write": true
       },
       {
         "id": "target.memory.3.cell.0",
-        "objectId": "target.memory.2",
-        "offset": 72,
-        "elementWidth": 4,
-        "count": 20,
-        "stride": 4,
+        "objectId": "target.memory.3",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
         "encoding": "bytes",
         "read": true,
         "write": true
@@ -523,9 +487,9 @@
         "id": "target.memory.4.cell.0",
         "objectId": "target.memory.4",
         "offset": 0,
-        "elementWidth": 8,
+        "elementWidth": 4,
         "count": 1,
-        "stride": 8,
+        "stride": 4,
         "encoding": "bytes",
         "read": true,
         "write": true
@@ -545,9 +509,9 @@
         "id": "target.memory.6.cell.0",
         "objectId": "target.memory.6",
         "offset": 0,
-        "elementWidth": 4,
+        "elementWidth": 8,
         "count": 1,
-        "stride": 4,
+        "stride": 8,
         "encoding": "bytes",
         "read": true,
         "write": true
@@ -555,28 +519,6 @@
       {
         "id": "target.memory.7.cell.0",
         "objectId": "target.memory.7",
-        "offset": 0,
-        "elementWidth": 8,
-        "count": 1,
-        "stride": 8,
-        "encoding": "bytes",
-        "read": true,
-        "write": true
-      },
-      {
-        "id": "target.memory.8.cell.0",
-        "objectId": "target.memory.8",
-        "offset": 0,
-        "elementWidth": 8,
-        "count": 1,
-        "stride": 8,
-        "encoding": "bytes",
-        "read": true,
-        "write": true
-      },
-      {
-        "id": "target.memory.9.cell.0",
-        "objectId": "target.memory.9",
         "offset": 0,
         "elementWidth": 1,
         "count": 1,
@@ -610,9 +552,7 @@
       "target.memory.4.cell.0",
       "target.memory.5.cell.0",
       "target.memory.6.cell.0",
-      "target.memory.7.cell.0",
-      "target.memory.8.cell.0",
-      "target.memory.9.cell.0"
+      "target.memory.7.cell.0"
     ]
   },
   "base": [
@@ -690,34 +630,26 @@
     },
     {
       "cellId": "target.memory.2.cell.0",
-      "hex": "5b5e0000545e00004d5e0000465e00003f5e0000355e00002b5e0000215e0000175e00001b5f0000145f00000d5f0000065f0000ff5e0000f55e0000eb5e0000e15e0000d75e000003600000fc5f0000"
-    },
-    {
-      "cellId": "target.memory.3.cell.0",
-      "hex": "03600000fc5f0000f55f0000ee5f0000e75f0000e05f0000d95f0000d25f0000cb5f0000000000009e6a0000846b0000d86a00000f6b00008a6b00006f6b0000606b0000e06a00007d6b0000456b0000"
-    },
-    {
-      "cellId": "target.memory.4.cell.0",
       "hex": "40502dd0f77f0000"
     },
     {
-      "cellId": "target.memory.5.cell.0",
+      "cellId": "target.memory.3.cell.0",
       "hex": "ff85e8b6f6740000"
     },
     {
-      "cellId": "target.memory.6.cell.0",
+      "cellId": "target.memory.4.cell.0",
       "hex": "01000000"
     },
     {
-      "cellId": "target.memory.7.cell.0",
+      "cellId": "target.memory.5.cell.0",
       "hex": "0000080000000000"
     },
     {
-      "cellId": "target.memory.8.cell.0",
+      "cellId": "target.memory.6.cell.0",
       "hex": "0000000200000000"
     },
     {
-      "cellId": "target.memory.9.cell.0",
+      "cellId": "target.memory.7.cell.0",
       "hex": "00"
     }
   ],
@@ -798,61 +730,53 @@
         "values": [
           {
             "cellId": "callee.23680.global_memory.0.cell.0",
-            "hex": "5b5e0000545e00004d5e0000465e00003f5e0000355e00002b5e0000215e0000175e00001b5f0000145f00000d5f0000065f0000ff5e0000f55e0000eb5e0000e15e0000d75e000003600000fc5f0000"
-          },
-          {
-            "cellId": "callee.23680.global_memory.1.cell.0",
-            "hex": "03600000fc5f0000f55f0000ee5f0000e75f0000e05f0000d95f0000d25f0000cb5f0000000000009e6a0000846b0000d86a00000f6b00008a6b00006f6b0000606b0000e06a00007d6b0000456b0000"
-          },
-          {
-            "cellId": "callee.23680.global_memory.2.cell.0",
             "hex": "01000000"
           },
           {
-            "cellId": "callee.23680.global_memory.3.cell.0",
+            "cellId": "callee.23680.global_memory.1.cell.0",
             "hex": "0000080000000000"
           },
           {
-            "cellId": "callee.23680.global_memory.4.cell.0",
+            "cellId": "callee.23680.global_memory.2.cell.0",
             "hex": "0000000200000000"
           },
           {
-            "cellId": "callee.23680.global_memory.5.cell.0",
+            "cellId": "callee.23680.global_memory.3.cell.0",
             "hex": "00"
           }
         ],
         "writeCells": [
+          "callee.23680.global_memory.0.cell.0",
+          "callee.23680.global_memory.1.cell.0",
           "callee.23680.global_memory.2.cell.0",
-          "callee.23680.global_memory.3.cell.0",
-          "callee.23680.global_memory.4.cell.0",
-          "callee.23680.global_memory.5.cell.0"
+          "callee.23680.global_memory.3.cell.0"
         ]
       },
       "calleeLeave": {
         "bindings": [],
         "values": [
           {
-            "cellId": "callee.23680.global_memory.2.cell.0",
+            "cellId": "callee.23680.global_memory.0.cell.0",
             "hex": "01000000"
           },
           {
-            "cellId": "callee.23680.global_memory.3.cell.0",
+            "cellId": "callee.23680.global_memory.1.cell.0",
             "hex": "0000080000000000"
           },
           {
-            "cellId": "callee.23680.global_memory.4.cell.0",
+            "cellId": "callee.23680.global_memory.2.cell.0",
             "hex": "0000000200000000"
           },
           {
-            "cellId": "callee.23680.global_memory.5.cell.0",
+            "cellId": "callee.23680.global_memory.3.cell.0",
             "hex": "00"
           }
         ],
         "writeCells": [
+          "callee.23680.global_memory.0.cell.0",
+          "callee.23680.global_memory.1.cell.0",
           "callee.23680.global_memory.2.cell.0",
-          "callee.23680.global_memory.3.cell.0",
-          "callee.23680.global_memory.4.cell.0",
-          "callee.23680.global_memory.5.cell.0"
+          "callee.23680.global_memory.3.cell.0"
         ]
       },
       "effect": {
@@ -1040,61 +964,53 @@
         "values": [
           {
             "cellId": "callee.23680.global_memory.0.cell.0",
-            "hex": "5b5e0000545e00004d5e0000465e00003f5e0000355e00002b5e0000215e0000175e00001b5f0000145f00000d5f0000065f0000ff5e0000f55e0000eb5e0000e15e0000d75e000003600000fc5f0000"
-          },
-          {
-            "cellId": "callee.23680.global_memory.1.cell.0",
-            "hex": "03600000fc5f0000f55f0000ee5f0000e75f0000e05f0000d95f0000d25f0000cb5f0000000000009e6a0000846b0000d86a00000f6b00008a6b00006f6b0000606b0000e06a00007d6b0000456b0000"
-          },
-          {
-            "cellId": "callee.23680.global_memory.2.cell.0",
             "hex": "01000000"
           },
           {
-            "cellId": "callee.23680.global_memory.3.cell.0",
+            "cellId": "callee.23680.global_memory.1.cell.0",
             "hex": "0000080000000000"
           },
           {
-            "cellId": "callee.23680.global_memory.4.cell.0",
+            "cellId": "callee.23680.global_memory.2.cell.0",
             "hex": "0000000200000000"
           },
           {
-            "cellId": "callee.23680.global_memory.5.cell.0",
+            "cellId": "callee.23680.global_memory.3.cell.0",
             "hex": "00"
           }
         ],
         "writeCells": [
+          "callee.23680.global_memory.0.cell.0",
+          "callee.23680.global_memory.1.cell.0",
           "callee.23680.global_memory.2.cell.0",
-          "callee.23680.global_memory.3.cell.0",
-          "callee.23680.global_memory.4.cell.0",
-          "callee.23680.global_memory.5.cell.0"
+          "callee.23680.global_memory.3.cell.0"
         ]
       },
       "calleeLeave": {
         "bindings": [],
         "values": [
           {
-            "cellId": "callee.23680.global_memory.2.cell.0",
+            "cellId": "callee.23680.global_memory.0.cell.0",
             "hex": "01000000"
           },
           {
-            "cellId": "callee.23680.global_memory.3.cell.0",
+            "cellId": "callee.23680.global_memory.1.cell.0",
             "hex": "0000080000000000"
           },
           {
-            "cellId": "callee.23680.global_memory.4.cell.0",
+            "cellId": "callee.23680.global_memory.2.cell.0",
             "hex": "0000000200000000"
           },
           {
-            "cellId": "callee.23680.global_memory.5.cell.0",
+            "cellId": "callee.23680.global_memory.3.cell.0",
             "hex": "00"
           }
         ],
         "writeCells": [
+          "callee.23680.global_memory.0.cell.0",
+          "callee.23680.global_memory.1.cell.0",
           "callee.23680.global_memory.2.cell.0",
-          "callee.23680.global_memory.3.cell.0",
-          "callee.23680.global_memory.4.cell.0",
-          "callee.23680.global_memory.5.cell.0"
+          "callee.23680.global_memory.3.cell.0"
         ]
       },
       "effect": {
@@ -2706,34 +2622,26 @@
       },
       {
         "cellId": "target.memory.2.cell.0",
-        "hex": "5b5e0000545e00004d5e0000465e00003f5e0000355e00002b5e0000215e0000175e00001b5f0000145f00000d5f0000065f0000ff5e0000f55e0000eb5e0000e15e0000d75e000003600000fc5f0000"
-      },
-      {
-        "cellId": "target.memory.3.cell.0",
-        "hex": "03600000fc5f0000f55f0000ee5f0000e75f0000e05f0000d95f0000d25f0000cb5f0000000000009e6a0000846b0000d86a00000f6b00008a6b00006f6b0000606b0000e06a00007d6b0000456b0000"
-      },
-      {
-        "cellId": "target.memory.4.cell.0",
         "hex": "40502dd0f77f0000"
       },
       {
-        "cellId": "target.memory.5.cell.0",
+        "cellId": "target.memory.3.cell.0",
         "hex": "ff85e8b6f6740000"
       },
       {
-        "cellId": "target.memory.6.cell.0",
+        "cellId": "target.memory.4.cell.0",
         "hex": "01000000"
       },
       {
-        "cellId": "target.memory.7.cell.0",
+        "cellId": "target.memory.5.cell.0",
         "hex": "0000080000000000"
       },
       {
-        "cellId": "target.memory.8.cell.0",
+        "cellId": "target.memory.6.cell.0",
         "hex": "0000000200000000"
       },
       {
-        "cellId": "target.memory.9.cell.0",
+        "cellId": "target.memory.7.cell.0",
         "hex": "00"
       }
     ],
@@ -2761,11 +2669,9 @@
       "target.memory.4.cell.0",
       "target.memory.5.cell.0",
       "target.memory.6.cell.0",
-      "target.memory.7.cell.0",
-      "target.memory.8.cell.0",
-      "target.memory.9.cell.0"
+      "target.memory.7.cell.0"
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-3c1a20021a096f3b.schema.json"
+  "schemaPath": "schemas/recording-schema-d3abf3acafc49af7.schema.json"
 }

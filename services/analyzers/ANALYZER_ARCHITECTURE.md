@@ -153,7 +153,7 @@ For completeness, this is the exact descriptor trigger/prerequisite inventory fr
 | Shared Return Calls | 398 | memory_added, code_added, reference_added, function_added | — |
 | Call-Fixup Installer | 301 | function_added, function_changed | — |
 | Subroutine References | 399 | code_added, reference_added, flow_changed | — |
-| Non-Returning Functions - Known | 97 | memory_added, external_added | — |
+| Non-Returning Functions - Known | 97 | memory_added | — |
 | Function Start Search | 402 | memory_added | Function Start Pre Search |
 | Function Start Search In Functions | 498 | function_added | Function Start Search |
 | Constant Propagation | 596 | code_added, function_added | — |
@@ -191,7 +191,7 @@ The entries below cover the 34 legacy callbacks registered by [analyzer_builtin.
 
 Source: [disassemble_entry_points.cppm](disassemble_entry_points/src/disassemble_entry_points.cppm). Triggers: memory_added, external_added. Enabled in the raw defaults and full profile.
 
-For each seed event, it applies the entry-point option and executable-memory rules, then calls disassemble_flow. In the full manager run, those seeds include the PE entry, non-forwarded executable exports, TLS callbacks, non-chained runtime-function starts, and starts of initialized mapped regions. Direct branches and fall-through are traversed; calls become references but do not pull callees into the caller’s body.
+For each seed event, it applies the entry-point option and executable-memory rules, then calls disassemble_flow. In the full manager run, those seeds include the PE entry, non-forwarded executable exports, TLS callbacks, non-chained runtime-function starts, and starts of initialized mapped regions. Direct branches and fall-through are traversed; calls become references but do not pull callees into the caller’s body. After the seed batch, decoded one-byte provider placeholders with completed flow are rebuilt and publish `function_changed`, matching the body-repair portion of Ghidra's `EntryPointAnalyzer`; symbol-based redo classification remains partial.
 
 **Output and dependencies:** decoded instruction records, flow/fall-through references, and code_added events. It does not itself create functions. It is the principal producer for code-driven constant, operand-reference, subroutine, and no-return work. The project loader separately decodes entry/export seeds before the legacy profile.
 
@@ -221,7 +221,7 @@ Validates configured archive files and their language/selection constraints, han
 
 Source: [function_start_search.cppm](function_start_search/src/function_start_search.cppm). Trigger: memory_added. Enabled by default and in the full profile.
 
-Loads the bundled Function Start pattern corpus (or configured root), parses masked hexadecimal/binary patterns, pattern pairs and XML action attributes, scans executable mapped regions, and records candidate addresses plus delayed constraints such as section, alignment, valid code, existing function, thunk, no-return and label actions. Candidates are retained in AnalysisContext rather than all being accepted immediately.
+Loads only the pre-function corpus selected by the PE language/compiler constraints, parses masked hexadecimal/binary patterns, pattern pairs and XML action attributes, scans executable mapped regions, and records candidate addresses plus delayed constraints such as section, alignment, valid code, existing function, thunk, no-return and label actions. Candidates are retained in AnalysisContext rather than all being accepted immediately. Under the current Windows PE compiler specification, AMD64 has no pre-pattern corpus; i386 uses the Windows pre-pattern file.
 
 **Output and dependencies:** pending start addresses/properties and later pattern bookmarks/functions. The ordinary Function Start Search, function-constrained and post-event phases consume this staged state. Results are Sleigh-validated before body creation.
 
@@ -239,11 +239,11 @@ Consumes external-entry seeds supplied by the PE loader or explicitly added to t
 
 #### 6. Non-Returning Functions — Discovered — priority 302
 
-Source: [non_returning_functions.cppm](non_returning_functions/src/non_returning_functions.cppm). Triggers: code, external add/change, reference, function, PDB-symbol and flow-change events. Enabled by default and in the full profile.
+Source: [non_returning_functions_discovered.cppm](non_returning_functions_discovered/src/non_returning_functions_discovered.cppm), with shared indexing helpers in [non_returning_support.cppm](shared/src/non_returning_support.cppm). Triggers: code, external add/change, reference, function, PDB-symbol and flow-change events. Enabled by default and in the full profile.
 
-Evaluates local function exits using decoded fall-through, references and simple-block reachability. It looks for independent post-call evidence (default threshold three), including data accesses after a call and paths that reach known no-return targets; a missing decode inside executable memory is deferred rather than treated as evidence. It follows reachable blocks so unreachable returns do not invalidate a target-only no-return path. Explicit PDB procedure no-return metadata is authoritative. A call-fixup that declares fall-through suppresses an unsupported heuristic mark. The analyzer tracks witness paths so later decoding can withdraw stale inferred flags and restore caller flow.
+Evaluates local function exits using decoded fall-through, references and simple-block reachability. It looks for independent post-call evidence (default threshold three), including data accesses after a call and paths that reach known no-return targets; a missing decode inside executable memory is deferred rather than treated as evidence. It follows reachable blocks so unreachable returns do not invalidate a target-only no-return path. Unresolved imported IAT operand relations do not count as discovered flow targets; the known-name pass remains responsible for explicitly modeled imports. Explicit PDB procedure no-return metadata is authoritative. A call-fixup that declares fall-through suppresses an unsupported heuristic mark. The analyzer tracks witness paths so later decoding can withdraw stale inferred flags and restore caller flow.
 
-**Output and dependencies:** no_return flags, CALL_RETURN flow overrides on calls to confirmed non-returning targets, bookmarks and rebuilt caller bodies. It uses known-name results, call-fixup facts, decoded code, references and PDB symbols.
+**Output and dependencies:** no_return flags, CALL_RETURN flow overrides on calls to confirmed non-returning targets, bookmarks and rebuilt caller bodies. With flow repair enabled, it also removes instructions and function entries reached only by unreachable jump, ordinary-call, and fallthrough paths after those calls become terminal. It uses known-name results, call-fixup facts, decoded code, references and PDB symbols.
 
 **Optimization:** maintain a reverse call-site index and per-caller evidence dependencies; invalidate only callers whose callee or post-call witness changed. Reuse reachable-block summaries until CFG edges change. Retain the independent-witness threshold and path retraction rules when doing incremental updates.
 
@@ -279,7 +279,7 @@ Consumes materialized direct call references, including supported conditional an
 
 #### 10. Non-Returning Functions — Known — priority 97
 
-Source: [non_returning_functions.cppm](non_returning_functions/src/non_returning_functions.cppm). Triggers: memory and external add. Enabled by default and in the full profile.
+Source: [non_returning_functions_known.cppm](non_returning_functions_known/src/non_returning_functions_known.cppm), with shared catalog/index helpers in [non_returning_support.cppm](shared/src/non_returning_support.cppm). Triggers: memory, external add, and function-name changes. Enabled by default and in the full profile.
 
 Loads/normalizes the configured/default known no-return function-name catalog and matches it against PE imports/exports and available local/external symbol names before the discovered heuristic pass runs.
 
@@ -291,7 +291,7 @@ Loads/normalizes the configured/default known no-return function-name catalog an
 
 Source: [function_start_search.cppm](function_start_search/src/function_start_search.cppm). Trigger: memory_added; explicit prerequisite: Function Start Pre Search. Enabled by default and in the full profile.
 
-Uses pre-search candidates or performs ordinary pattern collection if the candidate store is empty. It rechecks prerequisites, executable bounds, current functions, instruction offcuts and valid-code constraints; accepted candidates are flow-disassembled and passed to create_function.
+Always performs the ordinary pattern search with the corpus selected for the PE architecture, even when Pre Search already retained candidates. Both phases contribute candidates to the same delayed state, matching Ghidra's separate `BulkPatternSearcher` runs. It rechecks prerequisites, executable bounds, current functions, instruction offcuts and valid-code constraints; accepted candidates are flow-disassembled and passed to create_function.
 
 **Output and dependencies:** function/body/CFG plus decoded code and optional pattern-index bookmarks. It consumes candidates from Pre Search and produces function events for downstream analysis.
 

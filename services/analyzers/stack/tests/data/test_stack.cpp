@@ -16,6 +16,9 @@
 
 extern "C" volatile unsigned int stack_sink = 0U;
 
+// Links the C fixture entry point to the MASM case that saves RBX before its local slots.
+extern "C" unsigned int stack_rbx_worker(unsigned int seed);
+
 // Use volatile locals and an address-taking operation to make stack storage real.
 extern "C" __declspec(noinline) unsigned int stack_worker(unsigned int seed) {
     volatile unsigned int local_value = seed + 3U;
@@ -27,8 +30,9 @@ extern "C" __declspec(noinline) unsigned int stack_worker(unsigned int seed) {
     return local_value + local_copy + local_byte + static_cast<unsigned int>(local_wide >> 32U);
 }
 
-// Keep a separate caller frame and a live local across the call.
+// Keep a caller frame and invoke both the compiler-generated and explicit saved-register cases.
 extern "C" __declspec(noinline) void stack_entry() {
     volatile unsigned int caller_local = 0x24U;
     stack_sink = stack_worker(caller_local);
+    stack_sink = stack_rbx_worker(caller_local);
 }

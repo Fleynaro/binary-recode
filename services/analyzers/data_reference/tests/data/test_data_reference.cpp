@@ -16,21 +16,24 @@
 //   Reference prerequisite has a genuine code-to-pointer-data edge to materialize the source
 //   array. DataOperandReferenceAnalyzer then consumes the data-origin references to the target
 //   pointer objects without creating functions from pointer values.
+// * fixture_unicode_pointer_data points directly to a UTF-16 locale name that is not referenced by
+//   code. The Data Reference subclass must inherit OperandReferenceAnalyzer's Unicode-string probe.
 // * fixture_unreferenced_text is deliberately not referenced by data. It is a negative case:
 //   this analyzer must not report or define it merely because it is a valid ASCII sequence.
 //
 // Why these constructs are chosen:
 // * const pointer data in .rdata is emitted as a real relocation-bearing pointer array, which
 //   gives Ghidra the data-to-data references consumed by OperandReferenceAnalyzer.added().
-// * volatile reads keep both array elements and both strings in the final image while leaving
+// * volatile reads keep the pointer arrays and their strings in the final image while leaving
 //   the source independent of the Windows CRT.
 // * exported functions are only retention and identification aids; the fixture does not claim
 //   that the analyzer itself creates functions from data pointers.
 //
 // Expected MSVC artifacts and Ghidra discoveries:
 // * build.bat emits a deterministic PE32+ image with .rdata relocations and no library imports.
-// * Ghidra should show references whose source code units are data, pointer/string data at the
-//   two referenced targets, and no function created at either string address.
+// * Ghidra should show references whose source code units are data, pointer data at the two
+//   referenced pointer targets, a Unicode string at the data-only locale target, and no function
+//   created at the string addresses.
 // * run_ghidra.py extracts only data-origin references and defined data types relevant to this
 //   analyzer. It does not infer results from source names.
 
@@ -43,6 +46,9 @@ __declspec(allocate(".rdata$fixture")) extern "C" __declspec(dllexport) const ch
 
 __declspec(allocate(".rdata$fixture")) extern "C" __declspec(dllexport) const char fixture_text_two[] =
     "data-reference-beta";
+
+__declspec(allocate(".rdata$fixture")) extern "C" __declspec(dllexport) const char16_t fixture_unicode_locale[] =
+    u"ja-JP";
 
 __declspec(allocate(".rdata$fixture")) extern "C" __declspec(dllexport) const char fixture_unreferenced_text[] =
     "unreferenced-negative";
@@ -59,6 +65,10 @@ __declspec(allocate(".rdata$fixture")) extern "C" __declspec(dllexport) const ch
     reinterpret_cast<const char*>(&fixture_pointer_target_two),
 };
 
+// This data-only edge makes the inherited Unicode string probe observable without an instruction targeting the text.
+__declspec(allocate(".rdata$fixture")) extern "C" __declspec(dllexport) const char16_t* const
+    fixture_unicode_pointer_data[] = {fixture_unicode_locale};
+
 // Keep the exported code path alive while the analyzer examines only data-origin references.
 extern "C" __declspec(dllexport) __declspec(noinline) void data_reference_target() {
     fixture_sink = reinterpret_cast<unsigned long long>(fixture_pointer_data[0]) +
@@ -71,4 +81,5 @@ extern "C" __declspec(noinline) void fixture_entry() {
     // Reading an array element forces a load from the pointer slot. Taking the array address
     // would only produce an instruction scalar and would not exercise Data Reference.
     fixture_sink ^= reinterpret_cast<unsigned long long>(fixture_pointer_data[0]);
+    fixture_sink ^= reinterpret_cast<unsigned long long>(fixture_unicode_pointer_data[0]);
 }

@@ -1480,7 +1480,7 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
 
     // The merged qsort source has a similar predicate in each arm; the address sequence under test belongs to the else arm.
     constexpr std::string_view condition_marker = "if (param_1 < pxVar6)";
-    constexpr std::string_view body_marker = "auStack_438[iStack_448] = (uint8)param_1;";
+    constexpr std::string_view body_marker = "local_438[local_448] = (uint8)param_1;";
     const auto body_offset = source.find(body_marker);
     ASSERT_NE(body_offset, std::string::npos) << source;
     // The decompiler can repeat an identical condition elsewhere; bind this test to the nearest one before its body.
@@ -1535,9 +1535,11 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
         std::set<std::uint64_t> selected_markup_node_ids;
         for (const auto& operation : high_pcode.at("operations").array()) {
             const auto& address = operation.at("address").string();
-            if (address != "0x140002502" && address != "0x140002505" && address != "0x140002507")
+            const auto& operation_id = operation.at("id").string();
+            if (address != "0x140002502" && address != "0x140002505" && address != "0x140002507" &&
+                operation_id != "op.810")
                 continue;
-            diagnostic += "\nP-code " + address + ": " + operation.stringify();
+            diagnostic += "\nP-code " + operation_id + " at " + address + ": " + operation.stringify();
             for (const auto& node_id : operation.at("clangNodeIds").array())
                 selected_markup_node_ids.emplace(static_cast<std::uint64_t>(node_id.integer()));
         }

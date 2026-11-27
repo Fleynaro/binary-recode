@@ -1,0 +1,133 @@
+﻿{
+    "$schema":  "./analyzer_config.schema.json",
+    "profile":  "default",
+    "description":  "GTA5 cache-parity benchmark using exactly ASCII Strings, Call-Fixup Installer, Create Address Tables, Disassemble Entry Points, Function Start Search, Reference, Subroutine References, and Aggressive Instruction Finder. AIF is enabled but excluded from the preferred cache phase.",
+    "repeat_count":  1,
+    "allowed_oracle_errors":  1000000,
+    "require_all_functions":  true,
+    "progress_json":  "build/analyzer_cache/gta5_phase_cache_progress.json",
+    "summary_json":  "build/analyzer_cache/gta5_phase_cache_summary.json",
+    "analyzers":  [
+                      "ascii_strings",
+                      "call_fixup_installer",
+                      "create_address_tables",
+                      "disassemble_entry_points",
+                      "function_start_search",
+                      "reference",
+                      "subroutine_references",
+                      "aggressive_instruction_finder"
+                  ],
+    "options":  {
+                    "respect_execute_flag":  true,
+                    "restrict_disassembly_to_execute_memory":  false,
+                    "create_analysis_bookmarks":  true,
+                    "seed_provider_functions":  true,
+                    "allow_shared_function_body":  false,
+                    "create_only_thunks":  false,
+                    "create_thunks_early":  true,
+                    "create_stack_parameters":  false,
+                    "non_return_threshold":  3,
+                    "maximum_disassembly_instructions":  1500000000,
+                    "maximum_events":  1500000000,
+                    "pattern_root":  "",
+                    "no_return_names_file":  "",
+                    "shared_return_assume_contiguous_functions_only":  true,
+                    "shared_return_allow_conditional_jumps":  false,
+                    "aggressive_minimum_functions":  20,
+                    "ascii_minimum_length":  5,
+                    "ascii_alignment":  1,
+                    "ascii_end_alignment":  4,
+                    "reference_ascii_strings":  true,
+                    "reference_unicode_strings":  true,
+                    "reference_pointer_references":  true,
+                    "reference_relocation_guide":  true,
+                    "reference_align_strings":  false,
+                    "reference_minimum_string_length":  5,
+                    "reference_pointer_alignment":  1,
+                    "ascii_require_null_termination":  true,
+                    "ascii_allow_middle_references":  true,
+                    "ascii_allow_existing_substrings":  true,
+                    "ascii_search_accessible_memory":  true,
+                    "ascii_force_model_reload":  false,
+                    "ascii_model_file":  "StringModel.sng",
+                    "ascii_create_one_time":  true,
+                    "filler_minimum_length":  1,
+                    "filler_byte":  0,
+                    "filler_auto_detect":  true,
+                    "address_table_minimum_entries":  0,
+                    "address_table_alignment":  4,
+                    "address_table_pointer_alignment":  1,
+                    "address_table_pointer_shift":  0,
+                    "address_table_minimum_pointer_address":  4132,
+                    "address_table_maximum_distance":  16777215,
+                    "address_table_create_bookmarks":  true,
+                    "address_table_auto_label":  false,
+                    "address_table_relocation_guide":  true,
+                    "address_table_allow_offcuts":  false,
+                    "function_id_minimum_instructions":  10,
+                    "function_id_maximum_matches":  3,
+                    "decompiler_timeout_ms":  30000,
+                    "data_archive_paths":  [
+
+                                           ],
+                    "fid_database_paths":  [
+
+                                           ],
+                    "pdb_path":  "",
+                    "pdb_function_rvas":  [
+
+                                          ],
+                    "source_language":  "",
+                    "apply_source_language_archives":  true,
+                    "demangler_apply_function_signatures":  true,
+                    "demangler_apply_namespaces":  true,
+                    "demangler_error_on_remaining_chars":  true,
+                    "demangler_use_encoded_anonymous_namespace":  true,
+                    "demangler_apply_udt_argument_type_tag":  false,
+                    "call_fixup_rules":  [
+                                             {
+                                                 "target_name":  "_alloca_probe",
+                                                 "fixup_name":  "alloca_probe",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             },
+                                             {
+                                                 "target_name":  "_alloca_probe2",
+                                                 "fixup_name":  "alloca_probe",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             },
+                                             {
+                                                 "target_name":  "__chkstk",
+                                                 "fixup_name":  "alloca_probe",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             },
+                                             {
+                                                 "target_name":  "__chkstk2",
+                                                 "fixup_name":  "alloca_probe",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             },
+                                             {
+                                                 "target_name":  "___chkstk_ms",
+                                                 "fixup_name":  "alloca_probe",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             },
+                                             {
+                                                 "target_name":  "_guard_dispatch_icall",
+                                                 "fixup_name":  "guard_dispatch_icall",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             },
+                                             {
+                                                 "target_name":  "__security_check_cookie",
+                                                 "fixup_name":  "security_check_cookie",
+                                                 "no_return":  false,
+                                                 "fallthrough":  true
+                                             }
+                                         ]
+                },
+    "oracle_path":  "none"
+}

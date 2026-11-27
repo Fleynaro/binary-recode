@@ -9,7 +9,7 @@ source and scripts in this directory.
 
 - [`test_subroutine_references.cpp`](test_subroutine_references.cpp) contains direct chains, fan-in, recursion, conditional flow, thunk-like code, alignment, and unresolved indirect flow.
 - [`build.bat`](build.bat) locates an MSVC installation, compiles x64 code, and links a CRT-free executable.
-- [`run_ghidra.py`](run_ghidra.py) creates a temporary Ghidra project, prepares disassembly without analysis, enables only `Subroutine References`, and writes the deterministic report.
+- [`run_ghidra.py`](run_ghidra.py) creates a temporary Ghidra project, prepares disassembly without analysis, enables `Subroutine References` with its default-on `Create Thunks Early` option, and writes the deterministic report including thunk destinations.
 - [`test_subroutine_references.exe`](test_subroutine_references.exe) is the generated PE input.
 - [`test_subroutine_references.md`](test_subroutine_references.md) is the generated behavioral reference report.
 - [`../../README.md`](../../README.md) describes the fixture collection boundary.
@@ -22,7 +22,8 @@ Run `build.bat` from this directory, then run
 from the repository root.
 
 The harness explicitly disassembles the executable section with code analysis disabled. It then
-turns every analysis option off except `Subroutine References`, calls `project.analyze(program)`,
-and records call references and function state relevant to this analyzer. The
+turns every analyzer off except `Subroutine References`, preserves the nested
+`Create Thunks Early=true` default, calls `project.analyze(program)`, and records call references,
+function state, and thunk destinations relevant to these callbacks. The
 `.md` report is for human inspection only; GTests hardcode the oracle values and
 never load the report.

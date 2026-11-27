@@ -35,8 +35,9 @@ inline constexpr std::size_t maximum_analyzer_reference_set_rows{100'000U};
 /// Maximum canonical bytes accepted for one serialized analyzer reference replacement.
 inline constexpr std::size_t maximum_analyzer_reference_set_payload_bytes{32U * 1024U * 1024U};
 
-/// Maximum row count in a reference-set part so every event remains a bounded transport unit.
-inline constexpr std::size_t maximum_analyzer_reference_set_part_rows{4096U};
+/// Maximum row count in a reference-set part so every event remains below the encoded payload budget.
+/// Reference serialization has variable-width metadata; keep this conservative and validate the actual byte count too.
+inline constexpr std::size_t maximum_analyzer_reference_set_part_rows{1024U};
 
 /// Maximum encoded bytes retained in one staged reference-set part event.
 inline constexpr std::size_t maximum_analyzer_reference_set_part_payload_bytes{4U * 1024U * 1024U};

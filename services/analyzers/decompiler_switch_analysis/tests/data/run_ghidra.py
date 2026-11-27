@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import shutil
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -31,8 +32,8 @@ def configure_analysis(project, program) -> list[str]:
                   if options.getType(name) == OptionType.BOOLEAN_TYPE and options.getBoolean(name, False))
 
 
-def prepare_code(program) -> None:
-    """Disassemble executable bytes and create function objects for exported code symbols."""
+def prepare_code(program, follow_entry_flow: bool = False) -> None:
+    """Disassemble either all executable bytes or entry-reachable code and create exported functions."""
     from ghidra.app.cmd.disassemble import DisassembleCommand
     from ghidra.app.cmd.function import CreateFunctionCmd
     from ghidra.program.model.address import AddressSet
@@ -42,10 +43,16 @@ def prepare_code(program) -> None:
     for block in program.getMemory().getBlocks():
         if block.isExecute():
             executable.add(block.getStart(), block.getEnd())
+    starts = executable
+    if follow_entry_flow:
+        starts = AddressSet()
+        entry_points = program.getSymbolTable().getExternalEntryPointIterator()
+        while entry_points.hasNext():
+            starts.add(entry_points.next())
     tx = program.startTransaction("Prepare fixture functions")
     committed = False
     try:
-        command = DisassembleCommand(executable, executable, False)
+        command = DisassembleCommand(starts, executable, follow_entry_flow)
         command.enableCodeAnalysis(False)
         if not command.applyTo(program):
             raise RuntimeError(f"Disassembly failed: {command.getStatusMsg()}")
@@ -54,13 +61,33 @@ def prepare_code(program) -> None:
             if symbol.getSymbolType() == SymbolType.FUNCTION and executable.contains(address):
                 if program.getFunctionManager().getFunctionAt(address) is None:
                     CreateFunctionCmd(address).applyTo(program)
+        entry_points = program.getSymbolTable().getExternalEntryPointIterator()
+        while entry_points.hasNext():
+            address = entry_points.next()
+            if executable.contains(address) and program.getFunctionManager().getFunctionAt(address) is None:
+                CreateFunctionCmd(address).applyTo(program)
         committed = True
     finally:
         program.endTransaction(tx, committed)
 
 
+def function_body_facts(program):
+    """Extract final listing body ranges for each function so fixture comparisons retain ownership details."""
+    functions = []
+    iterator = program.getFunctionManager().getFunctions(True)
+    while iterator.hasNext():
+        function = iterator.next()
+        ranges = []
+        range_iterator = function.getBody().getAddressRanges()
+        while range_iterator.hasNext():
+            address_range = range_iterator.next()
+            ranges.append((address_text(address_range.getMinAddress()), address_text(address_range.getMaxAddress())))
+        functions.append((address_text(function.getEntryPoint()), function.getName(), tuple(ranges)))
+    return sorted(functions)
+
+
 def switch_facts(program):
-    """Extract switchD symbols and computed-jump references without decompiler text."""
+    """Extract function bodies, switchD labels, and computed-jump references without pseudocode rendering."""
     symbols = []
     for symbol in program.getSymbolTable().getAllSymbols(True):
         if symbol.getName().startswith("switchD"):
@@ -70,7 +97,41 @@ def switch_facts(program):
         if instruction.getFlowType().isJump() and instruction.getFlowType().isComputed():
             targets = sorted(address_text(ref.getToAddress()) for ref in instruction.getReferencesFrom())
             computed.append((address_text(instruction.getAddress()), targets))
-    return sorted(symbols), sorted(computed)
+    return sorted(symbols), sorted(computed), function_body_facts(program)
+
+
+def decompiler_gate_fact(program):
+    """Probe the exported fixture function with the same decompiler gate used by Ghidra's switch analyzer."""
+    from ghidra.app.decompiler import DecompInterface, DecompileOptions
+    from ghidra.util.task import ConsoleTaskMonitor
+
+    functions = program.getFunctionManager().getFunctions(True)
+    function = functions.next() if functions.hasNext() else None
+    if function is None:
+        return {"completed": False, "error": "No function was prepared", "jump_table_count": 0}
+
+    decompiler = DecompInterface()
+    decompiler.toggleCCode(False)
+    decompiler.toggleJumpLoads(True)
+    decompiler.toggleSyntaxTree(False)
+    decompiler.setSimplificationStyle("decompile")
+    options = DecompileOptions()
+    options.setEliminateUnreachable(False)
+    options.grabFromProgram(program)
+    decompiler.setOptions(options)
+    if not decompiler.openProgram(program):
+        return {"completed": False, "error": "Decompiler could not open the fixture program", "jump_table_count": 0}
+    try:
+        result = decompiler.decompileFunction(function, 30, ConsoleTaskMonitor())
+        high_function = result.getHighFunction()
+        jump_table_count = 0 if high_function is None else len(high_function.getJumpTables())
+        return {
+            "completed": bool(result.decompileCompleted()),
+            "error": str(result.getErrorMessage()),
+            "jump_table_count": jump_table_count,
+        }
+    finally:
+        decompiler.dispose()
 
 
 def keyed_delta(before, after, key):
@@ -87,11 +148,12 @@ def keyed_delta(before, after, key):
 
 def switch_delta_lines(before, after) -> list[str]:
     """Render explicit label and computed-reference deltas, including no-change output."""
-    before_labels, before_computed = before
-    after_labels, after_computed = after
+    before_labels, before_computed, before_bodies = before
+    after_labels, after_computed, after_bodies = after
     label_delta = keyed_delta(before_labels, after_labels, lambda row: row[0])
     computed_delta = keyed_delta(before_computed, after_computed, lambda row: row[0])
-    if not any(label_delta) and not any(computed_delta):
+    body_delta = keyed_delta(before_bodies, after_bodies, lambda row: row[0])
+    if not any(label_delta) and not any(computed_delta) and not any(body_delta):
         return ["## Delta", "", "No changes observed", ""]
 
     def label_text(row) -> str:
@@ -119,24 +181,40 @@ def switch_delta_lines(before, after) -> list[str]:
         else:
             lines.append("- None")
         lines.append("")
+    lines.extend(["### Function Body Changes", ""])
+    if not any(body_delta):
+        lines.append("- None")
+    else:
+        for before_body, after_body in body_delta[2]:
+            lines.append(
+                f"- `{before_body[0]}` `{before_body[1]}`: `{before_body[2]}` -> `{after_body[2]}`"
+            )
+        for added_body in body_delta[0]:
+            lines.append(f"- Added `{added_body[0]}` `{added_body[1]}`: `{added_body[2]}`")
+        for removed_body in body_delta[1]:
+            lines.append(f"- Removed `{removed_body[0]}` `{removed_body[1]}`: `{removed_body[2]}`")
+    lines.append("")
     return lines
 
 
 def switch_tables(lines: list[str], phase: str, facts) -> None:
     """Append switch-label and computed-reference tables for one snapshot phase."""
-    labels, computed = facts
+    labels, computed, bodies = facts
     lines.extend([f"## {phase}", "", "### Switch Labels", "", "| Address | Symbol |", "| --- | --- |"])
     lines.extend(f"| `{address}` | `{name}` |" for address, name in labels)
     lines.extend(["", "### Computed Jump References", "", "| Dispatch | Case references |", "| --- | --- |"])
     lines.extend(f"| `{address}` | `{', '.join(targets)}` |" for address, targets in computed)
+    lines.extend(["", "### Function Bodies", "", "| Entry | Function | Body ranges |", "| --- | --- | --- |"])
+    lines.extend(f"| `{entry}` | `{name}` | `{ranges}` |" for entry, name, ranges in bodies)
 
 
-def report(input_path: Path, enabled: list[str], before, after) -> str:
+def report(input_path: Path, enabled: list[str], before, after, pre_analysis_decompiler) -> str:
     """Render phase switch facts and an explicit switch-analysis delta."""
     lines = ["# Decompiler Switch Analysis Behavioral Fixture", "",
-             "> Generated by PyGhidra; only stable switch labels and references are extracted.", "",
+             "> Generated by PyGhidra; stable switch labels, references, function bodies, and the decompiler gate are extracted.", "",
              "## Analysis Configuration", "", f"- **Input:** `{input_path.name}`",
              f"- **Enabled boolean analyzers:** `{', '.join(enabled)}`", ""]
+    lines.extend(["## Pre-analysis Decompiler Gate", "", f"```json\n{json.dumps(pre_analysis_decompiler, indent=2)}\n```", ""])
     switch_tables(lines, "Before target analysis", before)
     lines.append("")
     switch_tables(lines, "After target analysis", after)
@@ -148,8 +226,10 @@ def report(input_path: Path, enabled: list[str], before, after) -> str:
 def main() -> int:
     """Create, save, reopen, analyze, save, and close an isolated Ghidra project."""
     fixture_dir = Path(__file__).resolve().parent
-    input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_decompiler_switch_analysis.exe"
-    output_path = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else fixture_dir / "test_decompiler_switch_analysis.md"
+    arguments = [argument for argument in sys.argv[1:] if argument != "--entry-flow"]
+    follow_entry_flow = "--entry-flow" in sys.argv[1:]
+    input_path = Path(arguments[0]).resolve() if arguments else fixture_dir / "test_decompiler_switch_analysis.exe"
+    output_path = Path(arguments[1]).resolve() if len(arguments) > 1 else fixture_dir / "test_decompiler_switch_analysis.md"
     if not input_path.is_file():
         print(f"Input file does not exist: {input_path}", file=sys.stderr)
         return 2
@@ -174,14 +254,16 @@ def main() -> int:
         program = project.openProgram("/", input_path.name, False)
         if program is None:
             raise RuntimeError("Ghidra failed to reopen the saved fixture program")
-        prepare_code(program)
+        prepare_code(program, follow_entry_flow)
         enabled = configure_analysis(project, program)
         if enabled != [ANALYZER]:
             raise RuntimeError(f"Unexpected enabled analysis options: {enabled}")
+        pre_analysis_decompiler = decompiler_gate_fact(program)
         before = switch_facts(program)
         project.analyze(program)
         after = switch_facts(program)
-        output_path.write_text(report(input_path, enabled, before, after), encoding="utf-8", newline="\n")
+        output_path.write_text(report(input_path, enabled, before, after, pre_analysis_decompiler),
+                               encoding="utf-8", newline="\n")
         project.save(program)
         print(f"[+] Wrote {output_path}")
     finally:

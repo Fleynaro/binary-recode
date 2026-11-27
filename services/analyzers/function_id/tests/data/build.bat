@@ -17,10 +17,12 @@ if errorlevel 1 (
 
 cl /nologo /c test_function_id.cpp /Fo:test_function_id.obj /O1 /Ob0 /Oi- /Oy- /GS- /GR- /EHs-c- /GL- /Gy- /Gw- /Zc:inline- /W4 /WX /Brepro
 if errorlevel 1 exit /b 1
-link /nologo test_function_id.obj /OUT:test_function_id.exe /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro
+ml64 /nologo /c test_function_id_asm.asm /Fo:test_function_id_asm.obj
+if errorlevel 1 exit /b 1
+link /nologo test_function_id.obj test_function_id_asm.obj /OUT:test_function_id.exe /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /EXPORT:fid_ambiguous_alpha /EXPORT:fid_ambiguous_beta /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro
 if errorlevel 1 exit /b 1
 copy /y test_function_id.exe test_function_id_library.exe >nul
 if errorlevel 1 exit /b 1
-del /q test_function_id.obj test_function_id.lib test_function_id.exp >nul 2>&1
+del /q test_function_id.obj test_function_id_asm.obj test_function_id.lib test_function_id.exp >nul 2>&1
 echo Built test_function_id.exe and test_function_id_library.exe
 exit /b 0

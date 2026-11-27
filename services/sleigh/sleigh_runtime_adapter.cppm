@@ -207,17 +207,94 @@ private:
     return operand;
 }
 
-/// Maps p-code operations to the first control-flow effect in emission order.
-[[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations) {
+/// Records whether each template CBRANCH is an external branch or an internal jump to the current instruction's
+/// beginning/end. Ghidra derives instruction flow from these template destination kinds, not from the resolved
+/// p-code target address.
+[[nodiscard]] bool collect_template_conditional_branches(
+    sleigh_runtime::ghidra::ConstructState* state, std::vector<std::uint8_t>& branch_roles, std::size_t depth = 0U) {
+    using namespace sleigh_runtime::ghidra;
+    if (state == nullptr || state->ct == nullptr || depth > 32U) {
+        return false;
+    }
+    ConstructTpl* const construct = state->ct->getTempl();
+    if (construct == nullptr) {
+        return true;
+    }
+    for (OpTpl* const operation : construct->getOpvec()) {
+        if (operation->getOpcode() == BUILD) {
+            if (operation->numInput() == 0) {
+                return false;
+            }
+            const ConstTpl& operand_index = operation->getIn(0)->getOffset();
+            if (operand_index.getType() != ConstTpl::real ||
+                operand_index.getReal() >= static_cast<uintb>(state->ct->getNumOperands())) {
+                return false;
+            }
+            ConstructState* const child = state->resolve[operand_index.getReal()];
+            if (child != nullptr && child->ct != nullptr &&
+                !collect_template_conditional_branches(child, branch_roles, depth + 1U)) {
+                return false;
+            }
+            continue;
+        }
+        if (operation->getOpcode() == CROSSBUILD || operation->getOpcode() == DELAY_SLOT) {
+            // These directives emit control p-code from another parse tree. Leave their flow to the p-code fallback
+            // until that secondary tree can be included in the same template walk.
+            return false;
+        }
+        if (operation->getOpcode() != CPUI_CBRANCH) {
+            continue;
+        }
+        if (operation->numInput() == 0) {
+            return false;
+        }
+        const ConstTpl::const_type destination_type = operation->getIn(0)->getOffset().getType();
+        if (destination_type == ConstTpl::j_next) {
+            branch_roles.push_back(1U); // ConstructorInfo.BRANCH_TO_END: internal condition, not an external flow.
+        } else if (destination_type == ConstTpl::j_start) {
+            branch_roles.push_back(2U); // Internal branch to the start of the current instruction.
+        } else {
+            branch_roles.push_back(0U);
+        }
+    }
+    return true;
+}
+
+/// Maps emitted p-code operations to instruction flow, honoring Ghidra's constructor-template classification for
+/// internal conditional branches such as the skip used to implement x86 CMOV and CMPXCHG semantics.
+[[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations, std::uint64_t instruction_address,
+                                 std::span<const std::uint8_t> conditional_branch_roles = {}) {
     std::optional<Varnode> conditional_target;
     bool has_conditional_branch = false;
-    for (const PcodeOp& operation : operations) {
+    bool has_branch_to_end = false;
+    std::size_t conditional_branch_index = 0U;
+    for (std::size_t index = 0; index < operations.size(); ++index) {
+        const PcodeOp& operation = operations[index];
         FlowKind kind = FlowKind::none;
         switch (operation.opcode) {
             case PcodeOpcode::branch:
+                if (has_branch_to_end && !operation.inputs.empty() && operation.inputs.front().space == "ram" &&
+                    operation.inputs.front().offset == instruction_address) {
+                    // x86 REP string semantics emit a CBRANCH to J_NEXT followed by a p-code-injected BRANCH to
+                    // J_START. Ghidra's SleighInstructionPrototype treats that pair as internal template control
+                    // flow whose net FlowType is FALL_THROUGH; the injected back edge must not become a Listing ref.
+                    break;
+                }
                 kind = has_conditional_branch ? FlowKind::conditional_branch : FlowKind::branch;
                 break;
             case PcodeOpcode::cbranch:
+                if (conditional_branch_index < conditional_branch_roles.size()) {
+                    const std::uint8_t role = conditional_branch_roles[conditional_branch_index++];
+                    if (role == 1U) {
+                        has_branch_to_end = true;
+                        break;
+                    }
+                    if (role == 2U) {
+                        break;
+                    }
+                } else {
+                    ++conditional_branch_index;
+                }
                 has_conditional_branch = true;
                 if (!operation.inputs.empty()) {
                     conditional_target = operation.inputs.front();
@@ -239,14 +316,21 @@ private:
                 break;
         }
         if (kind != FlowKind::none) {
+            if (kind == FlowKind::branch && (has_conditional_branch || has_branch_to_end)) {
+                kind = FlowKind::conditional_branch;
+            }
+            if ((kind == FlowKind::call || kind == FlowKind::indirect_call) &&
+                (has_conditional_branch || has_branch_to_end)) {
+                kind = FlowKind::conditional_call;
+            }
             FlowInfo flow{kind, std::nullopt, true, false};
             if (!operation.inputs.empty()) {
                 flow.target = operation.inputs.front();
             }
-            if (kind == FlowKind::conditional_call && conditional_target) {
+            if ((kind == FlowKind::conditional_call || kind == FlowKind::call) && conditional_target) {
                 // A conditional call's first p-code input is the call
                 // destination; the cbranch condition is not a reference
-                // destination.  This mirrors Sleigh's FlowType mapping rather
+                // destination. This mirrors Sleigh's FlowType mapping rather
                 // than manufacturing a second control-flow edge.
                 flow.target = operation.inputs.empty() ? conditional_target : operation.inputs.front();
             } else if (kind == FlowKind::conditional_branch && conditional_target) {
@@ -254,16 +338,28 @@ private:
             }
             flow.has_fallthrough = kind == FlowKind::conditional_branch || kind == FlowKind::conditional_call ||
                                    kind == FlowKind::call || kind == FlowKind::indirect_call;
-            flow.terminal =
-                kind == FlowKind::branch || kind == FlowKind::indirect_branch || kind == FlowKind::return_op;
+            flow.terminal = kind == FlowKind::branch || kind == FlowKind::indirect_branch ||
+                            (kind == FlowKind::return_op && !has_branch_to_end);
+            if (kind == FlowKind::return_op && has_branch_to_end) {
+                flow.has_fallthrough = true;
+            }
+            if (kind == FlowKind::indirect_call && index + 1U < operations.size() &&
+                operations[index + 1U].opcode == PcodeOpcode::return_op) {
+                // x86 INT3 emits CALLIND followed by RETURN: Ghidra classifies that combination as a computed-call
+                // terminator, so preserve its call kind while preventing the disassembler from following dead bytes.
+                flow.has_fallthrough = false;
+                flow.terminal = true;
+            }
             return flow;
         }
     }
+    if (!conditional_branch_roles.empty() && conditional_branch_index != conditional_branch_roles.size()) {
+        return find_flow(operations, instruction_address);
+    }
     if (has_conditional_branch) {
         // A cbranch without a following call or branch is itself the first
-        // control-flow effect.  Delaying this return is what lets a Sleigh
-        // conditional-call sequence retain its call destination while still
-        // preserving ordinary conditional branches.
+        // control-flow effect. Delaying this return lets conditional-call
+        // sequences retain their call destination while preserving branches.
         return {FlowKind::conditional_branch, conditional_target, true, false};
     }
     return {};
@@ -587,7 +683,8 @@ bool is_x86_translator(const sleigh_runtime::ghidra::Sleigh& translator) {
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
 void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
                                sleigh_runtime::ghidra::ParserContext* parser, std::vector<Operand>& operands,
-                               std::vector<std::uint8_t>& instruction_mask) {
+                               std::vector<std::uint8_t>& instruction_mask,
+                               bool materialize_operand_details = true) {
     if (parser == nullptr)
         return;
     auto* root = parser->getBaseState();
@@ -663,16 +760,19 @@ void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
         for (std::size_t index = 0; index < length; ++index) {
             instruction_mask[index] &= static_cast<std::uint8_t>(~operand.value_mask[index]);
         }
+        if (!materialize_operand_details)
+            continue;
         const auto* parent_state = mnemonic_state->resolve[symbol->getIndex()];
         if (parent_state == nullptr)
             continue;
         const auto parent_handle = parent_state->hand;
         const bool whole_scalar =
             parent_handle.space != nullptr && parent_handle.space->getType() == sleigh_runtime::ghidra::IPTR_CONSTANT;
-        const bool address_scalar =
-            parent_handle.space != nullptr && parent_handle.offset_space == nullptr &&
-            parent_handle.space->getType() != sleigh_runtime::ghidra::IPTR_CONSTANT &&
-            translator.getRegisterName(parent_handle.space, parent_handle.offset_offset, parent_handle.size).empty();
+        // A dynamic operand may contain a small Scalar object (for example LEA [R8 + 1]), but Ghidra's
+        // Instruction.getOperandType reports DYNAMIC for that operand. It does not mark the scalar as an address.
+        // Listing references can add ADDRESS to a whole scalar later; the Function ID analyzer applies that overlay
+        // from its operand-indexed reference model. Do not infer ADDRESS|SCALAR from the resolved FixedHandle shape.
+        constexpr bool address_scalar = false;
         for (const auto& handle : handles) {
             if (x86)
                 append_hash_handle(translator, parser->getAddr(), handle, whole_scalar, address_scalar,
@@ -942,7 +1042,60 @@ public:
             auto* parser = translator.getParserContextForInstruction(instruction_address);
             materialize_hash_metadata(translator, parser, result.operands, result.instruction_mask);
             result.pcode = std::move(pcode).take_operations();
-            result.flow = find_flow(result.pcode);
+            std::vector<std::uint8_t> conditional_branch_roles;
+            if (collect_template_conditional_branches(parser->getBaseState(), conditional_branch_roles) &&
+                std::ranges::count_if(result.pcode, [](const PcodeOp& operation) {
+                    return operation.opcode == PcodeOpcode::cbranch;
+                }) == static_cast<std::ptrdiff_t>(conditional_branch_roles.size())) {
+                result.flow = find_flow(result.pcode, address, conditional_branch_roles);
+            } else {
+                result.flow = find_flow(result.pcode, address);
+            }
+            return result;
+        } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
+            return std::unexpected(make_decode_error(error));
+        } catch (const sleigh_runtime::ghidra::DecoderError& error) {
+            return std::unexpected(DecodeError{error.explain});
+        } catch (const std::exception& error) {
+            return std::unexpected(DecodeError{error.what()});
+        }
+    }
+
+    /// Decodes the matched constructor and fixed-bit mask without formatting assembly or emitting p-code.
+    std::expected<InstructionShape, DecodeError> decode_shape(std::uint64_t address,
+                                                               std::span<const std::uint8_t> bytes,
+                                                               const ProcessorContext& processor_context) {
+        if (bytes.empty())
+            return std::unexpected(DecodeError{"Cannot decode an empty byte sequence"});
+        if (bytes.size() > 16)
+            return std::unexpected(DecodeError{"Sleigh instruction input cannot exceed 16 bytes"});
+
+        try {
+            std::scoped_lock runtime_lock(runtime_->mutex);
+            auto& translator = *runtime_->translator_;
+            image_.set_bytes(address, bytes);
+            context_->reset();
+            translator.reset(&image_, context_.get());
+            for (const auto& [name, value] : processor_context.values)
+                context_->setVariableDefault(name, value);
+
+            const sleigh_runtime::ghidra::Address instruction_address(translator.getDefaultCodeSpace(), address);
+            auto* parser = translator.getParserContextForInstruction(instruction_address);
+            if (parser == nullptr)
+                return std::unexpected(DecodeError{"Sleigh did not produce an instruction parser context"});
+            const int length = parser->getLength();
+            if (length <= 0 || static_cast<std::size_t>(length) > bytes.size())
+                return std::unexpected(DecodeError{"Instruction bytes end before the decoded instruction"});
+
+            std::vector<Operand> unused_operands;
+            std::vector<std::uint8_t> instruction_mask;
+            materialize_hash_metadata(translator, parser, unused_operands, instruction_mask, false);
+
+            InstructionShape result;
+            result.address = address;
+            result.length = static_cast<std::size_t>(length);
+            result.bytes.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(length));
+            result.instruction_mask = std::move(instruction_mask);
             return result;
         } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
             return std::unexpected(make_decode_error(error));
@@ -1034,6 +1187,15 @@ std::expected<Instruction, DecodeError> Decoder::decode(std::uint64_t address, s
         return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
     }
     return implementation_->decode(address, bytes, context);
+}
+
+/// Decodes instruction identity without constructing the full p-code output.
+std::expected<InstructionShape, DecodeError> Decoder::decode_shape(std::uint64_t address,
+                                                                   std::span<const std::uint8_t> bytes,
+                                                                   const ProcessorContext& context) {
+    if (!implementation_)
+        return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
+    return implementation_->decode_shape(address, bytes, context);
 }
 
 /// Returns names for the user-defined p-code operations declared by the loaded SLA.

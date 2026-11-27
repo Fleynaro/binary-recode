@@ -5,4 +5,11 @@ if(BUILD_TESTING)
     target_link_libraries(analyzer_shared_function_body_tests PRIVATE ReCode::AnalyzerTestSupport GTest::gtest_main)
     target_compile_features(analyzer_shared_function_body_tests PRIVATE cxx_std_23)
     add_test(NAME analyzer_shared_function_body_tests COMMAND analyzer_shared_function_body_tests)
+
+    add_executable(analyzer_execution_trace_tests)
+    target_sources(analyzer_execution_trace_tests PRIVATE FILE_SET cxx_modules TYPE CXX_MODULES FILES
+        analyzer_execution_trace_tests.cppm)
+    target_link_libraries(analyzer_execution_trace_tests PRIVATE ReCode::AnalyzerTestSupport GTest::gtest_main)
+    target_compile_features(analyzer_execution_trace_tests PRIVATE cxx_std_23)
+    add_test(NAME analyzer_execution_trace_tests COMMAND analyzer_execution_trace_tests)
 endif()

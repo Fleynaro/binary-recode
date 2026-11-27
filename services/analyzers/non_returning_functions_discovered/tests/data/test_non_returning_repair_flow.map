@@ -1,0 +1,69 @@
+ test_non_returning_repair_flow
+
+ Timestamp is b2d09ac4 (reproducible build file hash)
+
+ Preferred load address is 0000000140000000
+
+ Start         Length     Name                   Class
+ 0001:00000000 00000061H .text$mn                CODE
+ 0002:00000000 00000038H .rdata                  DATA
+ 0002:00000038 00000018H .rdata$voltmd           DATA
+ 0002:00000050 000000c0H .rdata$zzzdbg           DATA
+ 0002:00000110 00000030H .xdata                  DATA
+ 0002:00000140 00000063H .edata                  DATA
+ 0003:00000000 00000004H .data                   DATA
+ 0004:00000000 0000006cH .pdata                  DATA
+
+  Address         Publics by Value              Rva+Base               Lib:Object
+
+ 0000:00000000       __AbsoluteZero             0000000000000000     <absolute>
+ 0000:00000000       ___safe_se_handler_count   0000000000000000     <absolute>
+ 0000:00000000       ___safe_se_handler_table   0000000000000000     <absolute>
+ 0000:00000000       __arm64x_extra_rfe_table   0000000000000000     <absolute>
+ 0000:00000000       __arm64x_extra_rfe_table_size 0000000000000000     <absolute>
+ 0000:00000000       __arm64x_native_entrypoint 0000000000000000     <absolute>
+ 0000:00000000       __arm64x_redirection_metadata 0000000000000000     <absolute>
+ 0000:00000000       __arm64x_redirection_metadata_count 0000000000000000     <absolute>
+ 0000:00000000       __dynamic_value_reloc_table 0000000000000000     <absolute>
+ 0000:00000000       __enclave_config           0000000000000000     <absolute>
+ 0000:00000000       __guard_check_icall_a64n_fptr 0000000000000000     <absolute>
+ 0000:00000000       __guard_eh_cont_count      0000000000000000     <absolute>
+ 0000:00000000       __guard_eh_cont_table      0000000000000000     <absolute>
+ 0000:00000000       __guard_fids_count         0000000000000000     <absolute>
+ 0000:00000000       __guard_fids_table         0000000000000000     <absolute>
+ 0000:00000000       __guard_iat_count          0000000000000000     <absolute>
+ 0000:00000000       __guard_iat_table          0000000000000000     <absolute>
+ 0000:00000000       __guard_longjmp_count      0000000000000000     <absolute>
+ 0000:00000000       __guard_longjmp_table      0000000000000000     <absolute>
+ 0000:00000000       __hybrid_auxiliary_iat     0000000000000000     <absolute>
+ 0000:00000000       __hybrid_auxiliary_iat_copy 0000000000000000     <absolute>
+ 0000:00000000       __hybrid_code_map          0000000000000000     <absolute>
+ 0000:00000000       __hybrid_code_map_count    0000000000000000     <absolute>
+ 0000:00000000       __x64_code_ranges_to_entry_points 0000000000000000     <absolute>
+ 0000:00000000       __x64_code_ranges_to_entry_points_count 0000000000000000     <absolute>
+ 0000:00000100       __guard_flags              0000000000000100     <absolute>
+ 0001:00000000       fixture_entry              0000000140001000 f   test_non_returning_repair_flow.obj
+ 0001:0000001c       noreturn_target            000000014000101c f   test_non_returning_repair_flow.obj
+ 0001:0000001e       evidence_caller_one        000000014000101e f   test_non_returning_repair_flow.obj
+ 0001:0000002b       evidence_caller_two        000000014000102b f   test_non_returning_repair_flow.obj
+ 0001:00000038       evidence_caller_three      0000000140001038 f   test_non_returning_repair_flow.obj
+ 0001:00000045       victim_caller              0000000140001045 f   test_non_returning_repair_flow.obj
+ 0001:00000053       chain_victim               0000000140001053 f   test_non_returning_repair_flow.obj
+ 0002:00000038       __volatile_metadata        0000000140002038     <linker-defined>
+
+ entry point at        0001:00000000
+
+ Static symbols
+
+ 0000:00000000       .debug$S                   0000000140000000     test_non_returning_repair_flow.exp
+ 0001:00000051       victim_provider_entry      0000000140001051     test_non_returning_repair_flow.obj
+ 0001:00000061       victim_provider_end        0000000140001061     test_non_returning_repair_flow.obj
+ 0002:00000110       $xdatasym                  0000000140002110     test_non_returning_repair_flow.obj
+ 0002:00000130       victim_provider_unwind     0000000140002130     test_non_returning_repair_flow.obj
+ 0002:00000140       .edata                     0000000140002140     test_non_returning_repair_flow.exp
+ 0002:00000168       rgpv                       0000000140002168     test_non_returning_repair_flow.exp
+ 0002:0000016c       rgszName                   000000014000216c     test_non_returning_repair_flow.exp
+ 0002:00000170       rgwOrd                     0000000140002170     test_non_returning_repair_flow.exp
+ 0002:00000172       szName                     0000000140002172     test_non_returning_repair_flow.exp
+ 0002:00000195       $N00001                    0000000140002195     test_non_returning_repair_flow.exp
+ 0003:00000000       probe_global               0000000140003000     test_non_returning_repair_flow.obj

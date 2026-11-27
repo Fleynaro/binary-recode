@@ -6603,7 +6603,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             // without parsing rendered C or guessing targets from instruction shapes.
             for (ghidra::int4 table_index = 0; table_index < data->numJumpTables(); ++table_index) {
                 ghidra::JumpTable* table = data->getJumpTable(table_index);
-                if (table == nullptr || !table->isRecovered() || table->numEntries() <= 0)
+                // Analyzer consumers use this list as completed destination evidence. An address table can be
+                // nonempty while Ghidra still marks it partial (for example, when recovery exceeded its branch
+                // budget); exposing those targets would make the caller claim speculative case blocks.
+                if (table == nullptr || !table->isRecovered() || table->isPartial() || table->numEntries() <= 0)
                     continue;
                 RecoveredJumpTableDescription recovered;
                 recovered.branch_address = table->getOpAddress().getOffset();

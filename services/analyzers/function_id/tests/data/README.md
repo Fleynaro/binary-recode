@@ -35,7 +35,12 @@ replaces the committed artifact only after successful population.
 FID thresholds, language IDs, and database formats are version dependent. The existing sections below retain reproduction details.
 
 This directory is an MSVC x64 PE fixture for Ghidra's `Function ID` analyzer.
-It includes a second executable with identical compiled function bytes. The
+It includes a second executable with identical compiled function bytes and two
+exported functions with identical bodies but unrelated names. The latter pair
+provides a 25.4-point ambiguous match: it clears the default 14.6 search floor
+but stays below the 30-point multiple-name markup threshold. Ghidra 12.3 leaves
+both functions without FID labels or bookmarks; the native regression test
+checks the same outcome. The
 PyGhidra harness imports that executable as a project program, uses the actual
 `FidFileManager`/`FidDB`/`FidService` ingestion APIs to create the auxiliary
 [`test_function_id.fidb`](test_function_id.fidb), then runs the analyzer against
@@ -43,8 +48,9 @@ the target PE. No hashes, database rows, or labels are invented by the script.
 
 ## Navigation
 
-- [`test_function_id.cpp`](test_function_id.cpp) defines a sufficiently large exported function for real FID hashing and a target entry point.
-- [`build.bat`](build.bat) builds the target PE and a byte-identical library PE with normal MSVC x64 tools.
+- [`test_function_id.cpp`](test_function_id.cpp) defines the original library function and target entry point.
+- [`test_function_id_asm.asm`](test_function_id_asm.asm) defines the low-score ambiguous pair.
+- [`build.bat`](build.bat) builds the target PE and byte-identical library PE with normal MSVC x64 tools.
 - [`run_ghidra.py`](run_ghidra.py) creates the packed FID database through Ghidra's production API, reopens the target with `project.openProgram(...)`, enables only `Function ID`, analyzes it, and extracts actual labels/comments/bookmarks.
 - [`test_function_id.exe`](test_function_id.exe) is the target PE.
 - [`test_function_id_library.exe`](test_function_id_library.exe) is the auxiliary library PE used for database population.
@@ -63,9 +69,10 @@ The real mechanism matters here: `FidService.hashFunction` produces records via
 through `FidQueryService`. The report distinguishes database population from
 the target's observable FID markup and records the active analysis options.
 
-The repository's current source uses `FidFilter`; the installed Ghidra 12.1.3
-runtime used for the generated artifact predates that class and exposes the
-equivalent `LanguageID` overload. The script selects the available production
-API, and the generated report confirms the actual `FidService` query matches. The
-checked-in FID artifact is versioned as a Ghidra 12.1.3 fixture because packed FID
-database schema and matching behavior are runtime dependent.
+The repository's current source uses `FidFilter`; the installed Ghidra 12.3
+runtime exposes `FidProgramID` to query a language/compiler-compatible database.
+The runner also supports the older language-only overload for local compatibility,
+but the checked-in report and regenerated FID database are from Ghidra 12.3.
+The report records query scores for the low-score pair and verifies that Ghidra
+does not create its Function ID bookmarks. Packed FID database schemas and
+matching behavior are runtime dependent.

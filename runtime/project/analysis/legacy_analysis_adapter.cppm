@@ -494,23 +494,9 @@ public:
         const auto analyzer_set_fingerprint =
             "legacy-analyzer-set-sha256-v1:" + core::sha256_digest_hex(analyzer_set_material);
         span.attribute("recode.analysis.legacy_analyzer_set_digest", analyzer_set_fingerprint);
-        // The registry schedules all 34 built-ins for memory events; optional analyzers still count when disabled
-        // because their analyze methods run as no-ops. Enabling PDB Universal therefore does not change this count.
-        constexpr std::size_t expected_complete_profile_analyzers = 34U;
-        if (!selected_options && unique_legacy_analyzers.size() != expected_complete_profile_analyzers) {
-            span.fail("Legacy analyzer profile did not execute the complete analyzer set");
-            telemetry::log(telemetry::Severity::error, "analysis", "Legacy analyzer profile was incomplete",
-                           std::array{telemetry::Field{"recode.program.id", config.id.value()},
-                                      telemetry::Field{"recode.analysis.analyzer_count",
-                                                       static_cast<std::int64_t>(unique_legacy_analyzers.size())},
-                                      telemetry::Field{"recode.analysis.expected_analyzer_count",
-                                                       static_cast<std::int64_t>(expected_complete_profile_analyzers)}});
-            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                     "Complete legacy analyzer profile executed " +
-                                                         std::to_string(unique_legacy_analyzers.size()) +
-                                                         " unique analyzers; expected " +
-                                                         std::to_string(expected_complete_profile_analyzers)));
-        }
+        // Analyzer invocations are event-driven: a valid binary may never emit an event for a registered phase, so
+        // per-run callback count is not a reliable completeness check. The built-in registry validates its complete
+        // analyzer set at construction; this run-specific set and digest remain diagnostic output only.
         if (config.promote_legacy_analysis) {
             // PE unwind entries start as one-byte placeholders; complete them only before publishing analyzer facts.
             std::vector<legacy::Address> incomplete_provider_entries;
@@ -1257,11 +1243,11 @@ public:
                         if (legacy_variable.size == 0U)
                             continue;
                         const auto stack_offset = static_cast<std::uint64_t>(legacy_variable.offset);
-                        const auto variable_kind = legacy_variable.parameter ? "parameter" : "local";
+                        const auto variable_scope = legacy_variable.parameter ? ".parameter.legacy-stack."
+                                                                              : ".local.legacy-stack.";
                         core::VariableDescription variable;
-                        variable.id = core::EntityId{function.key.entity.value() + ".legacy-stack." + variable_kind +
-                                                     ".0x" + std::format("{:X}.0x{:X}", stack_offset,
-                                                                          legacy_variable.size)};
+                        variable.id = core::EntityId{function.key.entity.value() + variable_scope + "0x" +
+                                                     std::format("{:X}.0x{:X}", stack_offset, legacy_variable.size)};
                         variable.name_state = legacy_variable.name.empty() ? core::FactState::unknown
                                                                            : core::FactState::present;
                         variable.name = legacy_variable.name;
@@ -3016,6 +3002,16 @@ public:
                    std::tie(right.source, right.target, right.kind, right.operand_index, right.stack_offset,
                             right.flow_override, right.access);
         });
+        const auto unique_end = std::unique(legacy_references.begin(), legacy_references.end(),
+                                            [](const auto& left, const auto& right) {
+                                                return std::tie(left.source, left.target, left.kind,
+                                                                left.operand_index, left.stack_offset,
+                                                                left.flow_override, left.access) ==
+                                                       std::tie(right.source, right.target, right.kind,
+                                                                right.operand_index, right.stack_offset,
+                                                                right.flow_override, right.access);
+                                            });
+        legacy_references.erase(unique_end, legacy_references.end());
 
         std::string producer_material{"legacy-reference-profile-semantics.v1"};
         for (const auto component : {option_digest, analyzer_set_fingerprint, decoder_identity}) {
@@ -3142,6 +3138,10 @@ public:
                 return core::ReferenceKind::stack;
             case legacy::ReferenceKind::external:
                 return core::ReferenceKind::external;
+            case legacy::ReferenceKind::parameter:
+                return core::ReferenceKind::parameter;
+            case legacy::ReferenceKind::indirection:
+                return core::ReferenceKind::indirection;
         }
         return core::ReferenceKind::data;
     }

@@ -22,11 +22,13 @@ export struct MicrosoftDemangledSymbol {
     std::string class_name;
     std::string calling_convention;
     std::string return_type;
-    /// Parsed storage type for supported global or static data symbols.
+    /// Parsed storage type, including supported outer const/volatile qualifiers for global data symbols.
     std::string data_type;
     std::vector<std::string> parameter_types;
     bool function = false;
     bool non_static_member = false;
+    /// True when only the symbol name and calling convention were encoded, as for C-style MSVC functions.
+    bool calling_convention_only = false;
     bool valid = false;
 };
 
@@ -36,8 +38,30 @@ export struct MicrosoftDemanglerOptions {
     bool use_encoded_anonymous_namespace{true};
     /// Keeps `class`, `struct`, `union`, and `enum` tags on template and function argument types when enabled.
     bool apply_udt_argument_type_tag{};
-    /// Rejects a supported function when bytes remain after its terminator, matching Ghidra's default.
+    /// Rejects supported function, data, and type productions when bytes remain, matching Ghidra's default.
     bool error_on_remaining_chars{true};
+};
+
+/// Selects how ambiguous C-style Microsoft names are interpreted when a symbol could be a function or data.
+export enum class MicrosoftCStyleInterpretation {
+    /// Parse a recognized C-style decorated name as a function regardless of an existing function record.
+    function,
+    /// Do not interpret a C-style decorated name as a function.
+    non_function,
+    /// Parse a C-style decorated name as a function only when the supplied program context confirms one exists.
+    function_if_exists,
+};
+
+/// Supplies the program facts MicrosoftDemangler needs for C-style, context-sensitive decorations.
+export struct MicrosoftDemanglerContext {
+    /// Program architecture width in bits; absent when the caller cannot identify the target architecture.
+    std::optional<std::uint32_t> architecture_bits;
+    /// Exact function-at-symbol-address state; absent when the caller cannot query that address.
+    std::optional<bool> function_at_address;
+    /// C-style function/variable interpretation policy, matching Ghidra's default when a function exists.
+    MicrosoftCStyleInterpretation c_style_interpretation{MicrosoftCStyleInterpretation::function_if_exists};
+    /// Restricts attempts to the start-character set used by Ghidra's MDMangGhidra wrapper by default.
+    bool demangle_only_known_patterns{true};
 };
 
 /// Implements the Microsoft decorated-name grammar used by the analyzer and direct clients.
@@ -45,15 +69,17 @@ export class MicrosoftDemangler final {
 public:
     /// Parses supported scopes, primitive templates, function types, data names, constructors, and destructors.
     /// @param name Microsoft decorated symbol or data encoding to parse.
-    /// @param options Ghidra-compatible output controls applied after parsing.
+    /// @param options Ghidra-compatible parser-output controls applied after parsing.
+    /// @param context Architecture, function-existence, and interpretation facts used for C-style symbols.
     /// @return Parsed symbol fields, or an invalid result when the encoding is unsupported or malformed.
     [[nodiscard]] MicrosoftDemangledSymbol demangle(std::string_view name,
-                                                    const MicrosoftDemanglerOptions& options = {}) const;
+                                                    const MicrosoftDemanglerOptions& options = {},
+                                                    const MicrosoftDemanglerContext& context = {}) const;
 
-    /// Converts supported Microsoft UDT type names into Ghidra-style tagged type spellings.
-    /// @param name RTTI-style type name beginning with the Microsoft `.?A` type introducer.
+    /// Converts one supported Microsoft type production into its Ghidra-style spelling.
+    /// @param name Microsoft type encoding; the optional leading dot used by RTTI type names is accepted.
     /// @param options Ghidra-compatible namespace and template-tag output controls.
-    /// @return The qualified struct/class/union/enum spelling, or no value for unsupported or malformed input.
+    /// @return The decoded type spelling, or no value for unsupported, malformed, or strict-mode trailing input.
     [[nodiscard]] std::optional<std::string> demangle_type(std::string_view name,
                                                            const MicrosoftDemanglerOptions& options = {}) const;
 };
@@ -112,12 +138,18 @@ namespace {
 void apply_microsoft_output_options(std::string& value, const MicrosoftDemanglerOptions& options,
                                     bool strip_tags_outside_templates);
 
-/// Parses a qualified class/struct/union/enum name or its owner-name back-reference.
+/// Consumes a template-name qualification terminator or accepts the Java-compatible end-of-input state.
+/// @param encoded Complete Microsoft type stream.
+/// @param cursor Cursor at the optional qualification terminator.
+/// @return True when qualification ends at input, a final single `@`, or an `@@` root terminator.
+[[nodiscard]] bool consume_qualified_name_terminator(std::string_view encoded, std::size_t& cursor);
+
+/// Parses a qualified class/struct/union/enum name using Ghidra's fragment/qualification end-of-input rules.
 /// @param encoded Function type stream being consumed.
-/// @param cursor Cursor at the encoded type name, advanced over its complete production.
+/// @param cursor Cursor at the encoded type name, advanced over the consumed terminator or to end-of-input.
 /// @param prefix C++ tag spelling to prepend to a newly decoded qualified name.
 /// @param owner_class Owning class name used by the common zero-index member-name back-reference.
-/// @return A tagged qualified type or `unknown` when its encoded name is malformed.
+/// @return A tagged qualified type or `unknown` when the encoded name/base grammar is malformed.
 [[nodiscard]] std::string parse_tagged_type(std::string_view encoded, std::size_t& cursor, std::string_view prefix,
                                             std::string_view owner_class) {
     // Member function return types often reference the class already present in the symbol name.
@@ -130,19 +162,41 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
     }
     if (encoded.substr(cursor).starts_with("?$")) {
         const auto template_name = parse_template_type_name(encoded, cursor, owner_class);
-        if (!template_name || cursor + 1U >= encoded.size() || encoded.substr(cursor, 2U) != "@@") {
+        if (!template_name || !consume_qualified_name_terminator(encoded, cursor)) {
             return "unknown";
         }
-        cursor += 2U;
         return std::string(prefix) + *template_name;
     }
-    const auto end = encoded.find("@@", cursor);
-    if (end == std::string_view::npos) {
-        cursor = encoded.size();
-        return std::string(prefix) + "<unknown>";
+    // Parse the same fragment/qualification state as Java: a delimiter separates fragments, a second @ closes
+    // qualification, and reaching end-of-input after the final fragment is also a completed name.
+    const std::size_t name_start = cursor;
+    std::size_t scan = cursor;
+    std::size_t name_end = encoded.size();
+    while (scan < encoded.size()) {
+        if (encoded[scan] != '@') {
+            ++scan;
+            continue;
+        }
+        const std::size_t separator = scan++;
+        if (scan == encoded.size()) {
+            name_end = separator;
+            break;
+        }
+        if (encoded[scan] == '@') {
+            name_end = separator;
+            ++scan;
+            break;
+        }
     }
-    const std::string name(encoded.substr(cursor, end - cursor));
-    cursor = end + 2U;
+    cursor = scan;
+    const std::string name(encoded.substr(name_start, name_end - name_start));
+    if (name.empty()) {
+        // MDQualifiedName can complete an empty fragment at end-of-input and renders only its type tag.
+        if (prefix.ends_with(' ')) {
+            prefix.remove_suffix(1U);
+        }
+        return std::string(prefix);
+    }
     if (name.starts_with("?$")) {
         const auto template_separator = name.find('@', 2U);
         if (template_separator == std::string::npos || template_separator == 2U) {
@@ -183,6 +237,48 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
         qualified += piece;
     }
     return std::string(prefix) + qualified;
+}
+
+/// Parses the Microsoft enum base code followed by its complete qualified name.
+/// @param encoded Type stream containing the enum underlying-type code and qualified name.
+/// @param cursor Cursor immediately after the `W` code; advanced over the enum production.
+/// @param owner_class Owning class name available to supported enum-name back-references.
+/// @return Ghidra-compatible enum spelling, or `unknown` for a missing/invalid base code or name.
+[[nodiscard]] std::string parse_enum_type(std::string_view encoded, std::size_t& cursor,
+                                          std::string_view owner_class) {
+    if (cursor >= encoded.size()) {
+        return "unknown";
+    }
+    std::string_view prefix;
+    switch (encoded[cursor++]) {
+        case '0':
+            prefix = "enum char ";
+            break;
+        case '1':
+            prefix = "enum unsigned char ";
+            break;
+        case '2':
+            prefix = "enum short ";
+            break;
+        case '3':
+            prefix = "enum unsigned short ";
+            break;
+        case '4':
+            prefix = "enum ";
+            break;
+        case '5':
+            prefix = "enum unsigned int ";
+            break;
+        case '6':
+            prefix = "enum long ";
+            break;
+        case '7':
+            prefix = "enum unsigned long ";
+            break;
+        default:
+            return "unknown";
+    }
+    return parse_tagged_type(encoded, cursor, prefix, owner_class);
 }
 
 /// Maps the primitive type alphabet accepted in Microsoft template argument lists.
@@ -240,7 +336,7 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
 
 /// Parses a template UDT name while recursively consuming nested class, struct, union, and enum arguments.
 /// @param encoded Complete Microsoft type stream that owns the template production.
-/// @param cursor Cursor at `?$`; advanced through the template identifier and argument list.
+/// @param cursor Cursor at `?$`; advanced through the identifier and arguments to the qualification terminator state.
 /// @param owner_class Owning class name used by nested UDT back-references.
 /// @return The rendered template name, or no value for malformed or unsupported arguments.
 [[nodiscard]] std::optional<std::string> parse_template_type_name(std::string_view encoded, std::size_t& cursor,
@@ -259,8 +355,9 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
     std::vector<std::string> arguments;
     std::vector<std::string> argument_backreferences;
     while (cursor < encoded.size()) {
-        // A nested type consumes its own @@ terminator; the remaining pair closes this template's UDT name.
-        if (cursor + 1U < encoded.size() && encoded.substr(cursor, 2U) == "@@") {
+        // A nested type consumes its own terminator; the outer qualifier may end with @@, @, or end-of-input.
+        if ((cursor + 1U < encoded.size() && encoded.substr(cursor, 2U) == "@@") ||
+            (cursor + 1U == encoded.size() && encoded[cursor] == '@')) {
             break;
         }
         const std::size_t argument_start = cursor;
@@ -271,7 +368,7 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
         arguments.push_back(argument);
         // Microsoft concatenates type arguments; complex arguments can be reused by a single digit back-reference.
     }
-    if (arguments.empty() || cursor + 1U >= encoded.size() || encoded.substr(cursor, 2U) != "@@") {
+    if (arguments.empty()) {
         return std::nullopt;
     }
 
@@ -288,6 +385,28 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
     }
     result += '>';
     return result;
+}
+
+/// Consumes the optional qualification terminator after a parsed template argument list.
+/// @param encoded Complete Microsoft type stream.
+/// @param cursor Cursor at the optional terminator after the template arguments.
+/// @return True when qualification ends at input, a final single `@`, or an `@@` root terminator.
+[[nodiscard]] bool consume_qualified_name_terminator(std::string_view encoded, std::size_t& cursor) {
+    if (cursor == encoded.size()) {
+        return true;
+    }
+    if (encoded[cursor] != '@') {
+        return false;
+    }
+    ++cursor;
+    if (cursor == encoded.size()) {
+        return true;
+    }
+    if (encoded[cursor] == '@') {
+        ++cursor;
+        return true;
+    }
+    return false;
 }
 
 /// Renders a complete template component whose arguments are all primitive type tokens.
@@ -540,7 +659,8 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
 [[nodiscard]] std::string parse_type(std::string_view encoded, std::size_t& cursor, std::vector<std::string>& previous,
                                      std::string_view owner_class, bool add_backreference) {
     if (cursor >= encoded.size()) {
-        return "void";
+        // Void has an explicit X code; end-of-input here means a required nested type is missing.
+        return "unknown";
     }
     const auto original = cursor;
     const char code = encoded[cursor++];
@@ -619,7 +739,11 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
                         break;
                 }
             }
-            result = parse_type(encoded, cursor, previous, owner_class) + pointee_qualifier + " *";
+            const auto pointee = parse_type(encoded, cursor, previous, owner_class);
+            if (pointee == "unknown") {
+                return "unknown";
+            }
+            result = pointee + pointee_qualifier + " *";
             if (pointer64) {
                 result += " __ptr64";
             }
@@ -655,15 +779,24 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
                         break;
                 }
             }
-            result = parse_type(encoded, cursor, previous, owner_class) + pointee_qualifier + " * const";
+            const auto pointee = parse_type(encoded, cursor, previous, owner_class);
+            if (pointee == "unknown") {
+                return "unknown";
+            }
+            result = pointee + pointee_qualifier + " * const";
             if (pointer64) {
                 result += " __ptr64";
             }
             break;
         }
-        case 'A':
-            result = parse_type(encoded, cursor, previous, owner_class) + " &";
+        case 'A': {
+            const auto referred_type = parse_type(encoded, cursor, previous, owner_class);
+            if (referred_type == "unknown") {
+                return "unknown";
+            }
+            result = referred_type + " &";
             break;
+        }
         case 'V':
             result = parse_tagged_type(encoded, cursor, "class ", owner_class);
             break;
@@ -674,9 +807,8 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
             result = parse_tagged_type(encoded, cursor, "union ", owner_class);
             break;
         case 'W':
-            result = (cursor < encoded.size() && std::isdigit(static_cast<unsigned char>(encoded[cursor])) != 0)
-                         ? parse_tagged_type(encoded, cursor, "enum ", owner_class)
-                         : "wchar_t";
+            // W is an enum code here; its next digit selects the underlying type before the name grammar starts.
+            result = parse_enum_type(encoded, cursor, owner_class);
             break;
         case '?':
             // The ?A introducer wraps class/struct names and is common on by-value return types.
@@ -787,10 +919,160 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
     if (!saw_terminator || (error_on_remaining_chars && cursor != encoded.size())) {
         return false;
     }
+    // Ghidra's MicrosoftDemanglerUtil promotes encoded cdecl on every non-static member to thiscall.
+    if (result.non_static_member && result.calling_convention == "__cdecl") {
+        result.calling_convention = "__thiscall";
+    }
     if (result.non_static_member) {
         result.parameter_types.insert(result.parameter_types.begin(), std::string(class_name) + " *");
     }
     result.function = true;
+    return true;
+}
+
+/// Tests whether a symbol begins with one of MDMangGhidra's default known-pattern start characters.
+/// @param name Candidate symbol supplied to the demangler.
+/// @return True when its first code unit passes the Ghidra wrapper's known-pattern filter.
+[[nodiscard]] bool has_known_microsoft_start(std::string_view name) {
+    // MDMangGhidra's ASCII condition reduces to accepting every first code unit through 'z'.
+    return !name.empty() && static_cast<unsigned char>(name.front()) <= static_cast<unsigned char>('z');
+}
+
+/// Tests whether one byte belongs to the fragment alphabet used by Ghidra's C-style parser.
+/// @param value Candidate encoded-name byte.
+/// @return True for ASCII letters, digits, underscore, dollar, angle brackets, hyphen, or period.
+[[nodiscard]] bool is_c_style_name_byte(unsigned char value) {
+    return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+           (value >= '0' && value <= '9') || value == '_' || value == '$' || value == '<' || value == '>' ||
+           value == '-' || value == '.';
+}
+
+/// Parses the C-style function form when program facts select that interpretation.
+/// @param name Candidate non-C++ symbol.
+/// @param context Architecture, function-existence, and interpretation facts for the candidate.
+/// @param result Parsed symbol to populate on success.
+/// @return True only when Ghidra would return a C-style function object for this context.
+[[nodiscard]] bool parse_c_style_function(std::string_view name, const MicrosoftDemanglerContext& context,
+                                          MicrosoftDemangledSymbol& result) {
+    // Ghidra dispatches dot-prefixed types and reserved runtime names to dedicated parsers, not MDObjectC.
+    if (name.empty() || name.starts_with('.') || name.starts_with("__") ||
+        (name.size() > 1U && name[0] == '_' && name[1] >= 'A' && name[1] <= 'Z')) {
+        return false;
+    }
+
+    bool interpret_as_function{};
+    switch (context.c_style_interpretation) {
+        case MicrosoftCStyleInterpretation::function:
+            interpret_as_function = true;
+            break;
+        case MicrosoftCStyleInterpretation::non_function:
+            interpret_as_function = false;
+            break;
+        case MicrosoftCStyleInterpretation::function_if_exists:
+            if (!context.function_at_address) {
+                return false;
+            }
+            interpret_as_function = *context.function_at_address;
+            break;
+    }
+    // Ghidra returns no DemangledObject for an ordinary C symbol interpreted as data.
+    if (!interpret_as_function) {
+        return false;
+    }
+
+    /// Names the four C ABI conventions that MDObjectC infers from prefix and stack-byte syntax.
+    enum class CConvention {
+        /// Caller-cleans-stack convention encoded by one leading underscore and no byte suffix.
+        c_decl,
+        /// Callee-cleans-stack convention encoded by a leading underscore and decimal byte suffix.
+        std_call,
+        /// Register-argument convention encoded by `@` prefixes and a decimal byte suffix.
+        fast_call,
+        /// Convention encoded by an unprefixed name and a vectorcall byte suffix; supported on 32- and 64-bit.
+        vector_call,
+    };
+    CConvention convention;
+    std::size_t cursor{};
+    if (name.front() == '@') {
+        convention = CConvention::fast_call;
+        ++cursor;
+    } else if (name.front() == '_') {
+        convention = CConvention::c_decl;
+        ++cursor;
+    } else {
+        convention = CConvention::vector_call;
+    }
+
+    const std::size_t name_begin = cursor;
+    while (cursor < name.size() && is_c_style_name_byte(static_cast<unsigned char>(name[cursor]))) {
+        ++cursor;
+    }
+    if (cursor == name_begin) {
+        return false;
+    }
+    result.short_name = std::string(name.substr(name_begin, cursor - name_begin));
+    if (result.short_name.empty()) {
+        return false;
+    }
+
+    // MDFragmentName consumes one separator; vectorcall has a second optional '@' before byte count.
+    if (cursor < name.size() && name[cursor] == '@') {
+        ++cursor;
+        if (cursor < name.size() && name[cursor] == '@') {
+            if (convention != CConvention::vector_call) {
+                return false;
+            }
+            ++cursor;
+        } else if (convention == CConvention::c_decl) {
+            convention = CConvention::std_call;
+        }
+    }
+
+    // MDObjectC declines non-vectorcall conventions outside 32-bit programs without turning them into functions.
+    if (convention != CConvention::vector_call &&
+        (!context.architecture_bits || *context.architecture_bits != 32U)) {
+        return false;
+    }
+    if (convention != CConvention::c_decl) {
+        const std::string_view byte_count = name.substr(cursor);
+        if (byte_count.empty()) {
+            return false;
+        }
+        std::uint32_t parsed_bytes{};
+        constexpr std::uint32_t maximum_bytes = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+        // Ghidra parses this suffix as a signed Java int; reject malformed and overflowing byte counts.
+        for (const char character : byte_count) {
+            if (character < '0' || character > '9') {
+                return false;
+            }
+            const std::uint32_t digit = static_cast<std::uint32_t>(character - '0');
+            if (parsed_bytes > (maximum_bytes - digit) / 10U) {
+                return false;
+            }
+            parsed_bytes = parsed_bytes * 10U + digit;
+        }
+    } else if (cursor != name.size()) {
+        return false;
+    }
+
+    switch (convention) {
+        case CConvention::c_decl:
+            result.calling_convention = "__cdecl";
+            break;
+        case CConvention::std_call:
+            result.calling_convention = "__stdcall";
+            break;
+        case CConvention::fast_call:
+            result.calling_convention = "__fastcall";
+            break;
+        case CConvention::vector_call:
+            result.calling_convention = "__vectorcall";
+            break;
+    }
+    result.qualified_name = result.short_name;
+    result.function = true;
+    result.calling_convention_only = true;
+    result.valid = true;
     return true;
 }
 
@@ -944,19 +1226,56 @@ void apply_microsoft_output_options(std::string& value, const MicrosoftDemangler
     return encoded == "6B@" || encoded == "6B012@01@@";
 }
 
+/// Consumes the global-variable CV suffix supported by this bounded data grammar.
+/// @param encoded Data encoding including its leading storage-class digit.
+/// @param cursor Cursor after the parsed type; advanced over one recognized CV suffix when present.
+/// @param type Type spelling to qualify without changing its ABI width.
+/// @return True when no suffix or a supported Microsoft global-data CV suffix is present.
+[[nodiscard]] bool apply_data_cv_modifier(std::string_view encoded, std::size_t& cursor, std::string& type) {
+    if (cursor == encoded.size()) {
+        return true;
+    }
+
+    std::string_view qualifier;
+    switch (encoded[cursor]) {
+        case 'A':
+            ++cursor;
+            return true;
+        case 'B':
+        case 'J':
+            qualifier = "const ";
+            break;
+        case 'C':
+        case 'G':
+        case 'K':
+            qualifier = "volatile ";
+            break;
+        case 'D':
+        case 'H':
+        case 'L':
+            qualifier = "const volatile ";
+            break;
+        default:
+            return false;
+    }
+    ++cursor;
+    type.insert(0U, qualifier.data(), qualifier.size());
+    return true;
+}
+
 } // namespace
 
 /// Parses the supported subset of Microsoft decorated names into native symbol facts.
 MicrosoftDemangledSymbol MicrosoftDemangler::demangle(std::string_view name,
-                                                      const MicrosoftDemanglerOptions& options) const {
+                                                      const MicrosoftDemanglerOptions& options,
+                                                      const MicrosoftDemanglerContext& context) const {
     MicrosoftDemangledSymbol result;
     result.mangled = std::string(name);
+    if (context.demangle_only_known_patterns && !has_known_microsoft_start(name)) {
+        return result;
+    }
     if (!name.starts_with('?')) {
-        if (name.starts_with('_') && name.size() > 1U) {
-            result.short_name = std::string(name.substr(1));
-            result.qualified_name = result.short_name;
-            result.valid = true;
-        }
+        static_cast<void>(parse_c_style_function(name, context, result));
         return result;
     }
     std::size_t special_offset = 1U;
@@ -1047,7 +1366,9 @@ MicrosoftDemangledSymbol MicrosoftDemangler::demangle(std::string_view name,
         std::size_t data_cursor = 1U;
         std::vector<std::string> no_parameter_backreferences;
         result.data_type = parse_type(encoding, data_cursor, no_parameter_backreferences, result.class_name);
-        parsed_data = result.data_type != "unknown";
+        parsed_data = result.data_type != "unknown" &&
+                      apply_data_cv_modifier(encoding, data_cursor, result.data_type) &&
+                      (!options.error_on_remaining_chars || data_cursor == encoding.size());
     }
     const bool valid_vftable = virtual_table && has_supported_vftable_suffix(encoding);
     result.valid = (parsed_function && !unsupported_special_name) || parsed_data || valid_vftable;
@@ -1066,53 +1387,22 @@ MicrosoftDemangledSymbol MicrosoftDemangler::demangle(std::string_view name,
     return result;
 }
 
-/// Parses the simple UDT form consumed by Ghidra's MicrosoftDemangler.demangleType().
+/// Parses one type production from the subset currently supported by the native type parser.
 std::optional<std::string> MicrosoftDemangler::demangle_type(std::string_view name,
                                                              const MicrosoftDemanglerOptions& options) const {
-    if (!name.starts_with(".?A") || name.size() < 7U || !name.ends_with("@@")) {
+    // Ghidra's determineAndParseDataType accepts both dotted RTTI type names and ordinary type codes.
+    if (name.starts_with('.')) {
+        name.remove_prefix(1U);
+    }
+    if (name.empty()) {
         return std::nullopt;
     }
-
-    std::string_view prefix;
-    std::size_t name_start = 4U;
-    switch (name[3]) {
-        case 'U':
-            prefix = "struct ";
-            break;
-        case 'V':
-            prefix = "class ";
-            break;
-        case 'T':
-            prefix = "union ";
-            break;
-        case 'W':
-            prefix = "enum ";
-            if (name_start < name.size() && name[name_start] == '4') {
-                ++name_start;
-            }
-            break;
-        default:
-            return std::nullopt;
-    }
-
-    const auto encoded_name = name.substr(name_start, name.size() - name_start - 2U);
-    if (encoded_name.empty()) {
+    std::size_t cursor{};
+    std::vector<std::string> no_parameter_backreferences;
+    std::string result = parse_type(name, cursor, no_parameter_backreferences, {});
+    if (result == "unknown" || (options.error_on_remaining_chars && cursor != name.size())) {
         return std::nullopt;
     }
-    auto components = parse_scope_components(encoded_name);
-    if (components.empty() || std::any_of(components.begin(), components.end(),
-                                          [](const std::string& component) { return component.empty(); })) {
-        return std::nullopt;
-    }
-    std::reverse(components.begin(), components.end());
-    std::string qualified_name;
-    for (const auto& component : components) {
-        if (!qualified_name.empty()) {
-            qualified_name += "::";
-        }
-        qualified_name += component;
-    }
-    std::string result = std::string(prefix) + qualified_name;
     apply_microsoft_output_options(result, options, false);
     return result;
 }
@@ -1131,6 +1421,11 @@ namespace {
     if (type.find('*') != std::string_view::npos || type.find('&') != std::string_view::npos) {
         return pointer_size;
     }
+    // CV qualifiers change the displayed type, not the scalar object's PE storage width.
+    while (type.starts_with("const ") || type.starts_with("volatile ")) {
+        type.remove_prefix(type.starts_with("const ") ? std::string_view{"const "}.size()
+                                                       : std::string_view{"volatile "}.size());
+    }
     if (type == "char" || type == "signed char" || type == "unsigned char" || type == "bool") {
         return 1U;
     }
@@ -1141,7 +1436,8 @@ namespace {
     if (type == "int" || type == "unsigned int" || type == "long" || type == "unsigned long" || type == "float") {
         return 4U;
     }
-    if (type == "long long" || type == "unsigned long long" || type == "double") {
+    if (type == "long long" || type == "unsigned long long" || type == "__int64" ||
+        type == "unsigned __int64" || type == "double") {
         return 8U;
     }
     return std::nullopt;
@@ -1149,12 +1445,11 @@ namespace {
 
 } // namespace
 
-/// Returns the Microsoft demangler's late code-analysis descriptor.
+/// Returns Ghidra's one-time BYTE descriptor and late demangling priority.
 AnalyzerDescriptor DemanglerMicrosoftAnalyzer::descriptor() const {
-    return {"Demangler Microsoft",
-            897,
-            {EventKind::external_added, EventKind::function_added, EventKind::function_changed},
-            {}};
+    AnalyzerDescriptor descriptor{"Demangler Microsoft", 897, {EventKind::memory_added, EventKind::external_added}, {}};
+    descriptor.one_time = true;
+    return descriptor;
 }
 
 /// Applies broad Microsoft demangled names and signatures through the public context API.
@@ -1188,6 +1483,7 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
     std::size_t function_disassemblies{};
     std::size_t functions_created{};
     std::size_t names_applied{};
+    std::size_t secondary_function_name_updates_skipped{};
     std::size_t signatures_applied{};
     std::size_t sample_suppressed{};
     bool cancelled = false;
@@ -1217,7 +1513,12 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
             return;
         }
         ++parse_attempts;
-        const auto parsed = demangler.demangle(mangled, demangler_options);
+        MicrosoftDemanglerContext symbol_context;
+        symbol_context.architecture_bits = context.image().optional_header().pe32_plus ? 64U : 32U;
+        if (!external && address) {
+            symbol_context.function_at_address = context.function_at(*address) != nullptr;
+        }
+        const auto parsed = demangler.demangle(mangled, demangler_options, symbol_context);
         if (!parsed.valid) {
             ++invalid_encodings;
             return;
@@ -1291,8 +1592,42 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
         if (!context.function_at(*address)) {
             return;
         }
-        names_applied += context.set_function_name(*address, parsed.short_name, SymbolSource::analysis) ? 1U : 0U;
+        if (primary) {
+            const auto* function = context.function_at(*address);
+            // Ghidra creates a new preferred analysis label and may make it
+            // primary over the imported decorated export name. The native
+            // function model stores that primary-label source on the function
+            // itself, so use equal imported priority only when replacing this
+            // exact mangled primary label. Imported/user signatures were
+            // already filtered above, and unrelated imported names stay protected.
+            const bool replaces_own_imported_mangled_name =
+                function && function->name_source == SymbolSource::imported && function->name == mangled;
+            const auto name_source = replaces_own_imported_mangled_name ? SymbolSource::imported
+                                                                        : SymbolSource::analysis;
+            names_applied += context.set_function_name(*address, parsed.short_name, name_source) ? 1U : 0U;
+        } else {
+            // Ghidra passes secondary demangled objects through with `isPrimary=false`; they add aliases but must not
+            // replace the function's primary symbol, since that would create name-change feedback with Function ID.
+            ++secondary_function_name_updates_skipped;
+        }
         if (!context.options().demangler_apply_function_signatures || !parsed.function) {
+            return;
+        }
+        if (parsed.calling_convention_only) {
+            const auto* current = context.function_at(*address);
+            const std::string return_type = current ? current->return_type : "void";
+            const std::vector<FunctionParameter> parameters = current ? current->parameters
+                                                                       : std::vector<FunctionParameter>{};
+            const bool variadic = current && current->variadic;
+            const bool committed = current && current->signature_committed;
+            const SymbolSource signature_source = current ? current->signature_source : SymbolSource::default_source;
+            const auto pdb_signature_type_index = current ? current->pdb_signature_type_index : std::nullopt;
+            // C-style MSVC names encode the convention and stack-byte suffix, not a replacement prototype.
+            signatures_applied += context.set_function_signature(*address, parsed.calling_convention, return_type,
+                                                                 parameters, variadic, committed, signature_source,
+                                                                 false, pdb_signature_type_index)
+                                      ? 1U
+                                      : 0U;
             return;
         }
         std::vector<FunctionParameter> parameters;
@@ -1316,7 +1651,14 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
         }
         ++existing_symbols_seen;
         if (!symbol.external && !symbol.mangled_name.empty()) {
-            apply(symbol.mangled_name, symbol.address, false, symbol.primary, symbol.source, symbol.namespace_name);
+            // Function ID stores the label exposed to Ghidra's symbol table in demangled_name;
+            // mangled_name retains the function's pre-FID name for provenance. Ghidra's base
+            // demangler sees the label, so use that candidate when it is an MSVC decoration.
+            const std::string_view visible_fid_label =
+                symbol.kind == "function_id" && symbol.demangled_name.starts_with('?')
+                    ? std::string_view{symbol.demangled_name}
+                    : std::string_view{symbol.mangled_name};
+            apply(visible_fid_label, symbol.address, false, symbol.primary, symbol.source, symbol.namespace_name);
         }
     }
     for (const auto& symbol : context.image().exported_symbols()) {
@@ -1359,6 +1701,8 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
     span.attribute("recode.analyzer.function_disassemblies", static_cast<std::int64_t>(function_disassemblies));
     span.attribute("recode.analyzer.functions_created", static_cast<std::int64_t>(functions_created));
     span.attribute("recode.analyzer.names_applied", static_cast<std::int64_t>(names_applied));
+    span.attribute("recode.analyzer.secondary_function_name_updates_skipped",
+                   static_cast<std::int64_t>(secondary_function_name_updates_skipped));
     span.attribute("recode.analyzer.signatures_applied", static_cast<std::int64_t>(signatures_applied));
     span.attribute("recode.analyzer.cancelled", cancelled);
     const auto outcome = cancelled ? "cancelled"
@@ -1378,6 +1722,8 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
                                                static_cast<std::int64_t>(invalid_encodings)},
                               telemetry::Field{"recode.analyzer.symbols_added",
                                                static_cast<std::int64_t>(symbols_added)},
+                              telemetry::Field{"recode.analyzer.secondary_function_name_updates_skipped",
+                                               static_cast<std::int64_t>(secondary_function_name_updates_skipped)},
                               telemetry::Field{"recode.analyzer.signatures_applied",
                                                static_cast<std::int64_t>(signatures_applied)}});
     if (!samples.empty() && telemetry::enabled(telemetry::Severity::trace, "analyzer")) {

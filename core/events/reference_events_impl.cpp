@@ -986,11 +986,21 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
                                                                             : reference.id.value()});
     }
     std::ranges::sort(ordered, {}, [](const EncodedReference& reference) { return reference.id; });
-    if (std::ranges::adjacent_find(ordered, [](const auto& left, const auto& right) {
-            return left.id == right.id;
-        }) != ordered.end())
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "An analyzer reference part contains a duplicate row ID"));
+    const auto duplicate_row = std::ranges::adjacent_find(ordered, [](const auto& left, const auto& right) {
+        return left.id == right.id;
+    });
+    if (duplicate_row != ordered.end()) {
+        const auto& reference = *duplicate_row->reference;
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "An analyzer reference part contains duplicate row ID " + duplicate_row->id + " for source " +
+                reference.source.space.name() + ":0x" + std::format("{:X}", reference.source.offset) +
+                " and target " + (reference.target ? reference.target->space.name() + ":0x" +
+                                       std::format("{:X}", reference.target->offset)
+                                 : std::string{"<none>"}) +
+                " (kind=" + std::string{kind_name(reference.kind)} + ", operand=" +
+                (reference.operand_index ? std::to_string(*reference.operand_index) : std::string{"<none>"}) + ")"));
+    }
 
     std::string payload;
     payload.reserve(std::min(maximum_analyzer_reference_set_part_payload_bytes,

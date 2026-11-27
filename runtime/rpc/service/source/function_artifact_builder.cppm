@@ -2328,9 +2328,45 @@ public:
             std::vector<core::SourceMaterializationFunctionMarkupText> markup_texts;
             markup_texts.reserve(result->markup_nodes.size());
             std::deque<std::string> owned_markup_texts;
+            const auto source_local_name_for_stack_storage = [&](std::uint64_t offset,
+                                                                 std::optional<std::uint32_t> size)
+                -> std::optional<std::string> {
+                std::optional<std::string> resolved_name;
+                for (const auto& variable : function.variables) {
+                    if (variable.storage_state != core::FactState::present || variable.name.empty())
+                        continue;
+                    for (const auto& piece : variable.storage.pieces) {
+                        if (piece.space.name() != "stack" || piece.offset != offset || (size && piece.size != *size))
+                            continue;
+                        const auto rename = context.variable_renames.find(variable.id.value());
+                        const auto& source_name = rename == context.variable_renames.end()
+                                                      ? variable.name
+                                                      : rename->second.second;
+                        if (resolved_name && *resolved_name != source_name)
+                            return std::nullopt;
+                        resolved_name = source_name;
+                    }
+                }
+                return resolved_name;
+            };
+            const auto stack_offset_from_markup_name = [](std::string_view name)
+                -> std::optional<std::uint64_t> {
+                const auto marker = name.find("Stack_");
+                if (marker == std::string_view::npos)
+                    return std::nullopt;
+                const auto digits = name.substr(marker + std::string_view{"Stack_"}.size());
+                const auto end = std::ranges::find_if(digits, [](char value) {
+                    return std::isxdigit(static_cast<unsigned char>(value)) == 0;
+                });
+                if (end == digits.begin())
+                    return std::nullopt;
+                std::uint64_t positive_offset{};
+                const auto parsed = std::from_chars(digits.data(), std::to_address(end), positive_offset, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != std::to_address(end))
+                    return std::nullopt;
+                return std::uint64_t{0U} - positive_offset;
+            };
             for (const auto& node : result->markup_nodes) {
-                if (node.content.empty())
-                    continue;
                 auto effective_content = node.content;
                 const core::FunctionSnapshot* mapped_callee{};
                 if (node.element == "funcname") {
@@ -2367,6 +2403,28 @@ public:
                     if (const auto rendered_name = global_names_by_markup.find(node.id);
                         rendered_name != global_names_by_markup.end())
                         effective_content = rendered_name->second;
+                    else if (const auto* varnode = find_markup_varnode(*node.varnode_ref);
+                             varnode != nullptr && varnode->space == "stack") {
+                        if (const auto source_name =
+                                source_local_name_for_stack_storage(varnode->offset, varnode->size))
+                            effective_content = *source_name;
+                        else if (!varnode->stable_symbol_identity.empty()) {
+                        // The finalized C source can use the current source name while Clang markup keeps the
+                        // native HighVariable spelling. Resolve local tokens by their stable symbol identity so
+                        // the same compiler-facing rename is applied to provenance before exact text matching.
+                            const auto symbol_id = local_symbol_id(function, varnode->stable_symbol_identity);
+                            if (const auto current_name = current_local_names.find(symbol_id);
+                                current_name != current_local_names.end())
+                                effective_content = current_name->second;
+                            else if (const auto stored_name = context.local_symbol_names.find(symbol_id);
+                                     stored_name != context.local_symbol_names.end())
+                                effective_content = stored_name->second;
+                        }
+                    }
+                } else if (node.element == "variable") {
+                    if (const auto offset = stack_offset_from_markup_name(node.content))
+                        if (const auto source_name = source_local_name_for_stack_storage(*offset, std::nullopt))
+                            effective_content = *source_name;
                 } else if (node.element == "var") {
                     effective_content = context.materialization_service->source_identifier(effective_content);
                 }
@@ -2732,6 +2790,10 @@ public:
                 .entity_kind = is_parameter ? core::SourceMaterializationEntityKind::function_parameter
                                             : core::SourceMaterializationEntityKind::local,
                 .name = effective_name,
+                .map_local_declaration = !is_parameter,
+                .type_id = variable.type.value().empty()
+                               ? std::nullopt
+                               : std::optional<std::string>{variable.type.value()},
             });
         }
         if (function.signature) {

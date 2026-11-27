@@ -9,6 +9,7 @@ from pathlib import Path
 
 ANALYZER_NAME = "Stack"
 DEPENDENCY_NAME = "Subroutine References"
+CALL_FIXUP_ANALYZER_NAME = "Call-Fixup Installer"
 
 
 def import_and_reopen(project, input_path: Path):
@@ -44,6 +45,20 @@ def prepare_disassembly(program) -> None:
         program.endTransaction(transaction, committed)
 
 
+def create_requested_function(program, entry_argument: str | None) -> None:
+    """Create an explicitly requested function before isolating Stack analysis."""
+    if entry_argument is None:
+        return
+    from ghidra.app.cmd.function import CreateFunctionCmd
+
+    entry = int(entry_argument, 0)
+    address = program.getAddressFactory().getDefaultAddressSpace().getAddress(entry)
+    if program.getFunctionManager().getFunctionAt(address) is None:
+        command = CreateFunctionCmd(address)
+        if not command.applyTo(program):
+            raise RuntimeError(f"Could not create requested Stack fixture function at {address}")
+
+
 def configure_analysis(project, program) -> list[str]:
     """Enable Stack, local variables, and no stack parameters while disabling other analyzers."""
     from ghidra.framework.options import OptionType
@@ -54,6 +69,7 @@ def configure_analysis(project, program) -> list[str]:
             options.setBoolean(name, False)
     options.setBoolean(ANALYZER_NAME, True)
     options.setBoolean(DEPENDENCY_NAME, True)
+    options.setBoolean(CALL_FIXUP_ANALYZER_NAME, True)
     local_option = "Stack.Create Local Variables"
     if local_option in list(options.getOptionNames()):
         options.setBoolean(local_option, True)
@@ -187,6 +203,7 @@ def main() -> int:
     fixture_dir = Path(__file__).resolve().parent
     input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_stack.exe"
     output_path = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else fixture_dir / "test_stack.md"
+    requested_entry = sys.argv[3] if len(sys.argv) > 3 else None
     if not input_path.is_file():
         print(f"ERROR: executable does not exist: {input_path}", file=sys.stderr)
         return 2
@@ -200,9 +217,10 @@ def main() -> int:
         project = GhidraProject.createProject(str(project_parent), "stack", False)
         program = import_and_reopen(project, input_path)
         prepare_disassembly(program)
+        create_requested_function(program, requested_entry)
         enabled = configure_analysis(project, program)
-        if ANALYZER_NAME not in enabled:
-            raise RuntimeError(f"Stack analyzer was not enabled: {enabled}")
+        if ANALYZER_NAME not in enabled or CALL_FIXUP_ANALYZER_NAME not in enabled:
+            raise RuntimeError(f"Stack and call-fixup analyzers were not enabled: {enabled}")
         before = function_rows(program)
         project.analyze(program)
         after = function_rows(program)

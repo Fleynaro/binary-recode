@@ -478,6 +478,10 @@ protected:
                 return backend.handle("source/file/get", object({{"relativePath", std::string{relative_path}}}));
             } catch (const std::exception& error) {
                 last_error = error.what();
+                if (const auto queued_function_id = queued_source_function_id(last_error)) {
+                    wait_for_decompilation_task(backend, *queued_function_id, deadline);
+                    continue;
+                }
                 const bool layout_not_registered = last_error.find("Unknown generated source file") != std::string::npos;
                 const bool snapshot_temporarily_unavailable =
                     last_error.find("Unable to pin a consistent generated-source layout snapshot") !=

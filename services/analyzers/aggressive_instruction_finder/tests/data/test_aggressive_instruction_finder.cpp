@@ -6,9 +6,8 @@
 //   requires at least 20 existing functions and instructions, hashes repeated starts, then
 //   scans undefined executable bytes for a valid subroutine before disassembling them.
 // * The twenty-four seed functions intentionally share a simple shape, creating repeated
-//   two-instruction starts for the analyzer's frequency test. `aggressive_candidate` is a
-//   real no-inline function that the harness disassembles first and then clears from the
-//   listing, leaving its valid bytes as the undefined candidate the analyzer must rediscover.
+//   two-instruction starts for the analyzer frequency test. MASM routines provide a weak terminal-jump
+//   candidate and an informative mapped-call candidate while preserving the entry-byte shape.
 // * The analyzer is disabled by default in Java; run_ghidra.py explicitly enables it and
 //   leaves `Create Analysis Bookmarks` enabled so the authoritative discovery artifact is
 //   observable without guessing at image addresses.
@@ -141,12 +140,15 @@ extern "C" __declspec(noinline) void seed_23() {
     aggressive_sink += 0U;
 }
 
-// The candidate has a call and a terminal return, which satisfies the real validator.
-extern "C" __declspec(noinline) void aggressive_candidate() {
+// This candidate has the repeated seed prefix but deliberately carries no call or known-code jump evidence.
+extern "C" __declspec(noinline) void aggressive_no_information_candidate() {
     aggressive_sink += 0U;
     aggressive_sink += 0U;
-    seed_00();
 }
+
+// MASM keeps the repeated seed prefix before a mapped nonterminal call.
+extern "C" void aggressive_terminal_jump_candidate();
+extern "C" void aggressive_candidate();
 
 // Calling all seeds prevents /OPT:REF from removing the repeated starts.
 extern "C" __declspec(noinline) void aggressive_instruction_finder_entry() {
@@ -173,5 +175,7 @@ extern "C" __declspec(noinline) void aggressive_instruction_finder_entry() {
     seed_20();
     seed_21();
     seed_22();
+    aggressive_terminal_jump_candidate();
     aggressive_candidate();
+    aggressive_no_information_candidate();
 }

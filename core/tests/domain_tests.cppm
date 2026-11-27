@@ -539,6 +539,29 @@ TEST(CoreDomainTest, AddressArithmeticIsCheckedAndSpaceAware) {
     EXPECT_NE(address, register_address);
 }
 
+/// Verifies that compact address-space identities preserve canonical names, lexical ordering, and hash behavior.
+TEST(CoreDomainTest, AddressSpaceIdsInternNamesWithoutChangingValueSemantics) {
+    static_assert(sizeof(AddressSpaceId) == sizeof(const std::string*));
+
+    const AddressSpaceId common_first{"ram"};
+    const AddressSpaceId common_second{std::string{"ram"}};
+    const std::string dynamic_name{"provider:overlay"};
+    const AddressSpaceId dynamic_first{dynamic_name};
+    const AddressSpaceId dynamic_second{dynamic_name};
+    const AddressSpaceId empty_space;
+
+    EXPECT_EQ(&common_first.name(), &common_second.name());
+    EXPECT_EQ(&dynamic_first.name(), &dynamic_second.name());
+    EXPECT_EQ(dynamic_first, dynamic_second);
+    EXPECT_EQ(std::hash<AddressSpaceId>{}(dynamic_first), std::hash<AddressSpaceId>{}(dynamic_second));
+    EXPECT_TRUE(empty_space.empty());
+    EXPECT_TRUE(empty_space.name().empty());
+
+    const Address alpha{AddressSpaceId{"alpha-space"}, 7U};
+    const Address zeta{AddressSpaceId{"zeta-space"}, 7U};
+    EXPECT_LT(alpha, zeta);
+}
+
 /// Verifies that overlapping and adjacent ranges are normalized while other spaces remain distinct.
 TEST(CoreDomainTest, AddressRangeSetNormalizesInclusiveRanges) {
     AddressRangeSet ranges;

@@ -60,12 +60,10 @@ f7 4c 03 f3 49 8b d6 ff 54 24 60 85 c0 74 18 79
 | `0x000000014170cac7` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x000000014170cae6` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x000000014170caf7` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
-| `0x000000014170cb0e` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x000000014170cb2d` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x000000014170cb34` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x000000014170cb3b` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x000000014170cb40` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
-| `0x000000014170cb5c` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 | `0x0000000141711004` | __doserrno | _global_ | function | _unspecified_ | _none_ |
 | `0x0000000141715f74` | FUN_141715f74 | _global_ | function | _unspecified_ | _none_ |
 
@@ -689,7 +687,7 @@ RCX = COPY(R13)
 unique_13:1 = BOOL_NEGATE(ZF)
 unique_26:8 = COPY(RBP)
 unique_27:1 = BOOL_NEGATE(unique_13:1)
-CBRANCH(FUN_141715f74, unique_27:1)
+CBRANCH(loc_0x14170cb0e, unique_27:1)
 RSI = COPY(unique_26:8)
 ```
 
@@ -1006,7 +1004,7 @@ PF = INT_EQUAL(unique_6:1, 0x0:1)
 unique_13:1 = BOOL_NEGATE(ZF)
 unique_26:8 = COPY(R14)
 unique_27:1 = BOOL_NEGATE(unique_13:1)
-CBRANCH(FUN_141715f74, unique_27:1)
+CBRANCH(loc_0x14170cb5c, unique_27:1)
 RBX = COPY(unique_26:8)
 ```
 
@@ -1136,7 +1134,7 @@ flowchart LR
   vn_487["v487 · FUN_141715f74 · 1 bytes"]
   vn_499["v499 · ZF · 1 bytes"]
   vn_513["v513 · unique_1 · 8 bytes"]
-  vn_526["v526 · FUN_141715f74 · 1 bytes"]
+  vn_526["v526 · 0x14170cb0e · 1 bytes"]
   vn_539["v539 · R14 · 8 bytes"]
   vn_558["v558 · R14 · 8 bytes · pvVar8"]
   vn_580["v580 · unique_3 · 8 bytes"]
@@ -1163,7 +1161,7 @@ flowchart LR
   vn_758["v758 · const:native_object_2 · 8 bytes"]
   vn_776["v776 · ZF · 1 bytes"]
   vn_778["v778 · 0x0 · 4 bytes"]
-  vn_796["v796 · FUN_141715f74 · 1 bytes"]
+  vn_796["v796 · 0x14170cb5c · 1 bytes"]
   vn_806["v806 · RSP · 8 bytes · pxVar4"]
   vn_808["v808 · 0x8 · 8 bytes"]
   vn_815["v815 · 0x0 · 8 bytes"]

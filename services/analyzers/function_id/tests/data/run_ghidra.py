@@ -9,11 +9,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared" / "test_support"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared" / "test_support"))
 from evidence import render_evidence
 
 ANALYZER_NAME = "Function ID"
-FID_ARTIFACT_GHIDRA_VERSION = "12.1.3"
+FID_ARTIFACT_GHIDRA_VERSION = "12.3"
+LOW_SCORE_AMBIGUOUS_EXPORTS = ("fid_ambiguous_alpha", "fid_ambiguous_beta")
 
 
 def value(address) -> int:
@@ -198,16 +199,35 @@ def bookmark_rows(program):
     return sorted(rows)
 
 
-def query_match_count(program) -> tuple[int, int]:
-    """Query the generated database through the installed FidService API."""
+def query_matches(program) -> tuple[int, int, list[dict[str, object]]]:
+    """Query the generated database and retain scores for the ambiguity fixture."""
     from ghidra.feature.fid.service import FidService
     from ghidra.util.task import TaskMonitor
 
     service = FidService()
-    query_service = service.openFidQueryService(program.getLanguage(), False)
+    try:
+        from ghidra.feature.fid.db import FidProgramID
+        program_id = FidProgramID(program, False)
+    except ImportError:
+        # Ghidra 12.1.3 exposes the language-only overload; 12.3 filters by a full program ID.
+        program_id = program.getLanguage()
+    query_service = service.openFidQueryService(program_id, False)
     try:
         results = service.processProgram(program, query_service, service.getDefaultScoreThreshold(), TaskMonitor.DUMMY)
-        return len(results), sum(len(result.matches) for result in results)
+        ambiguous_rows = []
+        for result in results:
+            name = str(result.function.getName())
+            if name not in LOW_SCORE_AMBIGUOUS_EXPORTS or not result.matches:
+                continue
+            ambiguous_rows.append(
+                {
+                    "function": name,
+                    "entry": value(result.function.getEntryPoint()),
+                    "score": float(result.matches[0].getOverallScore()),
+                    "match_names": sorted({str(match.getFunctionRecord().getName()) for match in result.matches}),
+                }
+            )
+        return len(results), sum(len(result.matches) for result in results), ambiguous_rows
     finally:
         query_service.close()
 
@@ -285,6 +305,12 @@ def report(input_path: Path, enabled, added_count: int, language_id: str, query_
     ]
     for address, name, comment in functions:
         lines.append(f"| `0x{address:016X}` | `{name}` | `{comment.replace(chr(10), '<br>')}` |")
+    lines.extend(["", "## Low-score ambiguity fixture", "", "| Function | Entry | Ghidra FID score | Matching names |", "| --- | --- | ---: | --- |"])
+    for row in query_counts[2]:
+        names = ", ".join(f"`{name}`" for name in row["match_names"])
+        lines.append(f"| `{row['function']}` | `0x{row['entry']:016X}` | {row['score']:.1f} | {names} |")
+    if not query_counts[2]:
+        lines.append("| _(no threshold fixture matches)_ | | | |")
     lines.extend(["", "## Function ID Bookmarks", "", "| Entry offset | Comment |", "| --- | --- |"])
     lines.extend(f"| `0x{address:016X}` | `{comment}` |" for address, comment in bookmarks)
     lines.extend(["", *render_evidence(before, after), "## Fixture Assertions", "", f"- **Functions added to the generated FID library:** `{added_count}`.", f"- **Target functions observed:** `{len(functions)}`.", f"- **Function ID bookmarks:** `{len(bookmarks)}`.", ""])
@@ -340,8 +366,19 @@ def main() -> int:
         )
         fid_analyzer.added(program, program.getMemory(), TaskMonitor.DUMMY, MessageLog())
         functions = target_rows(program)
-        query_counts = query_match_count(program)
+        query_counts = query_matches(program)
         bookmarks = bookmark_rows(program)
+        functions_by_name = {name: address for address, name, _ in functions}
+        bookmarks_by_address = {address for address, _ in bookmarks}
+        for name in LOW_SCORE_AMBIGUOUS_EXPORTS:
+            if name not in functions_by_name:
+                raise RuntimeError(f"Ambiguous FID fixture function was not discovered: {name}")
+            if functions_by_name[name] in bookmarks_by_address:
+                matching = [row for row in query_counts[2] if row["function"] == name]
+                comment = next(comment for address, comment in bookmarks if address == functions_by_name[name])
+                raise RuntimeError(
+                    f"Ghidra marked the ambiguity fixture: function={name}, query={matching}, bookmark={comment!r}"
+                )
         after = evidence_snapshot(project, program)
         project.save(program)
         output_path.write_text(report(input_path, enabled, added_count, language_id, query_counts, functions, bookmarks, before, after), encoding="utf-8", newline="\n")

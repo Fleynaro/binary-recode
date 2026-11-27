@@ -8,7 +8,7 @@
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
 - **Load revision:** 102
 - **Analysis revision:** 108
-- **Analyzer profile:** full (35 registered)
+- **Analyzer profile:** full (34 registered)
 - **Entity profile:** complete
 - **SQLite checkpoint:** 108
 
@@ -29,6 +29,7 @@
 - `Condense Filler Bytes`
 - `Constant Propagation`
 - `Create Address Tables`
+- `Create Thunks Early`
 - `Data Reference`
 - `Decompiler Parameter ID`
 - `Decompiler Switch Analysis`
@@ -39,16 +40,14 @@
 - `Function ID`
 - `Function Start Pre Search`
 - `Function Start Search`
-- `Function Start Search After Code`
-- `Function Start Search After Data`
 - `Function Start Search In Functions`
 - `Non-Returning Functions - Discovered`
 - `Non-Returning Functions - Known`
-- `PDB MSDIA`
 - `PDB Universal`
 - `Reference`
 - `Scalar Operand References`
-- `Shared Return Calls`
+- `Shared Return Calls - Function`
+- `Shared Return Calls - Instruction`
 - `Stack`
 - `Subroutine References`
 - `Variadic Function Signature Override`
@@ -74,7 +73,7 @@
 
 - Revision: 108
 - Functions: 34
-- Instructions: 550
+- Instructions: 513
 - Memory regions: 7
 - Symbols: 56
 - Data objects: 0
@@ -104,18 +103,18 @@
 | ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | C source: type.undefined8 mutual_alpha(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713722,ram:5368713771-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: type.undefined8 sparse_mode(int4 param_1) | blocks=6, thunk=<none>, variables=0 |
+| ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: type.undefined8 sparse_mode(int4 param_1) | blocks=5, thunk=<none>, variables=0 |
 | ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: type.undefined8 update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714016 | snapshot_damage |  | false | false | decoded | 8 | ram:5368714016-5368714035 | C source: type.undefined8 snapshot_damage(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714048 | engine_abort |  | false | false | decoded | 5 | ram:5368714048-5368714068 | C source: type.undefined8 engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
-| ram | 5368714080 | abort_path_one |  | false | false | decoded | 19 | ram:5368714080-5368714127 | C source: type.undefined8 abort_path_one(void) | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368714128 | abort_path_two |  | false | false | decoded | 18 | ram:5368714128-5368714175 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368714176 | abort_path_three |  | false | false | decoded | 18 | ram:5368714176-5368714223 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714080 | abort_path_one |  | false | false | decoded | 11 | ram:5368714080-5368714119 | C source: type.undefined8 abort_path_one(void) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714128 | abort_path_two |  | false | false | decoded | 11 | ram:5368714128-5368714168 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714176 | abort_path_three |  | false | false | decoded | 11 | ram:5368714176-5368714216 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714224 | resource_lookup |  | false | false | decoded | 27 | ram:5368714224-5368714343 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368714352 | system_calls |  | false | false | decoded | 10 | ram:5368714352-5368714398 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368714416 | shutdown_engine |  | false | false | decoded | 19 | ram:5368714416-5368714447 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368714416 | shutdown_engine |  | false | false | decoded | 4 | ram:5368714416-5368714432 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368714448 | engine_tick |  | false | false | decoded | 148 | ram:5368714448-5368715085 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368715104 | update_packet_control_flags |  | false | false | decoded | 49 | ram:5368715104-5368715238 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368715248 | snapshot_eight_argument_callee |  | false | false | decoded | 8 | ram:5368715248-5368715273 | <none> | blocks=1, thunk=<none>, variables=0 |
@@ -295,12 +294,12 @@
 | ram | 5368713984 | 5368713999 | update_entity_pointer | decoded | sleigh |
 | ram | 5368714016 | 5368714035 | snapshot_damage | decoded | sleigh |
 | ram | 5368714048 | 5368714068 | engine_abort | decoded | sleigh |
-| ram | 5368714080 | 5368714127 | abort_path_one | decoded | sleigh |
-| ram | 5368714128 | 5368714175 | abort_path_two | decoded | sleigh |
-| ram | 5368714176 | 5368714223 | abort_path_three | decoded | sleigh |
+| ram | 5368714080 | 5368714119 | abort_path_one | decoded | sleigh |
+| ram | 5368714128 | 5368714168 | abort_path_two | decoded | sleigh |
+| ram | 5368714176 | 5368714216 | abort_path_three | decoded | sleigh |
 | ram | 5368714224 | 5368714343 | resource_lookup | decoded | sleigh |
 | ram | 5368714352 | 5368714398 | system_calls | decoded | sleigh |
-| ram | 5368714416 | 5368714447 | shutdown_engine | decoded | sleigh |
+| ram | 5368714416 | 5368714432 | shutdown_engine | decoded | sleigh |
 | ram | 5368714448 | 5368715085 | engine_tick | decoded | sleigh |
 | ram | 5368715104 | 5368715238 | update_packet_control_flags | decoded | sleigh |
 | ram | 5368715248 | 5368715273 | snapshot_eight_argument_callee | decoded | sleigh |
@@ -309,7 +308,7 @@
 
 ### Active Listing Chunk Candidates
 
-- Candidate boundaries: 550
+- Candidate boundaries: 513
 - Chunk-backed instructions are resolved from immutable listing objects; legacy per-instruction rows: 0
 
 ### Legacy SQLite Instructions
@@ -401,8 +400,8 @@
 
 ### SQLite References
 
-- Total rows: 64
-- Rows shown: 64
+- Total rows: 63
+- Rows shown: 63
 - Sampling: all
 
 | Source | Target | Kind |
@@ -416,7 +415,6 @@
 | 5368713699 | 5368713771 | 1 |
 | 5368713827 | 5368713857 | 1 |
 | 5368713832 | 5368713851 | 1 |
-| 5368713847 | 5368713850 | 1 |
 | 5368713987 | 5368713993 | 1 |
 | 5368713995 | 5368713904 | 2 |
 | 5368714019 | 5368714027 | 1 |
@@ -918,7 +916,7 @@ type.undefined8 engine_abort(void)
 - Status: `complete`
 - Read revision: 108
 - Signature: `C source: type.undefined8 abort_path_one(void)`
-- Raw instructions: 19
+- Raw instructions: 11
 - Control-flow chars: 169
 - Switches: 0
 - Evidence: 0

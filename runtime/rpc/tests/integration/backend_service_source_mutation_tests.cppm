@@ -500,11 +500,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     ASSERT_NE(source_file, source_tree.at("files").array().end()) << source_tree.stringify();
     const auto source_path = source_file->at("absolutePath").string();
     const auto source = decompiler_get_when_ready(service(), function_id).at("source").string();
-    ASSERT_NE(source.find("auStack_438"), std::string::npos) << source;
+    ASSERT_NE(source.find("local_438"), std::string::npos) << source;
     ASSERT_NE(source.find("[62]"), std::string::npos) << source;
     const auto initial_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto local_name_entry = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
-        return entry.at("entityType").string() == "local" && entry.at("name").string() == "auStack_438" &&
+        return entry.at("entityType").string() == "local" && entry.at("name").string() == "local_438" &&
                entry.find("editTarget") == nullptr;
     });
     ASSERT_NE(local_name_entry, initial_map.at("entries").array().end())
@@ -517,7 +517,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     ASSERT_FALSE(local.is_null()) << "The stack array's mapped rename target must resolve";
     ASSERT_EQ(local.at("entityType").string(), "local") << local.stringify();
     const auto local_id = local.at("entityId").string();
-    EXPECT_TRUE(local_id.starts_with(function_id + ".local.")) << local_id;
+    EXPECT_TRUE(local_id.starts_with(function_id + ".local.legacy-stack.")) << local_id;
 
     const auto mapped_extent = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
@@ -570,13 +570,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
         << "\ntypeResponse=" << signed_array_type.stringify() << "\n" << signed_array_source;
     // A recovered pointer is stored in an eight-byte integer array slot. The C++ printer uses an explicit
     // pointer-to-integer cast, while the mapped declaration above verifies the selected local type.
-    const bool signed_pointer_store = signed_array_source.find("arrayScratch[iStack_448] = (int8)param_1;") !=
+    const bool signed_pointer_store = signed_array_source.find("arrayScratch[local_448] = (int8)param_1;") !=
                                           std::string::npos ||
-                                      signed_array_source.find("arrayScratch[iStack_448] = reinterpret_cast<int8>(") !=
+                                      signed_array_source.find("arrayScratch[local_448] = reinterpret_cast<int8>(") !=
                                           std::string::npos;
     const bool unsigned_pointer_store =
-        signed_array_source.find("arrayScratch[iStack_448] = (uint8)param_1;") != std::string::npos ||
-        signed_array_source.find("arrayScratch[iStack_448] = reinterpret_cast<uint8>(") != std::string::npos;
+        signed_array_source.find("arrayScratch[local_448] = (uint8)param_1;") != std::string::npos ||
+        signed_array_source.find("arrayScratch[local_448] = reinterpret_cast<uint8>(") != std::string::npos;
     EXPECT_TRUE(signed_pointer_store || unsigned_pointer_store)
         << "The indexed pointer value must remain an explicit eight-byte integer store:\n" << signed_array_source;
 
@@ -2484,6 +2484,10 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
                 return service().handle("source/collectStructureMethods", params);
             } catch (const RpcError& error) {
                 last_grouping_error = error.what();
+                if (const auto queued_function_id = queued_source_function_id(last_grouping_error)) {
+                    wait_for_decompilation_task(service(), *queued_function_id, grouping_deadline);
+                    continue;
+                }
                 // Stale-index rejection happens before the ownership transaction, so retrying is safe after the
                 // background dependency update advances the semantic and physical-file indexes to the current
                 // project revision.
@@ -2576,9 +2580,8 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     auto implementation_path = header_path->string();
     implementation_path.replace(implementation_path.size() - 2U, 2U, ".cpp");
 
-    const auto header_layout = service().handle("source/file/get", object({{"relativePath", header_path->string()}}));
-    const auto implementation_layout =
-        service().handle("source/file/get", object({{"relativePath", implementation_path}}));
+    const auto header_layout = wait_for_generated_source_file_layout(service(), header_path->string());
+    const auto implementation_layout = wait_for_generated_source_file_layout(service(), implementation_path);
     const auto has_member = [](const JsonValue& layout, std::string_view kind, std::string_view id,
                                std::string_view role) {
         return std::ranges::any_of(layout.at("members").array(), [&](const auto& member) {
@@ -2643,9 +2646,10 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_EQ(layout_function_order, source_function_order) << implementation_layout.stringify() << "\n"
                                                             << implementation_text;
 
-    const auto selected_type_map = service().handle(
-        "source/map", object({{"documentPath", header_layout.at("absolutePath").string()},
-                              {"generatedFileRelativePath", header_path->string()}}));
+    const auto selected_type_map = source_map_when_ready(
+        service(), object({{"documentPath", header_layout.at("absolutePath").string()},
+                           {"generatedFileRelativePath", header_path->string()}}),
+        function_id);
     const auto field_type_entry = std::ranges::find_if(selected_type_map.at("entries").array(), [](const auto& entry) {
         const auto* target = entry.find("editTarget");
         return target != nullptr && target->is_string() && target->string() == "type" &&

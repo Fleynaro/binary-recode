@@ -285,7 +285,7 @@ public:
             for (std::size_t index{}; index < width; ++index) {
                 if (index != 0U)
                     initializer += ", ";
-                initializer += "0x" + hexadecimal_literal(snapshot.bytes[offset + index]) + "U";
+                initializer += "::std::byte{0x" + hexadecimal_literal(snapshot.bytes[offset + index]) + "}";
             }
             initializer += "}}";
             return initializer;
@@ -466,7 +466,13 @@ public:
                 const auto raw_value = read_unsigned(offset, pointer_width);
                 if (!raw_value)
                     return std::nullopt;
-                if (non_native_pointer_width) {
+                const auto target = offset <= std::numeric_limits<std::uint32_t>::max()
+                                        ? pointer_targets.find(static_cast<std::uint32_t>(offset))
+                                        : pointer_targets.end();
+                // A non-native-width pointer can still be a proven image-relative reference (for example, a
+                // 32-bit RVA stored in an x64 PE). Preserve its symbolic target when reference evidence validates
+                // the encoded bytes; otherwise keep the raw-width initializer below.
+                if (non_native_pointer_width && target == pointer_targets.end()) {
                     if (pointer_width == 1U || pointer_width == 2U || pointer_width == 4U || pointer_width == 8U)
                         return "static_cast<" + type_name(type.id) + ">(" + unsigned_literal(*raw_value) + ")";
                     return byte_storage_initializer(offset, pointer_width);
@@ -475,7 +481,6 @@ public:
                     add_diagnostic(output, "Pointer slot offset exceeds the reference index width");
                     return std::nullopt;
                 }
-                const auto target = pointer_targets.find(static_cast<std::uint32_t>(offset));
                 if (*raw_value == 0U) {
                     if (target != pointer_targets.end())
                         add_diagnostic(output, "Pointer bytes are null but reference evidence names a target at offset " +
@@ -518,6 +523,8 @@ public:
                     declaration_headers.emplace(resolved.declaration_header_path);
                 if (!resolved.target_id.empty())
                     dependency_entities.emplace(resolved.target_kind, resolved.target_id);
+                if (non_native_pointer_width)
+                    return byte_storage_initializer(offset, pointer_width);
                 const auto expression = resolved.target_expression.starts_with("::")
                                             ? resolved.target_expression
                                             : "::" + resolved.target_expression;

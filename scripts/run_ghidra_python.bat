@@ -1,7 +1,7 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 
-rem Run a Python Ghidra script with the user venv created by PyGhidra.
+rem Run any PyGhidra script with the validated user environment and preserve its complete argument list.
 
 if "%GHIDRA_INSTALL_DIR%"=="" (
     echo ERROR: GHIDRA_INSTALL_DIR is not set.
@@ -39,6 +39,14 @@ if not exist "%SCRIPT_PATH%" (
 )
 
 shift
-rem %* is not updated by SHIFT, so forward the remaining supported arguments explicitly.
-"%GHIDRA_PYTHON%" "%SCRIPT_PATH%" %1 %2 %3 %4 %5 %6 %7 %8 %9
+rem SHIFT exposes only nine positional slots; accumulate each original argument so long CLI invocations are not cut off.
+set "SCRIPT_ARGUMENTS="
+:forward_script_arguments
+if "%~1"=="" goto launch_script
+set "SCRIPT_ARGUMENTS=%SCRIPT_ARGUMENTS% %1"
+shift
+goto forward_script_arguments
+
+:launch_script
+"%GHIDRA_PYTHON%" "%SCRIPT_PATH%"%SCRIPT_ARGUMENTS%
 exit /b %ERRORLEVEL%

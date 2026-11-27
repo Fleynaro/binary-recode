@@ -1,0 +1,5 @@
+// RCDATA numeric entries are 16-bit words, so these values encode UTF-16LE `Unknown` plus its terminator.
+// The Ghidra PE importer represents this unhandled resource type as a defined byte array before StringsAnalyzer runs.
+101 RCDATA BEGIN
+    85, 110, 107, 110, 111, 119, 110, 0
+END

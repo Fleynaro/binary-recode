@@ -1145,6 +1145,8 @@ public:
         std::vector<Byte> file;
         /// Read-only file mapping retained for large file loads to avoid a duplicate full-file heap allocation.
         std::shared_ptr<const detail::MappedFile> mapped_source;
+        /// Source filename retained as bounded process-local metadata for cache and diagnostic consumers.
+        std::filesystem::path source_path;
         /// Decoded legacy header containing the validated NT-header offset.
         DosHeader dos;
         /// Optional Rich metadata; empty when absent or when its decoding option was disabled.
@@ -1383,6 +1385,12 @@ public:
     /// Returns an immutable view of the original file bytes, backed by a mapping for large file loads.
     [[nodiscard]] std::span<const Byte> file_bytes() const noexcept {
         return storage_->mapped_source ? storage_->mapped_source->bytes() : std::span<const Byte>{storage_->file};
+    }
+
+    /// Returns the source filename when this image was loaded from a file.
+    /// @return Empty path for byte-span loads; this local metadata is not emitted to telemetry.
+    [[nodiscard]] const std::filesystem::path& source_path() const noexcept {
+        return storage_->source_path;
     }
 
     /// Reports whether original source bytes are retained in a read-only file mapping.
@@ -2104,8 +2112,12 @@ public:
     /// @param route Entry route used to distinguish caller-owned bytes from a file-read invocation.
     /// @post The parser owns no reference beyond the synchronous parse call and starts with empty decoded storage.
     Parser(std::span<const Byte> bytes, const LoadOptions& options, std::string_view route = "bytes",
-           std::shared_ptr<const detail::MappedFile> mapped_source = {})
-        : reader_(bytes), options_(options), route_(route), mapped_source_(std::move(mapped_source)) {}
+           std::shared_ptr<const detail::MappedFile> mapped_source = {}, std::filesystem::path source_path = {})
+        : reader_(bytes), options_(options), route_(route), mapped_source_(std::move(mapped_source)),
+          source_path_(source_path.empty() ? std::filesystem::path{}
+                                           : std::filesystem::absolute(source_path).lexically_normal()) {
+        storage_.source_path = source_path_;
+    }
 
     /// Runs all validation and returns an owning loaded image on success.
     /// @return Image that owns a copy of the source bytes and all decoded/mapped data.
@@ -5117,6 +5129,8 @@ private:
     std::string route_;
     /// Optional large-file mapping owner transferred into public image storage on successful parse.
     std::shared_ptr<const detail::MappedFile> mapped_source_;
+    /// Local filename attached only by the file-loading entry point.
+    std::filesystem::path source_path_;
     /// Mutable aggregate populated in validation order and moved into the public image only on success.
     LoadedPeImage::Storage storage_;
     /// File offset of the validated NT signature, reused as the upper bound for DOS-stub metadata searches.
@@ -5345,7 +5359,7 @@ public:
             file_span.attribute("recode.pe.parse.route", "mapped_file");
             file_span.attribute("recode.pe.parse.mapped_source_bytes", static_cast<std::int64_t>(size));
             try {
-                auto parsed = Parser((*mapping)->bytes(), options, "mapped_file", *mapping).run();
+                auto parsed = Parser((*mapping)->bytes(), options, "mapped_file", *mapping, path).run();
                 if (!parsed) {
                     record_parse_error(file_span, parsed.error(), "parse",
                                        parsed.error().code == ParseErrorCode::invalid_certificate ? "file_offset" : "rva");
@@ -5399,7 +5413,7 @@ public:
         read_span.attribute("recode.pe.parse.read_bytes", static_cast<std::int64_t>(bytes_read));
         read_span.result("ok");
         try {
-            auto parsed = Parser(bytes, options, "file").run();
+            auto parsed = Parser(bytes, options, "file", {}, path).run();
             if (!parsed) {
                 record_parse_error(file_span, parsed.error(), "parse",
                                    parsed.error().code == ParseErrorCode::invalid_certificate ? "file_offset" : "rva");

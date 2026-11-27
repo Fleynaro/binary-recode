@@ -132,6 +132,10 @@ public:
         span.attribute("recode.source_tree.source_file_count", static_cast<std::int64_t>(context.source_files.size()));
         span.attribute("recode.source_tree.source_files_reused", context.source_files_are_current);
         span.attribute("recode.source_tree.function_count", static_cast<std::int64_t>(context.functions.size()));
+        const auto source_generatable_count = std::ranges::count_if(
+            context.functions, &GeneratedSourceRepository::is_source_generatable);
+        span.attribute("recode.source_tree.source_generatable_function_count",
+                       static_cast<std::int64_t>(source_generatable_count));
         span.attribute("recode.source_tree.generation_state", context.function_generation.state);
         span.attribute("recode.source_tree.generation_pending", context.function_materialization_pending);
         span.attribute("recode.source_tree.manifest_current", context.function_files_are_current);
@@ -532,6 +536,8 @@ public:
         std::size_t function_artifacts_materialized{};
         std::size_t function_artifacts_pending{};
         for (const auto& function : context.functions) {
+            if (!GeneratedSourceRepository::is_source_generatable(function))
+                continue;
             const auto paths = context.function_source_paths
                                    ? context.function_source_paths(function)
                                    : std::pair{GeneratedSourceRepository::function_source_relative_path(
@@ -567,6 +573,9 @@ public:
         }
 
         for (const auto& function : context.functions) {
+            // Empty-body PE placeholders remain visible as functions, but have no decompilable source artifact.
+            if (!GeneratedSourceRepository::is_source_generatable(function))
+                continue;
             const auto paths = context.function_source_paths
                                    ? context.function_source_paths(function)
                                    : std::pair{GeneratedSourceRepository::function_source_relative_path(

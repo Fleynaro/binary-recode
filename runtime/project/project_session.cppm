@@ -10705,9 +10705,13 @@ private:
         }
 
         std::map<CollisionGroupKey, const core::events::EventDraft*> cause_by_base;
+        std::map<std::string, const core::events::EventDraft*, std::less<>> cause_by_source_name_base;
         for (const auto& symbol : incoming)
-            cause_by_base.try_emplace(CollisionGroupKey{symbol.namespace_name, symbol.source_name_base},
-                                      &drafts[symbol.draft_index]);
+        {
+            const auto* cause = &drafts[symbol.draft_index];
+            cause_by_base.try_emplace(CollisionGroupKey{symbol.namespace_name, symbol.source_name_base}, cause);
+            cause_by_source_name_base.try_emplace(symbol.source_name_base, cause);
+        }
         std::vector<core::events::EventDraft> normalized;
         normalized.reserve(drafts.size() + identities_to_refresh.size());
         for (const auto& member : *selected_members) {
@@ -10724,12 +10728,32 @@ private:
             symbol.source_name_suffix = assignment->second.suffix;
             const auto cause = cause_by_base.find(
                 CollisionGroupKey{assignment->second.namespace_name, assignment->second.source_name_base});
-            if (cause == cause_by_base.end())
+            const auto matching_base_cause = cause_by_source_name_base.find(assignment->second.source_name_base);
+            const auto* cause_draft = cause != cause_by_base.end()
+                                          ? cause->second
+                                          : matching_base_cause != cause_by_source_name_base.end()
+                                                ? matching_base_cause->second
+                                                : nullptr;
+            if (cause_draft == nullptr) {
+                std::string available_causes;
+                for (const auto& [key, draft] : cause_by_base) {
+                    static_cast<void>(draft);
+                    if (!available_causes.empty())
+                        available_causes += ", ";
+                    available_causes += "[namespace='" + key.first + "', base='" + key.second + "']";
+                    if (available_causes.size() > 2'048U) {
+                        available_causes += "...";
+                        break;
+                    }
+                }
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure,
-                    "A global-symbol collision repair has no source commit to correlate with"));
-            auto correction = core::events::symbol_state_changed(config_.id, symbol, cause->second->correlation);
-            const auto idempotency_seed = cause->second->idempotency_key + "\x1f" + symbol.id.value() + "\x1f" +
+                    "A global-symbol collision repair has no source commit to correlate with; target namespace='" +
+                        assignment->second.namespace_name + "', base='" + assignment->second.source_name_base +
+                        "', incoming causes=" + available_causes));
+            }
+            auto correction = core::events::symbol_state_changed(config_.id, symbol, cause_draft->correlation);
+            const auto idempotency_seed = cause_draft->idempotency_key + "\x1f" + symbol.id.value() + "\x1f" +
                                           assignment->second.source_name_base + "\x1f" +
                                           std::to_string(assignment->second.suffix) + "\x1f" +
                                           core::sha256_digest_hex(correction.payload);

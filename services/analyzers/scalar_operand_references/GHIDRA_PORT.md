@@ -27,40 +27,52 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 ## Behavior Transferred
 
 - **Complete within the current PE mapped-address path:** the analyzer examines immediate/address operands, rejects
-  absent values, known numeric sentinels, and small values without relocation evidence, then resolves a mapped VA or
-  an RVA converted to a preferred image VA.
+  absent values, known numeric sentinels, and small values without relocation evidence, then accepts the operand only
+  when its value is already a mapped program-space address. Raw scalar values are not rebased from PE RVA to preferred
+  VA; Ghidra's ScalarOperandAnalyzer.addReference() resolves an address-space offset directly.
 - **Complete within the modeled reference contract:** a target inside an instruction or away from a function entry is
-  rejected. Existing operand references and matching control-flow references retain precedence over a speculative
-  scalar reference. Added references keep the source instruction and operand index.
+  rejected. Any existing reference on the same operand suppresses scalar speculation, regardless of its destination;
+  matching control-flow references also retain precedence. [`PreservesExistingOperandReference`](tests/scalar_operand_references_tests.cppm)
+  covers an existing different-target operand reference. Added references keep the source instruction and operand index.
 - **Partial relocation parity:** supported PE relocation entries are checked against the bytes encoded in the
   instruction, using the relocation type's width and the current architecture's pointer width. This does not model
-  Ghidra's general `RelocationTable.isRelocatable()` policy or every non-PE relocation format.
-- **Runtime optimization, behavior preserved:** scalar offcut checks use a sorted prefix-maximum end index built once
-  per analyzer invocation. Binary search tests all earlier starts in logarithmic time while preserving the prior
-  any-containing-instruction result for overlapping synthetic records. An exact instruction start is not an offcut
-  unless a different earlier overlapping record also contains that address. The focused regression
-  `RejectsTargetCoveredByEarlierOverlappingInstruction` covers this compatibility case.
+  Ghidra's exact `Scalar.bitLength()` read at each relocation-bearing instruction byte, its general
+  `RelocationTable.isRelocatable()` policy, or every non-PE relocation format. The native decoded operand currently
+  carries a numeric value and instruction-sized mask but no scalar bit-width contract; inferring it from either PE
+  relocation type or mask extent is not established as equivalent. The shared decoded-operand API must expose the
+  scalar's exact bit width before this discrepancy can be corrected safely.
+- **Runtime optimization, behavior preserved:** scalar analysis visits only addresses in the delivered `code_added` batch
+  (direct calls with an empty batch keep the complete scan). The maximum instruction width is initialized from the listing
+  and extended from later code events. Offcut checks walk only preceding starts within that exact width bound, preserving
+  the previous any-containing-instruction result for overlapping synthetic records. An exact instruction start is not an
+  offcut unless an earlier overlapping record also contains that address. `RejectsTargetCoveredByEarlierOverlappingInstruction`
+  covers this compatibility case.
 
 ## Differences, Omissions, and Risks
 
-- **Partial address-space support:** native candidates are mapped PE VAs or RVAs. Ghidra probes its address factory's
+- **Partial address-space support:** native candidates are mapped PE VAs only. Ghidra probes its address factory's
   spaces and excludes overlay spaces; native `AnalysisContext` does not expose that complete address-space model.
 - **Not transferred:** Ghidra's `checkForJumpTable()` can use `AddressTable.getEntry()` to salvage offset references
   from selected computed-jump offcuts. The native scalar analyzer rejects the offcut; address-table recovery is a
   separate analyzer and does not currently reproduce this call path.
 - **Behavioral difference:** Ghidra accepts some addresses outside memory when a non-default symbol identifies them.
   The native path requires a mapped PE memory region, keeping this speculative analyzer conservative.
-- **Incremental difference:** Ghidra's `added()` scans the delivered address set. The current native descriptor reacts
-  to `code_added`, while the analyzer scans the accumulated instruction map on each invocation. A fine-grained
-  dependency-aware event implementation remains separate follow-up work.
-- The overlap index is rebuilt from the instruction map for each call. This is intentional: scalar analysis does not
-  mutate the instruction listing, so the snapshot remains valid for the complete scan and needs no cross-event cache
-  invalidation contract.
-
+- **Incremental behavior:** Ghidra's `added()` scans the delivered address set. The native descriptor also reacts
+  to `code_added`, and the implementation now limits operand checks to those incoming addresses while maintaining the
+  maximum-width bound as code is added. Direct full scans remain available to focused tests.
 ## Validation and Follow-up
 
 - The focused fixture test checks positive mapped references and small/address-like negative controls. The additional
   synthetic overlap test protects the optimized offcut lookup. Run both through
   `cmd /c build.bat scalar_operand_references --test`.
+- ScalarOperandReferencesIntegrationTest.DoesNotRebaseUnrelocatedScalarAsPeRva verifies that an immediate equal to
+  an image RVA does not produce a reference to the preferred-base address, matching Ghidra's direct address-space
+  lookup.
 - Follow-up parity work should compare general symbol-space behavior and jump-table offset salvage against Ghidra
   before claiming broader compatibility. Do not infer full Java equivalence from these PE fixtures.
+- `PreservesExistingOperandReference` now protects Ghidra's exact per-operand guard with different existing and scalar
+  targets. Source inspection confirmed the native predicate already matched; the earlier SOR-007 finding was withdrawn.
+  The strengthened assertion awaits the main agent's validation.
+- Relocation width parity remains pending a shared decoded-operand bit-width field. The analyzer-local test filter for
+  the operand suppression case is `AnalyzerPipelineTest.PreservesExistingOperandReference`; validation is delegated
+  to the main agent for this implementation phase.

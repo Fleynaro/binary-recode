@@ -54,7 +54,16 @@ enum class EventKind : std::uint8_t {
     function_changed,
     flow_changed,
     constant_added,
+    /// A local function's primary name or name source changed, without conflating the update with body mutations.
+    function_name_changed,
+    /// A function's address-set body changed and may need function-scope analyzers to revisit its entry.
+    function_body_changed,
+    /// A Ghidra FUNCTION_MODIFIERS change (thunk, inline, no-return, call-fixup, or purge metadata).
+    function_modifier_changed,
 };
+
+enum class ReferenceKind : std::uint8_t;
+enum class ReferenceAccess : std::uint8_t;
 
 /// Carries one committed mutation to synchronous observers without allocating an address vector.
 struct AnalysisMutation {
@@ -66,6 +75,34 @@ struct AnalysisMutation {
     std::uint64_t sequence{};
     /// True when the mutation removes state instead of adding or updating it.
     bool removed{};
+    /// Inclusive end for an affected code unit, when the mutation describes one instruction.
+    std::optional<Address> address_end;
+    /// Destination for reference mutations; absent for mutations without a relation endpoint.
+    std::optional<Address> reference_target;
+    /// Native reference category for relation mutations.
+    std::optional<ReferenceKind> reference_kind;
+    /// Operand index for an operand-scoped relation; absent for non-operand references.
+    std::optional<std::size_t> reference_operand_index;
+    /// Read/write access evidence for a relation when available.
+    std::optional<ReferenceAccess> reference_access;
+    /// True when this mutation's address belongs to Ghidra's EXTERNAL address space rather than PE RAM.
+    bool external_space_address{};
+    /// Primary name for an external function mutation, which is not stored in the local function map.
+    std::optional<std::string> external_function_name;
+    /// True when the event only requeues analyzer work (for example Ghidra's functionDefined callback).
+    bool scheduler_notification{};
+};
+
+/// Describes a consecutive source callback represented inside one coalesced event-family batch.
+struct AnalysisEventAddressBatch {
+    /// Zero-based first address in the enclosing event's `addresses` vector.
+    std::size_t first_address_index{};
+    /// Number of consecutive addresses produced by the source callback represented by this batch.
+    std::size_t address_count{};
+    /// Sequence of the callback's first mutation, used to replay callback ordering across event families.
+    std::uint64_t first_sequence{};
+    /// Sequence of the callback's last mutation, or zero when a budget truncates the batch.
+    std::uint64_t last_sequence{};
 };
 
 /// Carries a coalesced program event and the affected addresses for manager scheduling.
@@ -82,6 +119,123 @@ struct AnalysisEvent {
     std::uint64_t source_event_count{1U};
     /// Sequence of the last represented mutation; zero means a coalesced batch's end is unknown.
     std::uint64_t last_sequence{};
+    /// Inclusive memory blocks covered by a bulk memory-added event; point seeds leave this empty.
+    std::vector<AddressRange> memory_ranges;
+    /// Inclusive ranges in the external address space; kept separate so image analyzers never scan them as PE bytes.
+    std::vector<AddressRange> external_memory_ranges;
+    /// Compact source-callback slices retained for code/table mutations whose order changes analyzer semantics.
+    std::vector<AnalysisEventAddressBatch> address_batches;
+    /// True when this event is the synthetic full-address-set callback queued by Ghidra's initial reAnalyzeAll().
+    /// The flag is scheduler state and is intentionally omitted from analyzer JSONL records.
+    bool reanalyze_all_scope{};
+    /// Legacy serialized priority annotation retained for trace/cache readers; it no longer restricts dispatch.
+    std::int32_t minimum_analyzer_priority{};
+    /// JSONL-only projection of source code-added mutations whose Ghidra callback input contains full CodeUnit bytes.
+    /// These vectors are populated only while analyzer tracing is enabled and keep aliased source kinds distinct.
+    std::vector<Address> trace_code_unit_addresses;
+    /// Inclusive CodeUnit length aligned with `trace_code_unit_addresses`; zero means the trace should query context.
+    std::vector<std::uint8_t> trace_code_unit_lengths;
+    /// JSONL-only projection of source override notifications whose Ghidra callback input contains only the changed
+    /// address point, even when native scheduling aliases the event to `code_added`.
+    std::vector<Address> trace_point_addresses;
+};
+
+/// Represents a priority-ordered disassembly command requested by an analyzer without mutating Listing state inline.
+struct AnalysisDeferredDisassembly final {
+    /// Manager priority at which the scheduled decode becomes eligible; lower values run first.
+    std::int32_t priority{};
+    /// Addresses that Ghidra's equivalent compound disassembly command processes in this callback scope.
+    std::vector<Address> targets;
+};
+
+/// Represents one Ghidra-style function-creation command, including its ordered entry set, deferred until its priority.
+struct AnalysisDeferredFunctionCreation final {
+    /// Manager priority at which the scheduled function creation becomes eligible; lower values run first.
+    std::int32_t priority{};
+    /// Ordered entries processed by one compound CreateFunctionCmd-equivalent command.
+    std::vector<Address> entries;
+    /// Analyzer that requested this command, retained for candidate provenance and diagnostics.
+    std::string producer;
+    /// Whether existing one-byte placeholder functions should have their bodies repaired by this command.
+    bool repair_placeholders{};
+};
+
+/// Stores one deferred analyzer callback and its fully coalesced input at a phase-cache boundary.
+struct AnalyzerPhaseCacheTask final {
+    /// Stable analyzer display name used to reconnect the task to the current registry.
+    std::string name;
+    /// Scheduler priority copied from the validated analyzer descriptor.
+    std::int32_t priority{};
+    /// Tie-breaking sequence that preserves insertion order among equal-priority callbacks.
+    std::uint64_t sequence{};
+    /// Coalesced events and address batches that the deferred callback observes after restore.
+    std::vector<AnalysisEvent> events;
+};
+
+/// Stores invocation evidence for callbacks completed before the cache boundary.
+struct AnalyzerPhaseCacheInvocation final {
+    /// Stable analyzer name whose callback count was captured.
+    std::string name;
+    /// Number of callbacks captured for this analyzer in the preferred phase.
+    std::size_t invocation_count{};
+};
+
+/// Stores one scheduled disassembly command across an analyzer phase-cache boundary.
+struct AnalyzerPhaseCacheDisassembly final {
+    /// Manager priority at which the command becomes eligible after ordinary earlier work drains.
+    std::int32_t priority{};
+    /// Stable insertion order used to break ties between commands with equal priorities.
+    std::uint64_t sequence{};
+    /// Disassembly seeds retained as one Ghidra-style compound command.
+    std::vector<Address> targets;
+};
+
+/// Stores one function-creation command across an analyzer phase-cache boundary.
+struct AnalyzerPhaseCacheFunctionCreation final {
+    /// Manager priority at which the command becomes eligible after restore.
+    std::int32_t priority{};
+    /// Stable insertion order used to break ties between commands with equal priorities.
+    std::uint64_t sequence{};
+    /// Ordered entries processed by one compound CreateFunctionCmd-equivalent command.
+    std::vector<Address> entries;
+    /// Analyzer that requested this command, retained for candidate provenance and diagnostics.
+    std::string producer;
+    /// Whether existing one-byte placeholder functions should have their bodies repaired by this command.
+    bool repair_placeholders{};
+};
+
+/// Stores the portable scheduler continuation paired with an AnalysisContext checkpoint.
+struct AnalyzerPhaseCacheSchedulerState final {
+    /// Schema number rejects incompatible queue layouts before any deferred work is resumed.
+    std::uint32_t schema_version{9U};
+    /// Digest binding this continuation to executable, profile, analyzer selection, and source implementations.
+    std::string cache_key;
+    /// Next sequence number assigned to a newly scheduled callback after restore.
+    std::uint64_t schedule_sequence{1U};
+    /// Count of callback tasks processed before this checkpoint was written.
+    std::size_t processed_events{};
+    /// Number of source mutations accepted by manager dispatch before the boundary.
+    std::size_t dispatched_events{};
+    /// Number of analyzer/event subscriptions reached by accepted source mutations.
+    std::size_t triggered_dispatches{};
+    /// Number of duplicate source mutations coalesced into existing callback batches.
+    std::size_t coalesced_events{};
+    /// Analyzer subscriptions skipped because their priority preceded a delayed operation's phase boundary.
+    std::size_t priority_suppressed_dispatches{};
+    /// Number of analyzer entries first scheduled before the boundary.
+    std::size_t scheduled_analyzers{};
+    /// Largest combined cache-preferred and ordinary queue size seen before the boundary.
+    std::size_t maximum_queue_depth{};
+    /// Total wall time spent executing cache-preferred callbacks, in milliseconds.
+    std::uint64_t cache_phase_milliseconds{};
+    /// Analyzer callback invocation counts preserved for warm-run progress details.
+    std::vector<AnalyzerPhaseCacheInvocation> invocations;
+    /// Ordinary callbacks held until the cache-preferred queue drained.
+    std::vector<AnalyzerPhaseCacheTask> deferred_tasks;
+    /// Delayed commands preserved so cache restore keeps the same scheduler continuation as a cold pass.
+    std::vector<AnalyzerPhaseCacheDisassembly> deferred_disassembly_commands;
+    /// Function creation commands preserved so restore cannot move them across analyzer priority boundaries.
+    std::vector<AnalyzerPhaseCacheFunctionCreation> deferred_function_creations;
 };
 
 /// Describes the observable kind of a reference in the native listing model.
@@ -97,6 +251,10 @@ enum class ReferenceKind : std::uint8_t {
     scalar,
     stack,
     external,
+    /// Ghidra parameter-storage reference proving a propagated value reaches a call argument.
+    parameter,
+    /// Ghidra flow reference from a computed transfer instruction to the pointer cell it dereferences.
+    indirection,
 };
 
 /// Distinguishes the memory access modes exposed by Ghidra's ReferenceType predicates.
@@ -163,6 +321,10 @@ struct Reference {
     std::optional<Address> flow_original_fallthrough;
     /// Read/write direction when the relation represents a memory access; flow edges use `unspecified`.
     ReferenceAccess access{ReferenceAccess::unspecified};
+    /// Event sequence at which this edge entered the ReferenceManager model, independent of source-code age.
+    std::uint64_t reference_added_sequence{};
+    /// Identifies an x86 flow-evaluator edge when comparing event chronology and reference provenance with Ghidra.
+    bool x86_constant_reference_source{};
 };
 
 /// Owns one decoded instruction and the references originating from it.
@@ -171,6 +333,12 @@ struct InstructionRecord {
     sleigh_runtime::Instruction instruction;
     /// Indices into the context reference vector for relations emitted by this instruction.
     std::vector<std::size_t> reference_indices;
+    /// Event sequence of the code-added mutation that made this instruction visible to analyzers.
+    std::uint64_t code_added_sequence{};
+    /// Preserves candidate eligibility when benchmark mode discards the much larger ordered p-code vector.
+    bool has_load_store_pcode{};
+    /// Distinguishes unresolved indirect control-transfer p-code from a concrete flow target after compaction.
+    bool has_indirect_control_transfer_pcode{};
     /// Protects completed flow expansion from being repeated for every overlapping seed address.
     bool flow_expanded{};
     /// Avoids allocating a per-address tree node every time a flow traversal visits this instruction.
@@ -180,6 +348,11 @@ struct InstructionRecord {
     /// Records positive membership in AnalysisContext's append-only Shared Return instruction-iterator cache.
     /// This avoids repeating a hash-table insertion attempt for the same instruction in overlapping candidate walks.
     bool shared_return_instruction_iterator_cached{};
+    /// Identifies instructions introduced by Reference's deferred code discovery so later data edges can receive
+    /// the source-scoped callback Ghidra performs after that newly discovered code is analyzed.
+    bool code_added_by_reference{};
+    /// Analysis-run tag of the latest completed Reference source callback; zero means no callback has completed.
+    std::uint8_t reference_code_callback_generation{};
 };
 
 /// Represents one non-overlapping CFG block view of a function body.
@@ -224,20 +397,21 @@ struct Function {
     std::vector<StackVariable> stack_variables;
     bool external{};
     bool no_return{};
-    /// Inclusive PE-provider traversal limit, extended through validated AMD64 chained body fragments.
+    /// Maximum inclusive PE unwind-row end, including validated AMD64 chained fragments.
+    /// This metadata never acts as a function-flow barrier.
     std::optional<Address> provider_end;
     bool thunk{};
     std::uint32_t stack_frame_size{};
     std::int64_t stack_pointer_delta{};
     std::optional<std::string> frame_pointer;
     std::vector<AddressRange> body_ranges;
+    /// Instruction starts retained as flow/body-construction evidence; global Listing instructions remain in context.
     std::set<Address> instruction_starts;
     // BasicBlockModel blocks retain calls; SimpleBlockModel blocks split on
     // every flow instruction, including calls.
     std::vector<BasicBlock> simple_blocks;
-    /// Concrete destination used when CreateThunkFunctionCmd semantics identify
-    /// this entry as a thunk.  The optional value keeps the native model's
-    /// thunk relationship observable instead of reducing it to a boolean.
+    /// Resolved local function entry or imported IAT slot used as this thunk's destination.
+    /// Import slots map back to their ExternalSymbol in AnalysisContext, preserving the external linkage identity.
     std::optional<Address> thunk_target;
     std::string calling_convention;
     std::string return_type{"void"};
@@ -260,6 +434,24 @@ struct Function {
     bool parameter_id_attempted{};
     /// Namespace path associated with the primary function label, kept separate for scoped decompiler symbols.
     std::string namespace_name;
+};
+
+/// Retains one discovered function interpretation before the legacy selected map trims overlapping body ranges.
+struct FunctionCandidateProposal final {
+    /// Candidate entry address used to group competing function-body interpretations.
+    Address entry{};
+    /// Name observed alongside this proposal; downstream identity treats it as separate evidence from the body.
+    std::string name;
+    /// Complete pre-carving body ranges proposed by the active analyzer.
+    std::vector<AddressRange> body_ranges;
+    /// Decoded instruction starts belonging to the proposed body before selected-map overlap normalization.
+    std::vector<Address> instruction_starts;
+    /// Analyzer or explicit adapter identity that supplied this candidate evidence.
+    std::string producer;
+    /// Stable compiled-SLA digest and PE-machine identity, recorded as derivation provenance rather than body meaning.
+    std::string decoder_identity;
+    /// Original decoded instruction bytes aligned with instruction_starts before legacy body carving.
+    std::vector<recode::core::FunctionInstructionEvidence> instruction_evidence;
 };
 
 /// Represents one explicitly defined data object in program memory.
@@ -289,6 +481,8 @@ struct ExternalSymbol {
     bool function{};
     bool external_entry{};
     std::string demangled_name;
+    /// Ghidra external-space identity assigned in import-location creation order; zero means no location exists.
+    Address external_space_address{};
 };
 
 /// Stores one string model result, including the terminator and encoding rules.
@@ -472,16 +666,47 @@ struct ConstantFact {
     Address function_entry{};
 };
 
+/// Maps one compiler-spec target function to its fixup payload and flow policy.
+/// The analysis profile carries these records because the analyzer context does not parse compiler-spec XML itself.
+struct CallFixupRule {
+    /// Function symbol spelling from a compiler-spec call-fixup target entry.
+    std::string target_name;
+    /// P-code injection payload name assigned when the target function matches.
+    std::string fixup_name;
+    /// Whether the payload terminates control flow and marks the target function no-return.
+    bool no_return{};
+    /// Whether the injected payload falls through to the original call continuation.
+    bool fallthrough{true};
+};
+
 /// Controls optional analyzers and their Ghidra-compatible thresholds.
 struct AnalysisOptions {
-    /// Controls whether disassembly is restricted to executable PE regions.
+    /// Controls executable-memory checks for EntryPointAnalyzer seeds and Reference pointer-to-code candidates.
     bool respect_execute_flag{true};
+    /// Controls the program-level Disassembler restriction; Ghidra defaults this to false for initialized memory.
+    bool restrict_disassembly_to_execute_memory{};
     bool disassemble_entry_points{true};
     bool function_start_search{true};
+    /// Ghidra exposes the pre-disassembly byte-pattern analyzer separately from Function Start Search.
+    bool function_start_pre_search{true};
     bool function_start_after_code{};
     bool function_start_after_data{};
     bool subroutine_references{true};
     bool reference{true};
+    /// Enables OperandReferenceAnalyzer's nested ASCII string-reference probe independently from ASCII Strings.
+    bool reference_ascii_strings{true};
+    /// Enables OperandReferenceAnalyzer's nested UTF-16 string-reference probe independently from ASCII Strings.
+    bool reference_unicode_strings{true};
+    /// Enables OperandReferenceAnalyzer's referenced-pointer CodeUnit creation independently from Data Reference.
+    bool reference_pointer_references{true};
+    /// Restricts referenced-pointer candidates to PE relocation targets when the image has relocation entries.
+    bool reference_relocation_guide{true};
+    /// Aligns ASCII strings created from references to the active processor instruction alignment; Ghidra defaults off.
+    bool reference_align_strings{};
+    /// Address alignment required for pointer values discovered by Reference; Ghidra defaults to one byte.
+    std::uint32_t reference_pointer_alignment{1};
+    /// Minimum visible character count for Reference's ASCII probe; Ghidra's Unicode probe has a fixed four-unit limit.
+    std::uint32_t reference_minimum_string_length{5};
     bool data_reference{true};
     bool scalar_operand_references{true};
     bool stack{true};
@@ -489,6 +714,8 @@ struct AnalysisOptions {
     bool non_returning_functions{true};
     bool known_non_returning_functions{true};
     bool discovered_non_returning_functions{true};
+    /// Mirrors Ghidra's default-on ClearFlowAndRepairCmd pass after no-return call flow changes.
+    bool non_returning_repair_flow_damage{true};
     bool create_analysis_bookmarks{true};
     bool seed_provider_functions{true};
     // CreateFunctionCmd excludes existing function bodies unless explicitly
@@ -497,12 +724,18 @@ struct AnalysisOptions {
     // FunctionAnalyzer's createOnlyThunks mode filters missing call targets
     // through CreateThunkFunctionCmd before scheduling function creation.
     bool create_only_thunks{};
+    /// Enables Ghidra's default-on priority-202 thunk-only callback before normal Subroutine References.
+    bool create_thunks_early{true};
     bool create_stack_parameters{};
     std::uint32_t non_return_threshold{3};
+    /// Worker count for the immutable discovered no-return evidence scan; one preserves the serial reference path.
+    std::size_t non_returning_evidence_workers{1};
     std::size_t maximum_disassembly_instructions{100000};
-    /// Maximum scheduler events per run. SIZE_MAX disables the policy cap; smaller explicit values bound diagnostic
-    /// and test runs.
+    /// Maximum scheduler events per run; SIZE_MAX disables the policy cap.
     std::size_t maximum_events{std::numeric_limits<std::size_t>::max()};
+    /// Keeps per-instruction p-code for analyzers that consume the decoded listing directly; CLI benchmarks may turn
+    /// this off only when selected analyzers re-decode p-code on demand or do not use it.
+    bool retain_decoded_pcode{true};
     std::filesystem::path pattern_root;
     /// Optional Ghidra no-return name file; an empty path uses repository defaults.
     std::filesystem::path no_return_names_file;
@@ -511,6 +744,8 @@ struct AnalysisOptions {
     bool ascii_strings{true};
     bool call_convention_id{};
     bool call_fixup_installer{true};
+    /// Compiler-spec mappings used by Call-Fixup Installer; an empty list leaves the adapter without target rules.
+    std::vector<CallFixupRule> call_fixup_rules;
     bool condense_filler_bytes{true};
     bool create_address_tables{};
     bool decompiler_parameter_id{};
@@ -519,8 +754,10 @@ struct AnalysisOptions {
     bool embedded_media{true};
     bool external_entry_references{true};
     bool function_id{true};
+    /// Keeps the legacy DIA-backed reader opt-in because the raw universal reader is the portable default.
     bool pdb_msdia{};
-    bool pdb_universal{};
+    /// Imports a matching local PDB by default, as Ghidra's PDB Universal analyzer does.
+    bool pdb_universal{true};
     bool shared_return_calls{true};
     bool shared_return_assume_contiguous_functions_only{true};
     bool shared_return_allow_conditional_jumps{};
@@ -550,12 +787,19 @@ struct AnalysisOptions {
     std::uint32_t address_table_pointer_shift{};
     std::uint64_t address_table_minimum_pointer_address{0x1024};
     std::uint32_t address_table_maximum_distance{0xffffff};
+    /// Worker limit for read-only address-table snapshot indexes; one preserves the serial baseline.
+    std::size_t address_table_index_workers{1};
     /// Creates one analysis bookmark per accepted table, matching AddressTableAnalyzer's default-on option.
     bool address_table_create_bookmarks{true};
     bool address_table_auto_label{};
     bool address_table_relocation_guide{true};
     bool address_table_allow_offcuts{};
-    std::uint32_t function_id_minimum_instructions{10};
+    /// Allows Function ID to apply labels and bookmarks despite imported or user-defined entry symbols.
+    bool function_id_always_apply_labels{};
+    /// Enables Ghidra's default-off `Ignore Database Filters` option for Function ID libraries.
+    bool function_id_ignore_database_filters{};
+    /// Minimum body instruction count before a function is hashed; Ghidra's default FID short-hash floor is four.
+    std::uint32_t function_id_minimum_instructions{4};
     std::uint32_t function_id_maximum_matches{3};
     std::chrono::milliseconds decompiler_timeout{std::chrono::seconds(30)};
     std::vector<std::filesystem::path> data_archive_paths;
@@ -601,6 +845,8 @@ struct FunctionStartProperties {
     std::optional<std::string> section;
     std::optional<std::string> label;
     bool possible{};
+    /// True only after a pattern action failed because its required exact function did not yet exist.
+    bool pending_existing_function_match{};
     bool thunk{};
     bool no_return{};
     std::size_t pattern_mark_offset{};
@@ -610,17 +856,76 @@ struct FunctionStartProperties {
 
 /// Describes the registration contract used by the priority scheduler.
 struct AnalyzerDescriptor {
+    /// Creates the empty descriptor used by storage containers before analyzer registration.
+    AnalyzerDescriptor() = default;
+
+    /// Captures the stable scheduling contract and the source file that defined its analyzer.
+    /// @param analyzer_name Stable display and cache identity used by manager scheduling.
+    /// @param analyzer_priority Queue priority; lower numeric values run first.
+    /// @param analyzer_triggers Event families that can schedule this implementation.
+    /// @param analyzer_prerequisites Analyzer names that must have a strictly higher priority.
+    /// @param source Location captured at the descriptor call site for implementation fingerprinting.
+    AnalyzerDescriptor(std::string analyzer_name, std::int32_t analyzer_priority,
+                       std::set<EventKind> analyzer_triggers, std::vector<std::string> analyzer_prerequisites,
+                       std::source_location source = std::source_location::current())
+        : name(std::move(analyzer_name)), priority(analyzer_priority), triggers(std::move(analyzer_triggers)),
+          prerequisites(std::move(analyzer_prerequisites)), implementation_file(source.file_name()) {}
+
+    /// Stable display and cache identity used by manager scheduling.
     std::string name;
+    /// Queue priority; lower numeric values run first.
     std::int32_t priority{};
+    /// True when the analyzer is eligible only for its first successful analysis callback in this manager lifetime.
+    bool one_time{};
+    /// Event families that can schedule this implementation.
     std::set<EventKind> triggers;
+    /// Optional analyzer callback family invoked once for the initial loaded address set, like Ghidra reAnalyzeAll().
+    /// This event is synthetic scheduler input and does not represent a program mutation.
+    std::optional<EventKind> initial_reanalysis_event;
+    /// Maps mutation notifications onto the callback family Ghidra's AutoAnalysisManager exposes to analyzers.
+    std::map<EventKind, EventKind> callback_event_aliases;
+    /// Analyzer names that must have a strictly higher priority.
     std::vector<std::string> prerequisites;
+    /// Source file captured at the descriptor call site for automatic cache invalidation.
+    std::string implementation_file;
+    /// Legacy descriptor annotation retained during subscription migration; all subscribed events now allow reentry.
+    /// Ghidra's global queue does not require an opt-in exception for notifications from later-priority callbacks.
+    std::set<EventKind> priority_reentry_triggers;
 };
 
 /// Reports the result of a deterministic event-driven analysis run.
+/// @remarks Cache metadata describes scheduler-only warm starts and never represents persisted project events or a
+/// replacement for the canonical analysis result.
 struct AnalysisResult {
+    /// Whether the opt-in analyzer phase cache was enabled for this run.
+    bool cache_enabled{};
+    /// Whether a prior cache phase was restored and its callbacks were skipped.
+    bool cache_restored{};
+    /// Whether this run wrote a reusable cache phase before running deferred callbacks.
+    bool cache_stored{};
+    /// Number of selected analyzer invocations captured in or skipped by the phase cache.
+    std::size_t cacheable_invocations{};
+    /// Stable cache directory key used for this executable, profile, and analyzer implementation set.
+    std::string cache_key;
+    /// Path to the versioned phase cache files when caching was enabled.
+    std::string cache_directory;
+    /// Run-specific directory containing the opt-in native analyzer JSONL traces, empty when disabled.
+    std::string jsonl_trace_directory;
+    /// Number of queued analyzer and finalization callback invocations written to the JSONL trace.
+    std::size_t jsonl_trace_invocation_count{};
+    /// Time spent reading and rebuilding state from the cache, in milliseconds.
+    std::uint64_t cache_restore_milliseconds{};
+    /// Time spent serializing the phase checkpoint, in milliseconds.
+    std::uint64_t cache_write_milliseconds{};
+    /// Aggregate wall-clock duration for every scheduled analyzer callback that ran before the cache boundary.
+    std::uint64_t cache_phase_milliseconds{};
+    /// True when all dispatched and finalization callbacks returned without a scheduler error or cancellation.
     bool completed{};
+    /// True when cooperative cancellation stopped the event loop before it drained.
     bool cancelled{};
+    /// Human-readable scheduler, analyzer, and lifecycle failures collected during this run.
     std::vector<std::string> errors;
+    /// Analyzer names in the order their callbacks were actually executed during this pass.
     std::vector<std::string> executed_analyzers;
 };
 
@@ -682,6 +987,8 @@ struct AnalyzerWorkProgressSnapshot {
     std::uint64_t references_examined{};
     /// Number of function records inspected by this invocation so far.
     std::uint64_t functions_examined{};
+    /// True when this snapshot closes the analyzer callback and must bypass progress throttling.
+    bool is_final{};
 };
 
 /// Receives best-effort, bounded analyzer-internal work checkpoints on the analysis thread.
@@ -751,6 +1058,8 @@ struct AnalyzerProgressEntityDelta {
     std::int64_t strings{};
     /// Net number of function-start candidate records added or removed.
     std::int64_t function_start_candidates{};
+    /// Net number of function-candidate proposal records added or removed.
+    std::int64_t function_candidate_proposals{};
 };
 
 /// Records one registered analyzer's user-visible progress without claiming internal work percentages.
@@ -795,6 +1104,20 @@ struct AnalysisProgressSnapshot {
     std::size_t completed_analyzer_count{};
     /// Number of distinct analyzers enabled by the effective profile.
     std::size_t total_analyzer_count{};
+    /// Whether the environment-gated preferred phase cache is active for this scheduler run.
+    bool phase_cache_enabled{};
+    /// Whether a previously serialized context and scheduler continuation were restored.
+    bool phase_cache_restored{};
+    /// Whether the completed preferred phase has been atomically committed to the cache directory.
+    bool phase_cache_stored{};
+    /// Stable directory digest for the current cache selection, empty when the feature is disabled.
+    std::string phase_cache_key;
+    /// Number of analyzer callback calls represented by the cache phase so far.
+    std::size_t phase_cache_invocation_count{};
+    /// Milliseconds spent restoring the serialized context and continuation.
+    std::uint64_t phase_cache_restore_milliseconds{};
+    /// Milliseconds spent writing the serialized context and continuation.
+    std::uint64_t phase_cache_write_milliseconds{};
 };
 
 /// Receives best-effort analysis snapshots; observers must not control native analysis correctness.

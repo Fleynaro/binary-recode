@@ -450,9 +450,11 @@ private:
 /// Initializes providers unless the process or local dotenv file disables backend telemetry.
 /// @param default_service_name Service name used when no telemetry override is configured.
 /// @param environment_file Preferred `.env` path beside the backend executable; an empty path uses the current
-/// working directory. Explicit process environment variables take precedence over this file. A truthy
-/// `RECODE_DISABLE_TELEMETRY` value leaves all providers uninitialized.
-void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {}) noexcept;
+/// working directory. Explicit process environment variables take precedence over this file.
+/// @param enabled Whether this process should create OTLP spans, logs, and metrics; false keeps the API inert while
+/// preserving application behavior for isolated benchmark runs.
+void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {},
+                bool enabled = true) noexcept;
 
 /// Reports whether detailed spans are enabled for individual SQLite statements.
 /// @return True when RECODE_SQLITE_QUERY_SPANS or a scoped diagnostic capture is enabled; operation-level storage
@@ -2203,10 +2205,17 @@ std::string Span::trace_id() const {
 /// @param default_service_name Service name used when no telemetry override is configured.
 /// @param environment_file Preferred dotenv file beside the backend executable; an empty path uses the current
 /// working directory. Explicit process environment variables take precedence over this file.
-void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file) noexcept {
+/// @param enabled Whether this process should create OTLP spans, logs, and metrics; false leaves provider handles null.
+void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file,
+                bool enabled) noexcept {
     auto& current = state();
     try {
-        std::call_once(current.initialize_once, [&current, default_service_name, &environment_file] {
+        std::call_once(current.initialize_once, [&current, default_service_name, &environment_file, enabled] {
+            if (!enabled) {
+                // Large benchmark runs can overwhelm the collector; null providers keep every instrumentation call inert.
+                backend_telemetry_disabled.store(true, std::memory_order_relaxed);
+                return;
+            }
             const auto dotenv = read_dotenv_telemetry_configuration(environment_file);
             const char* process_disable_telemetry = std::getenv("RECODE_DISABLE_TELEMETRY");
             const char* process_sqlite_query_spans = std::getenv("RECODE_SQLITE_QUERY_SPANS");

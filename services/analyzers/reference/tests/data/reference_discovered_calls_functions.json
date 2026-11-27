@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-10-18T10:23:16+00:00",
+  "input": {
+    "path": "services/analyzers/reference/tests/data/test_reference_discovered_calls.exe",
+    "sha256": "dfdef70cdf39f2ff67607321a9dd2f00f0d4fc9e9ab2cf6644eb399cff46c594",
+    "format": "Portable Executable (PE)",
+    "language_id": "x86:LE:64:default"
+  },
+  "function_count": 2,
+  "functions": [
+    {
+      "entry_address": "0x140001000",
+      "name": "FUN_140001000",
+      "namespace": "Global",
+      "signature": "undefined FUN_140001000(void)",
+      "body_ranges": [
+        {
+          "start": "0x140001000",
+          "end": "0x140001012"
+        }
+      ],
+      "body_address_count": 19,
+      "function_kind": "ordinary",
+      "is_thunk": false,
+      "no_return": false,
+      "calling_convention": "unknown",
+      "original_instruction_count": 4,
+      "pcode_operation_count": 14,
+      "pcode_extraction_error_count": 0,
+      "called_function_count": 0,
+      "calling_function_count": 1
+    },
+    {
+      "entry_address": "0x14000101C",
+      "name": "entry",
+      "namespace": "Global",
+      "signature": "undefined entry(void)",
+      "body_ranges": [
+        {
+          "start": "0x14000101C",
+          "end": "0x140001037"
+        }
+      ],
+      "body_address_count": 28,
+      "function_kind": "ordinary",
+      "is_thunk": false,
+      "no_return": false,
+      "calling_convention": "unknown",
+      "original_instruction_count": 6,
+      "pcode_operation_count": 26,
+      "pcode_extraction_error_count": 0,
+      "called_function_count": 1,
+      "calling_function_count": 0
+    }
+  ]
+}

@@ -6,9 +6,9 @@
 
 - **Target:** `test_function_id.exe`
 - **Target file size:** `2560` bytes
-- **FID artifact version:** `Ghidra 12.1.3`
+- **FID artifact version:** `Ghidra 12.3`
 - **FID language ID:** `x86:LE:64:default`
-- **Direct FidService query results:** `2` functions, `2` matches
+- **Direct FidService query results:** `4` functions, `6` matches
 
 ## Analysis Configuration
 
@@ -24,6 +24,15 @@
 | --- | --- | --- |
 | `0x0000000140001000` | `known_library_function` | `Library Function - Single Match<br> known_library_function<br><br>Library: Analyzer Fixture Library 1.0 x64` |
 | `0x00000001400010E4` | `fixture_entry` | `Library Function - Single Match<br> fixture_entry<br><br>Library: Analyzer Fixture Library 1.0 x64` |
+| `0x0000000140001110` | `fid_ambiguous_alpha` | `` |
+| `0x0000000140001151` | `fid_ambiguous_beta` | `` |
+
+## Low-score ambiguity fixture
+
+| Function | Entry | Ghidra FID score | Matching names |
+| --- | --- | ---: | --- |
+| `fid_ambiguous_alpha` | `0x0000000140001110` | 25.4 | `fid_ambiguous_alpha`, `fid_ambiguous_beta` |
+| `fid_ambiguous_beta` | `0x0000000140001151` | 25.4 | `fid_ambiguous_alpha`, `fid_ambiguous_beta` |
 
 ## Function ID Bookmarks
 
@@ -46,6 +55,8 @@
 | --- | --- |
 | `0x0000000140001000` | `known_library_function \| plate comment: ` |
 | `0x00000001400010E4` | `fixture_entry \| plate comment: ` |
+| `0x0000000140001110` | `fid_ambiguous_alpha \| plate comment: ` |
+| `0x0000000140001151` | `fid_ambiguous_beta \| plate comment: ` |
 
 ### Bookmarks
 
@@ -76,6 +87,8 @@
 | --- | --- |
 | `0x0000000140001000` | `known_library_function \| plate comment: Library Function - Single Match<br> known_library_function<br><br>Library: Analyzer Fixture Library 1.0 x64` |
 | `0x00000001400010E4` | `fixture_entry \| plate comment: Library Function - Single Match<br> fixture_entry<br><br>Library: Analyzer Fixture Library 1.0 x64` |
+| `0x0000000140001110` | `fid_ambiguous_alpha \| plate comment: ` |
+| `0x0000000140001151` | `fid_ambiguous_beta \| plate comment: ` |
 
 ### Bookmarks
 
@@ -119,6 +132,6 @@ No changes observed.
 
 ## Fixture Assertions
 
-- **Functions added to the generated FID library:** `2`.
-- **Target functions observed:** `2`.
+- **Functions added to the generated FID library:** `4`.
+- **Target functions observed:** `4`.
 - **Function ID bookmarks:** `2`.

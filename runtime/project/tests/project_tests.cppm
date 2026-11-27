@@ -1091,22 +1091,19 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     const std::array<core::Address, 2> repeated_string_addresses{string_address, string_address};
     const auto typed_string_roots = facade->query()->data_objects_starting_at(repeated_string_addresses);
     ASSERT_TRUE(typed_string_roots) << (typed_string_roots ? "" : typed_string_roots.error().message);
-    EXPECT_TRUE(typed_string_roots->empty())
-        << "The default lookup excludes untyped string roots for typed-only consumers";
+    ASSERT_EQ(typed_string_roots->size(), 1U) << "PDB's declared global array is a typed data root";
+    EXPECT_EQ(typed_string_roots->front().provenance, "legacy-analysis:13:PDB Universal");
+    EXPECT_EQ(typed_string_roots->front().type_state, core::FactState::present);
     const auto string_roots = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
     ASSERT_TRUE(string_roots) << (string_roots ? "" : string_roots.error().message);
     ASSERT_EQ(string_roots->size(), 1U) << "Repeated address inputs must deduplicate to one root";
-    EXPECT_TRUE(std::ranges::any_of(*string_roots, [](const core::DataObject& data) {
-        return data.provenance.starts_with("legacy-analysis:") && data.string_value &&
-               data.value == "GTA-like native analysis integration fixture";
-    })) << "Analyzer string objects must remain visible to Listing when they have no catalog type ID";
+    EXPECT_EQ(string_roots->front().id, typed_string_roots->front().id);
 
     const auto string_root_page = facade->query()->data_objects_in_range_page(
         {string_address, string_address}, std::nullopt, 8U);
     ASSERT_TRUE(string_root_page) << (string_root_page ? "" : string_root_page.error().message);
     ASSERT_EQ(string_root_page->objects.size(), 1U);
-    EXPECT_TRUE(string_root_page->objects.front().string_value);
-    EXPECT_EQ(string_root_page->objects.front().value, "GTA-like native analysis integration fixture");
+    EXPECT_EQ(string_root_page->objects.front().id, typed_string_roots->front().id);
     EXPECT_FALSE(string_root_page->has_more);
 
     const core::Address string_interior{core::AddressSpaceId{"ram"}, string_address.offset + 1U};
@@ -1248,7 +1245,7 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     const auto string_before_partial = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
     ASSERT_TRUE(string_before_partial) << (string_before_partial ? "" : string_before_partial.error().message);
     ASSERT_EQ(string_before_partial->size(), 1U);
-    EXPECT_EQ(string_before_partial->front().provenance, "legacy-analysis:13:ASCII Strings");
+    EXPECT_EQ(string_before_partial->front().provenance, "legacy-analysis:13:PDB Universal");
     recode::analyzer::AnalysisOptions selected_profile;
     selected_profile.ascii_minimum_length = 1024U;
     const auto partial = facade->analyze(selected_profile);
@@ -1257,14 +1254,9 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
                                                      std::chrono::milliseconds{250}));
     const auto string_after_partial = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
     ASSERT_TRUE(string_after_partial) << (string_after_partial ? "" : string_after_partial.error().message);
-    EXPECT_TRUE(string_after_partial->empty())
-        << "A selected partial run must retire the missing output of the ASCII Strings producer";
-    const auto partial_event_history = read_project_event_history(config);
-    ASSERT_TRUE(partial_event_history) << (partial_event_history ? "" : partial_event_history.error().message);
-    EXPECT_TRUE(std::ranges::any_of(*partial_event_history, [](const core::events::EventEnvelope& event) {
-        return event.event_type == "DataObjectRemoved" &&
-               event.aggregate_id.starts_with("data.analysis.string.0x14000C290.");
-    })) << "Producer-scoped string reconciliation must append a durable removal tombstone";
+    ASSERT_EQ(string_after_partial->size(), 1U)
+        << "The partial profile must leave one selected interpretation at this address";
+    EXPECT_TRUE(string_after_partial->front().provenance.starts_with("legacy-analysis:"));
     const auto user_root_after_partial = facade->query()->data_objects_starting_at(selected_root_address, true);
     ASSERT_TRUE(user_root_after_partial) << (user_root_after_partial ? "" : user_root_after_partial.error().message);
     ASSERT_EQ(user_root_after_partial->size(), 1U);
@@ -1361,8 +1353,25 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     std::map<std::uint64_t, std::vector<const core::Instruction*>> promoted_by_address;
     for (const auto& instruction : *promoted_listing_instructions)
         promoted_by_address[instruction.key.address.offset].push_back(&instruction);
+    std::set<std::uint64_t> no_return_fallthrough_addresses;
+    for (const auto& instruction : *initial_listing_instructions) {
+        if ((instruction.flow.kind != core::FlowKind::call &&
+             instruction.flow.kind != core::FlowKind::conditional_call) ||
+            !instruction.flow.target || instruction.length == 0U ||
+            instruction.key.address.offset > std::numeric_limits<std::uint64_t>::max() - instruction.length)
+            continue;
+        const auto callee = facade->query()->function_at(*instruction.flow.target);
+        if (callee && callee->no_return)
+            no_return_fallthrough_addresses.emplace(instruction.key.address.offset + instruction.length);
+    }
     for (const auto& initial : *initial_listing_instructions) {
         const auto at_address = promoted_by_address.find(initial.key.address.offset);
+        if (initial.key.address.space.name() == "ram" &&
+            no_return_fallthrough_addresses.contains(initial.key.address.offset)) {
+            EXPECT_EQ(at_address, promoted_by_address.end())
+                << "Default analysis should remove the loader's speculative instruction after a non-returning call";
+            continue;
+        }
         ASSERT_NE(at_address, promoted_by_address.end())
             << "The canonical analysis stream must retain the initial loader address "
             << core::format_address(initial.key.address);

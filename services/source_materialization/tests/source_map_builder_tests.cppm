@@ -1789,6 +1789,44 @@ TEST(SourceMaterializationSourceMap, PrefersExactOperationRangeOverBroaderDebugS
     EXPECT_LT(range.first, source_text.find("return;"));
 }
 
+TEST(SourceMaterializationSourceMap, FallsBackToMappedStatementAncestorForRewrittenMarkupToken) {
+    constexpr std::string_view source_text = "void update_state() {\n"
+                                             "    local_value = replacement;\n"
+                                             "}\n";
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                      .element = "statement",
+                                                      .emitted_text = "local_value = replacement;"},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                      .element = "var",
+                                                      .emitted_text = "",
+                                                      .parent_id = 1U,
+                                                      .primary_operation_ref = 10U},
+    };
+    const std::array instructions{core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = 0x100U, .pcode_operations = {10U}}};
+    const std::array operations{core::DecompilationPcodeOperationProvenance{
+        .sequence = 10U, .opcode = "STORE", .address_space = "ram", .address = 0x100U, .clang_node_ids = {2U}}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instructions,
+        .pcode_provenance = operations,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->instruction_mappings.size(), 1U);
+    EXPECT_EQ(result->instruction_mappings.front().addresses, (std::vector<std::uint64_t>{0x100U}));
+    const auto& range = result->instruction_mappings.front().range;
+    EXPECT_EQ(source_text.substr(range.first, range.second - range.first), "local_value = replacement;");
+}
+
 TEST(SourceMaterializationSourceMap, PrefersSelectedDataOperationOverSyntheticBranchAtSharedAddress) {
     constexpr std::string_view source_text = "void choose_value() {\n"
                                              "    first_assignment;\n"

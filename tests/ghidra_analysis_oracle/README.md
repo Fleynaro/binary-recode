@@ -25,7 +25,9 @@ Generated reports are local artifacts: Git ignores the complete
 Set `GHIDRA_INSTALL_DIR` to the installed Ghidra directory and initialize its
 PyGhidra virtual environment once if needed. The repository wrapper
 [`scripts/run_ghidra_python.bat`](../../scripts/run_ghidra_python.bat) selects
-that environment and must be used to launch the script.
+that environment and must be used to launch the script. For a long invocation,
+put one argument per line in a UTF-8 response file and pass it as `@<file>`;
+this preserves all options through the Windows batch wrapper.
 
 ## Run the default executable
 
@@ -61,6 +63,90 @@ valid Windows folder name, without a path. If neither destination option is
 provided, the script uses `data/report/analyzers_integration`.
 
 ## Compare generated source with Ghidra reports
+
+## Probe Listing state for Shared Return Calls
+
+Use `--listing-probe-addresses` with `--analysis-only` to inspect exact
+instructions, references, containing functions, and the fall-through evidence
+that Ghidra checks before creating a candidate function. The probe exports the
+target instruction's `getFallFrom()` address, the predecessor instruction and
+its fall-through destination, and a `java_guard_could_fall_through` value that
+reproduces `SharedReturnAnalysisCmd.checkIfCouldHaveFallThruTo()`.
+
+For a Windows command, put the comma-separated probe list in a response file so
+`cmd.exe` does not split the argument while forwarding it through the wrapper:
+
+```powershell
+$argsFile = 'build\listing-probe.args'
+[System.IO.File]::WriteAllLines($argsFile, [string[]]@(
+  '--input', 'services\analyzers\shared_return_calls\tests\data\test_shared_return_calls.exe',
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Reference,Create Address Tables,Shared Return Calls',
+  '--analysis-only',
+  '--listing-probe-addresses', '0x140009000,0x140007000',
+  '--listing-probes-json', 'build\listing-probes.json',
+  '--shared-return-trace-source', '0x14000100E',
+  '--shared-return-trace-target', '0x140002010',
+  '--differential-trace', 'build\shared-return-trace.jsonl'
+), [System.Text.UTF8Encoding]::new($false))
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$argsFile"
+```
+
+The JSON distinguishes a missing instruction from an address in the middle of
+another instruction. `java_guard_could_fall_through` is diagnostic evidence
+after analysis; it does not claim which analyzer originally created a function.
+Data CodeUnit probes also include the datatype length and up to 16 top-level
+field names, datatypes, lengths, and scalar values. This bounded structure view
+helps explain when Ghidra's loader-owned data blocks a native analyzer candidate.
+Every listing probe also records whether Ghidra treats the loaded program as
+relocatable, the relocation count, and whether a relocation begins at the exact
+probe address. This separates a PE's mere possession of base-relocation rows
+from the relocation-table guard that `AddressTable.getEntry()` actually uses.
+
+The `--shared-return-trace-owner`, `--shared-return-trace-source`, and
+`--shared-return-trace-target` flags set the corresponding properties read by
+the instrumented Java analyzers. Their `[RECODE_SHARED_RETURN_TRACE]` log
+records show callback-set membership, command scan-set membership, candidate
+boundary decisions, and function-creation guard results for the selected
+addresses. Ghidra writes these lines to
+`%APPDATA%\ghidra\<version>\application.log`. `--differential-trace` writes
+an additional structured JSONL stream containing analyzer lifecycle and
+filtered function mutation events; use `--differential-address-filter` with a
+small functions inventory when tracing a large executable.
+
+For a detailed per-invocation trace that can be compared with the native
+analyzer CLI, set `RECODE_ANALYZER_JSONL_TRACE_DIR` before starting PyGhidra.
+The script initializes Ghidra's `AnalyzerJsonlTrace` immediately before
+`project.analyze()` and closes it after analysis. Ghidra creates a unique
+`run-*` directory with `analyzer-invocations.jsonl` and one detail JSONL file
+per analyzer callback. This option requires a Ghidra 12.3 runtime that contains
+the trace writer; the comparator pairs start/finish rows by invocation ID so
+nested callbacks retain their true start order. Use the repository wrapper to
+select the intended runtime:
+
+```powershell
+$env:GHIDRA_INSTALL_DIR = 'C:\path\to\ghidra-12.3-runtime'
+$env:RECODE_ANALYZER_JSONL_TRACE_DIR = 'C:\analysis\traces\ghidra'
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py `
+  --analyzers default `
+  --exclude-analyzers 'Apply Data Archives,Call Convention ID,Decompiler Parameter ID,Function Start Search After Code,Function Start Search After Data,PDB MSDIA,PDB Universal,Variadic Function Signature Override' `
+  --max-functions 0 --skip-function-reports
+```
+
+The trace writer is imported only when this environment variable is set. It
+records scheduler inputs, detail events, progress, and analyzer completion;
+normal oracle runs retain their existing output and overhead.
+
+Compare two `run-*` directories with
+[`data/compare_analyzer_jsonl.py`](data/compare_analyzer_jsonl.py). The default
+mode stops at the first callback or raw detail-record divergence. To inspect
+one analyzer despite earlier differences, pass `--only-analyzer` with its exact
+display name; the optional `--reference-edge-diff` and `--code-range-diff`
+flags compare those semantic sets while ignoring edge order and code-range
+coalescing. A matching semantic set does not imply raw callback or mutation
+order parity, and a zero oracle-error count only validates the final oracle
+state.
+
+## Compare GTA V generated source with the Ghidra reports
 
 [`data/compare_decompilation.py`](data/compare_decompilation.py) is a
 binary-agnostic comparator for generated C++ functions and Ghidra's
@@ -178,6 +264,9 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --
 
 REM Enable everything except the selected analyzers.
 scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers all --exclude-analyzers "PDB MSDIA,Embedded Media" --max-functions 0
+
+REM Match the native Subroutine References pass without Ghidra's separate early-thunk companion.
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers "Disassemble Entry Points,Subroutine References,Function Start Search" --no-create-thunks-early --max-functions 0
 ```
 
 `--exclude-analyzers` accepts a comma-separated list of exact names and can be
@@ -194,11 +283,17 @@ The script selects analyzer toggles only. Dotted names such as
 not separate analyzers; selecting `all` does not force those parameters on.
 Each analyzer's current parameter values remain visible in `SUMMARY.md`.
 
+`--create-thunks-early` and `--no-create-thunks-early` explicitly override the
+nested `Subroutine References.Create Thunks Early` option. Omitting this flag
+preserves the Ghidra build's default. The negative form is useful when matching
+the native Subroutine References pass, which does not have Ghidra's separate
+early-only thunk companion analyzer.
+
 ### Analyzer catalog
 
 The table lists every top-level Boolean analyzer toggle exposed for the
-repository's default integration executable by the installed Ghidra 12.1.3
-build, plus default-set analyzers that this particular executable/build does
+repository's default integration executable by the Ghidra 12.3 source build,
+plus default-set analyzers that this particular executable/build does
 not expose. Ghidra can expose a different analyzer set for another processor,
 file format, or release. `Default` means the oracle's curated `default` preset,
 not Ghidra's own installation defaults. `Available` describes this catalog
@@ -212,7 +307,6 @@ run against the reference executable.
 | Call Convention ID | Yes | Yes |
 | Call-Fixup Installer | Yes | Yes |
 | Condense Filler Bytes | Yes | Yes |
-| Constant Propagation | Yes | No |
 | Create Address Tables | Yes | Yes |
 | Data Reference | Yes | Yes |
 | Decompiler Parameter ID | Yes | Yes |
@@ -247,7 +341,11 @@ run against the reference executable.
 For a different `.exe`, the actual set is determined by that program's loader,
 processor language, and installed Ghidra extensions. Check the generated
 `SUMMARY.md` to see exactly which analyzers were enabled and which requested
-names were unavailable for that run.
+names were unavailable for that run. On x86, Ghidra registers the
+`ConstantPropagationAnalyzer` base implementation through `X86Analyzer`; its
+toggle is `x86 Constant Reference Analyzer`. There is no separate
+`Constant Propagation` toggle for this PE, so the oracle preset does not request
+one.
 
 ## Select a function sample
 
@@ -266,6 +364,15 @@ useful for timing analyzer configurations without report-generation work:
 scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --max-functions 25 --shuffle --report-name random-sample
 scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers default --exclude-analyzers "Decompiler Parameter ID" --max-functions 0 --analysis-only
 ```
+
+For one-address thunk and seed diagnostics, `--inspect-function-address`
+prints the final exact-entry, containing-function, program-entry-point, thunk
+candidate, thunk target, and body-range state after analysis. Pair it with
+`--analysis-only` to avoid report generation. The
+`--inspect-imported-function-address` variant prints the same probe immediately
+after import and exits before analyzer configuration or automatic analysis;
+this distinguishes loader-created functions and entry points from analyzer
+results.
 
 ## Generated artifacts
 
@@ -296,6 +403,33 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --
   records how many instructions could not be counted. If a call-graph query
   fails, its count is `null` and `call_relationship_errors` explains which
   direction could not be read; this is distinct from a confirmed zero.
+- `--bookmarks-json <path>` optionally exports every post-analysis bookmark
+  address, category, bookmark type, and comment, along with category counts.
+  This exposes analyzer products such as Aggressive Instruction Finder
+  discoveries that do not necessarily create functions, so native and Ghidra
+  runs can compare those outputs directly.
+- `--entity-counts-json <path>` optionally captures compact before-analysis
+  and after-analysis counts for instructions, local/external functions,
+  references by kind and source, defined data by datatype, strings, symbols by
+  type and source, stack variables, bookmarks by category, and external entry
+  points. It also captures the Ghidra language, compiler specification, and
+  source-language IDs used by Function ID database filters. Its `net_count_changes` section separates import-time state from
+  aggregate analyzer output. These aggregate counts are diagnostic evidence;
+  exact parity for a family requires comparing its row-level inventory when
+  available. Native-only transient facts such as constant propagation values
+  and function-candidate proposals have no matching persistent Ghidra table.
+- `--instruction-addresses-json <path>` optionally exports every final Listing
+  instruction start and decoded length. This can be compared with addresses
+  captured in native analyzer JSONL when aggregate instruction totals differ.
+- `--stack-variables-json <path>` optionally exports stack-variable rows by
+  function entry, including stack offset, storage size, name, parameter flag,
+  datatype, and Ghidra storage spelling. Use it for focused analyzer
+  comparisons; the row-level file is opt-in because large programs can have
+  many stack-variable records.
+- `--stack-references-json <path>` optionally exports each final stack
+  reference with its owning function and source instruction. This can identify
+  the instruction-level evidence behind a stack variable and is also opt-in for
+  large programs.
 
 The JSON object also records `schema_version`, generation time, input path,
 SHA-256, executable format, language ID, and total function count. Function

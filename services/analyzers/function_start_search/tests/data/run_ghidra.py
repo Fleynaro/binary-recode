@@ -13,6 +13,7 @@ from evidence import render_evidence
 
 ANALYZERS = ["Function Start Search", "Function Start Search After Code", "Function Start Search After Data"]
 POSITIVE_SYMBOLS = ("function_start_positive_pattern", "function_start_positive_pattern_two")
+UNREFERENCED_LEAF_SYMBOL = "function_start_unreferenced_leaf"
 POSITIVE_MARK_OFFSET = 3
 
 
@@ -78,6 +79,8 @@ def names_and_entries(program):
         name = str(symbol.getName(False))
         if name in POSITIVE_SYMBOLS:
             candidates[name] = value(symbol.getAddress()) + POSITIVE_MARK_OFFSET
+        elif name == UNREFERENCED_LEAF_SYMBOL:
+            candidates[name] = value(symbol.getAddress())
         elif name.startswith("function_start_candidate_"):
             candidates[name] = value(symbol.getAddress())
     entries = sorted(
@@ -95,7 +98,7 @@ def remove_positive_function(program, candidates) -> None:
     transaction = program.startTransaction("Remove pre-existing candidate functions")
     committed = False
     try:
-        for name in POSITIVE_SYMBOLS:
+        for name in (*POSITIVE_SYMBOLS, UNREFERENCED_LEAF_SYMBOL):
             manager.removeFunction(address_space.getAddress(candidates[name]))
         committed = True
     finally:
@@ -253,6 +256,11 @@ def main() -> int:
         negative = [address for name, address in candidates.items() if name.startswith("function_start_candidate_")]
         if not negative or not all(address in before and address in after for address in negative):
             raise RuntimeError(f"Negative Function Start candidate evidence is incomplete: candidates={candidates}, before={before}, after={after}")
+        if candidates[UNREFERENCED_LEAF_SYMBOL] in after:
+            raise RuntimeError(
+                "The GTA5-derived unreferenced leaf unexpectedly matched a Function Start rule: "
+                f"0x{candidates[UNREFERENCED_LEAF_SYMBOL]:016X}"
+            )
         project.save(program)
         output_path.write_text(report(input_path, enabled, candidates, before, after, marks_before, marks_after, before_evidence, after_evidence), encoding="utf-8", newline="\n")
         print(f"[+] Wrote {output_path}")

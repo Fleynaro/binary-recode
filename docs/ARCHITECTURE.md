@@ -162,7 +162,7 @@ The current built-in registration in `services/analyzers/analyzer_builtin.cpp` c
 | 199 | `FunctionStartPreAnalyzer` |
 | 200 | `DisassembleEntryPointsAnalyzer`, `EmbeddedMediaAnalyzer` |
 | 301 | `CallFixupInstallerAnalyzer` |
-| 302 | `NonReturningFunctionsAnalyzer` |
+| 302 | `DiscoveredNoReturnFunctionsAnalyzer` |
 | 398 | `ExternalEntryReferencesAnalyzer`, `SharedReturnCallsAnalyzer` |
 | 399 | `SubroutineReferencesAnalyzer` |
 | 402 | `FunctionStartAnalyzer` |
@@ -191,7 +191,7 @@ Several current analyzers intentionally provide evidence rather than complete or
 - The built-in `CallFixupInstallerAnalyzer` receives no rules and is effectively inactive by default.
 - `VariadicFunctionSignatureOverrideAnalyzer` records a bookmark instead of applying a decompiler call-site signature override.
 - PDB and decompiler-dependent analyzers have partial structured output and should not be described as complete equivalents until their command/event contracts can represent the missing changes.
-- `non_returning_functions_known` and `non_returning_functions_discovered` are empty CMake scaffolds; they must not be treated as implemented analyzers.
+- `non_returning_functions_known` and `non_returning_functions_discovered` are separate implemented analyzer modules. Their shared reference indexes and body lookup helpers live in `services/analyzers/shared/src/non_returning_support.cppm`; the discovered module still has documented parity gaps for Ghidra's optional flow-damage clearing command.
 
 These are port-status facts, not reasons to remove functionality. Each final feature directory must document complete, partial, intentionally different, and pending behavior in its `GHIDRA_PORT.md`.
 
@@ -1796,7 +1796,8 @@ This is the target tree. It is intentionally more structured than the current fe
 │       ├── windows_resource_reference/
 │       ├── windows_pe_x86_propagate_external_parameters/
 │       ├── x86_constant_reference/
-│       ├── non_returning_functions/
+│       ├── non_returning_functions_known/
+│       ├── non_returning_functions_discovered/
 │       ├── shared_return_calls/
 │       ├── call_fixup_installer/
 │       ├── external_entry_references/

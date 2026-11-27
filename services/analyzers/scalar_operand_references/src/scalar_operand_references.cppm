@@ -15,7 +15,16 @@ public:
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Applies Ghidra's size, mapping, and offcut rejection rules.
+    /// @param context Listing, PE mappings, relocations, and reference insertion API.
+    /// @param events Code-added addresses bounding scalar checks; an empty span requests the direct full-scan fallback.
+    /// @param cancellation Token checked between candidate instructions.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+
+private:
+    /// Context associated with the cached maximum instruction width used for exact offcut queries.
+    const AnalysisContext* indexed_context_{};
+    /// Maximum byte length among current instructions; new code-added events can only increase this bound.
+    std::size_t maximum_instruction_length_{};
 };
 } // namespace recode::analyzer
 
@@ -28,7 +37,7 @@ AnalyzerDescriptor ScalarOperandReferencesAnalyzer::descriptor() const {
 }
 
 /// Applies the scalar address-reference acceptance and rejection rules.
-void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                               CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ScalarOperandAnalyzer.java
@@ -49,7 +58,6 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     std::size_t relocation_checks{};
     std::size_t relocation_matches{};
     std::size_t direct_va_targets{};
-    std::size_t translated_rva_targets{};
     std::size_t unmapped_targets{};
     std::size_t instruction_offcuts{};
     std::size_t function_offcuts{};
@@ -62,21 +70,45 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
         span.result("disabled");
         return;
     }
-    // Direct synthetic instruction records can overlap, so retain the old any-containing-instruction rule with a
-    // prefix maximum instead of assuming one predecessor always owns the target. This turns each target check into a
-    // binary search while building the compact index only once for this analyzer invocation.
-    std::vector<std::pair<Address, Address>> instruction_offcut_index;
-    instruction_offcut_index.reserve(context.instructions().size());
-    std::optional<Address> maximum_instruction_end;
-    for (const auto& [start, record] : context.instructions()) {
-        const std::size_t length = record.instruction.length;
-        if (length == 0U || length - 1U > std::numeric_limits<Address>::max() - start) {
-            continue;
+    const bool reset_instruction_index = events.empty() || indexed_context_ != &context;
+    if (reset_instruction_index) {
+        // The first call or a direct full-scan call rebuilds the maximum width from the complete current listing.
+        maximum_instruction_length_ = 0U;
+        for (const auto& [address, record] : context.instructions()) {
+            static_cast<void>(address);
+            maximum_instruction_length_ = std::max(maximum_instruction_length_,
+                                                   record.instruction.length);
         }
-        const Address end = start + static_cast<Address>(length - 1U);
-        maximum_instruction_end = maximum_instruction_end ? std::max(*maximum_instruction_end, end) : end;
-        instruction_offcut_index.emplace_back(start, *maximum_instruction_end);
+        indexed_context_ = &context;
+    } else {
+        // Listing growth is append-only, so code-added events can safely raise but never lower the cached bound.
+        for (const auto& event : events) {
+            if (event.kind != EventKind::code_added) {
+                continue;
+            }
+            for (const Address address : event.addresses) {
+                const auto instruction = context.instructions().find(address);
+                if (instruction != context.instructions().end()) {
+                    maximum_instruction_length_ =
+                        std::max(maximum_instruction_length_, instruction->second.instruction.length);
+                }
+            }
+        }
     }
+    std::set<Address> candidate_address_set;
+    if (events.empty()) {
+        for (const auto& [address, record] : context.instructions()) {
+            static_cast<void>(record);
+            candidate_address_set.insert(address);
+        }
+    } else {
+        for (const auto& event : events) {
+            if (event.kind == EventKind::code_added) {
+                candidate_address_set.insert(event.addresses.begin(), event.addresses.end());
+            }
+        }
+    }
+    const std::vector<Address> candidate_addresses(candidate_address_set.begin(), candidate_address_set.end());
     // Relocation queries cover only a few bytes of one operand, so sort targets once and probe that narrow range
     // instead of rescanning every PE relocation entry for each scalar operand.
     std::size_t relocation_target_count{};
@@ -136,15 +168,23 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
         }
         return false;
     };
-    /// Checks whether an address lies strictly inside any instruction that starts before it.
+    /// Checks prior instructions within the cached maximum-width window, preserving overlapping synthetic records.
     /// @param target Mapped operand value being considered as a scalar reference destination.
     /// @return True when an earlier code unit contains the target, including when direct synthetic records overlap.
     const auto offcut_instruction = [&](Address target) {
-        const auto after_prior_instructions =
-            std::lower_bound(instruction_offcut_index.begin(), instruction_offcut_index.end(), target,
-                             [](const auto& interval, Address address) { return interval.first < address; });
-        return after_prior_instructions != instruction_offcut_index.begin() &&
-               std::prev(after_prior_instructions)->second >= target;
+        auto instruction = context.instructions().lower_bound(target);
+        while (instruction != context.instructions().begin()) {
+            --instruction;
+            if (maximum_instruction_length_ == 0U || target - instruction->first >= maximum_instruction_length_) {
+                break;
+            }
+            const auto length = instruction->second.instruction.length;
+            if (length != 0U && length - 1U <= std::numeric_limits<Address>::max() - instruction->first &&
+                instruction->first + static_cast<Address>(length - 1U) >= target) {
+                return true;
+            }
+        }
+        return false;
     };
     const auto offcut_function = [&](Address target) {
         if (const auto* function = context.function_containing(target)) {
@@ -157,20 +197,25 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
             0xffffU, 0xff00U, 0xffffffU, 0xff0000U, 0xff00ffU, 0xffffffffU, 0xffffff00U, 0xffff0000U, 0xff000000U};
         return std::ranges::find(sentinels, value) != sentinels.end();
     };
-    std::size_t instruction_progress_index{};
-    for (const auto& [address, record] : context.instructions()) {
+    for (std::size_t instruction_progress_index = 0U; instruction_progress_index < candidate_addresses.size();
+         ++instruction_progress_index) {
         if ((instruction_progress_index % 4096U) == 0U) {
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                 .analyzer = "Scalar Operand References",
-                .phase = "checking decoded scalar operands",
+                .phase = "checking changed scalar operands",
                 .completed = instruction_progress_index,
-                .total = context.instructions().size(),
+                .total = candidate_addresses.size(),
                 .instructions_examined = instruction_progress_index,
                 .references_examined = duplicate_reference_probes,
                 .functions_examined = context.functions().size(),
             });
         }
-        ++instruction_progress_index;
+        const Address address = candidate_addresses[instruction_progress_index];
+        const auto instruction = context.instructions().find(address);
+        if (instruction == context.instructions().end()) {
+            continue;
+        }
+        const auto& record = instruction->second;
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
@@ -198,10 +243,6 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
             if (context.image().find_memory_region(*operand.value)) {
                 target = *operand.value;
                 ++direct_va_targets;
-            } else if (const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(*operand.value));
-                       translated) {
-                target = *translated;
-                ++translated_rva_targets;
             }
             if (!target || !context.image().find_memory_region(*target)) {
                 ++unmapped_targets;
@@ -254,7 +295,6 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     span.attribute("recode.analyzer.relocation_checks", static_cast<std::int64_t>(relocation_checks));
     span.attribute("recode.analyzer.relocation_matches", static_cast<std::int64_t>(relocation_matches));
     span.attribute("recode.analyzer.direct_va_targets", static_cast<std::int64_t>(direct_va_targets));
-    span.attribute("recode.analyzer.translated_rva_targets", static_cast<std::int64_t>(translated_rva_targets));
     span.attribute("recode.analyzer.unmapped_targets", static_cast<std::int64_t>(unmapped_targets));
     span.attribute("recode.analyzer.instruction_offcuts", static_cast<std::int64_t>(instruction_offcuts));
     span.attribute("recode.analyzer.function_offcuts", static_cast<std::int64_t>(function_offcuts));

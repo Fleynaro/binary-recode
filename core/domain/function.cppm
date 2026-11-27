@@ -24,6 +24,17 @@ struct FunctionKey {
     friend bool operator==(const FunctionKey&, const FunctionKey&) = default;
 };
 
+/// Retains exact decoder bytes associated with one instruction start during transient function-candidate analysis.
+struct FunctionInstructionEvidence final {
+    /// Instruction start offset within the candidate's address space.
+    std::uint64_t start{};
+    /// Exact bytes observed by the decoder; instruction length is derived from this sequence.
+    std::vector<std::uint8_t> bytes;
+
+    /// Supports exact comparison of retained candidate decode evidence.
+    friend bool operator==(const FunctionInstructionEvidence&, const FunctionInstructionEvidence&) = default;
+};
+
 /// Stores the revision-stamped immutable state of one function entity.
 struct FunctionSnapshot {
     /// Project entity and entry address that identify this function.

@@ -1,3 +1,6 @@
+// Module purpose: This test module validates the Subroutine References analyzer against small Ghidra-derived PE
+// function and call fixtures, plus synthetic Listing states that isolate scheduling, thunk, and overlap contracts.
+// Tests intentionally keep each instruction/call graph small so Ghidra/native differences are reproducible.
 module;
 
 #include <gtest/gtest.h>
@@ -6,6 +9,7 @@ export module subroutine_references_tests;
 
 import analyzer;
 import analyzer_disassemble_entry_points;
+import analyzer_create_thunks_early;
 import analyzer_subroutine_references;
 import analyzer_test_support;
 import std;
@@ -49,6 +53,11 @@ namespace {
     return {0x140001000, 0x140001014, 0x140001028, 0x14000103C, 0x140001050, 0x140001068, 0x140001144, 0x140001208};
 }
 
+/// Returns the thunk-entry to thunk-destination pairs recorded by the default-on Ghidra early-thunk fixture run.
+[[nodiscard]] std::map<Address, Address> expected_fixture_thunk_targets() {
+    return {{0x140001144, 0x140001050}, {0x140001208, 0x140001068}};
+}
+
 /// Describes one direct call row from the immutable Ghidra fixture oracle.
 struct ExpectedCall {
     Address source{};
@@ -79,25 +88,6 @@ struct ExpectedCall {
         result.emplace(entry, function.body_ranges);
     }
     return result;
-}
-
-/// Materializes every executable byte in the fixture, matching the explicit
-/// `DisassembleCommand` preparation performed by the original Ghidra harness.
-/// This exhaustive setup belongs to the oracle fixture, not to the production
-/// Disassemble Entry Points analyzer.
-void prepare_fixture_listing(AnalysisContext& context) {
-    for (const auto& region : context.image().memory_regions()) {
-        if (!region.executable || region.size == 0U) {
-            continue;
-        }
-        const Address end = region.start + region.size - 1U;
-        for (Address address = region.start;; ++address) {
-            static_cast<void>(context.disassemble(address));
-            if (address == end) {
-                break;
-            }
-        }
-    }
 }
 
 /// Returns whether a native reference is one of the call-reference categories
@@ -147,6 +137,69 @@ void expect_fixture_calls(const AnalysisContext& context) {
     return instruction;
 }
 
+/// Adds a direct call only after the priority-399 analyzer has drained its initial work.
+class LateCallCodeProducerAnalyzer final : public Analyzer {
+public:
+    /// Creates the priority-402 code producer used to exercise late code callbacks.
+    LateCallCodeProducerAnalyzer(Address source, Address target) : source_(source), target_(target) {}
+
+    /// Runs once on the initial memory event, after Subroutine References' normal-priority turn.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Late Call Code Producer Fixture", 402, {EventKind::memory_added}, {}};
+    }
+
+    /// Inserts the new direct-call instruction, which must cause Subroutine References to reenter.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override {
+        if (cancellation.is_cancelled() || instruction_added_ ||
+            std::none_of(events.begin(), events.end(),
+                         [](const AnalysisEvent& event) { return event.kind == EventKind::memory_added; })) {
+            return;
+        }
+        instruction_added_ = context.define_instruction(
+            synthetic_instruction(source_, sleigh_runtime::FlowKind::call, target_, true, false));
+    }
+
+    /// Reports whether the late call instruction was inserted.
+    [[nodiscard]] bool instruction_added() const noexcept { return instruction_added_; }
+
+private:
+    Address source_{};
+    Address target_{};
+    bool instruction_added_{};
+};
+
+/// Converts a pre-existing jump to a call-return flow only after the priority-202 thunk pass has completed.
+class LateFlowOverrideProducerAnalyzer final : public Analyzer {
+public:
+    /// Creates the priority-402 producer for one existing jump reference.
+    LateFlowOverrideProducerAnalyzer(Address source, Address target) : source_(source), target_(target) {}
+
+    /// Runs once on initial memory, after the early thunk pass has already inspected the jump source.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Late Flow Override Producer Fixture", 402, {EventKind::memory_added}, {}};
+    }
+
+    /// Changes the jump's reference to call-return flow so the earlier thunk pass must re-enter.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override {
+        if (cancellation.is_cancelled() || changed_ ||
+            std::none_of(events.begin(), events.end(),
+                         [](const AnalysisEvent& event) { return event.kind == EventKind::memory_added; })) {
+            return;
+        }
+        changed_ = context.set_flow_override(source_, FlowOverride::call_return, target_);
+    }
+
+    /// Reports whether the flow override changed.
+    [[nodiscard]] bool changed() const noexcept { return changed_; }
+
+private:
+    Address source_{};
+    Address target_{};
+    bool changed_{};
+};
+
 /// Verifies the real PE fixture against hardcoded Ghidra bodies, existing-entry
 /// filtering, call fan-in, and the absence of the repository-only body pass.
 TEST(SubroutineReferencesIntegrationTest, MatchesGhidraDeltaAndCreatesBodiesSynchronously) {
@@ -164,7 +217,7 @@ TEST(SubroutineReferencesIntegrationTest, MatchesGhidraDeltaAndCreatesBodiesSync
     prepare_fixture_listing(context);
 
     AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    // Seed provider functions without running EntryPointAnalyzer, which the matching Ghidra harness leaves disabled.
     ASSERT_TRUE(manager.analyze().completed);
 
     // This is the exact pre-target boundary used by run_ghidra.py.  The first
@@ -194,6 +247,13 @@ TEST(SubroutineReferencesIntegrationTest, MatchesGhidraDeltaAndCreatesBodiesSync
         EXPECT_TRUE(context.functions().contains(entry));
     }
     EXPECT_FALSE(context.function_at(0x140001000)->thunk);
+    for (const auto& [entry, destination] : expected_fixture_thunk_targets()) {
+        const auto* thunk = context.function_at(entry);
+        ASSERT_NE(thunk, nullptr) << std::hex << entry;
+        EXPECT_TRUE(thunk->thunk) << std::hex << entry;
+        ASSERT_NE(thunk->thunk_target, std::nullopt) << std::hex << entry;
+        EXPECT_EQ(*thunk->thunk_target, destination) << std::hex << entry;
+    }
 
     // FunctionBodyAnalyzer is not an upstream Ghidra component and is not in
     // this pipeline. Function creation itself already supplied the complete
@@ -221,7 +281,6 @@ TEST(SubroutineReferencesIntegrationTest, RepeatedAnalysisIsIdempotent) {
     prepare_fixture_listing(context);
 
     AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     ASSERT_TRUE(manager.analyze().completed);
     const auto first_bodies = body_snapshot(context);
@@ -233,6 +292,234 @@ TEST(SubroutineReferencesIntegrationTest, RepeatedAnalysisIsIdempotent) {
     EXPECT_EQ(context.references().size(), first_reference_count);
     EXPECT_EQ(context.functions().size(), first_function_count);
     expect_fixture_calls(context);
+}
+
+/// Verifies a late reference and a newly decoded call each trigger target discovery for only their changed source.
+TEST(SubroutineReferencesIntegrationTest, DiscoversTargetsFromCodeAndLateReferenceEvents) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address late_call_source = region->start + 0x180U;
+    const Address late_target = late_call_source + 0x20U;
+    const Address new_code_call_source = region->start + 0x190U;
+    const Address new_code_target = new_code_call_source + 0x20U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(late_call_source, sleigh_runtime::FlowKind::call, late_target, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(late_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(new_code_call_source, sleigh_runtime::FlowKind::call, new_code_target, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(new_code_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == late_call_source && reference.target == late_target &&
+               reference.kind == ReferenceKind::unconditional_call;
+    }));
+    ASSERT_FALSE(context.function_at(late_target));
+    ASSERT_FALSE(context.function_at(new_code_target));
+
+    SubroutineReferencesAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array late_reference_event{AnalysisEvent{EventKind::reference_added, {late_call_source}}};
+    analyzer.analyze(context, late_reference_event, cancellation);
+    EXPECT_NE(context.function_at(late_target), nullptr)
+        << "a call reference resolved after its source was decoded must still create the Ghidra-visible target";
+
+    const std::array code_added_event{AnalysisEvent{EventKind::code_added, {new_code_call_source}}};
+    analyzer.analyze(context, code_added_event, cancellation);
+    EXPECT_NE(context.function_at(new_code_target), nullptr)
+        << "a code-added event must still discover a materialized direct call target";
+    EXPECT_EQ(analyzer.descriptor().triggers,
+              (std::set<EventKind>{EventKind::code_added, EventKind::flow_changed}));
+    EXPECT_EQ(analyzer.descriptor().priority_reentry_triggers,
+              (std::set<EventKind>{EventKind::code_added, EventKind::reference_added}));
+}
+
+/// Verifies late code from a higher-priority analyzer requeues Subroutine References as in Ghidra's analyzer queue.
+TEST(SubroutineReferencesSchedulingTest, ReentersAfterLaterCodeAddition) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().function_start_search = false;
+    context.options().subroutine_references = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address late_source = region->start + 0x180U;
+    const Address late_target = late_source + 0x20U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(late_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_FALSE(context.function_at(late_target));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    auto late_producer = std::make_unique<LateCallCodeProducerAnalyzer>(late_source, late_target);
+    auto* late_producer_state = late_producer.get();
+    manager.register_analyzer(std::move(late_producer));
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(late_producer_state->instruction_added());
+    EXPECT_NE(context.function_at(late_target), nullptr)
+        << "Ghidra reruns Subroutine References for code added by a later-priority analyzer";
+
+    const auto producer_call = std::find(result.executed_analyzers.begin(), result.executed_analyzers.end(),
+                                         "Late Call Code Producer Fixture");
+    ASSERT_NE(producer_call, result.executed_analyzers.end());
+    const auto reentered_subroutine_references = std::find(producer_call + 1, result.executed_analyzers.end(),
+                                                           "Subroutine References");
+    EXPECT_NE(reentered_subroutine_references, result.executed_analyzers.end());
+}
+
+/// Verifies the priority-202 thunk-only callback revisits calls exposed by a later code-producing analyzer.
+TEST(SubroutineReferencesSchedulingTest, EarlyThunkPassReentersAfterLaterCodeAddition) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().function_start_search = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address late_source = region->start + 0x180U;
+    const Address thunk_entry = late_source + 0x20U;
+    const Address thunk_destination = late_source + 0x30U;
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        thunk_entry, sleigh_runtime::FlowKind::branch, thunk_destination, false, true)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        thunk_destination, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
+    auto late_producer = std::make_unique<LateCallCodeProducerAnalyzer>(late_source, thunk_entry);
+    auto* late_producer_state = late_producer.get();
+    manager.register_analyzer(std::move(late_producer));
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(late_producer_state->instruction_added());
+    const Function* thunk = context.function_at(thunk_entry);
+    ASSERT_NE(thunk, nullptr)
+        << "Ghidra's priority-202 CreateThunkAnalyzer is requeued for code discovered after its first callback";
+    EXPECT_TRUE(thunk->thunk);
+    ASSERT_NE(thunk->thunk_target, std::nullopt);
+    EXPECT_EQ(*thunk->thunk_target, thunk_destination);
+
+    const auto producer_call = std::find(result.executed_analyzers.begin(), result.executed_analyzers.end(),
+                                         "Late Call Code Producer Fixture");
+    ASSERT_NE(producer_call, result.executed_analyzers.end());
+    const auto reentered_early_thunks = std::find(producer_call + 1, result.executed_analyzers.end(),
+                                                  "Create Thunks Early");
+    EXPECT_NE(reentered_early_thunks, result.executed_analyzers.end());
+}
+
+/// Verifies a flow override makes a pre-existing jump thunk-call visible to the priority-202 pass.
+TEST(SubroutineReferencesSchedulingTest, EarlyThunkPassReentersAfterLaterFlowOverride) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().function_start_search = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address late_source = region->start + 0x180U;
+    const Address thunk_entry = late_source + 0x20U;
+    const Address thunk_destination = late_source + 0x30U;
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        thunk_entry, sleigh_runtime::FlowKind::branch, thunk_destination, false, true)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        thunk_destination, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        late_source, sleigh_runtime::FlowKind::branch, thunk_entry, false, true)));
+    ASSERT_FALSE(context.function_at(thunk_entry));
+    ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == late_source && reference.target == thunk_entry &&
+               reference.kind == ReferenceKind::unconditional_jump;
+    }));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
+    auto producer = std::make_unique<LateFlowOverrideProducerAnalyzer>(late_source, thunk_entry);
+    auto* producer_state = producer.get();
+    manager.register_analyzer(std::move(producer));
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(producer_state->changed());
+    const Function* thunk = context.function_at(thunk_entry);
+    ASSERT_NE(thunk, nullptr)
+        << "Ghidra reruns CreateThunkAnalyzer after a flow override exposes a jump target as a call target";
+    EXPECT_TRUE(thunk->thunk);
+    ASSERT_NE(thunk->thunk_target, std::nullopt);
+    EXPECT_EQ(*thunk->thunk_target, thunk_destination);
+}
+
+/// Verifies Ghidra's two independent execute-memory policies: entry seeds obey EntryPointAnalyzer's flag, while
+/// direct flow can still decode and promote an initialized non-executable target unless the program Disassembler
+/// restriction is enabled.
+TEST(SubroutineReferencesIntegrationTest, FollowsDirectCallIntoInitializedNonExecutableMemoryByDefault) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto caller_export = find_export("body_nonexec_caller");
+    ASSERT_NE(caller_export, context.image().exported_symbols().end());
+    const Address caller = caller_export->address_va;
+    const auto caller_instruction = context.decode(caller);
+    ASSERT_TRUE(caller_instruction.has_value()) << caller_instruction.error().message;
+    ASSERT_TRUE(caller_instruction->flow.target.has_value());
+    ASSERT_EQ(caller_instruction->flow.target->space, "ram");
+    const Address callee = caller_instruction->flow.target->offset;
+    ASSERT_FALSE(context.image().is_executable(callee));
+    EXPECT_TRUE(context.can_disassemble_entry_seed(caller));
+    EXPECT_FALSE(context.can_disassemble_entry_seed(callee));
+    EXPECT_TRUE(context.can_disassemble(callee))
+        << "the default Ghidra Disassembler accepts initialized non-executable memory";
+
+    context.options().seed_provider_functions = false;
+    context.options().function_start_search = false;
+    context.options().restrict_disassembly_to_execute_memory = false;
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const std::array<Address, 1> seeds{caller};
+    const auto result = manager.analyze(seeds);
+
+    ASSERT_TRUE(result.completed);
+    ASSERT_TRUE(context.instructions().contains(callee));
+    const auto function = context.function_at(callee);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{callee, callee}}));
+
+    // The program-level restriction is distinct from EntryPointAnalyzer's seed option and must stop the same edge.
+    auto restricted_context = load_shared_fixture("body_ranges");
+    restricted_context.options().seed_provider_functions = false;
+    restricted_context.options().function_start_search = false;
+    restricted_context.options().restrict_disassembly_to_execute_memory = true;
+    AutoAnalysisManager restricted_manager(restricted_context);
+    restricted_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    restricted_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const std::array<Address, 1> restricted_seeds{caller};
+    const auto restricted_result = restricted_manager.analyze(restricted_seeds);
+
+    ASSERT_TRUE(restricted_result.completed);
+    EXPECT_FALSE(restricted_context.instructions().contains(callee));
+    EXPECT_EQ(restricted_context.function_at(callee), nullptr);
 }
 
 /// Verifies computed calls with concrete destinations, conditional calls, and
@@ -281,6 +568,47 @@ TEST(SubroutineReferencesIntegrationTest, HandlesComputedConditionalAndUnresolve
     }));
 }
 
+/// Verifies a late `CALL_RETURN` flow override makes an existing jump reference eligible for FunctionAnalyzer.
+/// @remarks Ghidra's `Instruction.setFlowOverride(CALL_RETURN)` exposes the jump through `getFlowType().isCall()`;
+///          the native instruction retains its decode-time branch kind, so the analyzer must use the override event.
+TEST(SubroutineReferencesIntegrationTest, CreatesFunctionForCallReturnOverriddenJump) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "subroutine_references" / "tests" / "data" /
+                      "call_return_override.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+
+    constexpr Address source = 0x140001000ULL;
+    constexpr Address target = 0x140001010ULL;
+    ASSERT_GT(context.disassemble_flow(source), 0U);
+    ASSERT_TRUE(context.instructions().contains(source));
+    ASSERT_TRUE(context.instructions().contains(target));
+    ASSERT_FALSE(context.function_at(target));
+    ASSERT_EQ(context.instructions().at(source).instruction.flow.kind, sleigh_runtime::FlowKind::branch);
+
+    recode::analyzer::SubroutineReferencesAnalyzer analyzer;
+    const auto descriptor = analyzer.descriptor();
+    EXPECT_TRUE(descriptor.triggers.contains(EventKind::flow_changed));
+
+    // This is the late mutation emitted by Shared Return Calls/Call-Fixup after the first code-added pass.
+    ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
+    const auto edge = std::find_if(context.references().begin(), context.references().end(), [&](const Reference& ref) {
+        return ref.source == source && ref.target == target;
+    });
+    ASSERT_NE(edge, context.references().end());
+    EXPECT_EQ(edge->kind, ReferenceKind::unconditional_call);
+    EXPECT_EQ(edge->flow_override, FlowOverride::call_return);
+    ASSERT_EQ(context.instructions().at(source).instruction.flow.kind, sleigh_runtime::FlowKind::branch);
+
+    const recode::analyzer::AnalysisEvent flow_changed{EventKind::flow_changed, {source}, 1U, false};
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&flow_changed, 1U}, cancellation);
+    EXPECT_NE(context.function_at(target), nullptr);
+}
+
 /// Verifies FunctionAnalyzer.fallthroughCall() rejects a call destination that
 /// equals the instruction's actual fall-through, including the no-zero-target
 /// edge that the previous native value_or(0) implementation mishandled.
@@ -299,6 +627,12 @@ TEST(SubroutineReferencesIntegrationTest, IgnoresCallToActualFallthroughOnly) {
     ASSERT_TRUE(context.define_instruction(
         synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
 
+    using CandidateDecision = std::tuple<Address, std::string, std::string, std::string>;
+    std::vector<CandidateDecision> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) { decisions.emplace_back(entry, producer, outcome, reason); });
+
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     ASSERT_TRUE(manager.analyze().completed);
@@ -307,6 +641,91 @@ TEST(SubroutineReferencesIntegrationTest, IgnoresCallToActualFallthroughOnly) {
         return reference.source == call && reference.target == fallthrough &&
                reference.kind == ReferenceKind::unconditional_call;
     }));
+    EXPECT_TRUE(std::any_of(decisions.begin(), decisions.end(), [&](const CandidateDecision& decision) {
+        return std::get<0>(decision) == fallthrough && std::get<1>(decision) == "Subroutine References" &&
+               std::get<2>(decision) == "rejected" && std::get<3>(decision) == "call_target_is_call_fallthrough";
+    }));
+    EXPECT_FALSE(std::any_of(decisions.begin(), decisions.end(), [&](const CandidateDecision& decision) {
+        return std::get<0>(decision) == fallthrough &&
+               std::get<3>(decision) == "call_instruction_reference_kind_is_not_call";
+    })) << "Implicit instruction fallthrough is not a FunctionAnalyzer flow-reference candidate.";
+}
+
+/// Verifies CALL_RETURN preserves the Ghidra fallthrough semantics of an overridden unconditional jump.
+/// @remarks Ghidra reports CALL_TERMINATOR with no fallthrough for a converted JMP; the native model must not invent
+///          a fallthrough at the instruction end, even when the jump target equals that address.
+TEST(SubroutineReferencesIntegrationTest, OverriddenJumpDoesNotInventCallFallthrough) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address source = region->start + 0x180U;
+    const Address target = source + 1U;
+    const Address empty_source = source + 0x40U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(source, sleigh_runtime::FlowKind::branch, target, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(empty_source, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+
+    const auto jump = std::find_if(context.references().begin(), context.references().end(), [&](const Reference& ref) {
+        return ref.source == source && ref.target == target && ref.kind == ReferenceKind::unconditional_jump;
+    });
+    ASSERT_NE(jump, context.references().end());
+    ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
+    const auto call = std::find_if(context.references().begin(), context.references().end(), [&](const Reference& ref) {
+        return ref.source == source && ref.target == target && ref.kind == ReferenceKind::unconditional_call;
+    });
+    ASSERT_NE(call, context.references().end());
+    EXPECT_EQ(call->flow_override, FlowOverride::call_return);
+    EXPECT_EQ(call->fallthrough, std::nullopt);
+
+    using CandidateDecision = std::tuple<Address, std::string, std::string, std::string>;
+    std::vector<CandidateDecision> decisions;
+    std::vector<std::pair<Address, FunctionCandidateDecisionFacts>> decision_facts;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) { decisions.emplace_back(entry, producer, outcome, reason); });
+    static_cast<void>(context.exchange_function_candidate_decision_facts_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address> conflicting_owner, const FunctionCandidateDecisionFacts& facts) {
+            static_cast<void>(producer);
+            static_cast<void>(outcome);
+            static_cast<void>(reason);
+            static_cast<void>(conflicting_owner);
+            decision_facts.emplace_back(entry, facts);
+        }));
+    SubroutineReferencesAnalyzer analyzer;
+    CancellationToken cancellation;
+    const AnalysisEvent flow_changed{EventKind::flow_changed, {source, empty_source}, 1U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&flow_changed, 1U}, cancellation);
+
+    EXPECT_TRUE(std::any_of(decisions.begin(), decisions.end(), [&](const CandidateDecision& decision) {
+        return std::get<0>(decision) == target && std::get<1>(decision) == "Subroutine References" &&
+               std::get<2>(decision) == "observed" &&
+               std::get<3>(decision) == "direct_call_reference_targets_entry";
+    }));
+    EXPECT_FALSE(std::any_of(decisions.begin(), decisions.end(), [&](const CandidateDecision& decision) {
+        return std::get<0>(decision) == target && std::get<3>(decision) == "call_target_is_call_fallthrough";
+    }));
+    EXPECT_TRUE(std::any_of(decision_facts.begin(), decision_facts.end(), [&](const auto& decision) {
+        const auto source_fact = decision.second.find("source_address");
+        const auto type_fact = decision.second.find("reference_type");
+        return decision.first == target && source_fact != decision.second.end() &&
+               source_fact->second == std::format("{:x}", source) && type_fact != decision.second.end() &&
+               type_fact->second == "UNCONDITIONAL_CALL";
+    })) << "Differential decision rows should preserve Ghidra's call-source and reference-type facts.";
+    EXPECT_FALSE(std::any_of(decision_facts.begin(), decision_facts.end(), [&](const auto& decision) {
+        const auto instruction_fact = decision.second.find("instruction_available");
+        const auto reference_count_fact = decision.second.find("outgoing_reference_count");
+        return decision.first == empty_source && instruction_fact != decision.second.end() &&
+               instruction_fact->second == "true" && reference_count_fact != decision.second.end() &&
+               reference_count_fact->second == "0";
+    })) << "FunctionAnalyzer iterates reference sources; an empty source is not a candidate decision.";
 }
 
 /// Verifies CreateFunctionCmd's thunk handoff: a newly discovered entry whose
@@ -344,6 +763,439 @@ TEST(SubroutineReferencesIntegrationTest, CreatesSimpleThunkAndReferencedFunctio
     EXPECT_EQ(thunk_function->body_ranges, (std::vector<AddressRange>{{thunk, thunk}}));
     EXPECT_TRUE(context.function_at(target));
     EXPECT_FALSE(context.function_at(target)->thunk);
+}
+
+/// Verifies the default-on Ghidra early-thunk callback filters call targets before the ordinary Subroutine References
+/// pass: a recognized jump wrapper is created with its destination, while an ordinary direct-call destination is left
+/// for the later callback.
+TEST(SubroutineReferencesIntegrationTest, EarlyThunkPassCreatesOnlyRecognizedThunkTargets) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address call_to_thunk = region->start + 0x100U;
+    const Address thunk = call_to_thunk + 0x10U;
+    const Address thunk_destination = call_to_thunk + 0x20U;
+    const Address call_to_ordinary = call_to_thunk + 0x40U;
+    const Address ordinary_destination = call_to_thunk + 0x50U;
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        call_to_thunk, sleigh_runtime::FlowKind::call, thunk, true, false)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        call_to_ordinary, sleigh_runtime::FlowKind::call, ordinary_destination, true, false)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        thunk, sleigh_runtime::FlowKind::branch, thunk_destination, false, true)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        thunk_destination, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        ordinary_destination, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+
+    AutoAnalysisManager manager(context);
+    auto early_thunks = std::make_unique<CreateThunksEarlyAnalyzer>();
+    EXPECT_EQ(early_thunks->descriptor().priority, 202);
+    manager.register_analyzer(std::move(early_thunks));
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+
+    const auto thunk_function = context.function_at(thunk);
+    ASSERT_NE(thunk_function, nullptr);
+    EXPECT_TRUE(thunk_function->thunk);
+    ASSERT_NE(thunk_function->thunk_target, std::nullopt);
+    EXPECT_EQ(*thunk_function->thunk_target, thunk_destination);
+    EXPECT_TRUE(context.function_at(thunk_destination));
+    EXPECT_FALSE(context.function_at(ordinary_destination));
+}
+
+/// Verifies priority-202 call references are visited in Ghidra AddressSet order even if native mutation batches arrive
+/// in a different discovery order.
+TEST(SubroutineReferencesIntegrationTest, EarlyThunkPassVisitsCallSourcesInAddressOrder) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address earlier_source = region->start + 0x100U;
+    const Address later_source = region->start + 0x120U;
+    const Address earlier_target = region->start + 0x300U;
+    const Address later_target = region->start + 0x320U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(earlier_source, sleigh_runtime::FlowKind::call, earlier_target, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(later_source, sleigh_runtime::FlowKind::call, later_target, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{earlier_source, earlier_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, earlier_source + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{later_source, later_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, later_source + 1U, FlowOverride::none, false}));
+
+    std::vector<Address> observed_targets;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            if (producer == "Subroutine References" && outcome == "observed" &&
+                reason == "direct_call_reference_targets_entry") {
+                observed_targets.push_back(entry);
+            }
+        });
+
+    CreateThunksEarlyAnalyzer analyzer;
+    const AnalysisEvent reversed_code_batch{EventKind::code_added, {later_source, earlier_source}, 1U, false};
+    CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&reversed_code_batch, 1U}, cancellation);
+
+    EXPECT_EQ(observed_targets, (std::vector<Address>{earlier_target, later_target}));
+}
+
+/// Verifies existing function entries are removed before Ghidra's later thunk-only target filter runs.
+TEST(SubroutineReferencesIntegrationTest, EarlyThunkPassFiltersExistingFunctionsBeforeNonThunkTargets) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address first_source = region->start + 0x100U;
+    const Address second_source = region->start + 0x120U;
+    const Address missing_non_thunk = region->start + 0x300U;
+    const Address existing_non_thunk = region->start + 0x320U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(first_source, sleigh_runtime::FlowKind::call, missing_non_thunk, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(second_source, sleigh_runtime::FlowKind::call, existing_non_thunk, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{first_source, missing_non_thunk, ReferenceKind::unconditional_call,
+                                                std::nullopt, first_source + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{second_source, existing_non_thunk, ReferenceKind::unconditional_call,
+                                                std::nullopt, second_source + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(missing_non_thunk, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(existing_non_thunk, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(existing_non_thunk));
+
+    std::vector<std::pair<Address, std::string>> filter_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            if (producer == "Subroutine References" && outcome == "rejected" &&
+                (reason == "exact_function_entry_already_exists" ||
+                 reason == "create_only_thunks_rejected_non_thunk_target")) {
+                filter_decisions.emplace_back(entry, reason);
+            }
+        });
+
+    CreateThunksEarlyAnalyzer analyzer;
+    const std::array sources{first_source, second_source};
+    const std::vector<Address> event_sources(sources.begin(), sources.end());
+    const AnalysisEvent code_batch{EventKind::code_added, event_sources, 1U, false};
+    CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&code_batch, 1U}, cancellation);
+
+    EXPECT_EQ(filter_decisions,
+              (std::vector<std::pair<Address, std::string>>{
+                  {existing_non_thunk, "exact_function_entry_already_exists"},
+                  {missing_non_thunk, "create_only_thunks_rejected_non_thunk_target"}}));
+}
+
+/// Verifies FunctionAnalyzer reports existing function targets before submitting the remaining new target set.
+TEST(SubroutineReferencesIntegrationTest, SubroutineReferencesFiltersExistingFunctionsBeforeSchedulingNewTargets) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_only_thunks = false;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address first_source = region->start + 0x100U;
+    const Address second_source = region->start + 0x120U;
+    const Address missing_target = region->start + 0x300U;
+    const Address existing_target = region->start + 0x320U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(first_source, sleigh_runtime::FlowKind::call, missing_target, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(second_source, sleigh_runtime::FlowKind::call, existing_target, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{first_source, missing_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, first_source + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{second_source, existing_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, second_source + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(missing_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(existing_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(existing_target));
+
+    std::vector<std::pair<Address, std::string>> filter_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            if (producer == "Subroutine References" &&
+                ((outcome == "rejected" && reason == "exact_function_entry_already_exists") ||
+                 (outcome == "scheduled" && reason == "subroutine_call_target_queued_for_function_creation"))) {
+                filter_decisions.emplace_back(entry, reason);
+            }
+        });
+
+    SubroutineReferencesAnalyzer analyzer;
+    const AnalysisEvent code_batch{EventKind::code_added, {first_source, second_source}, 1U, false};
+    CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&code_batch, 1U}, cancellation);
+
+    EXPECT_EQ(filter_decisions,
+              (std::vector<std::pair<Address, std::string>>{
+                  {existing_target, "exact_function_entry_already_exists"},
+                  {missing_target, "subroutine_call_target_queued_for_function_creation"}}));
+}
+
+/// Verifies FunctionAnalyzer's exact-function filtering happens before the early thunk-only check. Ghidra's
+/// CreateThunkAnalyzer first removes existing non-placeholder function entries, so a one-instruction, multi-byte
+/// thunk body must not be reclassified as a one-byte importer placeholder or repaired a second time.
+TEST(SubroutineReferencesIntegrationTest, EarlyThunkPassSkipsExistingMultiByteThunkBeforeThunkFilter) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address caller = region->start + 0x280U;
+    const Address thunk = caller + 0x10U;
+    const Address target = caller + 0x20U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(caller, sleigh_runtime::FlowKind::call, thunk, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{caller, thunk, ReferenceKind::unconditional_call, std::nullopt,
+                                                caller + 1U, FlowOverride::none, false}));
+    auto thunk_instruction = synthetic_instruction(thunk, sleigh_runtime::FlowKind::branch, target, false, true);
+    thunk_instruction.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(thunk_instruction)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(thunk, {}, "existing-thunk-fixture"));
+
+    const Function* existing_thunk = context.function_at(thunk);
+    ASSERT_NE(existing_thunk, nullptr);
+    ASSERT_EQ(existing_thunk->body_ranges.size(), 1U);
+    ASSERT_EQ(existing_thunk->body_ranges.front().start, thunk);
+    ASSERT_EQ(existing_thunk->body_ranges.front().end, thunk + 4U);
+    const auto original_body = existing_thunk->body_ranges;
+    const std::size_t original_function_count = context.functions().size();
+
+    using CandidateDecision = std::tuple<Address, std::string, std::string, std::string>;
+    std::vector<CandidateDecision> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            decisions.emplace_back(entry, producer, outcome, reason);
+        });
+    CreateThunksEarlyAnalyzer analyzer;
+    AnalysisEvent event{EventKind::code_added, {caller}, 1U, false};
+    CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&event, 1U}, cancellation);
+
+    EXPECT_EQ(context.functions().size(), original_function_count);
+    ASSERT_NE(context.function_at(thunk), nullptr);
+    EXPECT_EQ(context.function_at(thunk)->body_ranges, original_body);
+    EXPECT_NE(std::ranges::find(decisions,
+                                CandidateDecision{thunk, "Subroutine References", "observed",
+                                                  "direct_call_reference_targets_entry"}),
+              decisions.end());
+    EXPECT_NE(std::ranges::find(decisions,
+                                CandidateDecision{thunk, "Subroutine References", "rejected",
+                                                  "exact_function_entry_already_exists"}),
+              decisions.end());
+    EXPECT_EQ(std::ranges::count_if(decisions, [thunk](const CandidateDecision& decision) {
+                  return std::get<0>(decision) == thunk &&
+                         (std::get<3>(decision) == "thunk_target_resolved" ||
+                          std::get<3>(decision) == "existing_placeholder_function_body_needs_repair");
+              }),
+              0);
+}
+
+/// Verifies Ghidra's Address.NO_ADDRESS path still admits a side-effect-free register-indirect tail jump in the
+/// priority-202 thunk-only pass. The created function remains ordinary because the destination cannot be resolved.
+TEST(SubroutineReferencesIntegrationTest, EarlyThunkPassCreatesUnknownRegisterIndirectTargetAsOrdinaryFunction) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_thunks_early = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address caller = region->start + 0x180U;
+    const Address wrapper = caller + 0x10U;
+    const Address jump = wrapper + 7U;
+    const Address rax_offset = 0x10U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(caller, sleigh_runtime::FlowKind::call, wrapper, true, false)));
+    const auto* caller_reference_indices = context.reference_indices_from(caller);
+    const bool already_has_call_reference = caller_reference_indices != nullptr &&
+        std::ranges::any_of(*caller_reference_indices, [&](std::size_t index) {
+            if (index >= context.references().size()) {
+                return false;
+            }
+            const Reference& reference = context.references()[index];
+            return reference.target == wrapper && reference.kind == ReferenceKind::unconditional_call;
+        });
+    if (!already_has_call_reference) {
+        ASSERT_TRUE(context.add_reference(Reference{caller, wrapper, ReferenceKind::unconditional_call, std::nullopt,
+                                                    caller + 1U, FlowOverride::none, false}));
+    }
+
+    auto load = synthetic_instruction(wrapper, sleigh_runtime::FlowKind::none, std::nullopt, true, false);
+    load.length = 7U;
+    load.pcode = {
+        sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::load, sleigh_runtime::Varnode{"unique", 1U, 8U},
+                                {sleigh_runtime::Varnode{"const", 0x140002000U, 8U}}},
+        sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::copy, sleigh_runtime::Varnode{"register", rax_offset, 8U},
+                                {sleigh_runtime::Varnode{"unique", 1U, 8U}}},
+    };
+    ASSERT_TRUE(context.define_instruction(std::move(load)));
+
+    auto indirect_jump = synthetic_instruction(jump, sleigh_runtime::FlowKind::indirect_branch, std::nullopt, false,
+                                               true);
+    indirect_jump.flow.target = sleigh_runtime::Varnode{"register", rax_offset, 8U};
+    indirect_jump.pcode = {sleigh_runtime::PcodeOp{
+        sleigh_runtime::PcodeOpcode::branch_ind, std::nullopt,
+        {sleigh_runtime::Varnode{"register", rax_offset, 8U}}}};
+    ASSERT_TRUE(context.define_instruction(std::move(indirect_jump)));
+
+    EXPECT_TRUE(context.is_thunk_candidate(wrapper));
+    EXPECT_FALSE(context.thunk_target(wrapper).has_value());
+
+    using CandidateDecision = std::tuple<Address, std::string, std::string, std::string>;
+    std::vector<CandidateDecision> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            decisions.emplace_back(entry, producer, outcome, reason);
+        });
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+
+    EXPECT_NE(std::ranges::find(decisions,
+                                CandidateDecision{wrapper, "Subroutine References", "scheduled",
+                                                  "thunk_target_resolved"}),
+              decisions.end());
+    EXPECT_NE(std::ranges::find(decisions,
+                                CandidateDecision{wrapper, "Subroutine References", "scheduled",
+                                                  "subroutine_call_target_queued_for_function_creation"}),
+              decisions.end());
+
+    const Function* function = context.function_at(wrapper);
+    ASSERT_NE(function, nullptr);
+    EXPECT_FALSE(function->thunk);
+    EXPECT_FALSE(function->thunk_target.has_value());
+    EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{wrapper, jump}}));
+}
+
+/// Verifies the optional FunctionAnalyzer thunk-only filter accepts the same unresolved-indirect sentinel as Ghidra.
+TEST(SubroutineReferencesIntegrationTest, ThunkOnlyFilterAcceptsUnknownRegisterIndirectTarget) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+    context.options().create_only_thunks = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address caller = region->start + 0x1C0U;
+    const Address wrapper = caller + 0x10U;
+    const Address jump = wrapper + 7U;
+    constexpr Address rax_offset = 0x10U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(caller, sleigh_runtime::FlowKind::call, wrapper, true, false)));
+
+    auto load = synthetic_instruction(wrapper, sleigh_runtime::FlowKind::none, std::nullopt, true, false);
+    load.length = 7U;
+    load.pcode = {
+        sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::load, sleigh_runtime::Varnode{"unique", 2U, 8U},
+                                {sleigh_runtime::Varnode{"const", 0x140002000U, 8U}}},
+        sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::copy, sleigh_runtime::Varnode{"register", rax_offset, 8U},
+                                {sleigh_runtime::Varnode{"unique", 2U, 8U}}},
+    };
+    ASSERT_TRUE(context.define_instruction(std::move(load)));
+
+    auto indirect_jump = synthetic_instruction(jump, sleigh_runtime::FlowKind::indirect_branch, std::nullopt, false,
+                                               true);
+    indirect_jump.flow.target = sleigh_runtime::Varnode{"register", rax_offset, 8U};
+    indirect_jump.pcode = {sleigh_runtime::PcodeOp{
+        sleigh_runtime::PcodeOpcode::branch_ind, std::nullopt,
+        {sleigh_runtime::Varnode{"register", rax_offset, 8U}}}};
+    ASSERT_TRUE(context.define_instruction(std::move(indirect_jump)));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+
+    const Function* function = context.function_at(wrapper);
+    ASSERT_NE(function, nullptr);
+    EXPECT_FALSE(function->thunk);
+    EXPECT_FALSE(function->thunk_target.has_value());
+}
+
+/// Verifies Ghidra's early thunk fallback when a local jump destination has
+/// not been disassembled yet. CreateThunkFunctionCmd cannot recursively create
+/// an undecoded destination, so the wrapper remains an ordinary function even
+/// after a later call discovers the target.
+TEST(SubroutineReferencesIntegrationTest, KeepsUndecodedThunkTargetAsOrdinaryWrapper) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address caller = region->start + 0x100U;
+    const Address wrapper = caller + 0x10U;
+    const Address target = caller + 0x30U;
+    const Address later_caller = caller + 0x50U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(caller, sleigh_runtime::FlowKind::call, wrapper, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(wrapper, sleigh_runtime::FlowKind::branch, target, false, true)));
+    ASSERT_FALSE(context.instructions().contains(target));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    ASSERT_TRUE(manager.analyze().completed);
+
+    const auto initial_wrapper = context.function_at(wrapper);
+    ASSERT_NE(initial_wrapper, nullptr);
+    EXPECT_FALSE(initial_wrapper->thunk);
+    EXPECT_EQ(initial_wrapper->body_ranges, (std::vector<AddressRange>{{wrapper, wrapper}}));
+    EXPECT_FALSE(context.function_at(target));
+    EXPECT_FALSE(context.instructions().contains(target));
+
+    // A later decoded call can create the destination, but Ghidra does not revisit this already-materialized wrapper
+    // as a thunk candidate; only the new target function should appear after the second analysis pass.
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(later_caller, sleigh_runtime::FlowKind::call, target, true, false)));
+    ASSERT_TRUE(manager.re_analyze_all().completed);
+
+    ASSERT_NE(context.function_at(target), nullptr);
+    ASSERT_NE(context.function_at(wrapper), nullptr);
+    EXPECT_FALSE(context.function_at(wrapper)->thunk);
 }
 
 /// Verifies FollowFlow does not turn undefined bytes between two reachable

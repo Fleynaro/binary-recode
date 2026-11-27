@@ -18,7 +18,8 @@ import analyzer_disassemble_entry_points;
 import analyzer_external_entry_references;
 import analyzer_function_id;
 import analyzer_function_start_search;
-import analyzer_non_returning_functions;
+import analyzer_non_returning_functions_discovered;
+import analyzer_non_returning_functions_known;
 import analyzer_pdb_msdia;
 import analyzer_pdb_universal;
 import analyzer_reference;
@@ -26,6 +27,7 @@ import analyzer_scalar_operand_references;
 import analyzer_shared_return_calls;
 import analyzer_stack;
 import analyzer_subroutine_references;
+import analyzer_create_thunks_early;
 import analyzer_variadic_function_signature_override;
 import analyzer_windows_pe_x86_propagate_external_parameters;
 import analyzer_windows_resource_reference;
@@ -44,15 +46,17 @@ namespace recode::analyzer {
 void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     recode::observability::telemetry::Span span{"analysis.legacy_registry", recode::observability::telemetry::current_operation_id(),
                                           recode::observability::telemetry::SpanKind::internal, "analyzer"};
-    constexpr std::int64_t expected_builtin_count = 34;
+    constexpr std::int64_t expected_builtin_count = 36;
     const std::size_t count_before = manager.registry().analyzers().size();
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
     manager.register_analyzer(std::make_unique<EmbeddedMediaAnalyzer>());
     manager.register_analyzer(std::make_unique<ApplyDataArchivesAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
     manager.register_analyzer(std::make_unique<ExternalEntryReferencesAnalyzer>());
-    manager.register_analyzer(std::make_unique<NonReturningFunctionsAnalyzer>());
-    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>(SharedReturnCallbackMode::function));
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>(SharedReturnCallbackMode::instruction));
     manager.register_analyzer(std::make_unique<CallFixupInstallerAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     manager.register_analyzer(std::make_unique<KnownNoReturnFunctionsAnalyzer>());
