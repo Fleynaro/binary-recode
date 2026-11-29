@@ -383,6 +383,91 @@ public:
         return GlobalSymbolResolver::resolve(request);
     }
 
+    /// Selects the current project declaration for one cached or synthetic global identity.
+    [[nodiscard]] core::Result<std::string> resolve_global_symbol_identity(
+        const core::SourceMaterializationGlobalCanonicalIdentityRequest& request) const override {
+        constexpr std::size_t maximum_identity_bytes{4096U};
+        const auto fallback = [&] {
+            return request.known_canonical_id.empty() ? std::string{request.requested_id}
+                                                      : std::string{request.known_canonical_id};
+        };
+        if (request.requested_id.empty() || request.requested_id.size() > maximum_identity_bytes ||
+            request.known_canonical_id.size() > maximum_identity_bytes)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Global canonical-identity input is invalid", {}});
+        if (!request.lookup_by_identity || !request.lookup_at_address || !request.has_declaration_owner)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Global canonical-identity providers are incomplete", {}});
+
+        if (!request.known_canonical_id.empty() && request.known_canonical_id != request.requested_id) {
+            const auto known = request.lookup_by_identity(request.known_canonical_id);
+            if (!known)
+                return std::unexpected(known.error());
+            if (known->has_value() && ((**known).kind == core::SymbolKind::data ||
+                                       (**known).kind == core::SymbolKind::label))
+                return std::string{request.known_canonical_id};
+        }
+
+        std::optional<core::Address> address;
+        if (request.artifact_symbol && request.artifact_symbol->id == request.requested_id &&
+            !request.artifact_symbol->space.empty() && !request.artifact_symbol->name.empty()) {
+            address = core::Address{.space = core::AddressSpaceId{request.artifact_symbol->space},
+                                    .offset = request.artifact_symbol->address};
+        } else {
+            constexpr std::string_view identity_prefix{"global."};
+            const auto address_marker = request.requested_id.rfind(".0x");
+            if (request.requested_id.starts_with(identity_prefix) && address_marker != std::string_view::npos &&
+                address_marker > identity_prefix.size() && address_marker + 3U < request.requested_id.size()) {
+                const auto address_space =
+                    request.requested_id.substr(identity_prefix.size(), address_marker - identity_prefix.size());
+                const auto hexadecimal = request.requested_id.substr(address_marker + 3U);
+                std::uint64_t offset{};
+                const auto [end, error] =
+                    std::from_chars(hexadecimal.data(), hexadecimal.data() + hexadecimal.size(), offset, 16);
+                if (!address_space.empty() && error == std::errc{} &&
+                    end == hexadecimal.data() + hexadecimal.size())
+                    address = core::Address{.space = core::AddressSpaceId{std::string{address_space}},
+                                            .offset = offset};
+            }
+        }
+        if (!address)
+            return fallback();
+
+        const core::AddressRange exact_range{*address, *address};
+        std::optional<core::Symbol> selected;
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto candidates = request.lookup_at_address(kind, exact_range);
+            if (!candidates)
+                return std::unexpected(candidates.error());
+            for (const auto& candidate : *candidates) {
+                if (candidate.kind != kind || !candidate.address || *candidate.address != *address ||
+                    candidate.id.value() == request.requested_id ||
+                    (request.artifact_symbol &&
+                     (candidate.name != request.artifact_symbol->name ||
+                      candidate.namespace_name != request.artifact_symbol->namespace_name)))
+                    continue;
+                const auto outranks_selected = [&] {
+                    if (!selected)
+                        return true;
+                    const auto candidate_rank =
+                        std::tuple{candidate.data_type.has_value(), candidate.primary, candidate.source_priority};
+                    const auto selected_rank =
+                        std::tuple{selected->data_type.has_value(), selected->primary, selected->source_priority};
+                    return candidate_rank > selected_rank ||
+                           (candidate_rank == selected_rank && candidate.id.value() < selected->id.value());
+                };
+                if (outranks_selected())
+                    selected = candidate;
+            }
+        }
+        if (!selected)
+            return fallback();
+        const auto has_owner = request.has_declaration_owner(selected->id.value());
+        if (!has_owner)
+            return std::unexpected(has_owner.error());
+        return *has_owner ? selected->id.value() : fallback();
+    }
+
     [[nodiscard]] core::Result<void>
     apply_global_symbol_overlay(const core::SourceMaterializationGlobalSymbolOverlayRequest& request) const override {
         return GlobalSymbolPolicy::apply_overlay(request);

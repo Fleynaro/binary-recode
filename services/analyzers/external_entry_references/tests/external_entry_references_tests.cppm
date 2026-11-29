@@ -54,6 +54,50 @@ TEST(ExternalEntryReferencesAnalyzerTest, RequiresAnExistingInstructionAtTheEntr
     EXPECT_EQ(context.functions().size(), function_count);
 }
 
+/// Verifies a reopened-project Listing row can qualify an entry through a bounded provider read.
+TEST(ExternalEntryReferencesAnalyzerTest, UsesPersistedListingAndFunctionFlagsOnRepeatedRuns) {
+    auto context = load_fixture("external_entry_references");
+    context.options().seed_provider_functions = false;
+    const auto candidate = std::find_if(context.image().exported_symbols().begin(),
+                                        context.image().exported_symbols().end(), [&](const auto& exported) {
+                                            return !exported.forwarded && context.image().is_executable(exported.address_va) &&
+                                                   !context.instructions().contains(exported.address_va) &&
+                                                   !context.functions().contains(exported.address_va);
+                                        });
+    ASSERT_NE(candidate, context.image().exported_symbols().end());
+    const Address persisted_entry = candidate->address_va;
+
+    bool queried_persisted_entry = false;
+    auto project_state = std::make_shared<ProjectModelReadSource>();
+    project_state->has_listing_instruction = [persisted_entry, &queried_persisted_entry](std::span<const Address> addresses)
+        -> std::expected<std::vector<std::uint8_t>, std::string> {
+        std::vector<std::uint8_t> flags;
+        flags.reserve(addresses.size());
+        for (const Address address : addresses) {
+            queried_persisted_entry = queried_persisted_entry || address == persisted_entry;
+            flags.push_back(static_cast<std::uint8_t>(address == persisted_entry));
+        }
+        return flags;
+    };
+    project_state->has_function_entry = [](std::span<const Address> addresses)
+        -> std::expected<std::vector<std::uint8_t>, std::string> {
+        return std::vector<std::uint8_t>(addresses.size(), 0U);
+    };
+    project_state->visit_instruction_batches = [persisted_entry](const ProjectCoverageInstructionBatchVisitor& visitor)
+        -> std::expected<void, std::string> {
+        const std::array rows{ProjectCoverageInstruction{persisted_entry, 1U, false, std::nullopt}};
+        return visitor(rows);
+    };
+    context.set_project_model_read_source(std::move(project_state));
+
+    CancellationToken cancellation;
+    ExternalEntryReferencesAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_NE(context.function_at(persisted_entry), nullptr);
+    EXPECT_TRUE(queried_persisted_entry);
+}
+
 /// Verifies the analyzer creates only the in-scope decoded export and leaves unrelated entries and code untouched.
 TEST(ExternalEntryReferencesAnalyzerTest, HonorsEventScopeAndDoesNotDisassembleEntries) {
     auto context = load_fixture("external_entry_references");

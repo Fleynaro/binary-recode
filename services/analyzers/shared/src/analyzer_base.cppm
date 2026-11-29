@@ -35,6 +35,16 @@ public:
 
     /// Receives the end-of-run lifecycle callback after all eligible tasks drain.
     virtual void analysis_ended(AnalysisContext&, bool) {}
+
+    /// Receives end-of-run cancellation while lifecycle work is still running.
+    /// @param context Mutable run-local state available to lifecycle cleanup and reconciliation.
+    /// @param cancelled True when the scheduler was already cancelled before this callback began.
+    /// @param cancellation Token that can observe cancellation requested during this callback.
+    /// @remarks The default preserves existing analyzer overrides while long-running finalizers can opt into
+    ///          cooperative cancellation without changing their ordinary `analyze` callback contract.
+    virtual void analysis_ended(AnalysisContext& context, bool cancelled, CancellationToken& cancellation) {
+        analysis_ended(context, cancelled || cancellation.is_cancelled());
+    }
 };
 
 } // namespace recode::analyzer

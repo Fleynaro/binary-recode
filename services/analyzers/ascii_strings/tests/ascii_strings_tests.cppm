@@ -7,6 +7,7 @@ export module ascii_strings_tests;
 import analyzer_ascii_strings;
 import analyzer_ascii_string_model;
 import analyzer_test_support;
+import analyzer_types;
 import std;
 
 namespace recode::analyzer::tests {
@@ -146,6 +147,102 @@ TEST(AsciiStringsAnalyzerTest, CreatesExpectedTerminatedStrings) {
                      [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_short"; });
     ASSERT_NE(short_symbol, context.image().exported_symbols().end());
     EXPECT_EQ(find_string(short_symbol->address_va), context.strings().end());
+}
+
+/// Ensures an ASCII candidate overlapping a persisted selected data object is rejected on a repeat run.
+TEST(AsciiStringsAnalyzerTest, PreservesPersistedDefinedDataOverlap) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    const auto welcome_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_welcome"; });
+    ASSERT_NE(welcome_symbol, context.image().exported_symbols().end());
+    const Address welcome = welcome_symbol->address_va;
+    auto source = std::make_shared<ProjectModelReadSource>();
+    source->data_objects_covering_addresses = [](std::span<const recode::core::Address>)
+        -> std::expected<std::vector<recode::core::DataObject>, std::string> {
+        return std::vector<recode::core::DataObject>{};
+    };
+    source->data_object_range_page = [welcome](recode::core::AddressRange range,
+                                               std::optional<recode::core::Address> cursor, std::size_t limit)
+        -> std::expected<recode::core::contracts::ProjectModelDataObjectRangePage, std::string> {
+        if (limit == 0U || limit > 512U)
+            return std::unexpected(std::string{"ASCII test received an invalid page limit"});
+        recode::core::contracts::ProjectModelDataObjectRangePage page;
+        const recode::core::Address root{recode::core::AddressSpaceId{"ram"}, welcome};
+        if (range.contains(root) && (!cursor || root > *cursor)) {
+            recode::core::DataObject object;
+            object.id = recode::core::EntityId{"persisted-welcome-string"};
+            object.range = recode::core::AddressRange{
+                root, recode::core::Address{root.space, welcome + 43U}};
+            object.type_state = recode::core::FactState::present;
+            object.type = recode::core::DataTypeId{"type.string"};
+            object.selection = recode::core::CandidateSelectionState::selected;
+            page.objects.push_back(std::move(object));
+            page.next_cursor = root;
+        }
+        return page;
+    };
+    context.set_project_model_read_source(std::move(source));
+    context.options().ascii_allow_existing_substrings = false;
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(std::ranges::any_of(context.strings(), [welcome](const StringRecord& string) {
+        return string.address == welcome;
+    })) << "The persisted Listing row must remain the owner of its string bytes";
+}
+
+/// Ensures a persisted string produced by this analyzer does not block its own deterministic repeated result.
+TEST(AsciiStringsAnalyzerTest, RecomputesItsOwnPersistedStringOutput) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    const auto welcome_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_welcome"; });
+    ASSERT_NE(welcome_symbol, context.image().exported_symbols().end());
+    const Address welcome = welcome_symbol->address_va;
+    auto source = std::make_shared<ProjectModelReadSource>();
+    source->data_objects_covering_addresses = [](std::span<const recode::core::Address>)
+        -> std::expected<std::vector<recode::core::DataObject>, std::string> {
+        return std::vector<recode::core::DataObject>{};
+    };
+    source->data_object_range_page = [welcome](recode::core::AddressRange range,
+                                               std::optional<recode::core::Address> cursor, std::size_t limit)
+        -> std::expected<recode::core::contracts::ProjectModelDataObjectRangePage, std::string> {
+        recode::core::contracts::ProjectModelDataObjectRangePage page;
+        const recode::core::Address root{recode::core::AddressSpaceId{"ram"}, welcome};
+        if (limit == 0U || limit > 512U)
+            return std::unexpected(std::string{"ASCII test received an invalid page limit"});
+        if (range.contains(root) && (!cursor || root > *cursor)) {
+            recode::core::DataObject object;
+            object.id = recode::core::EntityId{"data.analysis.string.persisted-self-output"};
+            object.range = recode::core::AddressRange{root, recode::core::Address{root.space, welcome + 43U}};
+            object.type_state = recode::core::FactState::present;
+            object.type = recode::core::DataTypeId{"type.string"};
+            object.selection = recode::core::CandidateSelectionState::selected;
+            object.provenance = "legacy-analysis:13:ASCII Strings";
+            page.objects.push_back(std::move(object));
+            page.next_cursor = root;
+        }
+        return page;
+    };
+    context.set_project_model_read_source(std::move(source));
+    context.options().ascii_allow_existing_substrings = false;
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::ranges::any_of(context.strings(), [welcome](const StringRecord& string) {
+        return string.address == welcome && string.value == "The quick brown fox jumps over the lazy dog";
+    })) << "The prior selected output from ASCII Strings must not prevent recomputation";
 }
 
 /// Verifies an unavailable model reports failure before discovery and preserves pre-existing strings and DataObjects.

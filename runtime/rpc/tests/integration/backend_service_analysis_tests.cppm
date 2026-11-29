@@ -17,6 +17,7 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.analysis;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
@@ -42,7 +43,7 @@ namespace {
 /// Verifies the real analyzer catalog, selection validation, lifecycle events, and projected revision.
 TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     const auto catalog = service().handle("analysis/catalog", object({}));
-    ASSERT_EQ(catalog.array().size(), 29U);
+    ASSERT_EQ(catalog.array().size(), 30U);
     EXPECT_TRUE(std::ranges::none_of(catalog.array(), [](const auto& analyzer) {
         return analyzer.at("id").string() == "pe-load" || analyzer.at("id").string() == "native-analysis";
     }));
@@ -58,6 +59,14 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     EXPECT_TRUE(std::ranges::any_of(pdb_universal->at("settings").array(), [](const auto& setting) {
         return setting.at("id").string() == "functionRvas" && setting.at("kind").string() == "text";
     }));
+
+    const auto selected_undefined_options = AnalysisRpcService::validate_and_select_options(
+        object({{"analyzerIds", JsonValue{strings({"undefined-function-coverage"})}}}));
+    EXPECT_TRUE(selected_undefined_options.undefined_function_coverage);
+    EXPECT_FALSE(selected_undefined_options.function_start_pre_search)
+        << "A selected analyzer profile must not inherit the default-on Function Start Pre Search stage";
+    EXPECT_FALSE(selected_undefined_options.pdb_universal)
+        << "A selected analyzer profile must not inherit PDB Universal's default-on full-analysis setting";
 
     expect_rpc_error([&] { return service().handle("analysis/start", object({})); }, -32602, "at least one");
     expect_rpc_error(
@@ -89,20 +98,34 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
         -32602, "valid PE-relative integers");
     // Project-load deltas may still be draining after fixture setup, so wait for that single-run slot before testing
     // the explicit analyzer profile instead of letting background scheduling make this integration check flaky.
+    const auto string_fact_count = [&] {
+        const auto page = service().handle(
+            "search/global", object({{"query", ""}, {"filter", "strings"}, {"requestId", "analysis-repeat"}}));
+        return page.at("totalCount").integer();
+    };
     const auto selected_analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
                 {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
-    ASSERT_EQ(selected_analysis.at("status").string(), "completed");
-    ASSERT_FALSE(selected_analysis.at("events").array().empty());
-    EXPECT_TRUE(std::ranges::any_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
-        return event.at("analyzerId").string() == "ASCII Strings" &&
-               event.at("phase").string() == "completed";
-    }));
-    EXPECT_TRUE(std::ranges::all_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
-        const auto phase = event.at("phase").string();
-        return phase == "completed" || phase == "skipped" || phase == "disabled" || phase == "failed";
-    }));
+    EXPECT_TRUE(selected_analysis.at("status").string() == "queued" ||
+                selected_analysis.at("status").string() == "running");
+    ASSERT_GT(selected_analysis.at("taskId").integer(), 0);
+    const auto completed_tasks = service().handle(
+        "taskQueue/list", object({{"queue", "analysis"}, {"afterTaskId", selected_analysis.at("taskId").integer() + 1},
+                                  {"limit", std::int64_t{1}}, {"taskKind", "analysis_run"}}));
+    ASSERT_EQ(completed_tasks.at("tasks").array().size(), 1U);
+    EXPECT_EQ(completed_tasks.at("tasks").array().front().at("status").string(), "completed");
+    const auto string_facts_after_first_run = string_fact_count();
+
+    // A second run uses the same queue path and preserves the project while receiving its own task identity.
+    const auto repeated_analysis = start_analysis_when_idle(
+        object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
+                {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
+    EXPECT_TRUE(repeated_analysis.at("status").string() == "queued" ||
+                repeated_analysis.at("status").string() == "running");
+    EXPECT_NE(repeated_analysis.at("taskId").integer(), selected_analysis.at("taskId").integer());
     EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
+    EXPECT_EQ(string_fact_count(), string_facts_after_first_run)
+        << "Repeating the same selected analyzer must not create duplicate string facts";
 
     // Do not let this intentionally partial analyzer profile contaminate the shared full-analysis fixture.
     const auto closed = service().handle("project/close", object({}));
@@ -147,7 +170,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         pdb_service,
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
-    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+    EXPECT_TRUE(analysis.at("status").string() == "queued" || analysis.at("status").string() == "running")
+        << analysis.stringify();
 
     failure_phase = "enumerating imported PDB types";
     JsonValue type_summaries{JsonValue::Array{}};
@@ -929,7 +953,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
         pdb_service,
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
-    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+    EXPECT_TRUE(analysis.at("status").string() == "queued" || analysis.at("status").string() == "running")
+        << analysis.stringify();
 
     // Confirm the portable PDB installed each array at the oracle's preferred-image address before testing decompilation.
     const std::array expected_arrays{

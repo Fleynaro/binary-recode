@@ -32,10 +32,6 @@ private:
     std::vector<Address> pointer_relocation_targets_;
     /// Marks whether the immutable relocation target list was indexed for the current analysis context.
     bool pointer_relocation_index_initialized_{};
-    /// Sorted instruction addresses that can emit explicit-memory or p-code load/store references.
-    std::vector<Address> reference_candidate_addresses_;
-    /// Marks whether the initial reference-producing instruction inventory is complete.
-    bool candidate_index_initialized_{};
 };
 
 /// Identifies which inherited Ghidra operand-reference string check accepted a memory destination.
@@ -110,7 +106,7 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
 }
 
 /// Checks whether a reference points into a candidate data unit after its first byte.
-/// @param context Listing with the incrementally maintained incoming-reference index.
+/// @param context Listing with local incoming-reference indexes and a pinned ProjectQuery for persisted references.
 /// @param target First byte of the candidate string or pointer cell.
 /// @param range_length Number of bytes covered by the candidate unit.
 /// @return True if at least one reference targets target+1 through target+range_length-1.
@@ -120,22 +116,47 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     if (range_length <= 1U || range_length - 1U > std::numeric_limits<Address>::max() - target) {
         return false;
     }
+    constexpr std::size_t maximum_batch =
+        recode::core::contracts::maximum_project_model_enumeration_page_size;
+    std::vector<Address> persisted_lookup_batch;
+    persisted_lookup_batch.reserve(maximum_batch);
+    const auto has_persisted_reference = [&]() {
+        if (persisted_lookup_batch.empty())
+            return false;
+        const auto flags = context.project_incoming_reference_flags(persisted_lookup_batch);
+        if (!flags)
+            throw std::runtime_error("Reference analyzer failed to read persisted incoming references: " +
+                                     flags.error());
+        if (flags->size() != persisted_lookup_batch.size())
+            throw std::runtime_error("Reference analyzer received misaligned persisted incoming-reference flags");
+        const bool found = std::ranges::any_of(*flags, [](std::uint8_t flag) { return flag != 0U; });
+        persisted_lookup_batch.clear();
+        return found;
+    };
+
     const std::size_t interior_count = range_length - 1U;
     for (std::size_t offset = 1U; offset <= interior_count; ++offset) {
         const Address interior = target + static_cast<Address>(offset);
         const auto* incoming = context.reference_indices_to(interior);
-        if (incoming == nullptr) {
-            continue;
-        }
-        const auto& references = context.references();
-        for (const std::size_t reference_index : *incoming) {
-            if (reference_index < references.size() &&
-                references[reference_index].reference_added_sequence <= reference_sequence_cutoff) {
-                return true;
+        if (incoming != nullptr) {
+            const auto& references = context.references();
+            bool found_local_reference{};
+            for (const std::size_t reference_index : *incoming) {
+                if (reference_index < references.size() &&
+                    references[reference_index].reference_added_sequence <= reference_sequence_cutoff) {
+                    found_local_reference = true;
+                    break;
+                }
             }
+            if (found_local_reference)
+                return true;
         }
+
+        persisted_lookup_batch.push_back(interior);
+        if (persisted_lookup_batch.size() == maximum_batch && has_persisted_reference())
+            return true;
     }
-    return false;
+    return has_persisted_reference();
 }
 
 /// Resolves a relocation-guided pointer cell accepted by OperandReferenceAnalyzer's safety checks.
@@ -544,6 +565,22 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
         return true;
     }
     return record.has_load_store_pcode;
+}
+
+/// Filters a pinned project Listing row before its full decoder state is recreated for Reference.
+/// @param instruction Canonical persisted Listing record read from the revision-pinned project query.
+/// @return True when an operand or p-code operation can produce an operand-reference callback.
+/// @remarks This predicate is intentionally allocation-free; only candidate rows are decoded into the transient batch.
+[[nodiscard]] bool has_project_reference_candidate(const recode::core::Instruction& instruction) noexcept {
+    if (std::ranges::any_of(instruction.operands, [&](const recode::core::InstructionOperand& operand) {
+            return operand.kind == sleigh_runtime::OperandKind::memory ||
+                   (operand.kind == sleigh_runtime::OperandKind::address && instruction.mnemonic != "LEA");
+        }))
+        return true;
+    return std::ranges::any_of(instruction.pcode.operations, [](const sleigh_runtime::PcodeOp& operation) {
+        return operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+               operation.opcode == sleigh_runtime::PcodeOpcode::store;
+    });
 }
 
 /// Classifies p-code varnodes that carry a concrete target in program memory.
@@ -999,11 +1036,13 @@ ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address
 
 /// Returns the Reference analyzer priority and the source events that mirror Ghidra's callback scheduling.
 AnalyzerDescriptor ReferenceAnalyzer::descriptor() const {
-    return {"Reference",
-            600,
-            {EventKind::code_added, EventKind::address_table_added, EventKind::constant_added,
-             EventKind::external_added, EventKind::reference_added},
-            {"Constant Propagation"}};
+    AnalyzerDescriptor descriptor{"Reference",
+                                 600,
+                                 {EventKind::code_added, EventKind::address_table_added, EventKind::constant_added,
+                                  EventKind::external_added, EventKind::reference_added},
+                                 {"Constant Propagation"}};
+    descriptor.initial_reanalysis_event = EventKind::code_added;
+    return descriptor;
 }
 
 /// Materializes references from Ghidra-compatible code callback sets, including Data CodeUnits inside those sets.
@@ -1038,6 +1077,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t references_added{};
     std::size_t existing_data_reference_targets_replayed{};
     std::size_t existing_data_references_after_callback_skipped{};
+    std::size_t persisted_outgoing_references_replayed{};
     std::size_t reference_added_sources_replayed{};
     std::size_t reference_added_sources_skipped_preexisting_code{};
     std::size_t cta_pointer_sources_examined{};
@@ -1062,6 +1102,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t subroutine_instructions_proven{};
     std::size_t indexed_constant_facts{};
     std::uint64_t constant_fact_index_build_microseconds{};
+    std::size_t full_rescan_instruction_rows_examined{};
+    std::size_t full_rescan_instruction_batch_count{};
     bool broad_rescan = events.empty();
     bool address_tables_changed = false;
     bool cancelled = false;
@@ -1079,8 +1121,6 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         constant_fact_index_.clear();
         pointer_relocation_targets_.clear();
         pointer_relocation_index_initialized_ = false;
-        reference_candidate_addresses_.clear();
-        candidate_index_initialized_ = false;
     }
     for (std::size_t fact_index = indexed_fact_count_; fact_index < constant_facts.size(); ++fact_index) {
         if ((fact_index % 262144U) == 0U) {
@@ -1116,14 +1156,6 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         span.result("cancelled");
         return;
     }
-    if (!candidate_index_initialized_) {
-        for (const auto& [address, record] : context.instructions()) {
-            if (has_reference_candidate(record)) {
-                reference_candidate_addresses_.push_back(address);
-            }
-        }
-        candidate_index_initialized_ = true;
-    }
     if (context.options().reference_pointer_references && context.options().reference_relocation_guide &&
         !pointer_relocation_index_initialized_) {
         const auto relocation_index_started = std::chrono::steady_clock::now();
@@ -1153,9 +1185,11 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             .functions_examined = context.functions().size(),
         });
     }
-    std::set<Address> new_candidate_set;
     std::set<Address> reference_event_candidate_set;
-    broad_rescan = events.empty();
+    const auto full_reanalysis_event = std::ranges::find_if(events, [](const AnalysisEvent& event) {
+        return event.reanalyze_all_scope;
+    });
+    broad_rescan = events.empty() || full_reanalysis_event != events.end();
     for (const auto& event : events) {
         if (!event.removed && event.kind == EventKind::address_table_added) {
             address_tables_changed = true;
@@ -1194,7 +1228,6 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     // Ghidra replays a source when its x86 edge arrives during the same manager run, even if an earlier
                     // callback already consumed that source. A later manual analysis run is a separate phase and must
                     // not reopen it; Reference-discovered unowned code retains its deferred-source exception.
-                    new_candidate_set.insert(address);
                     reference_event_candidate_set.insert(address);
                     ++reference_added_sources_replayed;
                 } else {
@@ -1214,18 +1247,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 !has_reference_candidate(instruction->second)) {
                 continue;
             }
-            new_candidate_set.insert(address);
         }
-    }
-    std::vector<Address> new_candidate_addresses(new_candidate_set.begin(), new_candidate_set.end());
-    if (!new_candidate_addresses.empty()) {
-        std::vector<Address> merged_candidates;
-        merged_candidates.reserve(reference_candidate_addresses_.size() + new_candidate_addresses.size());
-        std::merge(reference_candidate_addresses_.begin(), reference_candidate_addresses_.end(),
-                   new_candidate_addresses.begin(), new_candidate_addresses.end(),
-                   std::back_inserter(merged_candidates));
-        merged_candidates.erase(std::unique(merged_candidates.begin(), merged_candidates.end()), merged_candidates.end());
-        reference_candidate_addresses_ = std::move(merged_candidates);
     }
     // Ghidra collects disassembly targets before running its final ASCII/Unicode/pointer probes for a callback.
     std::set<Address> subroutine_targets;
@@ -1355,10 +1377,15 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     // A source callback sees all instruction references from its own address set before its string candidates run;
     // separate code-added runs stay separate so a later CTA code table cannot rewrite an earlier callback's state.
     const auto process_instruction_sources = [&](std::span<const Address> callback_addresses,
-                                                  std::uint64_t reference_sequence_cutoff) {
+                                                  std::uint64_t reference_sequence_cutoff,
+                                                  const std::map<Address, InstructionRecord>* transient_records = nullptr,
+                                                  std::span<const ProjectListingInstructionView> project_views = {},
+                                                  std::span<const ProjectInstructionReference> persisted_references = {},
+                                                  bool process_instruction_facts = true) {
         checked_string_targets.clear();
         const std::size_t reference_count_before_callback = context.references().size();
         std::uint64_t string_probe_sequence_cutoff = reference_sequence_cutoff;
+        if (process_instruction_facts) {
         // CodeManager attaches default operand references while it creates a CodeUnit, after publishing the
         // CODE_ADDED sequence. Those relations are nevertheless part of that source callback's initial Listing state.
         // Include only default relations from this callback's own sources so unrelated later references remain hidden.
@@ -1377,16 +1404,25 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 }
             }
         }
+        }
         std::vector<Address> pending_instruction_string_targets;
+        if (process_instruction_facts) {
         for (const Address address : callback_addresses) {
         if (cancelled) {
             return;
         }
         const auto instruction = context.instructions().find(address);
-        if (instruction == context.instructions().end()) {
+        const InstructionRecord* record_pointer =
+            instruction != context.instructions().end() ? std::addressof(instruction->second) : nullptr;
+        if (record_pointer == nullptr && transient_records != nullptr) {
+            const auto transient = transient_records->find(address);
+            if (transient != transient_records->end())
+                record_pointer = std::addressof(transient->second);
+        }
+        if (record_pointer == nullptr) {
             continue;
         }
-        const auto& record = instruction->second;
+        const auto& record = *record_pointer;
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
@@ -1394,7 +1430,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         ++scoped_instructions;
         const sleigh_runtime::Instruction* reference_instruction = &record.instruction;
         std::optional<sleigh_runtime::Instruction> decoded_reference_instruction;
-        if (!context.options().retain_decoded_pcode) {
+        if (!context.options().retain_decoded_pcode && instruction != context.instructions().end()) {
             // Compact listing records keep operands and flow facts but intentionally release p-code; recreate the full
             // instruction only for a Reference candidate so uncommon analyzers do not inflate every listing node.
             auto decoded = context.decode(address);
@@ -1574,6 +1610,85 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             }
         }
         }
+        }
+
+        // The persisted query page belongs to the same revision-pinned Listing callback. Its references are already
+        // committed facts and must be replayed for string/code-candidate decisions without adding them to the mutable
+        // compatibility reference map or emitting duplicate project events.
+        for (const auto& persisted : persisted_references) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                return;
+            }
+            if (persisted.instruction_index >= project_views.size())
+                throw std::runtime_error("Reference received an outgoing relation outside its Listing batch");
+            const auto& reference = persisted.reference;
+            if (reference.kind != recode::core::ReferenceKind::data || !reference.target ||
+                reference.target->space != recode::core::AddressSpaceId{"ram"})
+                continue;
+            const Address address = project_views[persisted.instruction_index].address;
+            if (!std::ranges::binary_search(callback_addresses, address))
+                continue;
+            const auto instruction = context.instructions().find(address);
+            const InstructionRecord* record_pointer =
+                instruction != context.instructions().end() ? std::addressof(instruction->second) : nullptr;
+            if (record_pointer == nullptr && transient_records != nullptr) {
+                const auto transient = transient_records->find(address);
+                if (transient != transient_records->end())
+                    record_pointer = std::addressof(transient->second);
+            }
+            if (record_pointer == nullptr)
+                throw std::runtime_error("Reference could not resolve a persisted outgoing-reference source at " +
+                                         std::format("0x{:X}", address));
+            if (reference.source.space != recode::core::AddressSpaceId{"ram"} ||
+                reference.source.offset != address)
+                continue;
+            const Address target = reference.target->offset;
+            if (!context.image().find_memory_region(target))
+                continue;
+            ++persisted_outgoing_references_replayed;
+            pending_instruction_string_targets.push_back(target);
+
+            const auto& record = *record_pointer;
+            const sleigh_runtime::Instruction* reference_instruction = &record.instruction;
+            std::optional<sleigh_runtime::Instruction> decoded_reference_instruction;
+            if (!context.options().retain_decoded_pcode && instruction != context.instructions().end()) {
+                auto decoded = context.decode(address);
+                if (!decoded)
+                    throw std::runtime_error("Reference could not re-decode compact persisted source at " +
+                                             std::format("0x{:X}", address) + ": " + decoded.error().message);
+                decoded_reference_instruction.emplace(std::move(*decoded));
+                reference_instruction = &*decoded_reference_instruction;
+                ++pcode_instructions_redecoded;
+            }
+            ++existing_data_reference_targets_replayed;
+            const auto source_flow = record.instruction.flow.kind;
+            const bool source_is_call = source_flow == sleigh_runtime::FlowKind::conditional_call ||
+                                        source_flow == sleigh_runtime::FlowKind::call ||
+                                        source_flow == sleigh_runtime::FlowKind::indirect_call;
+            const bool source_is_jump = source_flow == sleigh_runtime::FlowKind::branch ||
+                                        source_flow == sleigh_runtime::FlowKind::conditional_branch ||
+                                        source_flow == sleigh_runtime::FlowKind::indirect_branch;
+            const bool unspecified_non_flow = reference.access == recode::core::ReferenceAccess::unspecified &&
+                                              !source_is_call && !source_is_jump;
+            const bool disassemblable_candidate =
+                unspecified_non_flow && reference_target_is_disassemblable(context, target);
+            const bool calculation_candidate =
+                unspecified_non_flow && is_used_for_calculation(*reference_instruction, target);
+            if (disassemblable_candidate && !calculation_candidate) {
+                subroutine_targets.insert(target);
+                instruction_derived_subroutine_targets.insert(target);
+                remember_diagnostic_candidate_source(target, address);
+            } else if (context.is_diagnostic_trace_address(target)) {
+                const std::string_view reason =
+                    (source_is_call || source_is_jump) ? "source_is_flow_instruction"
+                    : reference.access != recode::core::ReferenceAccess::unspecified
+                        ? "reference_access_is_read_or_write"
+                    : calculation_candidate ? "value_used_for_calculation"
+                                            : "target_not_disassemblable";
+                trace_reference_candidate(target, address, "rejected", reason);
+            }
+        }
 
         // References created by this callback also participate in its final string-overlap check. Keep the extension
         // source-local and append-only: pre-existing relations from later callbacks remain excluded by the event cut.
@@ -1601,6 +1716,180 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         for (const Address address : callback_addresses) {
             static_cast<void>(context.mark_reference_code_callback_processed(address,
                                                                               context.analysis_run_generation()));
+        }
+    };
+
+    /// Replays the revision-pinned project Listing and same-run instruction overlay without a second project-sized index.
+    /// @param reference_sequence_cutoff Latest relation visible to this broad callback.
+    /// @remarks The Listing visitor retains at most 512 views. Persisted candidates are decoded into a transient
+    /// batch only; it is released before the next page. This avoids both a project-sized instruction hydration and
+    /// the old repeat-run blind spot where only `context.instructions()` was scanned.
+    const auto process_project_full_rescan = [&](std::uint64_t reference_sequence_cutoff) {
+        const auto& model_read_source = context.project_model_read_source();
+        if (context.project_query() == nullptr &&
+            (!model_read_source || !model_read_source->visit_listing_record_batches)) {
+            // Preserve the original in-memory callback boundaries for standalone/initial compatibility contexts.
+            // These contexts have no persisted Listing provider, so their ordered map is the canonical source.
+            constexpr std::size_t listing_batch_size = 512U;
+            std::optional<Address> cursor;
+            for (;;) {
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    return;
+                }
+                const auto& instructions = context.instructions();
+                auto instruction = cursor ? instructions.upper_bound(*cursor) : instructions.begin();
+                if (instruction == instructions.end())
+                    return;
+
+                std::vector<Address> callback_addresses;
+                callback_addresses.reserve(listing_batch_size);
+                std::size_t scanned_rows{};
+                while (instruction != instructions.end() && scanned_rows < listing_batch_size) {
+                    if ((full_rescan_instruction_rows_examined & 0x3ffffU) == 0U &&
+                        full_rescan_instruction_rows_examined != 0U) {
+                        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                            .analyzer = "Reference",
+                            .phase = "streaming local Listing sources",
+                            .completed = full_rescan_instruction_rows_examined,
+                            .total = instructions.size(),
+                            .instructions_examined = full_rescan_instruction_rows_examined,
+                            .references_examined = references_attempted,
+                            .functions_examined = context.functions().size(),
+                        });
+                        if (cancellation.is_cancelled()) {
+                            cancelled = true;
+                            return;
+                        }
+                    }
+                    cursor = instruction->first;
+                    if (has_reference_candidate(instruction->second))
+                        callback_addresses.push_back(instruction->first);
+                    ++instruction;
+                    ++scanned_rows;
+                    ++full_rescan_instruction_rows_examined;
+                }
+                ++full_rescan_instruction_batch_count;
+                if (!callback_addresses.empty())
+                    process_instruction_sources(callback_addresses, reference_sequence_cutoff);
+                if (cancelled)
+                    return;
+            }
+        }
+
+        std::map<Address, InstructionRecord> transient_records;
+        const auto process_listing_page = [&](std::span<const ProjectListingInstructionView> instruction_views,
+                                              std::span<const ProjectInstructionReference> persisted_references,
+                                              std::size_t reference_page_offset, bool has_more_reference_pages)
+            -> std::expected<void, std::string> {
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    return {};
+                }
+                if (reference_page_offset == 0U)
+                    transient_records.clear();
+                std::vector<Address> callback_addresses;
+                callback_addresses.reserve(instruction_views.size());
+                std::vector<bool> has_persisted_data_reference(instruction_views.size());
+                for (const auto& persisted : persisted_references) {
+                    if (persisted.instruction_index >= instruction_views.size())
+                        return std::unexpected("Reference received an outgoing relation outside its Listing batch");
+                    const auto& relation = persisted.reference;
+                    if (relation.kind == recode::core::ReferenceKind::data && relation.target &&
+                        relation.target->space == recode::core::AddressSpaceId{"ram"})
+                        has_persisted_data_reference[persisted.instruction_index] = true;
+                }
+                if (reference_page_offset == 0U) {
+                    for (std::size_t index{}; index < instruction_views.size(); ++index) {
+                        const auto& view = instruction_views[index];
+                        ++full_rescan_instruction_rows_examined;
+                        if (view.local != nullptr) {
+                            if (has_reference_candidate(*view.local) || has_persisted_data_reference[index])
+                                callback_addresses.push_back(view.address);
+                            continue;
+                        }
+                        if (view.persisted == nullptr ||
+                            (!has_project_reference_candidate(*view.persisted) &&
+                             !has_persisted_data_reference[index]))
+                            continue;
+                        auto decoded = context.decode(view.address);
+                        if (!decoded || decoded->address != view.address)
+                            return std::unexpected(
+                                "Reference could not decode persisted Listing candidate at " +
+                                std::format("0x{:X}", view.address) +
+                                (decoded ? std::string{": decoded address did not match"}
+                                         : std::string{": "} + decoded.error().message));
+                        InstructionRecord record;
+                        record.instruction = std::move(*decoded);
+                        record.has_load_store_pcode = std::ranges::any_of(
+                            record.instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                                return operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+                                       operation.opcode == sleigh_runtime::PcodeOpcode::store;
+                            });
+                        record.has_indirect_control_transfer_pcode = std::ranges::any_of(
+                            record.instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                                return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
+                                       operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+                            });
+                        if (!has_reference_candidate(record) && !has_persisted_data_reference[index])
+                            continue;
+                        transient_records.emplace(view.address, std::move(record));
+                        callback_addresses.push_back(view.address);
+                        ++pcode_instructions_redecoded;
+                    }
+                }
+                for (const auto& persisted : persisted_references) {
+                    const auto& relation = persisted.reference;
+                    if (relation.kind != recode::core::ReferenceKind::data || !relation.target ||
+                        relation.target->space != recode::core::AddressSpaceId{"ram"})
+                        continue;
+                    const Address source_address = instruction_views[persisted.instruction_index].address;
+                    if (std::ranges::find(callback_addresses, source_address) == callback_addresses.end())
+                        callback_addresses.push_back(source_address);
+                }
+                std::ranges::sort(callback_addresses);
+                callback_addresses.erase(std::unique(callback_addresses.begin(), callback_addresses.end()),
+                                         callback_addresses.end());
+                if ((full_rescan_instruction_rows_examined & 0x3ffffU) == 0U &&
+                    full_rescan_instruction_rows_examined != 0U) {
+                    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                        .analyzer = "Reference",
+                        .phase = context.project_query() != nullptr ? "streaming persisted Listing sources"
+                                                                    : "streaming local Listing sources",
+                        .completed = full_rescan_instruction_rows_examined,
+                        .total = 0U,
+                        .instructions_examined = full_rescan_instruction_rows_examined,
+                        .references_examined = references_attempted,
+                        .functions_examined = context.functions().size(),
+                    });
+                    if (cancellation.is_cancelled()) {
+                        cancelled = true;
+                        return {};
+                    }
+                }
+                if (reference_page_offset == 0U)
+                    ++full_rescan_instruction_batch_count;
+                if (!callback_addresses.empty())
+                    process_instruction_sources(callback_addresses, reference_sequence_cutoff, &transient_records,
+                                                instruction_views, persisted_references,
+                                                reference_page_offset == 0U);
+                static_cast<void>(has_more_reference_pages);
+                return {};
+            };
+        const auto streamed = context.has_project_listing_instruction_reference_batches()
+                                  ? context.visit_project_listing_instruction_reference_batches(process_listing_page)
+                                  : context.visit_project_listing_instruction_view_batches(
+                                        [&](std::span<const ProjectListingInstructionView> views) {
+                                            return process_listing_page(views, {}, 0U, false);
+                                        });
+        if (!streamed) {
+            const FunctionCandidateDecisionFacts facts{{"error", streamed.error()}};
+            context.report_analyzer_diagnostic("reference.project_listing", facts);
+            telemetry::log(telemetry::Severity::error, "analyzer",
+                           "Reference could not stream the revision-pinned project Listing",
+                           std::array{telemetry::Field{"recode.analyzer.error", streamed.error()}});
+            throw std::runtime_error("Reference could not stream the revision-pinned project Listing: " +
+                                     streamed.error());
         }
     };
 
@@ -1846,6 +2135,13 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         // Direct analyzer tests and explicit full scans have no scheduler callback history to replay.
         callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::full_rescan, 0U, nullptr, 0U, 0U,
                                                        0U});
+    } else if (full_reanalysis_event != events.end()) {
+        const std::uint64_t sequence_cutoff = full_reanalysis_event->last_sequence != 0U
+                                                  ? full_reanalysis_event->last_sequence
+                                                  : full_reanalysis_event->sequence;
+        callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::full_rescan,
+                                                       full_reanalysis_event->sequence, nullptr, 0U, 0U, 0U,
+                                                       sequence_cutoff});
     } else if (broad_rescan) {
         const auto dependency_event = std::find_if(events.begin(), events.end(), [](const AnalysisEvent& event) {
             return !event.removed && (event.kind == EventKind::constant_added || event.kind == EventKind::external_added);
@@ -1936,7 +2232,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 step.last_sequence != 0U ? step.last_sequence
                                          : step.sequence == 0U ? std::numeric_limits<std::uint64_t>::max()
                                                                : step.sequence;
-            process_instruction_sources(reference_candidate_addresses_, reference_sequence_cutoff);
+            process_project_full_rescan(reference_sequence_cutoff);
             if (cancelled) {
                 break;
             }
@@ -2019,6 +2315,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     span.attribute("recode.analyzer.scoped_instructions", static_cast<std::int64_t>(scoped_instructions));
     span.attribute("recode.analyzer.instructions_skipped_by_scope",
                    static_cast<std::int64_t>(instructions_skipped_by_scope));
+    span.attribute("recode.analyzer.full_rescan_instruction_rows_examined",
+                   static_cast<std::int64_t>(full_rescan_instruction_rows_examined));
+    span.attribute("recode.analyzer.full_rescan_instruction_batch_count",
+                   static_cast<std::int64_t>(full_rescan_instruction_batch_count));
     span.attribute("recode.analyzer.memory_operands_inspected", static_cast<std::int64_t>(memory_operands_inspected));
     span.attribute("recode.analyzer.address_operands_inspected", static_cast<std::int64_t>(address_operands_inspected));
     span.attribute("recode.analyzer.reference_free_lea_operands_skipped",
@@ -2037,6 +2337,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                    static_cast<std::int64_t>(existing_data_reference_targets_replayed));
     span.attribute("recode.analyzer.existing_data_references_after_callback_skipped",
                    static_cast<std::int64_t>(existing_data_references_after_callback_skipped));
+    span.attribute("recode.analyzer.persisted_outgoing_references_replayed",
+                   static_cast<std::int64_t>(persisted_outgoing_references_replayed));
     span.attribute("recode.analyzer.reference_added_sources_replayed",
                    static_cast<std::int64_t>(reference_added_sources_replayed));
     span.attribute("recode.analyzer.reference_added_sources_skipped_preexisting_code",

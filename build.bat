@@ -276,6 +276,11 @@ if /I "%MODE%"=="subroutine_references" (
     set "TEST_FILTER=^analyzer_subroutine_references_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="undefined_function_coverage" (
+    set "BUILD_TARGET=analyzer_undefined_function analyzer_undefined_function_tests"
+    set "TEST_FILTER=^analyzer_undefined_function_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="aggressive_instruction_finder" (
     set "BUILD_TARGET=analyzer_aggressive_instruction_finder analyzer_aggressive_instruction_finder_tests"
     set "TEST_FILTER=^analyzer_aggressive_instruction_finder_tests$"

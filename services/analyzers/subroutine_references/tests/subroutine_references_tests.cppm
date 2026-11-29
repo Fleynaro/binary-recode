@@ -12,6 +12,9 @@ import analyzer_disassemble_entry_points;
 import analyzer_create_thunks_early;
 import analyzer_subroutine_references;
 import analyzer_test_support;
+import recode.core.contracts.project_query;
+import recode.core.instruction;
+import recode.core.reference;
 import std;
 
 namespace recode::analyzer::tests {
@@ -294,6 +297,81 @@ TEST(SubroutineReferencesIntegrationTest, RepeatedAnalysisIsIdempotent) {
     expect_fixture_calls(context);
 }
 
+/// Verifies a repeat pass can discover a callee from persisted Listing/reference rows without hydrating the local
+/// compatibility instruction or reference maps.
+TEST(SubroutineReferencesIntegrationTest, RepeatedPassReadsPersistedCallEdgesAndCreatesMissingTarget) {
+    auto context = load_fixture("subroutine_references");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().create_only_thunks = false;
+    constexpr Address source_address = 0x14000109CU;
+    constexpr Address target_address = 0x140001000U;
+    auto read_source = std::make_shared<ProjectModelReadSource>();
+    std::size_t persisted_listing_scans{};
+    std::size_t persisted_reference_page_scans{};
+    read_source->visit_listing_record_batches =
+        [source_address, &persisted_listing_scans](const ProjectListingRecordBatchVisitor& visitor)
+            -> std::expected<void, std::string> {
+        ++persisted_listing_scans;
+        std::array<recode::core::contracts::ListingQueryRecord, 1> rows;
+        auto& instruction = rows.front().instruction;
+        instruction.key = recode::core::InstructionKey{
+            recode::core::EntityId{"persisted-instruction"},
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, source_address}};
+        instruction.length = 5U;
+        instruction.flow.kind = recode::core::FlowKind::call;
+        instruction.flow.has_fallthrough = true;
+        return visitor(rows);
+    };
+    read_source->references_from_pages =
+        [source_address, target_address, &persisted_reference_page_scans](
+            std::span<const recode::core::Address> sources, std::size_t offset, std::size_t limit)
+            -> std::expected<std::vector<recode::core::ReferencePage>, std::string> {
+        ++persisted_reference_page_scans;
+        if (limit != 16U)
+            return std::unexpected(std::string{"unexpected outgoing-reference page size"});
+        std::vector<recode::core::ReferencePage> pages(sources.size());
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            auto& page = pages[index];
+            page.offset = offset;
+            page.total_count = sources[index].offset == source_address ? 1U : 0U;
+            if (offset == 0U && page.total_count != 0U) {
+                recode::core::Reference reference;
+                reference.id = recode::core::EntityId{"persisted-call"};
+                reference.source = sources[index];
+                reference.target = recode::core::Address{recode::core::AddressSpaceId{"ram"}, target_address};
+                reference.kind = recode::core::ReferenceKind::unconditional_call;
+                page.references.push_back(std::move(reference));
+            }
+        }
+        return pages;
+    };
+    read_source->has_function_entry =
+        [](std::span<const Address> addresses) -> std::expected<std::vector<std::uint8_t>, std::string> {
+        return std::vector<std::uint8_t>(addresses.size());
+    };
+    read_source->has_listing_instruction =
+        [target_address](std::span<const Address> addresses) -> std::expected<std::vector<std::uint8_t>, std::string> {
+        std::vector<std::uint8_t> flags;
+        flags.reserve(addresses.size());
+        for (const Address address : addresses)
+            flags.push_back(address == target_address ? 1U : 0U);
+        return flags;
+    };
+    context.set_project_model_read_source(std::move(read_source));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    ASSERT_TRUE(manager.analyze().completed);
+
+    EXPECT_EQ(persisted_listing_scans, 1U) << "the initial full-set callback should scan persisted Listing once";
+    EXPECT_EQ(persisted_reference_page_scans, 1U)
+        << "the persisted Listing batch should fetch outgoing references in one set-oriented call";
+    EXPECT_TRUE(context.functions().contains(target_address));
+    EXPECT_FALSE(context.instructions().contains(source_address))
+        << "persisted source Listing rows should not be copied into the mutable context";
+}
+
 /// Verifies a late reference and a newly decoded call each trigger target discovery for only their changed source.
 TEST(SubroutineReferencesIntegrationTest, DiscoversTargetsFromCodeAndLateReferenceEvents) {
     auto context = load_fixture("disassemble_entry_points");
@@ -335,7 +413,7 @@ TEST(SubroutineReferencesIntegrationTest, DiscoversTargetsFromCodeAndLateReferen
     EXPECT_NE(context.function_at(new_code_target), nullptr)
         << "a code-added event must still discover a materialized direct call target";
     EXPECT_EQ(analyzer.descriptor().triggers,
-              (std::set<EventKind>{EventKind::code_added, EventKind::flow_changed}));
+              (std::set<EventKind>{EventKind::memory_added, EventKind::code_added, EventKind::flow_changed}));
     EXPECT_EQ(analyzer.descriptor().priority_reentry_triggers,
               (std::set<EventKind>{EventKind::code_added, EventKind::reference_added}));
 }

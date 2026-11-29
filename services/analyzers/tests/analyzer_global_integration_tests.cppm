@@ -44,6 +44,7 @@ void configure_complete_pipeline(AnalysisContext& context) {
     options.external_entry_references = true;
     options.function_id = true;
     options.function_start_search = true;
+    options.undefined_function_coverage = true;
     options.non_returning_functions = true;
     options.known_non_returning_functions = true;
     options.discovered_non_returning_functions = true;
@@ -400,7 +401,7 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
         progress_snapshots.push_back(progress);
     });
 
-    ASSERT_EQ(manager.registry().analyzers().size(), 36U);
+    ASSERT_EQ(manager.registry().analyzers().size(), 37U);
     const auto first = manager.analyze();
     ASSERT_TRUE(first.completed) << std::accumulate(
         first.errors.begin(), first.errors.end(), std::string{},

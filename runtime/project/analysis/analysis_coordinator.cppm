@@ -15,7 +15,6 @@ import recode.runtime.projections.software_model;
 import recode.runtime.storage.objects.store;
 import recode.runtime.workers.task;
 import recode.observability.telemetry;
-import recode.service.pe_loader;
 import recode.service.sleigh;
 import std;
 
@@ -106,7 +105,6 @@ namespace legacy = recode::analyzer;
 namespace event_store = recode::runtime::event_store;
 namespace projections = recode::runtime::projections;
 namespace telemetry = recode::observability::telemetry;
-namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
 namespace storage_objects = recode::runtime::storage::objects;
 
@@ -119,11 +117,10 @@ public:
     /// @param config Immutable project identity and artifact/resource settings for the analysis snapshot.
     /// @param state Mutable project lifecycle state; commits update its revision through the supplied callback.
     /// @param next_operation Monotonic identity sequence used to derive run and correlation IDs.
-    /// @param log Authoritative event history read to construct the analyzer input batch.
+    /// @param log Authoritative event history used only to refresh bounded post-commit trigger deltas on retry.
     /// @param scheduler Native dependency-aware analysis scheduler.
     /// @param architecture Loaded architecture description shared with the native providers.
     /// @param projection Current query projection used by native analyzers.
-    /// @param image Loaded PE image used as the native memory provider.
     /// @param decoder Initialized Sleigh decoder used as the native instruction provider.
     /// @param selected_options Optional caller-selected legacy profile; empty selects the established complete profile.
     /// @param operation_id Correlation identity propagated to the native operation context.
@@ -136,22 +133,25 @@ public:
     /// @param progress_handler Best-effort observer for analyzer and project-publication milestones.
     /// @param object_store Project-local immutable object store shared with event replay and SQLite reducers.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
-    template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit>
+    template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit, typename MemoryProviderFactory>
     [[nodiscard]] static core::Result<AnalysisSummary>
     run(const ProjectConfig& config, ProjectState& state, std::uint64_t& next_operation,
         event_store::AppendOnlyLog& log, recode::runtime::analysis::AnalysisScheduler& scheduler,
         const std::shared_ptr<const core::ArchitectureDescription>& architecture,
         const std::shared_ptr<projections::SoftwareModelProjection>& projection,
-        const std::shared_ptr<pe_service::PeImage>& image,
         const std::shared_ptr<sleigh_service::SleighService>& decoder,
         std::optional<legacy::AnalysisOptions> selected_options, const core::OperationId& operation_id,
         telemetry::Span& span, UnlockCommitLane&& unlock_commit_lane, RelockCommitLane&& relock_commit_lane,
-        Commit&& commit,
+        Commit&& commit, MemoryProviderFactory&& memory_provider_factory,
         std::optional<core::events::EventBatch> trigger_batch = std::nullopt, bool include_legacy_profile = true,
         std::size_t stale_profile_retry_attempt = 0U,
         std::shared_ptr<recode::runtime::workers::OperationControl> operation_control = {},
         legacy::AnalysisProgressHandler progress_handler = {},
-        std::shared_ptr<storage_objects::ObjectStore> object_store = {}) {
+        std::shared_ptr<storage_objects::ObjectStore> object_store = {},
+        LegacyPeImageCache* legacy_pe_image_cache = nullptr) {
+        LegacyPeImageCache local_legacy_pe_image_cache;
+        if (legacy_pe_image_cache == nullptr)
+            legacy_pe_image_cache = &local_legacy_pe_image_cache;
         span.attribute("recode.program.id", config.id.value());
         bool progress_observer_available = static_cast<bool>(progress_handler);
         const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
@@ -183,7 +183,7 @@ public:
                        config.primary_artifact.format.empty() ? "unknown" : config.primary_artifact.format);
         span.attribute("recode.analysis.primary_artifact.byte_size_bytes",
                        static_cast<std::int64_t>(config.primary_artifact.byte_size));
-        span.attribute("recode.analysis.trigger_mode", trigger_batch ? "post_commit_delta" : "full_history");
+        span.attribute("recode.analysis.trigger_mode", trigger_batch ? "post_commit_delta" : "full_project_state");
         span.attribute("recode.analysis.compatibility_profile_enabled", include_legacy_profile);
         span.attribute("recode.analysis.processor.language_id",
                        architecture ? architecture->language_id : "unavailable");
@@ -269,24 +269,12 @@ public:
                        telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state.revision.value)},
                        telemetry::Field{"recode.analysis.profile_selected", selected_options.has_value()}});
         core::Result<core::contracts::EventStream> history = core::contracts::EventStream{};
-        if (!trigger_batch) {
-            const auto history_read_started = std::chrono::steady_clock::now();
-            history = log.read(config.id, core::Revision{1});
-            span.attribute("recode.analysis.history_read_duration_ms",
-                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - history_read_started)
-                               .count());
-            if (!history) {
-                span.fail("Project event history could not be read");
-                log_failure("history_read", history.error());
-                return std::unexpected(history.error());
-            }
-            span.attribute("recode.analysis.history_read_status", "loaded_for_full_profile");
-        } else {
-            // A post-commit delta already owns its causal envelopes; reading the entire log would turn scheduling back
-            // into history replay and make every incremental update grow with project age.
-            span.attribute("recode.analysis.history_read_duration_ms", 0.0);
-            span.attribute("recode.analysis.history_read_status", "skipped_for_post_commit_delta");
-        }
+        // Full/manual analysis evaluates the current revision-pinned project model. Replaying every historical event
+        // would make the input grow with project age and repeat past derived mutations. The legacy compatibility
+        // profile already performs its complete pass against the same current project snapshot.
+        span.attribute("recode.analysis.history_read_duration_ms", 0.0);
+        span.attribute("recode.analysis.history_read_status",
+                       trigger_batch ? "skipped_for_post_commit_delta" : "skipped_for_full_project_snapshot");
         core::contracts::AnalysisSnapshot snapshot;
         snapshot.project = config.id;
         // One immutable query object supplies every projected input for this run.
@@ -297,10 +285,9 @@ public:
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapshot_pin_started)
                            .count());
         span.attribute("recode.analysis.snapshot_revision", static_cast<std::int64_t>(pinned_revision.value));
-        span.attribute("recode.analysis.history_event_count",
-                       static_cast<std::int64_t>(trigger_batch ? 0U : history->events.size()));
+        span.attribute("recode.analysis.history_event_count", std::int64_t{0});
         span.attribute("recode.analysis.trigger_event_count",
-                       static_cast<std::int64_t>(trigger_batch ? trigger_batch->events.size() : history->events.size()));
+                       static_cast<std::int64_t>(trigger_batch ? trigger_batch->events.size() : 0U));
         if (pinned_revision != state.revision) {
             // A mismatched source means lifecycle state and projected inputs cannot be treated as one snapshot.
             span.attribute("recode.analysis.snapshot_status", "revision_mismatch");
@@ -373,7 +360,7 @@ public:
         snapshot.resources = std::move(*analysis_resources);
         snapshot.architecture = architecture;
         snapshot.query = pinned_query;
-        snapshot.memory = image;
+        snapshot.memory = memory_provider_factory(pinned_query);
         snapshot.decoder = decoder;
         // In the in-memory SQLite backend, each pinned query holds the database read gate until its last shared
         // reference is released; analyzer publication must drop both coordinator and snapshot references first.
@@ -397,8 +384,8 @@ public:
         std::chrono::duration<double, std::milli> currentness_duration{};
         for (std::size_t attempt{}; attempt <= maximum_stale_retries; ++attempt) {
             if (attempt != 0U) {
-                // Refresh the projection and history, but preserve a delta run's original causes while adding only
-                // events committed after those causes; historical events must not become fresh work on retry.
+                // Refresh the projection, but preserve a delta run's original causes while adding only events
+                // committed after those causes; full runs use the current project-scoped analyzer inputs directly.
                 pinned_query = projection->pinned_snapshot();
                 if (!pinned_query || pinned_query->current_revision() != state.revision) {
                     const auto error = core::Error::make(
@@ -412,19 +399,22 @@ public:
                 }
                 snapshot.revision = pinned_query->current_revision();
                 snapshot.query = pinned_query;
-                // Saturation avoids wrapping to sequence zero if a valid future format ever reaches UINT64_MAX.
-                const auto retry_from_sequence = trigger_batch && trigger_sequence_watermark > 0U
-                                                     ? (trigger_sequence_watermark ==
-                                                                std::numeric_limits<std::uint64_t>::max()
-                                                            ? trigger_sequence_watermark
-                                                            : trigger_sequence_watermark + 1U)
-                                                     : std::uint64_t{1U};
-                history = log.read(config.id, core::Revision{retry_from_sequence});
-                if (!history) {
-                    span.attribute("recode.analysis.read_set_status", "retry_history_unavailable");
-                    span.fail("Committed event changes could not be refreshed for analyzer retry");
-                    log_failure("stale_retry_history", history.error());
-                    return std::unexpected(history.error());
+                history = core::contracts::EventStream{};
+                if (trigger_batch) {
+                    // Saturation avoids wrapping to sequence zero if a valid future format ever reaches UINT64_MAX.
+                    const auto retry_from_sequence =
+                        trigger_sequence_watermark > 0U
+                            ? (trigger_sequence_watermark == std::numeric_limits<std::uint64_t>::max()
+                                   ? trigger_sequence_watermark
+                                   : trigger_sequence_watermark + 1U)
+                            : std::uint64_t{1U};
+                    history = log.read(config.id, core::Revision{retry_from_sequence});
+                    if (!history) {
+                        span.attribute("recode.analysis.read_set_status", "retry_history_unavailable");
+                        span.fail("Committed event changes could not be refreshed for analyzer retry");
+                        log_failure("stale_retry_history", history.error());
+                        return std::unexpected(history.error());
+                    }
                 }
                 span.attribute("recode.analysis.retry_event_count", static_cast<std::int64_t>(history->events.size()));
                 telemetry::log(
@@ -450,9 +440,6 @@ public:
                     for (const auto& event : history->events)
                         if (event.global_sequence > trigger_sequence_watermark)
                             event_batch.events.push_back(event);
-            } else {
-                // Full-profile runs do not need the history vector after dispatch, so transfer its backing storage.
-                event_batch.events = std::move(history->events);
             }
             // Analyzer work sees immutable shared providers while unrelated project operations may commit.
             unlock_commit_lane();
@@ -601,18 +588,16 @@ public:
         span.attribute("recode.analysis.legacy_input_revision",
                        static_cast<std::int64_t>(legacy_input_revision.value));
         const auto legacy_started = std::chrono::steady_clock::now();
-        const auto expected_primary_sha256 =
-            image ? core::sha256_digest_hex(image->parsed_image().file_bytes()) : std::string{};
-        const auto expected_primary_byte_size = image
-                                                    ? static_cast<std::uint64_t>(
-                                                          image->parsed_image().file_bytes().size())
-                                                    : std::uint64_t{};
+        // ProjectConfig owns the digest and length established by the primary load/migration. Rehashing the retained
+        // PE mapping here would reread the complete raw input for every manual analysis run.
+        const auto& expected_primary_sha256 = config.primary_artifact.sha256;
+        const auto expected_primary_byte_size = config.primary_artifact.byte_size;
         const auto expected_sla_fingerprint = decoder ? decoder->specification_fingerprint() : std::string{};
         core::Result<LegacyAnalysisOutput> legacy_analysis = LegacyAnalysisOutput{};
         constexpr std::size_t maximum_stale_profile_restarts{2U};
         // Restart the complete native-plus-compatibility operation so a changed event trigger cannot leave native
         // work from the abandoned revision combined with fresh legacy output. The superseded marker closes the old run
-        // in the durable lifecycle stream before a fresh snapshot and trigger history are captured.
+        // in the durable lifecycle stream before a fresh current-state snapshot is captured.
         const auto restart_stale_profile = [&](std::string_view stale_reason) -> core::Result<AnalysisSummary> {
             // The superseded marker is itself a projection write, so it cannot run while this attempt owns a reader.
             release_query_snapshot();
@@ -652,13 +637,14 @@ public:
                 log_failure("stale_profile_retry_exhausted", error);
                 return std::unexpected(error);
             }
-            // A retry starts from full durable history even when the abandoned call was a delta, ensuring all native
-            // trigger work and legacy inputs are rebuilt against the same latest project snapshot.
-            return run(config, state, next_operation, log, scheduler, architecture, projection, image, decoder,
+            // A retry starts from the full current project state even when the abandoned call was a delta, ensuring
+            // project-scoped native checks and compatibility inputs use the same latest snapshot.
+            return run(config, state, next_operation, log, scheduler, architecture, projection, decoder,
                        selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit,
-                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation, report_progress, object_store);
+                       memory_provider_factory, std::nullopt, true, stale_profile_retry_attempt + 1U, operation,
+                       report_progress, object_store, legacy_pe_image_cache);
         };
-        if (include_legacy_profile) {
+        if (include_legacy_profile && config.has_pe_input_artifact) {
             // Compatibility analyzers have no general typed reads yet, so only full/manual runs invoke them and retain
             // the conservative revision fence. Automatic delta waves stay on the native typed-input path.
             unlock_commit_lane();
@@ -667,7 +653,7 @@ public:
                                                              legacy_span, snapshot,
                                                              expected_primary_sha256, expected_primary_byte_size,
                                                              expected_sla_fingerprint, report_progress,
-                                                             object_store, projection);
+                                                             object_store, projection, *legacy_pe_image_cache);
             } catch (const std::exception& error) {
                 legacy_analysis = std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Compatibility analyzer adapter raised an exception",
@@ -678,7 +664,8 @@ public:
             }
             relock_commit_lane();
         } else {
-            legacy_span.attribute("recode.analysis.legacy_profile_status", "skipped_for_native_delta");
+            legacy_span.attribute("recode.analysis.legacy_profile_status",
+                                  include_legacy_profile ? "skipped_without_pe_input" : "skipped_for_native_delta");
             legacy_span.result("skipped");
         }
         const auto legacy_duration_ms =

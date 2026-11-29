@@ -261,36 +261,47 @@ protected:
                });
     }
 
-    /// Starts a profile only after an already queued native delta releases the project's single-run lifecycle slot.
+    /// Starts a durable profile and waits for the analysis lane to settle its task.
     /// @param params Validated analysis/start request whose analyzer selection remains unchanged across retries.
-    /// @return The completed RPC analysis response.
-    /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
+    /// @return The queue-acceptance response returned by analysis/start.
+    /// @throws std::exception If admission fails, the durable task fails, or it does not settle within 60 seconds.
     [[nodiscard]] static JsonValue start_analysis_when_idle(JsonValue params) {
         return start_analysis_when_idle(service(), std::move(params));
     }
 
-    /// Starts analysis on an explicit service while respecting its single-run lifecycle slot.
+    /// Starts analysis on an explicit service and observes its durable queue record.
     /// @param backend Independent backend instance whose analysis run may still be draining after project creation.
     /// @param params Validated analysis/start request whose analyzer selection remains unchanged across retries.
-    /// @return The completed RPC analysis response.
-    /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
+    /// @return The queue-acceptance response returned by analysis/start.
+    /// @throws std::exception If admission fails, the durable task fails, or it does not settle within 60 seconds.
     [[nodiscard]] static JsonValue start_analysis_when_idle(BackendService& backend, JsonValue params) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-        while (true) {
-            try {
-                return backend.handle("analysis/start", params);
-            } catch (const std::exception& error) {
-                // Project loading can enqueue a native-only delta; callers wait for that transient lifecycle conflict,
-                // so retry only it while preserving all other failures.
-                if (std::string_view{error.what()}.find("Another project analysis run is still active") ==
-                    std::string_view::npos)
-                    throw;
-                if (std::chrono::steady_clock::now() >= deadline)
-                    throw std::runtime_error("Timed out waiting for automatic project analysis to finish: " +
-                                             std::string{error.what()});
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        const auto accepted = backend.handle("analysis/start", params);
+        if (!accepted.at("taskId").is_integer() || accepted.at("taskId").integer() <= 0 ||
+            (accepted.at("status").string() != "queued" && accepted.at("status").string() != "running"))
+            throw std::runtime_error("analysis/start did not return a valid queued task: " + accepted.stringify());
+        const auto task_id = accepted.at("taskId").integer();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto page = backend.handle(
+                "taskQueue/list", object({{"queue", "analysis"}, {"afterTaskId", task_id + 1},
+                                          {"limit", std::int64_t{1}}, {"taskKind", "analysis_run"}}));
+            const auto& tasks = page.at("tasks").array();
+            const auto task = std::ranges::find_if(tasks, [&](const JsonValue& row) {
+                return row.at("taskId").integer() == task_id;
+            });
+            if (task == tasks.end())
+                throw std::runtime_error("Analysis task disappeared from durable queue history");
+            const auto status = task->at("status").string();
+            if (status == "completed")
+                return accepted;
+            if (status == "failed" || status == "cancelled" || status == "superseded") {
+                const auto* error = task->find("lastError");
+                throw std::runtime_error("Durable analysis task " + status +
+                                         (error == nullptr ? std::string{} : ": " + error->string()));
             }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
+        throw std::runtime_error("Timed out waiting for durable analysis task #" + std::to_string(task_id));
     }
 
     /// Requests project-wide function decompilation through its durable coordinator before checking generated files.

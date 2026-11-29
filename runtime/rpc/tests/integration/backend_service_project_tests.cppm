@@ -195,8 +195,8 @@ TEST_F(BackendServiceIntegrationTest, BuiltinSourceFileUsesGenericRecordAfterReo
     EXPECT_EQ(reopened_file.at("kind").string(), "header");
 }
 
-/// Reopens an analyzed project and verifies its durable ready state does not trigger a project-wide history replay.
-/// PE load notifications may still schedule bounded automatic deltas; explicit analysis/start owns full profiles.
+/// Reopens an analyzed project and verifies both reopening and an explicit repeat run avoid project-wide history replay.
+/// PE load notifications may still schedule bounded automatic deltas; explicit analysis/start reads current project state.
 TEST_F(BackendServiceIntegrationTest, ReopeningReadyProjectDoesNotReplayFullAnalysisHistory) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -214,9 +214,16 @@ TEST_F(BackendServiceIntegrationTest, ReopeningReadyProjectDoesNotReplayFullAnal
                                    runtime_rpc_test_sqlite_configuration()};
     const auto created = initial_service.handle("project/create", object({{"project", initial_descriptor}}));
     ASSERT_EQ(created.at("state").string(), "open");
-    const auto analyzed = initial_service.handle(
-        "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
-    ASSERT_EQ(analyzed.at("status").string(), "completed") << analyzed.stringify();
+    const auto analyzed = start_analysis_when_idle(
+        initial_service, object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    EXPECT_TRUE(analyzed.at("status").string() == "queued" || analyzed.at("status").string() == "running")
+        << analyzed.stringify();
+    telemetry::SpanCaptureScope repeated_run_history_reads{"event_store.read"};
+    const auto repeated = start_analysis_when_idle(
+        initial_service, object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    EXPECT_NE(repeated.at("taskId").integer(), analyzed.at("taskId").integer());
+    EXPECT_TRUE(repeated_run_history_reads.spans().empty())
+        << "Repeated analysis must use the pinned current project state instead of replaying the event log";
     ASSERT_EQ(initial_service.handle("project/status", object({})).at("project").at("analysisComplete").boolean(),
               true);
     ASSERT_EQ(initial_service.handle("project/close", object({})).at("state").string(), "closed");
@@ -237,6 +244,22 @@ TEST_F(BackendServiceIntegrationTest, ReopeningReadyProjectDoesNotReplayFullAnal
     EXPECT_TRUE(reopened_service.handle("project/status", object({})).at("project").at("analysisComplete").boolean());
     EXPECT_TRUE(full_history_reads.spans().empty())
         << "Reopening an analyzed project must use the recovered SQLite projection and bounded load deltas";
+
+    const auto string_fact_count = [&] {
+        const auto page = reopened_service.handle(
+            "search/global", object({{"query", ""}, {"filter", "strings"}, {"requestId", "reopened-repeat"}}));
+        return page.at("totalCount").integer();
+    };
+    const auto string_facts_before_reopened_run = string_fact_count();
+    telemetry::SpanCaptureScope reopened_run_history_reads{"event_store.read"};
+    const auto repeated_after_reopen = start_analysis_when_idle(
+        reopened_service, object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    EXPECT_NE(repeated_after_reopen.at("taskId").integer(), repeated.at("taskId").integer());
+    EXPECT_TRUE(reopened_run_history_reads.spans().empty())
+        << "A selected analyzer rerun after reopen must use current project state, not replay event history";
+    EXPECT_EQ(string_fact_count(), string_facts_before_reopened_run)
+        << "Repeating the analyzer after reopen must not duplicate persisted string facts";
+    EXPECT_EQ(reopened_service.handle("project/status", object({})).at("analysisStatus").string(), "ready");
     EXPECT_EQ(reopened_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
@@ -2363,7 +2386,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto& function_categories = searchable_functions.at("categoryCounts");
     EXPECT_GT(function_categories.at("internal").integer(), 0) << searchable_functions.stringify();
     EXPECT_EQ(function_categories.at("internal").integer() + function_categories.at("import").integer() +
-                  function_categories.at("export").integer(),
+                  function_categories.at("export").integer() + function_categories.at("undefined").integer(),
               counts.at("function").integer())
         << "Function category counts must partition FunctionSnapshots exactly once";
     ASSERT_FALSE(searchable_functions.at("results").array().empty()) << searchable_functions.stringify();
@@ -4075,6 +4098,10 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
     EXPECT_EQ(task_page.at("queue").string(), "decompilation");
     ASSERT_TRUE(task_page.at("tasks").is_array());
     EXPECT_LE(task_page.at("tasks").array().size(), 2U);
+    const auto explicit_decompilation_page = service().handle(
+        "taskQueue/list", object({{"queue", "decompilation"}, {"limit", std::int64_t{2}}}));
+    EXPECT_EQ(explicit_decompilation_page.at("queue").string(), "decompilation");
+    EXPECT_EQ(explicit_decompilation_page.at("tasks").array().size(), task_page.at("tasks").array().size());
     for (const auto& task : task_page.at("tasks").array()) {
         EXPECT_TRUE(task.find("taskId") != nullptr);
         EXPECT_TRUE(task.find("taskName") != nullptr);
@@ -4365,9 +4392,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
         "source/file/search", object({{"kind", "header"}, {"limit", std::int64_t{100}}}));
     EXPECT_GE(generic_headers.at("files").array().size(), 2U);
 
-    const auto analysis = isolated_service.handle(
-        "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
-    ASSERT_EQ(analysis.at("status").string(), "completed");
+    const auto analysis = start_analysis_when_idle(
+        isolated_service, object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    EXPECT_TRUE(analysis.at("status").string() == "queued" || analysis.at("status").string() == "running");
     ASSERT_EQ(isolated_service.handle("project/status", object({})).at("analysisStatus").string(), "ready");
     auto generation = isolated_service.handle("source/tree/status", object({}));
     // Analysis no longer launches project-wide decompilation implicitly; users opt in after analysis when needed.

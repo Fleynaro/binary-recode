@@ -27,6 +27,10 @@ class AnalyzerJsonlTrace final {
         std::vector<AddressRange> memory_ranges;
         std::vector<AddressRange> external_ranges;
     };
+    struct RangeCursor {
+        std::size_t event_index{};
+        std::size_t range_index{};
+    };
 
 public:
     /// Creates a uniquely named run directory beneath the supplied root and opens its shared invocation stream.
@@ -125,6 +129,7 @@ public:
             oracle_input_events.push_back(project_oracle_address_set_event(event, context));
         }
         const std::uint64_t input_address_count = address_set_cardinality(oracle_input_events);
+        const std::size_t input_range_batch_count = oracle_input_range_batch_count(oracle_input_events);
         write_detail_record("invocation_started", [&](std::ostream& output) {
             output << ",\"analyzer\":";
             write_string(output, analyzer);
@@ -138,7 +143,10 @@ public:
         });
         if (!failure_) {
             write_invocation_start(analyzer, priority, triggers, callback_methods, oracle_input_events, input_address_count,
-                                   artifacts_before, cache_preferred);
+                                   input_range_batch_count, artifacts_before, cache_preferred);
+        }
+        if (!failure_ && input_range_batch_count != 0U) {
+            write_invocation_input_range_batches(analyzer, priority, oracle_input_events);
         }
         if (failure_) {
             active_invocations_.back().detail_stream.close();
@@ -718,30 +726,59 @@ private:
     /// External ranges remain separate because their offsets may overlap PE memory virtual addresses.
     [[nodiscard]] static std::uint64_t address_set_cardinality(
         std::span<const OracleEventProjection> events) {
-        std::vector<AddressRange> memory_ranges;
-        std::vector<AddressRange> external_ranges;
-        for (const OracleEventProjection& event : events) {
-            memory_ranges.insert(memory_ranges.end(), event.memory_ranges.begin(), event.memory_ranges.end());
-            external_ranges.insert(external_ranges.end(), event.external_ranges.begin(), event.external_ranges.end());
-        }
-        merge_address_ranges_in_place(memory_ranges);
-        merge_address_ranges_in_place(external_ranges);
-        const auto ranges_cardinality = [](std::span<const AddressRange> ranges) {
+        const auto ranges_cardinality = [&](auto select_ranges) {
+            const auto later_range = [&](const RangeCursor& left, const RangeCursor& right) {
+                const AddressRange& left_range = select_ranges(events[left.event_index])[left.range_index];
+                const AddressRange& right_range = select_ranges(events[right.event_index])[right.range_index];
+                return std::tie(left_range.start, left_range.end) > std::tie(right_range.start, right_range.end);
+            };
+            std::priority_queue<RangeCursor, std::vector<RangeCursor>, decltype(later_range)> pending{later_range};
+            for (std::size_t event_index{}; event_index < events.size(); ++event_index) {
+                if (!select_ranges(events[event_index]).empty())
+                    pending.push(RangeCursor{event_index, 0U});
+            }
+
             std::uint64_t cardinality{};
-            for (const AddressRange& range : ranges) {
+            std::optional<AddressRange> merged;
+            const auto add_length = [&cardinality](const AddressRange& range) {
                 const Address width = range.end - range.start;
                 const std::uint64_t length = width == std::numeric_limits<Address>::max()
                                                  ? std::numeric_limits<std::uint64_t>::max()
                                                  : static_cast<std::uint64_t>(width) + 1U;
-                if (length > std::numeric_limits<std::uint64_t>::max() - cardinality) {
-                    return std::numeric_limits<std::uint64_t>::max();
+                if (length > std::numeric_limits<std::uint64_t>::max() - cardinality)
+                    cardinality = std::numeric_limits<std::uint64_t>::max();
+                else
+                    cardinality += length;
+            };
+            while (!pending.empty()) {
+                const RangeCursor cursor = pending.top();
+                pending.pop();
+                const auto& ranges = select_ranges(events[cursor.event_index]);
+                const AddressRange& range = ranges[cursor.range_index];
+                if (!merged) {
+                    merged = range;
+                } else {
+                    const bool touches = range.start <= merged->end ||
+                                         (merged->end != std::numeric_limits<Address>::max() &&
+                                          range.start == merged->end + 1U);
+                    if (touches) {
+                        merged->end = std::max(merged->end, range.end);
+                    } else {
+                        add_length(*merged);
+                        merged = range;
+                    }
                 }
-                cardinality += length;
+                if (cursor.range_index + 1U < ranges.size())
+                    pending.push(RangeCursor{cursor.event_index, cursor.range_index + 1U});
             }
+            if (merged)
+                add_length(*merged);
             return cardinality;
         };
-        std::uint64_t cardinality = ranges_cardinality(memory_ranges);
-        const std::uint64_t external_cardinality = ranges_cardinality(external_ranges);
+        const std::uint64_t cardinality = ranges_cardinality(
+            [](const OracleEventProjection& event) -> const std::vector<AddressRange>& { return event.memory_ranges; });
+        const std::uint64_t external_cardinality = ranges_cardinality(
+            [](const OracleEventProjection& event) -> const std::vector<AddressRange>& { return event.external_ranges; });
         if (external_cardinality > std::numeric_limits<std::uint64_t>::max() - cardinality) {
             return std::numeric_limits<std::uint64_t>::max();
         }
@@ -791,6 +828,82 @@ private:
             output << "]}";
         }
         output.put(']');
+    }
+
+    /// Keeps one JSONL input-address record below a bounded range count, even when an analyzer receives a huge set.
+    static constexpr std::size_t input_range_batch_limit{256U};
+
+    /// Counts bounded input range records needed to preserve large invocation inputs without one enormous JSON row.
+    [[nodiscard]] static std::size_t oracle_input_range_batch_count(
+        std::span<const OracleEventProjection> events) noexcept {
+        std::size_t total_ranges{};
+        for (const OracleEventProjection& event : events) {
+            const std::size_t event_ranges = event.external_ranges.size() + event.memory_ranges.size();
+            if (event_ranges > std::numeric_limits<std::size_t>::max() - total_ranges)
+                return std::numeric_limits<std::size_t>::max();
+            total_ranges += event_ranges;
+        }
+        if (total_ranges <= input_range_batch_limit)
+            return 0U;
+
+        std::size_t batches{};
+        for (const OracleEventProjection& event : events) {
+            const std::size_t event_ranges = event.external_ranges.size() + event.memory_ranges.size();
+            const std::size_t event_batches = event_ranges / input_range_batch_limit +
+                                              (event_ranges % input_range_batch_limit != 0U ? 1U : 0U);
+            if (event_batches > std::numeric_limits<std::size_t>::max() - batches)
+                return std::numeric_limits<std::size_t>::max();
+            batches += event_batches;
+        }
+        return batches;
+    }
+
+    /// Writes oversized callback inputs as bounded complete JSONL records so a crash can truncate only one small row.
+    void write_invocation_input_range_batches(std::string_view analyzer, std::int32_t priority,
+                                              std::span<const OracleEventProjection> events) noexcept {
+        for (std::size_t event_index{}; event_index < events.size() && !failure_; ++event_index) {
+            const OracleEventProjection& projection = events[event_index];
+            const AnalysisEvent& event = *projection.source;
+            const std::size_t event_range_count = projection.external_ranges.size() + projection.memory_ranges.size();
+            for (std::size_t range_offset{}; range_offset < event_range_count && !failure_;
+                 range_offset += input_range_batch_limit) {
+                const std::size_t range_count = std::min(input_range_batch_limit, event_range_count - range_offset);
+                const auto range_at = [&](std::size_t index) -> const AddressRange& {
+                    return index < projection.external_ranges.size()
+                               ? projection.external_ranges[index]
+                               : projection.memory_ranges[index - projection.external_ranges.size()];
+                };
+                write_invocation_row([&](std::ostream& output) {
+                    output << ",\"record_type\":\"analyzer_invocation_input_range_batch\",\"analyzer\":";
+                    write_string(output, analyzer);
+                    output << ",\"priority\":" << priority << ",\"event_index\":" << event_index
+                           << ",\"event_kind\":";
+                    write_string(output, event_kind_name(event.kind));
+                    output << ",\"sequence\":" << event.sequence << ",\"last_sequence\":" << event.sequence
+                           << ",\"source_event_count\":1,\"range_offset\":" << range_offset
+                           << ",\"addresses\":";
+                    output.put('[');
+                    for (std::size_t index{}; index < range_count; ++index) {
+                        if (index != 0U)
+                            output.put(',');
+                        write_address(output, range_at(range_offset + index).start);
+                    }
+                    output << "],\"memory_ranges\":";
+                    output.put('[');
+                    for (std::size_t index{}; index < range_count; ++index) {
+                        if (index != 0U)
+                            output.put(',');
+                        const AddressRange& range = range_at(range_offset + index);
+                        output << "{\"start\":";
+                        write_address(output, range.start);
+                        output << ",\"end\":";
+                        write_address(output, range.end);
+                        output.put('}');
+                    }
+                    output.put(']');
+                }, true);
+            }
+        }
     }
 
     struct ActiveInvocation {
@@ -1122,6 +1235,7 @@ private:
                                 std::span<const std::string_view> callback_methods,
                                 std::span<const OracleEventProjection> input_events,
                                 std::uint64_t input_address_count,
+                                std::size_t input_range_batch_count,
                                 std::span<const AnalyzerTraceArtifactCount> artifacts_before,
                                 bool cache_preferred) noexcept {
         write_invocation_row([&](std::ostream& output) {
@@ -1140,7 +1254,14 @@ private:
                    << ",\"detail_file\":";
             write_string(output, active_invocations_.back().detail_name);
             output << ",\"input_address_count\":" << input_address_count << ",\"input_events\":";
-            write_oracle_event_array(output, input_events, priority);
+            if (input_range_batch_count == 0U) {
+                write_oracle_event_array(output, input_events, priority);
+            } else {
+                // The exact large input follows in bounded analyzer_invocation_input_range_batch rows.
+                output.put('[');
+                output.put(']');
+            }
+            output << ",\"input_range_batch_count\":" << input_range_batch_count;
             output << ",\"artifacts_before\":";
             write_counts(output, artifacts_before);
         });
@@ -1178,7 +1299,7 @@ private:
     }
 
     template <typename Writer>
-    void write_invocation_row(Writer&& writer) noexcept {
+    void write_invocation_row(Writer&& writer, bool flush_after = false) noexcept {
         if (failure_ || !invocation_stream_.is_open()) {
             return;
         }
@@ -1189,6 +1310,8 @@ private:
             output << ",\"invocation_id\":" << active_invocations_.back().id;
             writer(output);
             output << "}\n";
+            if (flush_after)
+                output.flush();
             if (!output) {
                 fail("Failed while writing the analyzer invocation stream.");
             }

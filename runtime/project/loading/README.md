@@ -42,6 +42,23 @@ for scopes omitted by the completed load. Function snapshots are committed in
 batches of at most 128 events. The returned `LoadSummary` keeps the preferred
 PE image base and optional entry-function identity unchanged.
 
+When a Ghidra-imported project is reopened, the loader checks each PE region
+through the projection's indexed `memory_region_at` query. An exact existing
+mapping is reused when its mapping metadata and content digest match. When GZF represented one PE section as
+adjacent imported fragments, the loader walks the bounded section range and
+compares those object-backed bytes with the PE image in chunks of at most 64
+KiB; it reuses a complete matching cover without publishing a broader
+overlapping PE row. If an exact imported header region lacks only the loader's
+header flag, the loader appends a content-versioned memory snapshot under its
+existing entity ID and updates the same projection row. The payload-derived
+idempotency key permits the changed fact while keeping retries stable. New PE
+memory objects are written only when a new mapping event is needed. Reuse and
+header-upgrade counts are recorded on the load span. Conflicting bytes,
+permissions, incomplete coverage, and partial overlaps remain errors.
+Focused regression coverage is in
+[`runtime/tests/event_projection_runtime_tests.cppm`](../../tests/event_projection_runtime_tests.cppm)
+and [`runtime/tests/project_model_runtime_tests.cppm`](../../tests/project_model_runtime_tests.cppm).
+
 ## Dependencies and validation
 
 The module depends on core project values, the runtime worker/projection/telemetry

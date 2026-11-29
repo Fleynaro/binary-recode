@@ -414,7 +414,8 @@ public:
         const auto namespace_components =
             recode::core::generated_source_namespace_path(function.namespace_name);
         auto path = recode::core::generated_source_namespaced_relative_path(
-            "functions", namespace_components, suffix, namespace_identity);
+            function.undefined ? "functions/undefined" : "functions", namespace_components, suffix,
+            namespace_identity);
         if (extension != ".cpp")
             path.replace_extension(extension);
         return path;

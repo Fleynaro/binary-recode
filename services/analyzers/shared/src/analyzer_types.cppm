@@ -6,6 +6,7 @@ export module analyzer_types;
 import std;
 export import pe_loader;
 export import sleigh_runtime;
+export import recode.core.contracts.project_query;
 
 // This module is the native value-model boundary for the analyzer pipeline.
 // The types preserve the observable contracts of Ghidra's Program, Listing,
@@ -257,6 +258,134 @@ enum class ReferenceKind : std::uint8_t {
     indirection,
 };
 
+/// One persisted instruction boundary needed by the undefined-function coverage pass.
+struct ProjectCoverageInstruction final {
+    /// RAM address of the instruction start.
+    Address address{};
+    /// Exact number of bytes occupied by the instruction.
+    std::uint32_t length{};
+    /// Whether the decoded instruction's control-flow kind is a direct or computed call.
+    bool call_flow{};
+    /// Exact instruction fallthrough address when the decoder reports a fallthrough path.
+    std::optional<Address> fallthrough;
+};
+
+/// One bounded keyset page from the persisted Listing used by coverage reconciliation.
+struct ProjectCoverageInstructionPage final {
+    /// Instruction starts returned in ascending address order, capped at 512 rows.
+    std::vector<ProjectCoverageInstruction> instructions;
+    /// Exclusive cursor for the next page, absent when the RAM instruction stream is complete.
+    std::optional<Address> next_cursor;
+};
+
+/// Receives one bounded ascending batch from a persisted Listing scan.
+using ProjectCoverageInstructionBatchVisitor =
+    std::function<std::expected<void, std::string>(std::span<const ProjectCoverageInstruction>)>;
+
+/// Receives one bounded batch of complete persisted Listing records.
+using ProjectListingRecordBatchVisitor = std::function<std::expected<void, std::string>(
+    std::span<const recode::core::contracts::ListingQueryRecord>)>;
+
+/// Reads one bounded set-oriented page of outgoing references for a Listing instruction batch.
+using ProjectOutgoingReferencePageReader = std::function<std::expected<
+    std::vector<recode::core::ReferencePage>, std::string>(
+    std::span<const recode::core::Address>, std::size_t, std::size_t)>;
+
+/// Reads one bounded set-oriented page of incoming references for a Listing target batch.
+using ProjectIncomingReferencePageReader = std::function<std::expected<
+    std::vector<recode::core::ReferencePage>, std::string>(
+    std::span<const recode::core::Address>, std::size_t, std::size_t)>;
+
+/// One persisted reference associated with an instruction in the same bounded Listing batch.
+struct ProjectInstructionReference final {
+    /// Index into the instruction batch that owns this outgoing edge.
+    std::size_t instruction_index{};
+    /// Persisted source-target relation from the pinned project revision.
+    recode::core::Reference reference;
+};
+
+/// Receives one short-lived Listing batch and its bounded outgoing-reference page.
+using ProjectInstructionReferenceBatchVisitor = std::function<std::expected<void, std::string>(
+    std::span<const ProjectCoverageInstruction>, std::span<const ProjectInstructionReference>)>;
+
+/// Receives one short-lived bounded page of persisted FunctionSnapshots.
+using ProjectFunctionSnapshotBatchVisitor =
+    std::function<std::expected<void, std::string>(std::span<const recode::core::FunctionSnapshot>)>;
+
+/// Reads one bounded keyset page of persisted functions after an optional stable function cursor.
+using ProjectFunctionSnapshotPageReader = std::function<std::expected<
+    recode::core::contracts::ProjectModelFunctionCursorPage, std::string>(
+    std::optional<recode::core::contracts::ProjectModelFunctionCursor>, std::size_t)>;
+
+/// Receives one short-lived bounded page of references sourced from current project memory ranges.
+using ProjectMemoryReferenceBatchVisitor =
+    std::function<std::expected<void, std::string>(std::span<const recode::core::Reference>)>;
+
+/// Receives one short-lived page of persisted selected data objects from a single address range.
+using ProjectDataObjectBatchVisitor =
+    std::function<std::expected<void, std::string>(std::span<const recode::core::DataObject>)>;
+
+/// Reads one bounded page of selected data-object roots from an inclusive address range.
+using ProjectDataObjectRangePageReader = std::function<std::expected<
+    recode::core::contracts::ProjectModelDataObjectRangePage, std::string>(
+    recode::core::AddressRange, std::optional<recode::core::Address>, std::size_t)>;
+
+/// Resolves the selected data objects covering a bounded set of addresses.
+using ProjectDataObjectCoveringAddressReader = std::function<std::expected<
+    std::vector<recode::core::DataObject>, std::string>(std::span<const recode::core::Address>)>;
+
+/// Optional bounded project-model readers used when the legacy PE context does not contain persisted rows.
+///
+/// The runtime supplies bounded Listing, owner, reference, and function-entry callbacks so analyzers can consult prior
+/// project facts without cloning project-sized instruction, reference, or function sets into the PE context.
+struct ProjectModelReadSource final {
+    /// Revision-pinned canonical project view shared with this analysis run.
+    ///
+    /// Legacy analyzers may use its bounded cursor, batch, and exact-address APIs to read persisted facts without
+    /// cloning project-sized collections into the mutable compatibility context. The runtime must keep this query at
+    /// the same revision as the `AnalysisSnapshot` for the complete lifetime of the context.
+    std::shared_ptr<const recode::core::contracts::IProjectQuery> query;
+    /// Executable RAM extents retained from the bounded mapped-memory region catalog.
+    std::vector<AddressRange> executable_ranges;
+    /// Reads one keyset page after an optional exclusive address cursor.
+    std::function<std::expected<ProjectCoverageInstructionPage, std::string>(std::optional<Address>, std::size_t)>
+        instruction_page;
+    /// Streams the persisted Listing in ascending batches of at most 512 rows, loading each scope once.
+    std::function<std::expected<void, std::string>(const ProjectCoverageInstructionBatchVisitor&)>
+        visit_instruction_batches;
+    /// Streams complete persisted Listing records in ascending batches without converting or copying their payloads.
+    std::function<std::expected<void, std::string>(const ProjectListingRecordBatchVisitor&)>
+        visit_listing_record_batches;
+    /// Reads pinned outgoing-reference pages for one bounded batch of instruction source addresses.
+    ProjectOutgoingReferencePageReader references_from_pages;
+    /// Reads pinned incoming-reference pages for one bounded batch of Listing target addresses.
+    ProjectIncomingReferencePageReader references_to_pages;
+    /// Reads bounded globally ordered function snapshots without hydrating the context's function map.
+    ProjectFunctionSnapshotPageReader function_page;
+    /// Reads persisted selected data-object roots through the address-indexed keyset query.
+    ProjectDataObjectRangePageReader data_object_range_page;
+    /// Resolves selected data roots covering one bounded address batch, including roots before a range start.
+    ProjectDataObjectCoveringAddressReader data_objects_covering_addresses;
+    /// Streams persisted references sourced from the project's merged memory-region ranges.
+    std::function<std::expected<void, std::string>(const ProjectMemoryReferenceBatchVisitor&)>
+        visit_memory_reference_batches;
+    /// Resolves exact persisted Listing instruction flags for a bounded batch of RAM addresses.
+    std::function<std::expected<std::vector<std::uint8_t>, std::string>(std::span<const Address>)>
+        has_listing_instruction;
+    /// Streams project Listing instructions joined with bounded outgoing-reference pages for each source.
+    std::function<std::expected<void, std::string>(const ProjectInstructionReferenceBatchVisitor&)>
+        visit_instruction_reference_batches;
+    /// Returns one byte flag per address indicating whether a persisted function body owns that address.
+    std::function<std::expected<std::vector<std::uint8_t>, std::string>(std::span<const Address>)>
+        has_function_owner;
+    /// Returns one byte flag per entry indicating whether a persisted function starts at that exact address.
+    std::function<std::expected<std::vector<std::uint8_t>, std::string>(std::span<const Address>)>
+        has_function_entry;
+    /// Returns a byte flag per target indicating at least one persisted indirect-flow or code-pointer reference.
+    std::function<std::expected<std::vector<std::uint8_t>, std::string>(std::span<const Address>)>
+        has_inferred_reference;
+};
+
 /// Distinguishes the memory access modes exposed by Ghidra's ReferenceType predicates.
 enum class ReferenceAccess : std::uint8_t {
     /// The producer did not preserve the access direction for this relation.
@@ -355,6 +484,35 @@ struct InstructionRecord {
     std::uint8_t reference_code_callback_generation{};
 };
 
+/// Short-lived view of one persisted instruction or same-run instruction in a merged Listing stream.
+///
+/// Exactly one record pointer is non-null. The persisted pointer is valid only during the batch visitor callback and
+/// points into the pinned query page; the local pointer refers to the stable node in AnalysisContext's instruction
+/// map. Equal addresses prefer the current-run local instruction because that is the candidate state being analyzed.
+struct ProjectListingInstructionView final {
+    /// RAM address shared by the persisted and compatibility-context Listing models.
+    Address address{};
+    /// Complete immutable canonical instruction, or null when this view uses the local run overlay.
+    const recode::core::Instruction* persisted{};
+    /// Mutable-context instruction record, or null when this view uses the pinned project row.
+    const InstructionRecord* local{};
+
+    /// Returns the byte length from the active instruction representation.
+    [[nodiscard]] std::size_t length() const noexcept {
+        if (local != nullptr)
+            return local->instruction.length;
+        return persisted != nullptr ? persisted->length : 0U;
+    }
+};
+
+/// Receives one short-lived bounded batch from the merged persisted and local Listing.
+using ProjectListingInstructionViewBatchVisitor = std::function<std::expected<void, std::string>(
+    std::span<const ProjectListingInstructionView>)>;
+
+/// Receives one full-instruction batch with one bounded outgoing-reference page per source.
+using ProjectListingInstructionReferenceBatchVisitor = std::function<std::expected<void, std::string>(
+    std::span<const ProjectListingInstructionView>, std::span<const ProjectInstructionReference>, std::size_t, bool)>;
+
 /// Represents one non-overlapping CFG block view of a function body.
 struct BasicBlock {
     Address start{};
@@ -434,6 +592,10 @@ struct Function {
     bool parameter_id_attempted{};
     /// Namespace path associated with the primary function label, kept separate for scoped decompiler symbols.
     std::string namespace_name;
+    /// Low-confidence origin assigned by analyzers that materialize inferred or residual coverage functions.
+    std::string analysis_provenance;
+    /// Marks a low-confidence function created by undefined-function coverage reconciliation.
+    bool undefined{};
 };
 
 /// Retains one discovered function interpretation before the legacy selected map trims overlapping body ranges.
@@ -765,6 +927,8 @@ struct AnalysisOptions {
     bool windows_pe_x86_propagate_external_parameters{true};
     bool windows_resource_reference{true};
     bool x86_constant_reference{true};
+    /// Creates low-confidence owners for decoded executable instructions left outside every function body.
+    bool undefined_function_coverage{};
     std::uint32_t aggressive_minimum_functions{20};
     std::uint32_t ascii_minimum_length{5};
     std::uint32_t ascii_alignment{1};
@@ -1002,6 +1166,8 @@ enum class AnalysisProgressPhase : std::uint8_t {
     running,
     /// Analyzer dispatch ended and the adapter is collecting or publishing its results.
     finalizing,
+    /// All selected analyzers and post-analysis publication work completed successfully.
+    completed,
     /// The enclosing analysis operation ended with a validation, analyzer, or publication error.
     failed
 };

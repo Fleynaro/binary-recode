@@ -73,6 +73,10 @@ public:
     resolve_global_symbol_identities(
         const SourceMaterializationGlobalSymbolIdentityResolutionRequest& request) const = 0;
 
+    /// Resolves one synthetic or stale global identity using bounded runtime lookups and service-owned selection rules.
+    [[nodiscard]] virtual Result<std::string> resolve_global_symbol_identity(
+        const SourceMaterializationGlobalCanonicalIdentityRequest& request) const = 0;
+
     /// Applies the shared name/type overlay precedence for one canonical global and its alias identities.
     [[nodiscard]] virtual Result<void>
     apply_global_symbol_overlay(const SourceMaterializationGlobalSymbolOverlayRequest& request) const = 0;

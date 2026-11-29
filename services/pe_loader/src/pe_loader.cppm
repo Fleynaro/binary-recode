@@ -248,6 +248,85 @@ struct MemoryError {
     std::string message;
 };
 
+/// Owns a provider-backed byte window or borrows one from a loaded image.
+///
+/// PE files keep the current zero-copy behavior. Project-backed images return an owned bounded buffer so callers can
+/// retain the window safely without holding a lock on SQLite or invalidating another concurrent read.
+class MemoryWindow final {
+public:
+    /// Constructs an empty borrowed window.
+    MemoryWindow() = default;
+
+    /// Borrows bytes from a `LoadedPeImage` mapped buffer.
+    /// @param bytes Immutable view whose owner outlives this window.
+    explicit MemoryWindow(std::span<const Byte> bytes) : storage_{bytes} {}
+
+    /// Takes ownership of bytes read from an external memory provider.
+    /// @param bytes Complete bounded byte window returned by the provider.
+    explicit MemoryWindow(std::vector<Byte> bytes) : storage_{std::move(bytes)} {}
+
+    /// Returns the immutable byte view represented by this window.
+    [[nodiscard]] std::span<const Byte> span() const noexcept {
+        if (const auto* borrowed = std::get_if<std::span<const Byte>>(&storage_))
+            return *borrowed;
+        return std::get<std::vector<Byte>>(storage_);
+    }
+
+    /// Returns the first byte, or null for an empty window.
+    [[nodiscard]] const Byte* data() const noexcept {
+        return span().data();
+    }
+
+    /// Returns the number of available bytes.
+    [[nodiscard]] std::size_t size() const noexcept {
+        return span().size();
+    }
+
+    /// Reports whether the window contains no bytes.
+    [[nodiscard]] bool empty() const noexcept {
+        return span().empty();
+    }
+
+    /// Returns the first byte iterator.
+    [[nodiscard]] auto begin() const noexcept {
+        return span().begin();
+    }
+
+    /// Returns the end byte iterator.
+    [[nodiscard]] auto end() const noexcept {
+        return span().end();
+    }
+
+    /// Returns the first `count` bytes as a view into this window.
+    [[nodiscard]] std::span<const Byte> first(std::size_t count) const noexcept {
+        return span().first(count);
+    }
+
+    /// Returns the last `count` bytes as a view into this window.
+    [[nodiscard]] std::span<const Byte> last(std::size_t count) const noexcept {
+        return span().last(count);
+    }
+
+    /// Returns a subwindow view into this window.
+    [[nodiscard]] std::span<const Byte> subspan(std::size_t offset, std::size_t count = std::dynamic_extent) const noexcept {
+        return span().subspan(offset, count);
+    }
+
+    /// Returns the byte at the requested index.
+    [[nodiscard]] const Byte& operator[](std::size_t index) const noexcept {
+        return span()[index];
+    }
+
+    /// Allows existing span-based analyzer helpers to consume the window without copying.
+    [[nodiscard]] operator std::span<const Byte>() const noexcept {
+        return span();
+    }
+
+private:
+    /// Borrowed image view or owned provider response, selected by the active alternative.
+    std::variant<std::span<const Byte>, std::vector<Byte>> storage_;
+};
+
 /// Logs a failed checked memory read using only an error category, address, and bounded size bucket.
 /// @param source Stable operation name that identifies the caller without including request content.
 /// @param error Structured failure details; the diagnostic message is intentionally excluded.
@@ -1137,6 +1216,9 @@ struct LoadOptions {
 /// type describes imports and relocations but does not resolve or apply them.
 class LoadedPeImage {
 public:
+    /// Reads a complete memory range from an authoritative external mapped-memory source.
+    using MemoryReadHandler = std::function<std::expected<std::vector<Byte>, MemoryError>(Va, std::uint64_t)>;
+
     /// Holds every input byte, decoded header, parsed directory, and mapping behind immutable public accessors.
     /// The parser builds this aggregate before transferring it into an image, so callers never observe a partially
     /// initialized storage object; nested views returned by the image remain valid only while that image is alive.
@@ -1169,6 +1251,8 @@ public:
         std::vector<std::size_t> memory_region_indices_by_start;
         /// Zero-initialized image-sized buffer with headers and file-backed section bytes copied into their RVAs.
         std::vector<Byte> mapped_image;
+        /// Optional immutable project-memory source used instead of `mapped_image` by analyzer reads.
+        MemoryReadHandler memory_read_handler;
         /// Parsed ordinary imports with source lookup slots and destination IAT slots.
         std::vector<ImportDescriptor> imports;
         /// Raw entries from the standalone import-address-table directory.
@@ -1290,6 +1374,47 @@ public:
     /// Returns section/header memory ranges created by image mapping.
     [[nodiscard]] const std::vector<MemoryRegion>& memory_regions() const noexcept {
         return storage_->memory_regions;
+    }
+
+    /// Binds an external mapped-memory source and optionally releases the parser's duplicate image byte buffer.
+    /// @param handler Checked reader whose address view matches this image's preferred virtual addresses.
+    /// @param release_mapped_image True to discard the loader's copy after parsing; metadata and raw-file bytes remain.
+    void set_memory_read_handler(MemoryReadHandler handler, bool release_mapped_image = false) {
+        storage_->memory_read_handler = std::move(handler);
+        if (release_mapped_image)
+            std::vector<Byte>{}.swap(storage_->mapped_image);
+    }
+
+    /// Replaces the PE parser's mapped-region catalog with a validated project snapshot.
+    /// @param regions Project memory ranges in preferred virtual-address space.
+    /// @return Success when every non-empty range is representable and the ranges do not overlap.
+    /// @remarks This is intended for analyzer contexts whose bytes come from a project memory provider. PE headers,
+    /// sections, and directories remain available as file-format metadata, while mapped/executable checks follow the
+    /// persisted project model.
+    [[nodiscard]] std::expected<void, std::string>
+    set_memory_region_catalog(std::vector<MemoryRegion> regions) {
+        std::ranges::sort(regions, {}, &MemoryRegion::start);
+        for (std::size_t index{}; index < regions.size(); ++index) {
+            const MemoryRegion& region = regions[index];
+            if (region.size == 0U || region.size - 1U > std::numeric_limits<Va>::max() - region.start)
+                return std::unexpected(std::string{"Project memory region is empty or overflows its address space"});
+            if (index != 0U) {
+                const MemoryRegion& previous = regions[index - 1U];
+                const Va previous_end = previous.start + (previous.size - 1U);
+                if (region.start <= previous_end)
+                    return std::unexpected(std::string{"Project memory-region catalog contains overlapping ranges"});
+            }
+        }
+        storage_->memory_regions = std::move(regions);
+        storage_->memory_region_indices_by_start.resize(storage_->memory_regions.size());
+        std::iota(storage_->memory_region_indices_by_start.begin(), storage_->memory_region_indices_by_start.end(),
+                  std::size_t{});
+        return {};
+    }
+
+    /// Reports whether mapped-memory reads currently use an external authoritative provider.
+    [[nodiscard]] bool has_memory_read_handler() const noexcept {
+        return static_cast<bool>(storage_->memory_read_handler);
     }
 
     /// Returns parsed import descriptors, or an empty vector when absent.
@@ -1558,21 +1683,45 @@ public:
     /// @param address First preferred VA to read; it must begin inside one mapped region.
     /// @param maximum_size Upper bound for the returned window; the region tail may make the result shorter.
     /// @param require_executable True when the owning region must carry execute permission.
-    /// @return A read-only span of at most `maximum_size` bytes, including zero-filled tails, or a checked failure.
-    /// @remarks The span borrows this image's storage and is invalidated when the image is moved or destroyed. Short
-    /// windows allow instruction decoders to read up to a region boundary without a second region lookup or a copy.
+    /// @return A read-only window of at most `maximum_size` bytes, including zero-filled tails, or a checked failure.
+    /// @remarks PE-backed windows borrow image storage; externally provided windows own their bounded bytes. Short
+    /// windows allow instruction decoders to read up to a region boundary without an unbounded project-wide copy.
     /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-image, gap, or denied
     /// ranges.
-    [[nodiscard]] std::expected<std::span<const Byte>, MemoryError>
+    [[nodiscard]] std::expected<MemoryWindow, MemoryError>
     read_memory_window(Va address, std::uint64_t maximum_size, bool require_executable = false) const {
         const auto reject = [&](MemoryErrorCode code, std::string message)
-            -> std::expected<std::span<const Byte>, MemoryError> {
+            -> std::expected<MemoryWindow, MemoryError> {
             MemoryError error{code, address, maximum_size, std::move(message)};
             log_memory_failure("read_memory_window", error);
             return std::unexpected(std::move(error));
         };
         if (maximum_size > std::numeric_limits<std::size_t>::max()) {
             return reject(MemoryErrorCode::overflow, "Requested memory range is too large");
+        }
+        if (storage_->memory_read_handler) {
+            const auto region_index = memory_region_index_at(address);
+            if (!region_index)
+                return reject(MemoryErrorCode::unmapped, "Requested address is outside project memory regions");
+            const MemoryRegion& region = storage_->memory_regions[*region_index];
+            const std::uint64_t offset = address - region.start;
+            if (offset >= region.size)
+                return reject(MemoryErrorCode::unmapped, "Requested address is at the end of a project memory region");
+            if (require_executable && !region.executable)
+                return reject(MemoryErrorCode::unmapped, "Requested project memory region is not executable");
+            const auto window_size = static_cast<std::size_t>(
+                std::min<std::uint64_t>(maximum_size, region.size - offset));
+            if (window_size == 0U)
+                return reject(MemoryErrorCode::unmapped, "Requested project memory range has no readable bytes");
+            auto bytes = storage_->memory_read_handler(address, window_size);
+            if (!bytes) {
+                log_memory_failure("read_memory_window", bytes.error());
+                return std::unexpected(bytes.error());
+            }
+            if (bytes->size() != window_size)
+                return reject(MemoryErrorCode::unmapped,
+                              "Project memory provider returned an incomplete byte window");
+            return MemoryWindow{std::move(*bytes)};
         }
         const auto rva = va_to_rva(address);
         if (!rva) {
@@ -1593,7 +1742,22 @@ public:
                 if (window_size == 0U) {
                     return reject(MemoryErrorCode::unmapped, "Requested memory region has no readable bytes");
                 }
-                return std::span<const Byte>{storage_->mapped_image}.subspan(static_cast<std::size_t>(*rva), window_size);
+                if (storage_->memory_read_handler) {
+                    auto bytes = storage_->memory_read_handler(address, window_size);
+                    if (!bytes) {
+                        log_memory_failure("read_memory_window", bytes.error());
+                        return std::unexpected(bytes.error());
+                    }
+                    if (bytes->size() != window_size)
+                        return reject(MemoryErrorCode::unmapped,
+                                      "External memory provider returned an incomplete byte window");
+                    return MemoryWindow{std::move(*bytes)};
+                }
+                if (static_cast<std::size_t>(*rva) > storage_->mapped_image.size() ||
+                    window_size > storage_->mapped_image.size() - static_cast<std::size_t>(*rva))
+                    return reject(MemoryErrorCode::unmapped, "Loaded image byte storage is unavailable");
+                return MemoryWindow{std::span<const Byte>{storage_->mapped_image}.subspan(
+                    static_cast<std::size_t>(*rva), window_size)};
             }
         }
         return reject(MemoryErrorCode::unmapped, "Requested range crosses an unmapped image gap");
@@ -1616,6 +1780,24 @@ public:
         if (size > std::numeric_limits<std::size_t>::max()) {
             return reject(MemoryErrorCode::overflow, "Requested memory range is too large");
         }
+        if (storage_->memory_read_handler) {
+            const auto region_index = memory_region_index_at(address);
+            if (!region_index)
+                return reject(MemoryErrorCode::unmapped, "Requested address is outside project memory regions");
+            const MemoryRegion& region = storage_->memory_regions[*region_index];
+            const std::uint64_t offset = address - region.start;
+            if (offset > region.size || size > region.size - offset)
+                return reject(MemoryErrorCode::unmapped,
+                              "Requested project memory range crosses a mapped-region boundary");
+            auto bytes = storage_->memory_read_handler(address, size);
+            if (!bytes) {
+                log_memory_failure("read_memory", bytes.error());
+                return std::unexpected(bytes.error());
+            }
+            if (bytes->size() != size)
+                return reject(MemoryErrorCode::unmapped, "Project memory provider returned an incomplete byte range");
+            return std::move(*bytes);
+        }
         auto rva = va_to_rva(address);
         if (!rva || size > storage_->optional.size_of_image - *rva) {
             return reject(MemoryErrorCode::outside_image, "Requested memory range is outside SizeOfImage");
@@ -1625,7 +1807,21 @@ public:
             const auto& region = storage_->memory_regions[*region_index];
             const auto delta = address - region.start;
             if (delta <= region.size && size <= region.size - delta) {
+                if (storage_->memory_read_handler) {
+                    auto bytes = storage_->memory_read_handler(address, size);
+                    if (!bytes) {
+                        log_memory_failure("read_memory", bytes.error());
+                        return std::unexpected(bytes.error());
+                    }
+                    if (bytes->size() != size)
+                        return reject(MemoryErrorCode::unmapped,
+                                      "External memory provider returned an incomplete byte range");
+                    return std::move(*bytes);
+                }
                 const auto image_offset = static_cast<std::size_t>(*rva);
+                if (image_offset > storage_->mapped_image.size() ||
+                    size > storage_->mapped_image.size() - image_offset)
+                    return reject(MemoryErrorCode::unmapped, "Loaded image byte storage is unavailable");
                 return std::vector<Byte>(storage_->mapped_image.begin() + image_offset,
                                          storage_->mapped_image.begin() + image_offset +
                                              static_cast<std::size_t>(size));

@@ -2234,6 +2234,47 @@ TEST(ReferenceAnalyzerTest, HonorsCodeAddedEventScope) {
     EXPECT_EQ(added_string->value, "unscoped-reference-target");
 }
 
+/// Verifies a reAnalyzeAll-style full-scope callback reprocesses local Listing sources outside its seed addresses.
+TEST(ReferenceAnalyzerTest, ReprocessesCandidatesForSyntheticFullScopeEvent) {
+    auto context = load_fixture("reference");
+    context.options() = {};
+    context.options().reference = true;
+    context.options().reference_ascii_strings = true;
+    context.options().reference_unicode_strings = false;
+    const auto target = find_reference_fixture_literal(context, "unscoped-reference-target");
+    ASSERT_TRUE(target.has_value());
+    ASSERT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
+    }));
+    const auto executable = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                         [](const pe::MemoryRegion& region) {
+                                             return region.executable && region.size > 2U;
+                                         });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    sleigh_runtime::Instruction instruction;
+    instruction.address = executable->start;
+    instruction.length = 1U;
+    instruction.operands.push_back(
+        sleigh_runtime::Operand{"byte ptr [absolute]", sleigh_runtime::OperandKind::memory, *target});
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    AnalysisEvent full_scope;
+    full_scope.kind = EventKind::code_added;
+    full_scope.addresses = {std::numeric_limits<Address>::max()};
+    full_scope.reanalyze_all_scope = true;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&full_scope, 1U}, cancellation);
+
+    const auto added_string = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
+    });
+    ASSERT_NE(added_string, context.strings().end());
+    EXPECT_EQ(added_string->value, "unscoped-reference-target");
+    EXPECT_EQ(analyzer.descriptor().initial_reanalysis_event, EventKind::code_added);
+}
+
 /// Verifies a string created in an earlier Reference callback remains owned after a later source adds an interior read.
 TEST(ReferenceAnalyzerTest, KeepsStringCreatedBeforeLaterInteriorReadCallback) {
     auto context = load_fixture("reference", "test_reference_table_interior_read.exe");
@@ -2330,6 +2371,181 @@ TEST(ReferenceAnalyzerTest, BatchedCallbackRejectsBaseWithKnownInteriorRead) {
     EXPECT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& candidate) {
         return candidate.address == *string_start;
     })) << "The batch contains the interior edge before Reference evaluates the base candidate";
+}
+
+/// Verifies a Reference string probe consults bounded persisted incoming-reference pages on a repeated run.
+TEST(ReferenceAnalyzerTest, PersistedInteriorReadRejectsStringOnRepeatedRun) {
+    auto context = load_fixture("reference", "test_reference_table_interior_read.exe");
+    context.options() = {};
+    context.options().reference = true;
+    context.options().reference_ascii_strings = true;
+    const auto string_start = find_reference_fixture_literal(context, "reference-table-interior-read!");
+    ASSERT_TRUE(string_start.has_value());
+    const Address persisted_interior = *string_start + 10U;
+
+    auto source = std::make_shared<ProjectModelReadSource>();
+    source->references_to_pages = [persisted_interior](
+                                      std::span<const recode::core::Address> targets, std::size_t offset,
+                                      std::size_t limit)
+        -> std::expected<std::vector<recode::core::ReferencePage>, std::string> {
+        if (offset != 0U || limit != 1U)
+            return std::unexpected(std::string{"unexpected persisted incoming-reference page request"});
+        std::vector<recode::core::ReferencePage> pages(targets.size());
+        for (std::size_t index{}; index < targets.size(); ++index) {
+            auto& page = pages[index];
+            page.offset = offset;
+            if (targets[index].offset != persisted_interior)
+                continue;
+            page.total_count = 1U;
+            recode::core::Reference reference;
+            reference.id = recode::core::EntityId{"persisted-interior-string-read"};
+            reference.source = recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0x1000U};
+            reference.target = targets[index];
+            reference.kind = recode::core::ReferenceKind::data;
+            page.references.push_back(std::move(reference));
+        }
+        return pages;
+    };
+    context.set_project_model_read_source(std::move(source));
+
+    const auto result = probe_referenced_string(context, *string_start);
+
+    EXPECT_EQ(result.encoding, ReferencedStringEncoding::ascii);
+    EXPECT_FALSE(result.added)
+        << "A persisted xref into the string must keep the candidate undefined, as on the original analysis pass";
+    EXPECT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == *string_start;
+    }));
+}
+
+/// Verifies a broad Reference replay decodes candidate instructions from the pinned Listing stream without hydrating
+/// them into the mutable instruction map.
+TEST(ReferenceAnalyzerTest, RepeatedFullRescanReadsPersistedListingSources) {
+    auto source_context = load_reference_pointer_cell_fixture();
+    const auto entry_symbol = std::ranges::find_if(
+        source_context.image().exported_symbols(), [](const auto& symbol) {
+            return symbol.name && *symbol.name == "reference_pointer_entry";
+        });
+    const auto cell_symbol = std::ranges::find_if(
+        source_context.image().exported_symbols(), [](const auto& symbol) {
+            return symbol.name && *symbol.name == "reference_pointer_cell";
+        });
+    ASSERT_NE(entry_symbol, source_context.image().exported_symbols().end());
+    ASSERT_NE(cell_symbol, source_context.image().exported_symbols().end());
+    CancellationToken discovery_cancellation;
+    ASSERT_GT(source_context.disassemble_flow(entry_symbol->address_va, &discovery_cancellation), 0U);
+    const Address expected_target = cell_symbol->address_va;
+    std::optional<Address> discovered_source_address;
+    std::optional<sleigh_runtime::Instruction> persisted_decode;
+    for (const auto& [address, record] : source_context.instructions()) {
+        const auto* outgoing = source_context.reference_indices_from(address);
+        if (outgoing == nullptr)
+            continue;
+        const auto& references = source_context.references();
+        if (!std::ranges::any_of(*outgoing, [&](std::size_t index) {
+                return index < references.size() && references[index].target == expected_target;
+            }))
+            continue;
+        discovered_source_address = address;
+        persisted_decode.emplace(record.instruction);
+        break;
+    }
+    ASSERT_TRUE(discovered_source_address.has_value())
+        << "disassembly must establish the fixture's pointer-cell source edge";
+    ASSERT_TRUE(persisted_decode.has_value());
+    const Address source_address = *discovered_source_address;
+
+    auto context = load_reference_pointer_cell_fixture();
+    context.options() = {};
+    context.options().reference = true;
+    context.options().reference_pointer_references = false;
+    context.options().reference_ascii_strings = false;
+    context.options().reference_unicode_strings = false;
+    EXPECT_FALSE(context.instructions().contains(source_address));
+
+    auto source = std::make_shared<ProjectModelReadSource>();
+    recode::core::contracts::ListingQueryRecord row;
+    row.instruction = recode::core::materialize_decoded_instruction(
+        *persisted_decode, recode::core::Address{recode::core::AddressSpaceId{"ram"}, source_address});
+    row.module_id = "x86-64";
+    source->visit_listing_record_batches = [row](const ProjectListingRecordBatchVisitor& visitor)
+        -> std::expected<void, std::string> {
+        return visitor(std::span<const recode::core::contracts::ListingQueryRecord>{&row, 1U});
+    };
+    context.set_project_model_read_source(std::move(source));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(source_address))
+        << "persisted source decoding must stay in the bounded transient Listing batch";
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == source_address && reference.target == expected_target;
+    })) << "full replay must recreate the source edge from the persisted instruction";
+}
+
+/// Verifies Reference replays an outgoing edge available only from the persisted project query.
+TEST(ReferenceAnalyzerTest, RepeatedFullRescanReplaysPersistedOutgoingReferences) {
+    auto context = load_fixture("reference", "test_reference_found_code_bookmark.exe");
+    const auto entry = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name && *symbol.name == "reference_found_code_entry";
+    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+    const Address source_address = entry->address_va;
+    const Address target = source_address + 8U;
+    ASSERT_TRUE(context.image().find_memory_region(target));
+
+    context.options() = {};
+    context.options().create_analysis_bookmarks = true;
+    context.options().reference = true;
+    context.options().seed_provider_functions = false;
+    EXPECT_TRUE(context.instructions().empty());
+
+    auto decoded = context.decode(source_address);
+    ASSERT_TRUE(decoded);
+    recode::core::contracts::ListingQueryRecord row;
+    row.instruction = recode::core::materialize_decoded_instruction(
+        *decoded, recode::core::Address{recode::core::AddressSpaceId{"ram"}, source_address});
+    row.module_id = "x86-64";
+
+    auto source = std::make_shared<ProjectModelReadSource>();
+    source->visit_listing_record_batches = [row](const ProjectListingRecordBatchVisitor& visitor)
+        -> std::expected<void, std::string> {
+        return visitor(std::span<const recode::core::contracts::ListingQueryRecord>{&row, 1U});
+    };
+    source->references_from_pages = [source_address, target](
+                                        std::span<const recode::core::Address> sources, std::size_t offset,
+                                        std::size_t limit)
+        -> std::expected<std::vector<recode::core::ReferencePage>, std::string> {
+        if (offset != 0U || limit != 16U || sources.size() != 1U ||
+            sources.front() != recode::core::Address{recode::core::AddressSpaceId{"ram"}, source_address})
+            return std::unexpected(std::string{"unexpected persisted outgoing-reference query"});
+        recode::core::ReferencePage page;
+        page.offset = offset;
+        page.total_count = 1U;
+        recode::core::Reference reference;
+        reference.id = recode::core::EntityId{"persisted-reference-to-unowned-code"};
+        reference.source = sources.front();
+        reference.target = recode::core::Address{recode::core::AddressSpaceId{"ram"}, target};
+        reference.kind = recode::core::ReferenceKind::data;
+        reference.access = recode::core::ReferenceAccess::unspecified;
+        page.references.push_back(std::move(reference));
+        return std::vector<recode::core::ReferencePage>{std::move(page)};
+    };
+    context.set_project_model_read_source(std::move(source));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(source_address))
+        << "the broad replay must not hydrate the full persisted Listing into the mutable overlay";
+    EXPECT_TRUE(context.instructions().contains(target))
+        << "the persisted outgoing DATA edge must drive the same pseudo-subroutine validation path";
+    EXPECT_TRUE(std::ranges::any_of(context.bookmarks(), [&](const Bookmark& bookmark) {
+        return bookmark.address == target && bookmark.category == "Found Code";
+    })) << "a persisted source relation must produce the normal Reference discovery fact";
 }
 
 /// Verifies pre-existing base and interior reads prevent a CTA pointer from creating a short Reference string, after

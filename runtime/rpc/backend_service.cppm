@@ -35,6 +35,7 @@ import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_analysis_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.pcode_snapshot_rpc;
+import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.service.source.type_rendering;
@@ -64,6 +65,7 @@ namespace pe = ::pe;
 namespace source = recode::runtime::rpc::service::source;
 namespace rpc_protocol = recode::runtime::rpc::protocol;
 namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
+namespace task_queue = recode::runtime::task_queue;
 using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::TraceAnalysisRpcContext;
 using recode::runtime::rpc::service::TraceAnalysisRpcService;
@@ -2048,6 +2050,7 @@ private:
                              "rpc"};
         auto result = function_summary(function).object();
         result.insert_or_assign("isImport", function.external);
+        result.insert_or_assign("isUndefined", function.undefined);
         auto signature = function.signature;
         bool recovery_failed = false;
         if (!signature) {
@@ -2538,6 +2541,7 @@ private:
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
             {"returnType", std::move(return_type)},
             {"isImport", function.external},
+            {"isUndefined", function.undefined},
             {"xrefs", JsonValue::Array{}},
             {"parameters", JsonValue::Array{}},
             {"locals", JsonValue::Array{}},
@@ -2959,6 +2963,7 @@ private:
         config.id = core::ProjectId{project_state_.descriptor.id};
         config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
+        config.has_pe_input_artifact = !migrated_project || migration_has_primary_binary;
         config.compiler_spec_hint = project_state_.descriptor.compiler;
         // Migrated projects never run the native loader, so their imported instruction chunks are the only Listing
         // publications. Ordinary PE projects preserve persisted scopes across the loader's bounded seed pass.
@@ -3105,6 +3110,38 @@ private:
         project_state_.facade->set_generated_project_header_queue_callbacks(
             [this](std::stop_token stop) { return source_rpc_.prepare_project_header_layouts_for_queue(stop); },
             [this](std::uint64_t revision) { return source_rpc_.finalize_queued_project_headers(revision); });
+        const auto opened_project_id = project_state_.descriptor.id;
+        project_state_.facade->set_analysis_task_callbacks(
+            [](std::string_view payload) -> core::Result<legacy::AnalysisOptions> {
+                try {
+                    return AnalysisRpcService::validate_and_select_options(JsonValue::parse(payload));
+                } catch (const RpcError& error) {
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Invalid analyzer task request", error.what()));
+                } catch (const std::exception& error) {
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Invalid analyzer task JSON", error.what()));
+                }
+            },
+            [this](const task_queue::TaskRecord& task, const legacy::AnalysisProgressSnapshot& progress,
+                   std::int64_t sequence, std::int64_t elapsed_microseconds) {
+                if (!analysis_progress_publisher_)
+                    return;
+                analysis_progress_publisher_(AnalysisRpcService::task_progress_notification(
+                    progress, task.operation_id, sequence, elapsed_microseconds));
+            },
+            [this, opened_project_id](const task_queue::TaskRecord& task) {
+                std::unique_lock state_lock{mutex_};
+                if (!project_state_.facade || project_state_.descriptor.id != opened_project_id ||
+                    task.operation_id.empty())
+                    return;
+                project_state_.analyzed = true;
+                project_state_.descriptor.analysisComplete = true;
+                refresh_model();
+                write_descriptor();
+                // The task worker owns this potentially broad refresh; the analysis/start RPC only admits the run.
+                static_cast<void>(source_rpc_.source_tree(true));
+            });
         write_descriptor();
         // A persisted analysisComplete flag restores project readiness; it is not a request to re-run every analyzer
         // over the entire event history on each open. The PE load events above are delivered through the bounded
@@ -3118,6 +3155,8 @@ private:
         if (!defer_model_refresh) {
             if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled)
                 throw RpcError{-32001, "Unable to start project decompilation: " + enabled.error().message};
+            if (const auto enabled = project_state_.facade->enable_analysis_processing(); !enabled)
+                throw RpcError{-32001, "Unable to start project analyzer tasks: " + enabled.error().message};
         }
     }
 
@@ -3972,6 +4011,13 @@ private:
                     throw RpcError{-32001, "Unable to start migrated project task processing: " +
                                                enabled.error().message};
                 }
+                if (const auto enabled = project_state_.facade->enable_analysis_processing(); !enabled) {
+                    outcome.failure_category = "analysis_queue_start_failed";
+                    publish_failure(enabled.error().message);
+                    span.fail(enabled.error(), "start_analysis_queue");
+                    throw RpcError{-32001, "Unable to start migrated project analyzer tasks: " +
+                                               enabled.error().message};
+                }
                 outcome.stage = "materialize_generated_source_tree";
                 const auto generated_tree = source_rpc_.source_tree(true, true);
                 span.attribute("recode.migration.generated_source_file_count",
@@ -4145,28 +4191,27 @@ private:
         write_descriptor();
     }
 
-    /// Executes selected native analyzers, then schedules function-source publication for the accepted result.
+    /// Validates and admits one selected analyzer profile to the project's durable serial analysis lane.
     /// @param params JSON-RPC parameter object supplied by the caller.
-    /// @return Completed analysis lifecycle events after function-source publication has been queued.
-    /// @throws RpcError when analyzer selection, native analysis, or initial source publication fails.
+    /// @return An accepted task identity and its current queued/running status.
+    /// @throws RpcError when project state, analyzer selection, or durable queue admission fails.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
-        return AnalysisRpcService::start(
-            params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
-            [this](legacy::AnalysisOptions options, legacy::AnalysisProgressHandler progress_handler) {
-                run_native_analysis(std::move(options), progress_handler);
-                if (progress_handler)
-                    progress_handler(legacy::AnalysisProgressSnapshot{
-                        .phase = legacy::AnalysisProgressPhase::finalizing,
-                        .stage = "publishing_generated_source",
-                        .message = "Scheduling generated function source for the completed analysis",
-                    });
-                // Analysis acceptance unlocks lifted function files; opening a project alone must leave them deferred.
-                static_cast<void>(source_rpc_.source_tree(true));
-            },
-            [this](JsonValue progress) {
-                if (analysis_progress_publisher_)
-                    analysis_progress_publisher_(std::move(progress));
-            });
+        if (!project_state_.facade)
+            throw RpcError{-32001, "No project is open"};
+        static_cast<void>(AnalysisRpcService::validate_and_select_options(params));
+        const auto task = project_state_.facade->enqueue_analysis_run(params.stringify());
+        if (!task)
+            throw RpcError{-32001, "Unable to enqueue analyzer run: " + task.error().message};
+        const std::string status = task->status == "running" ? "running" : "queued";
+        telemetry::log(telemetry::Severity::info, "analysis", "Analyzer run accepted by durable task queue",
+                       std::array{telemetry::Field{"recode.program.id", project_state_.descriptor.id},
+                                  telemetry::Field{"recode.task.id", task->task_id},
+                                  telemetry::Field{"recode.task.status", status},
+                                  telemetry::Field{"recode.task.operation_id", task->operation_id}});
+        return object({{"analysisId", task->operation_id},
+                       {"taskId", task->task_id},
+                       {"status", status},
+                       {"events", JsonValue::Array{}}});
     }
     /// Finds a function by its stable projected ID.
     /// @param id Stable identity of the item to look up or change.

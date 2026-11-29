@@ -44,7 +44,8 @@ class AnalysisStartResult(WireModel):
     """Typed DTO for the `analysis_start_result` wire shape."""
     analysis_id: str = Field(alias='analysisId', description='Wire value `analysisId`.')
     events: list[AnalysisStartResultEventsItem] = Field(alias='events', description='Wire value `events`.')
-    status: str = Field(alias='status', description='Wire value `status`.')
+    status: Literal['queued', 'running'] = Field(alias='status', description='Wire value `status`.')
+    task_id: int = Field(alias='taskId', description='Wire value `taskId`.')
 
 class AnalysisStartResultEventsItem(WireModel):
     """Typed DTO for the `analysis_start_result_events_item` wire shape."""
@@ -664,6 +665,7 @@ class FunctionGetResult(WireModel):
     calling_convention: str = Field(alias='callingConvention', description='Wire value `callingConvention`.')
     end: str = Field(alias='end', description='Wire value `end`.')
     entry: str = Field(alias='entry', description='Wire value `entry`.')
+    has_hidden_return_parameter: Literal[False, True] | None = Field(default=None, alias='hasHiddenReturnParameter', description='True when the recovered native ABI adds a compiler-managed result pointer before explicit parameters.')
     id: str = Field(alias='id', description='Wire value `id`.')
     image_id: str = Field(alias='imageId', description='Wire value `imageId`.')
     listing_state_stale: Literal[False, True] | None = Field(default=None, alias='listingStateStale', description='True when an instruction overlay invalidated graph and membership data pending reanalysis.')
@@ -812,11 +814,11 @@ class GlobalGetParams(WireModel):
 
 class GlobalGetResult(WireModel):
     """Typed DTO for the `global_get_result` wire shape."""
+    definition_path: str = Field(alias='definitionPath', description='Generated definition implementation path owned by this global.')
     id: str = Field(alias='id', description='Wire value `id`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_name: str = Field(alias='namespaceName', description='Current namespace path; empty means the global namespace.')
-    relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
-    definition_path: str = Field(alias='definitionPath', description='Generated definition implementation path owned by this global.')
+    relative_path: str = Field(alias='relativePath', description='Generated declaration header path owned by this global.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
 class HighPcodeGetParams(WireModel):
@@ -1218,6 +1220,8 @@ class ListingRangeResultEntriesItemVariant1Function(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_1_function` wire shape."""
     calling_convention: str = Field(alias='callingConvention', description='Wire value `callingConvention`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
+    is_import: Literal[False, True] = Field(alias='isImport', description='True when this semantic function header represents an imported external function.')
+    is_undefined: Literal[False, True] = Field(alias='isUndefined', description='True when this function was inferred by the undefined-function coverage analyzer.')
     locals: list[ListingRangeResultEntriesItemVariant1FunctionLocalsItem] = Field(alias='locals', description='Wire value `locals`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     parameters: list[ListingRangeResultEntriesItemVariant1FunctionParametersItem] = Field(alias='parameters', description='Wire value `parameters`.')
@@ -1322,6 +1326,7 @@ class ListingRangeResultEntriesItemVariant4(WireModel):
     children: list[ListingRangeResultEntriesItemVariant4ChildrenItem] = Field(alias='children', description='Fields available when the current type is an aggregate.')
     children_truncated: Literal[False, True] | None = Field(default=None, alias='childrenTruncated', description='True when the bounded listing tree omitted additional fields or array elements.')
     covered_by_data_type: Literal[False, True] | None = Field(default=None, alias='coveredByDataType', description='True when this byte or symbol row is already rendered inside an expanded typed-data object.')
+    data_reference_target: ListingRangeResultEntriesItemVariant4DataReferenceTarget | None = Field(default=None, alias='dataReferenceTarget', description='Destination carried by a pointer-sized data reference inferred from memory-reference metadata.')
     data_type_element_count: int | None = Field(default=None, alias='dataTypeElementCount', description='Declared element count, present for array-typed roots.')
     data_type_id: str | None = Field(default=None, alias='dataTypeId', description='Canonical type identity when resolved; absent for untyped address-backed values.')
     data_type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='dataTypeKind', description='Canonical type category, or unknown when the selected data object has no resolved type.')
@@ -1349,6 +1354,7 @@ class ListingRangeResultEntriesItemVariant4ChildrenItem(WireModel):
     children: list[ListingRangeResultEntriesItemVariant4ChildrenItem] = Field(alias='children', description='Nested fields for aggregate members.')
     children_truncated: Literal[False, True] | None = Field(default=None, alias='childrenTruncated', description='True when depth, array-element, or page budgets omitted descendants from this field.')
     comment: str | None = Field(default=None, alias='comment', description='User or analyzer comment attached to this field in its canonical type descriptor.')
+    data_reference_target: ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget | None = Field(default=None, alias='dataReferenceTarget', description='Resolved function/global destination for a pointer field, when one exists at this address.')
     id: str = Field(alias='id', description='Stable identity used by expansion and field-level selection.')
     name: str = Field(alias='name', description='Source name used to identify this field in the containing value.')
     offset: int = Field(alias='offset', description='Byte offset from the containing object start.')
@@ -1356,6 +1362,18 @@ class ListingRangeResultEntriesItemVariant4ChildrenItem(WireModel):
     type_id: str = Field(alias='typeId', description='Canonical data type assigned to the field.')
     type_name: str = Field(alias='typeName', description='Human-readable data type spelling used by the listing.')
     value: str = Field(alias='value', description='Static or last materialized field value.')
+
+class ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget(WireModel):
+    """Typed DTO for the `listing_range_result_entries_item_variant_4_children_item_data_reference_target` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
+    name: str = Field(alias='name', description='Wire value `name`.')
+
+class ListingRangeResultEntriesItemVariant4DataReferenceTarget(WireModel):
+    """Typed DTO for the `listing_range_result_entries_item_variant_4_data_reference_target` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
+    name: str = Field(alias='name', description='Wire value `name`.')
 
 class ListingRangeResultEntriesItemVariant5(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_5` wire shape."""
@@ -1523,11 +1541,11 @@ class NotificationsNextResultEventsItemVariant4Params(WireModel):
     active_analyzer_id: str | None = Field(default=None, alias='activeAnalyzerId', description='Stable native analyzer identity for the currently executing row, when one is active.')
     analyzers: list[NotificationsNextResultEventsItemVariant4ParamsAnalyzersItem] = Field(alias='analyzers', description='Complete, bounded ledger of registered native analyzers and their latest states.')
     completed_analyzer_count: int = Field(alias='completedAnalyzerCount', description='Number of enabled unique analyzers that completed at least one invocation.')
-    elapsed_microseconds: int = Field(alias='elapsedMicroseconds', description='Total steady-clock time since analysis/start entered the native RPC service, in microseconds.')
+    elapsed_microseconds: int = Field(alias='elapsedMicroseconds', description='Total steady-clock time since the durable analyzer task began, in microseconds.')
     last_completed_analyzer_id: str | None = Field(default=None, alias='lastCompletedAnalyzerId', description='Stable native analyzer identity whose latest invocation just completed successfully.')
     message: str = Field(alias='message', description='Short user-facing description of the current backend work.')
     operation_id: str = Field(alias='operationId', description='Correlates this snapshot with the analysis/start request and extension operation trace.')
-    phase: Literal['completed', 'failed', 'running', 'preparing', 'finalizing'] = Field(alias='phase', description='Coarse backend lifecycle phase; completion is set only after analysis/start succeeds.')
+    phase: Literal['completed', 'failed', 'running', 'preparing', 'finalizing'] = Field(alias='phase', description='Coarse backend lifecycle phase; completion is set only after the durable analysis task commits.')
     sequence: int = Field(alias='sequence', description='Monotonic update number scoped to one analysis request.')
     stage: str = Field(alias='stage', description='Stable machine-readable identifier for the backend substage.')
     total_analyzer_count: int = Field(alias='totalAnalyzerCount', description='Number of unique analyzers enabled by the effective profile.')
@@ -1543,7 +1561,7 @@ class NotificationsNextResultEventsItemVariant4ParamsAnalyzersItem(WireModel):
     input_event_count: int = Field(alias='inputEventCount', description='Number of coalesced event records consumed across every invocation.')
     invocation_count: int = Field(alias='invocationCount', description='Number of event batches dispatched to this analyzer during the current run.')
     name: str = Field(alias='name', description='Human-readable native analyzer name shown in the progress monitor.')
-    state: Literal['completed', 'skipped', 'disabled', 'failed', 'pending', 'running'] = Field(alias='state', description='Latest real scheduler outcome; running work has no determinate fraction unless supplied by a future backend.')
+    state: Literal['completed', 'skipped', 'disabled', 'failed', 'running', 'pending'] = Field(alias='state', description='Latest real scheduler outcome; running work has no determinate fraction unless supplied by a future backend.')
 
 class NotificationsNextResultEventsItemVariant4ParamsAnalyzersItemEntityDelta(WireModel):
     """Typed DTO for the `notifications_next_result_events_item_variant_4_params_analyzers_item_entity_delta` wire shape."""
@@ -1695,11 +1713,11 @@ class SearchDeleteResult(WireModel):
 
 class SearchGlobalParams(WireModel):
     """Typed DTO for the `search_global_params` wire shape."""
-    category_filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
+    category_filter: Literal['undefined', 'all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='categoryFilter', description='Restricts the first page to a selected function/type subtype.')
     cursor: SearchGlobalParamsCursor | None = Field(default=None, alias='cursor', description='Keyset cursor copied from the last result returned for this group.')
     filter: Literal['all', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces'] = Field(alias='filter', description='Wire value `filter`.')
     limit: int | None = Field(default=None, alias='limit', description='Rows requested for each group; the backend applies a hard maximum.')
-    page_category: Literal['functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
+    page_category: Literal['undefined', 'functions', 'globals', 'types', 'fields', 'strings', 'bookmarks', 'breakpoints', 'namespaces', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='pageCategory', description='Requests a subsequent page for one visual result group.')
     query: str = Field(alias='query', description='Wire value `query`.')
     request_id: str = Field(alias='requestId', description='Wire value `requestId`.')
     type_picker: Literal[False, True] | None = Field(default=None, alias='typePicker', description="Returns one bounded type-only page for native or inline type pickers. Requires filter='types'.")
@@ -1719,7 +1737,7 @@ class SearchGlobalResult(WireModel):
 
 class SearchGlobalResultResultsItem(WireModel):
     """Typed DTO for the `search_global_result_results_item` wire shape."""
-    category: Literal['export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='category', description='Optional subtype used to filter and group functions or types.')
+    category: Literal['undefined', 'export', 'import', 'internal', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature', 'field'] | None = Field(default=None, alias='category', description='Optional subtype used to filter and group functions or types.')
     comment: str | None = Field(default=None, alias='comment', description='Wire value `comment`.')
     dependency_entity_id: str | None = Field(default=None, alias='dependencyEntityId', description='Stable reverse-index identity when it differs from the search/navigation identity, such as an address-backed global.')
     detail: str = Field(alias='detail', description='Wire value `detail`.')
@@ -1805,6 +1823,7 @@ class SourceFileGetResult(WireModel):
     """Typed DTO for the `source_file_get_result` wire shape."""
     absolute_path: str = Field(alias='absolutePath', description='Wire value `absolutePath`.')
     file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    generate_masm: Literal[False, True] = Field(alias='generateMasm', description='Whether the implementation has an automatically regenerated MASM companion.')
     group_by_namespace: Literal[False, True] = Field(alias='groupByNamespace', description='Wire value `groupByNamespace`.')
     kind: Literal['header', 'implementation'] = Field(alias='kind', description='Wire value `kind`.')
     members: list[WorkspaceInitializeResultFilesItemMembersItem] = Field(alias='members', description='Wire value `members`.')
@@ -1819,6 +1838,7 @@ class SourceFileLayoutSetParams(WireModel):
     """Typed DTO for the `source_file_layout_set_params` wire shape."""
     expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
     file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    generate_masm: Literal[False, True] | None = Field(default=None, alias='generateMasm', description='Wire value `generateMasm`.')
     group_by_namespace: Literal[False, True] | None = Field(default=None, alias='groupByNamespace', description='Wire value `groupByNamespace`.')
     member_order: list[SourceFileLayoutSetParamsMemberOrderItem] | None = Field(default=None, alias='memberOrder', description='Wire value `memberOrder`.')
     namespace_order: list[str] | None = Field(default=None, alias='namespaceOrder', description='Wire value `namespaceOrder`.')
@@ -2070,8 +2090,9 @@ class TaskQueueListParams(WireModel):
     function_id_prefix: str | None = Field(default=None, alias='functionIdPrefix', description='Wire value `functionIdPrefix`.')
     limit: int | None = Field(default=None, alias='limit', description='Wire value `limit`.')
     query: str | None = Field(default=None, alias='query', description='Literal substring searched against persisted task names and metadata through SQLite.')
-    status: Literal['cancelled', 'all', 'completed', 'failed', 'pending', 'running', 'retry_wait', 'superseded'] | None = Field(default=None, alias='status', description='Wire value `status`.')
-    task_kind: Literal['decompile_function', 'source_refresh', 'regenerate_source_file'] | None = Field(default=None, alias='taskKind', description='Exact durable task handler kind: function artifacts, source refresh coordination, or one-file regeneration.')
+    queue: Literal['analysis', 'decompilation', 'masm_generation'] | None = Field(default=None, alias='queue', description='Durable task lane; defaults to the project decompilation queue.')
+    status: Literal['cancelled', 'all', 'completed', 'failed', 'running', 'pending', 'retry_wait', 'superseded'] | None = Field(default=None, alias='status', description='Wire value `status`.')
+    task_kind: Literal['analysis_run', 'decompile_function', 'source_refresh', 'regenerate_source_file'] | None = Field(default=None, alias='taskKind', description='Exact durable task handler kind: function artifacts, source refresh coordination, or one-file regeneration.')
 
 class TaskQueueListResult(WireModel):
     """Typed DTO for the `task_queue_list_result` wire shape."""
@@ -2648,6 +2669,7 @@ class WorkspaceInitializeResultFilesItem(WireModel):
     """Typed DTO for the `workspace_initialize_result_files_item` wire shape."""
     absolute_path: str = Field(alias='absolutePath', description='Wire value `absolutePath`.')
     file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    generate_masm: Literal[False, True] = Field(alias='generateMasm', description='Whether this implementation file gets an automatically regenerated MASM companion.')
     kind: Literal['header', 'implementation'] = Field(alias='kind', description='Wire value `kind`.')
     language: str = Field(alias='language', description='Wire value `language`.')
     materialized: Literal[False, True] | None = Field(default=None, alias='materialized', description='False while a background source-generation job has not written this file yet.')
@@ -2889,6 +2911,8 @@ __all__ = [
     'ListingRangeResultEntriesItemVariant3',
     'ListingRangeResultEntriesItemVariant4',
     'ListingRangeResultEntriesItemVariant4ChildrenItem',
+    'ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget',
+    'ListingRangeResultEntriesItemVariant4DataReferenceTarget',
     'ListingRangeResultEntriesItemVariant5',
     'ListingResolvePositionParams',
     'ListingResolvePositionResult',

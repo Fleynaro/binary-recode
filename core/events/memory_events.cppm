@@ -5,6 +5,7 @@ export module recode.core.events.memory;
 import std;
 import recode.core.events.event;
 import recode.core.events.schema_registry;
+import recode.core.digest;
 import recode.core.fact_state;
 import recode.core.identifiers;
 import recode.core.memory_region;
@@ -118,6 +119,21 @@ inline constexpr std::uint32_t memory_event_schema_version{event_schema_versions
                                       std::to_string(region.content_object_schema_version)},
                                      {"content_object_byte_length",
                                       std::to_string(region.content_object_byte_length)}})};
+}
+
+/// Creates a content-versioned mapped-memory snapshot for refining an existing region in place.
+/// The stable entity ID remains unchanged while the payload hash gives each distinct snapshot its own retry key.
+/// @param project Project identity that scopes this operation.
+/// @param region Complete, refined memory-region snapshot.
+/// @param correlation Correlation identity used to associate this request with its result.
+/// @param source Producer responsible for the refinement.
+[[nodiscard]] inline EventDraft memory_state_refined(const ProjectId& project, const MemoryRegion& region,
+                                                     const CorrelationId& correlation,
+                                                     std::string source = "project_memory") {
+    auto draft = memory_state_changed(project, region, correlation, std::move(source));
+    draft.idempotency_key = "memory-" + region.id.value() + "-snapshot-sha256-v1-" +
+                            sha256_digest_hex(draft.payload);
+    return draft;
 }
 
 } // namespace recode::core::events

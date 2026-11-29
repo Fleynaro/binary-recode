@@ -201,6 +201,7 @@ void set_all_analyzers(AnalysisOptions& options, bool enabled) {
     options.function_start_pre_search = enabled;
     options.function_start_after_code = enabled;
     options.function_start_after_data = enabled;
+    options.undefined_function_coverage = enabled;
     options.non_returning_functions = enabled;
     options.known_non_returning_functions = enabled;
     options.discovered_non_returning_functions = enabled;
@@ -642,6 +643,7 @@ void validate_pcode_retention_options(const AnalysisOptions& options) {
     else if (name == "function_start_pre_search") options.function_start_pre_search = enabled;
     else if (name == "function_start_after_code") options.function_start_after_code = enabled;
     else if (name == "function_start_after_data") options.function_start_after_data = enabled;
+    else if (name == "undefined_function_coverage") options.undefined_function_coverage = enabled;
     else if (name == "non_returning_functions_known") {
         options.known_non_returning_functions = enabled;
         if (enabled) {

@@ -104,7 +104,36 @@ struct PreparedInputArtifact final {
     std::shared_ptr<objects::ObjectStore> object_store;
 };
 
+/// Selects whether input preparation validates the optional original path or trusts only the pinned project copy.
+enum class InputArtifactPreparationMode : std::uint8_t {
+    /// Validate an existing source path against the pinned digest, or capture it when no manifest exists.
+    verify_original_provenance,
+    /// Ignore the informational source path and require the immutable object already captured in the project.
+    pinned_project_copy,
+    /// Ignore external provenance; if a migration has a project-local primary file, capture it once into the object store.
+    capture_project_local_copy,
+};
+
 namespace detail {
+
+/// Checks whether an existing canonical file is strictly contained by the project's canonical runtime directory.
+/// @param parent Project runtime directory that is allowed to supply a migration-local primary binary.
+/// @param candidate Candidate file whose canonical target must remain inside that runtime directory.
+/// @return True for a strict descendant without parent traversal, false for errors or escaped targets.
+[[nodiscard]] bool is_project_local_input(const std::filesystem::path& parent,
+                                         const std::filesystem::path& candidate) {
+    std::error_code error;
+    const auto canonical_parent = std::filesystem::weakly_canonical(parent, error);
+    if (error)
+        return false;
+    const auto canonical_candidate = std::filesystem::weakly_canonical(candidate, error);
+    if (error)
+        return false;
+    const auto relative = canonical_candidate.lexically_relative(canonical_parent);
+    if (relative.empty() || relative.is_absolute())
+        return false;
+    return std::ranges::none_of(relative, [](const auto& component) { return component == ".."; });
+}
 
 /// Holds the streamed identity of a file without retaining its full contents in application memory.
 struct StreamedFileIdentity final {
@@ -433,9 +462,11 @@ public:
     /// Opens the portable source object or captures a legacy path on first project load.
     /// @param project_runtime_directory Directory containing the project's events, objects, and manifest.
     /// @param artifact Logical artifact metadata; its locator is the original path and any supplied digest is an assertion.
+    /// @param mode Whether to verify original-path provenance or resolve only the captured project object.
     /// @return A verified bounded local materialization and manifest state, or a source/object integrity diagnostic.
     [[nodiscard]] static core::Result<PreparedInputArtifact>
-    prepare(const std::filesystem::path& project_runtime_directory, const core::BinaryArtifact& artifact) {
+    prepare(const std::filesystem::path& project_runtime_directory, const core::BinaryArtifact& artifact,
+            InputArtifactPreparationMode mode = InputArtifactPreparationMode::verify_original_provenance) {
         telemetry::Span span{"project.input.prepare", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "project"};
         span.attribute("recode.project.input.portable", true);
@@ -472,32 +503,54 @@ public:
                 return std::unexpected(diagnostic);
             }
             reference = manifest.object;
-            const auto original_path = std::filesystem::path{manifest.original_path};
-            // The saved locator is provenance; check it for mutation when available, but restore only from the pinned object.
-            const bool original_exists = std::filesystem::is_regular_file(original_path, error);
-            if (original_exists) {
-                const auto source_identity = detail::fingerprint_file(original_path);
-                if (!source_identity) {
-                    // The immutable object remains authoritative when the optional provenance path is inaccessible.
-                    span.attribute("recode.project.input.original_unreadable", true);
-                } else if (source_identity->sha256 != manifest.sha256 || source_identity->byte_size != manifest.byte_size) {
-                    auto diagnostic = core::Error::make(
-                        core::DiagnosticCode::conflict,
-                        "The primary binary at its original path changed after project import",
-                        "Restore the pinned source file or move it aside and reopen the portable project copy.");
-                    span.fail(diagnostic, "original_content_changed");
-                    return std::unexpected(diagnostic);
+            if (mode == InputArtifactPreparationMode::verify_original_provenance) {
+                const auto original_path = std::filesystem::path{manifest.original_path};
+                // The saved locator is provenance; check it for mutation when available, but restore only from the pinned object.
+                const bool original_exists = std::filesystem::is_regular_file(original_path, error);
+                if (original_exists) {
+                    const auto source_identity = detail::fingerprint_file(original_path);
+                    if (!source_identity) {
+                        // The immutable object remains authoritative when the optional provenance path is inaccessible.
+                        span.attribute("recode.project.input.original_unreadable", true);
+                    } else if (source_identity->sha256 != manifest.sha256 ||
+                               source_identity->byte_size != manifest.byte_size) {
+                        auto diagnostic = core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "The primary binary at its original path changed after project import",
+                            "Restore the pinned source file or move it aside and reopen the portable project copy.");
+                        span.fail(diagnostic, "original_content_changed");
+                        return std::unexpected(diagnostic);
+                    }
+                } else {
+                    span.attribute("recode.project.input.original_missing", true);
                 }
             } else {
-                span.attribute("recode.project.input.original_missing", true);
+                span.attribute("recode.project.input.original_verification", "skipped_pinned_project_copy");
             }
         } else {
+            if (mode == InputArtifactPreparationMode::pinned_project_copy) {
+                auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "The project has no captured primary input object for compatibility analysis",
+                    "Recreate or reload the project from its primary input before running PE-specific analyzers.");
+                span.fail(diagnostic, "pinned_input_manifest_missing");
+                return std::unexpected(diagnostic);
+            }
             const std::filesystem::path original_path{artifact.locator};
             if (original_path.empty() || !std::filesystem::is_regular_file(original_path, error) || error) {
                 auto diagnostic = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                     "A legacy project has no captured input and its binary path is unavailable",
                                                     "Restore the known binary path once to capture it into the project.");
                 span.fail(diagnostic, "legacy_source_missing");
+                return std::unexpected(diagnostic);
+            }
+            if (mode == InputArtifactPreparationMode::capture_project_local_copy &&
+                !detail::is_project_local_input(project_runtime_directory, original_path)) {
+                auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "The migrated project has no captured primary input and its candidate file is outside the project",
+                    "Restore the PE file under the project runtime once or migrate one with embedded primary file bytes.");
+                span.fail(diagnostic, "project_local_source_required");
                 return std::unexpected(diagnostic);
             }
             std::ifstream source{original_path, std::ios::binary};
@@ -529,6 +582,8 @@ public:
             manifest.byte_size = reference.byte_length;
             manifest.object = reference;
             span.attribute("recode.project.input.captured_legacy", true);
+            if (mode == InputArtifactPreparationMode::capture_project_local_copy)
+                span.attribute("recode.project.input.capture_source", "project_local_migration_binary");
         }
         const auto verified = (*store)->verify(reference);
         if (!verified) {

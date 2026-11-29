@@ -126,6 +126,9 @@ public:
         span.attribute("recode.pe.processor.big_endian", architecture->big_endian);
         std::vector<core::events::EventDraft> drafts;
         drafts.push_back(core::events::project_inputs_changed(config.id, config.primary_artifact, correlation));
+        std::size_t reused_existing_memory_region_count{};
+        std::size_t reused_existing_memory_fragment_count{};
+        std::size_t upgraded_existing_memory_header_count{};
         for (auto region : image_output->regions()) {
             if (region.initialized) {
                 if (region.range.end.offset < region.range.start.offset ||
@@ -156,6 +159,188 @@ public:
                     span.fail(error, "read_memory_region_bytes");
                     return std::unexpected(error);
                 }
+                std::optional<std::string> region_content_digest;
+                const auto content_digest = [&]() -> const std::string& {
+                    if (!region_content_digest)
+                        region_content_digest = core::sha256_digest_hex(std::span<const std::uint8_t>{*bytes});
+                    return *region_content_digest;
+                };
+
+                // A reopened migrated project may already have this exact region under the importer-owned identity.
+                // Reuse that canonical mapping when its bytes and address metadata match instead of publishing a second
+                // overlapping PE-loader row. The bounded indexed lookup keeps this check independent of project size.
+                if (projection) {
+                    const auto existing = projection->memory_region_at(region.range.start);
+                    if (!existing) {
+                        state.status = ProjectStatus::failed;
+                        span.fail(existing.error(), "existing_memory_region_lookup");
+                        return std::unexpected(existing.error());
+                    }
+                    if (*existing) {
+                        const auto& mapped = **existing;
+                        const bool same_mapping_facts =
+                            mapped.range == region.range && mapped.name == region.name &&
+                            mapped.permissions.readable == region.permissions.readable &&
+                            mapped.permissions.writable == region.permissions.writable &&
+                            mapped.permissions.executable == region.permissions.executable &&
+                            mapped.initialized == region.initialized && mapped.headers == region.headers &&
+                            mapped.file_backed == region.file_backed &&
+                            mapped.artifact_range == region.artifact_range &&
+                            mapped.artifact_range_state == region.artifact_range_state &&
+                            mapped.content_object_namespace == "project-memory" &&
+                            mapped.content_object_schema_version == 1U &&
+                            mapped.content_object_byte_length == length;
+                        const bool same_mapping =
+                            same_mapping_facts && mapped.content_object_id == content_digest();
+                        if (same_mapping) {
+                            ++reused_existing_memory_region_count;
+                            continue;
+                        }
+                    }
+
+                    // GZF can represent one PE section as adjacent imported fragments (for example, two .data
+                    // windows), while the PE loader sees the section as one larger range. Reuse a complete fragment
+                    // cover only after checking the mapped bytes against the just-loaded PE section in bounded chunks.
+                    // This keeps the imported SQLite mapping authoritative without publishing a partially overlapping
+                    // PE row. Real byte/permission conflicts remain errors.
+                    const auto existing_regions = projection->memory_regions_in_range(region.range, 512U);
+                    if (!existing_regions) {
+                        state.status = ProjectStatus::failed;
+                        span.fail(existing_regions.error(), "existing_memory_region_range_lookup");
+                        return std::unexpected(existing_regions.error());
+                    }
+                    const auto is_overlap = [&](const core::MemoryRegion& mapped) {
+                        return mapped.range.start.space == region.range.start.space &&
+                               mapped.range.start.offset <= region.range.end.offset &&
+                               mapped.range.end.offset >= region.range.start.offset;
+                    };
+                    bool found_overlap{};
+                    bool equivalent_full_cover = !existing_regions->empty();
+                    std::size_t equivalent_fragment_count{};
+                    auto next_uncovered = region.range.start.offset;
+                    bool coverage_reaches_end{};
+                    for (const auto& mapped : *existing_regions) {
+                        if (!is_overlap(mapped))
+                            continue;
+                        found_overlap = true;
+                        const bool mapped_length_valid =
+                            mapped.range.end.offset >= mapped.range.start.offset &&
+                            mapped.range.end.offset - mapped.range.start.offset !=
+                                std::numeric_limits<std::uint64_t>::max() &&
+                            mapped.content_object_byte_length ==
+                                mapped.range.end.offset - mapped.range.start.offset + 1U;
+                        if (mapped.range.start.offset > next_uncovered ||
+                            mapped.name != region.name ||
+                            mapped.permissions.readable != region.permissions.readable ||
+                            mapped.permissions.writable != region.permissions.writable ||
+                            mapped.permissions.executable != region.permissions.executable ||
+                            mapped.initialized != region.initialized ||
+                            (mapped.headers != region.headers &&
+                             !(mapped.range == region.range && region.headers && !mapped.headers)) ||
+                            mapped.content_object_namespace != "project-memory" ||
+                            mapped.content_object_schema_version != 1U ||
+                            !mapped_length_valid ||
+                            mapped.content_object_id.empty()) {
+                            equivalent_full_cover = false;
+                            break;
+                        }
+
+                        const auto overlap_start = std::max(next_uncovered, mapped.range.start.offset);
+                        const auto overlap_end = std::min(region.range.end.offset, mapped.range.end.offset);
+                        const storage_objects::ObjectReference mapped_object{
+                            storage_objects::ObjectId{mapped.content_object_id},
+                            mapped.content_object_namespace,
+                            mapped.content_object_schema_version,
+                            mapped.content_object_byte_length};
+                        constexpr std::uint64_t comparison_chunk_bytes{64U * 1024U};
+                        auto compare_address = overlap_start;
+                        for (;;) {
+                            const auto remaining = overlap_end - compare_address + 1U;
+                            const auto chunk_length = std::min(remaining, comparison_chunk_bytes);
+                            const auto mapped_offset = compare_address - mapped.range.start.offset;
+                            const auto pe_offset = compare_address - region.range.start.offset;
+                            const auto existing_bytes =
+                                object_store->read_range(mapped_object, mapped_offset, chunk_length);
+                            if (!existing_bytes) {
+                                state.status = ProjectStatus::failed;
+                                span.fail(existing_bytes.error(), "verify_existing_memory_fragment");
+                                return std::unexpected(existing_bytes.error());
+                            }
+                            const auto pe_byte_offset = static_cast<std::size_t>(pe_offset);
+                            const auto pe_byte_count = static_cast<std::size_t>(chunk_length);
+                            if (pe_byte_offset > bytes->size() ||
+                                pe_byte_count > bytes->size() - pe_byte_offset ||
+                                existing_bytes->size() != chunk_length ||
+                                !std::ranges::equal(*existing_bytes,
+                                                    std::span<const std::uint8_t>{*bytes}.subspan(
+                                                        pe_byte_offset, pe_byte_count),
+                                                    [](char left, std::uint8_t right) {
+                                                        return static_cast<std::uint8_t>(
+                                                                   static_cast<unsigned char>(left)) == right;
+                                                    })) {
+                                equivalent_full_cover = false;
+                                break;
+                            }
+                            if (chunk_length == remaining)
+                                break;
+                            compare_address += chunk_length;
+                        }
+                        if (!equivalent_full_cover)
+                            break;
+                        ++equivalent_fragment_count;
+                        if (overlap_end == region.range.end.offset) {
+                            coverage_reaches_end = true;
+                            break;
+                        }
+                        next_uncovered = overlap_end + 1U;
+                    }
+                    const bool fully_covered = equivalent_full_cover && found_overlap &&
+                                               equivalent_fragment_count > 0U && coverage_reaches_end;
+                    const bool header_flags_match = std::ranges::all_of(
+                        *existing_regions, [&](const core::MemoryRegion& mapped) {
+                            return !is_overlap(mapped) || mapped.headers == region.headers;
+                        });
+                    bool exact_header_upgrade{};
+                    if (fully_covered && existing_regions->size() == 1U && equivalent_fragment_count == 1U) {
+                        const auto& mapped = existing_regions->front();
+                        exact_header_upgrade =
+                            mapped.range == region.range && region.headers && !mapped.headers &&
+                            mapped.name == region.name &&
+                            mapped.permissions.readable == region.permissions.readable &&
+                            mapped.permissions.writable == region.permissions.writable &&
+                            mapped.permissions.executable == region.permissions.executable &&
+                            mapped.initialized == region.initialized && mapped.file_backed == region.file_backed &&
+                            mapped.artifact_range == region.artifact_range &&
+                            mapped.artifact_range_state == region.artifact_range_state &&
+                            mapped.content_object_namespace == "project-memory" &&
+                            mapped.content_object_schema_version == 1U &&
+                            mapped.content_object_byte_length == length &&
+                            mapped.content_object_id == content_digest();
+                    }
+                    if (exact_header_upgrade) {
+                        auto upgraded_region = existing_regions->front();
+                        upgraded_region.headers = true;
+                        drafts.push_back(core::events::memory_state_refined(config.id, upgraded_region, correlation));
+                        ++reused_existing_memory_region_count;
+                        ++reused_existing_memory_fragment_count;
+                        ++upgraded_existing_memory_header_count;
+                        continue;
+                    }
+                    if (fully_covered && header_flags_match) {
+                        ++reused_existing_memory_region_count;
+                        reused_existing_memory_fragment_count += equivalent_fragment_count;
+                        continue;
+                    }
+                    if (found_overlap) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::conflict,
+                            "The PE region partially overlaps existing project memory with different bytes or mapping metadata");
+                        state.status = ProjectStatus::failed;
+                        span.fail(error, "reject_conflicting_existing_memory_region");
+                        return std::unexpected(error);
+                    }
+                }
+
                 const auto stored = object_store->write_bytes("project-memory", 1U,
                                                               std::span<const std::uint8_t>{*bytes});
                 if (!stored) {
@@ -170,6 +355,12 @@ public:
             }
             drafts.push_back(core::events::memory_state_changed(config.id, region, correlation));
         }
+        span.attribute("recode.pe.memory_region.reused_existing_count",
+                       static_cast<std::int64_t>(reused_existing_memory_region_count));
+        span.attribute("recode.pe.memory_region.reused_existing_fragment_count",
+                       static_cast<std::int64_t>(reused_existing_memory_fragment_count));
+        span.attribute("recode.pe.memory_region.header_upgrade_count",
+                       static_cast<std::int64_t>(upgraded_existing_memory_header_count));
         telemetry::Span initial_commit_span{"project.load.initial_commit", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "project"};
         initial_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));

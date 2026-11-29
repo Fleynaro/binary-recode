@@ -9,6 +9,9 @@ module;
 export module function_body_tests;
 
 import analyzer_test_support;
+import recode.core.contracts.project_query;
+import recode.core.instruction;
+import recode.core.reference;
 import std;
 
 namespace recode::analyzer::tests {
@@ -291,6 +294,25 @@ public:
     std::size_t function_added_callbacks{};
 };
 
+/// Cancels from a finalizer to verify the manager observes the live lifecycle token after the callback returns.
+class FinalizerCancellationProbeAnalyzer final : public Analyzer {
+public:
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Finalizer Cancellation Probe", 899, {}, {}};
+    }
+
+    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override {}
+
+    void analysis_ended(AnalysisContext&, bool cancelled, CancellationToken& cancellation) override {
+        invoked = true;
+        started_cancelled = cancelled;
+        cancellation.cancel();
+    }
+
+    bool invoked{};
+    bool started_cancelled{};
+};
+
 /// Expands seeded provider functions without running unrelated analyzers so the runtime-boundary regression stays local.
 class ProviderRangeFlowAnalyzer final : public Analyzer {
 public:
@@ -339,6 +361,24 @@ TEST(AnalyzerManagerEnablementTest, SkipsDisabledAnalyzerOutsidePhaseCache) {
     ASSERT_TRUE(result.completed);
     EXPECT_TRUE(result.errors.empty());
     EXPECT_EQ(callback_count, 0U);
+}
+
+/// Cancellation requested during finalization marks the analysis result cancelled instead of successful.
+TEST(AnalyzerManagerLifecycleTest, PropagatesCancellationRequestedByEndCallback) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    auto probe = std::make_unique<FinalizerCancellationProbeAnalyzer>();
+    auto* probe_view = probe.get();
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::move(probe));
+
+    const AnalysisResult result = manager.analyze();
+
+    EXPECT_TRUE(probe_view->invoked);
+    EXPECT_FALSE(probe_view->started_cancelled);
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_FALSE(result.completed);
 }
 
 /// Ghidra sorts each notification list by priority/name before insertion, even though its execution queue uses FIFO.
@@ -4673,6 +4713,124 @@ TEST(AnalysisContextFunctionModifierEventTest, EmitsTypedChangesForNoReturnFixup
 
     EXPECT_EQ(std::ranges::count(events, EventKind::function_changed), 4U);
     EXPECT_EQ(std::ranges::count(events, EventKind::function_modifier_changed), 4U);
+}
+
+/// Persisted full instruction payloads remain query-backed while same-run decodes override duplicate starts.
+TEST(AnalysisContextProjectListingViewTest, MergesPinnedRowsWithLocalOverlayInAddressOrder) {
+    auto context = load_shared_fixture("function_body");
+    const auto executable = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const auto& region) { return region.executable && region.size > 4U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address overridden = executable->start + executable->size / 2U;
+    ASSERT_GT(overridden, executable->start);
+    ASSERT_LT(overridden, executable->start + executable->size - 1U);
+    const Address first = overridden - 1U;
+    const Address last = overridden + 1U;
+
+    sleigh_runtime::Instruction local;
+    local.address = overridden;
+    local.length = 2U;
+    local.mnemonic = "local-overlay";
+    ASSERT_TRUE(context.define_instruction(std::move(local)));
+
+    std::vector<recode::core::contracts::ListingQueryRecord> persisted_rows(3U);
+    const std::array<Address, 3> addresses{first, overridden, last};
+    for (std::size_t index = 0; index < addresses.size(); ++index) {
+        auto& instruction = persisted_rows[index].instruction;
+        instruction.key = recode::core::InstructionKey{
+            recode::core::EntityId{"persisted-instruction-" + std::to_string(index)},
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, addresses[index]}};
+        instruction.length = 1U;
+        instruction.mnemonic = "persisted";
+    }
+
+    auto source = std::make_shared<ProjectModelReadSource>();
+    source->visit_listing_record_batches =
+        [persisted_rows](const ProjectListingRecordBatchVisitor& visitor) -> std::expected<void, std::string> {
+        return visitor(persisted_rows);
+    };
+    source->references_from_pages =
+        [overridden, last](std::span<const recode::core::Address> sources, std::size_t offset,
+                           std::size_t limit) -> std::expected<std::vector<recode::core::ReferencePage>, std::string> {
+        if (limit != 16U)
+            return std::unexpected(std::string{"unexpected reference-page size"});
+        std::vector<recode::core::ReferencePage> pages(sources.size());
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            auto& page = pages[index];
+            page.offset = offset;
+            page.total_count = sources[index].offset == overridden ? 1U : 0U;
+            if (offset == 0U && page.total_count != 0U) {
+                recode::core::Reference reference;
+                reference.id = recode::core::EntityId{"persisted-reference"};
+                reference.source = sources[index];
+                reference.target = recode::core::Address{recode::core::AddressSpaceId{"ram"}, last};
+                reference.kind = recode::core::ReferenceKind::data;
+                page.references.push_back(std::move(reference));
+            }
+        }
+        return pages;
+    };
+    context.set_project_model_read_source(std::move(source));
+
+    struct ObservedInstruction final {
+        Address address{};
+        bool persisted{};
+        bool local{};
+        std::string mnemonic;
+    };
+    std::vector<ObservedInstruction> visited;
+    const auto result = context.visit_project_listing_instruction_view_batches(
+        [&](std::span<const ProjectListingInstructionView> batch) -> std::expected<void, std::string> {
+            if (batch.size() > 512U)
+                return std::unexpected(std::string{"view batch exceeded the shared bound"});
+            for (const auto& view : batch) {
+                visited.push_back(ObservedInstruction{
+                    view.address, view.persisted != nullptr, view.local != nullptr,
+                    view.local != nullptr ? view.local->instruction.mnemonic
+                                          : view.persisted != nullptr ? view.persisted->mnemonic : std::string{}});
+            }
+            return {};
+        });
+
+    ASSERT_TRUE(result.has_value()) << (result ? "" : result.error());
+    ASSERT_EQ(visited.size(), 3U);
+    EXPECT_EQ(visited[0].address, first);
+    EXPECT_TRUE(visited[0].persisted);
+    EXPECT_FALSE(visited[0].local);
+    EXPECT_EQ(visited[1].address, overridden);
+    EXPECT_FALSE(visited[1].persisted);
+    EXPECT_TRUE(visited[1].local);
+    EXPECT_EQ(visited[1].mnemonic, "local-overlay");
+    EXPECT_EQ(visited[2].address, last);
+    EXPECT_TRUE(visited[2].persisted);
+    EXPECT_FALSE(visited[2].local);
+
+    std::vector<std::size_t> reference_instruction_indexes;
+    std::vector<Address> reference_targets;
+    std::vector<std::size_t> reference_page_offsets;
+    std::vector<bool> reference_page_has_more;
+    const auto joined_scan = context.visit_project_listing_instruction_reference_batches(
+        [&](std::span<const ProjectListingInstructionView> instructions,
+            std::span<const ProjectInstructionReference> references, std::size_t page_offset,
+            bool has_more) -> std::expected<void, std::string> {
+            if (instructions.size() != 3U || references.size() > 3U)
+                return std::unexpected(std::string{"unexpected full Listing/reference batch shape"});
+            reference_page_offsets.push_back(page_offset);
+            reference_page_has_more.push_back(has_more);
+            for (const auto& reference : references) {
+                reference_instruction_indexes.push_back(reference.instruction_index);
+                reference_targets.push_back(reference.reference.target->offset);
+            }
+            return {};
+        });
+    ASSERT_TRUE(joined_scan.has_value()) << (joined_scan ? "" : joined_scan.error());
+    ASSERT_EQ(reference_instruction_indexes.size(), 1U);
+    EXPECT_EQ(reference_instruction_indexes.front(), 1U);
+    EXPECT_EQ(reference_targets.front(), last);
+    ASSERT_EQ(reference_page_offsets.size(), 1U);
+    EXPECT_EQ(reference_page_offsets.front(), 0U);
+    EXPECT_FALSE(reference_page_has_more.front());
 }
 
 } // namespace

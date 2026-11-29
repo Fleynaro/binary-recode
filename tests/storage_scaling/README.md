@@ -219,8 +219,11 @@ Run the production `ListingChunkPublished` object/event path at one or ten milli
 
 The runner retains one aligned scope at a time and places instructions one byte apart to exercise maximum boundary
 density. It writes each object before appending its event, then reopens the log and checks every record lookup and exact
-canonical snapshot. It also rebuilds the production SQLite projection, pins one query revision, and traverses every
-candidate in pages capped at 512 rows while checking exact sorted 64-bit addresses. The report under
+canonical snapshot. It also rebuilds the production SQLite projection, pins one query revision, and uses
+`IProjectQuery::for_each_listing_instruction_batch` to traverse every active Listing record in batches capped at 512
+rows while checking exact sorted 64-bit addresses. This is the same chunk-streaming contract used by undefined-function
+coverage; it uses the persistent active-scope index and remains usable while the optional positional Listing rank index
+is still being backfilled. The report under
 `build/test-reports/storage-scaling/listing-chunk-import-*/listing-chunk-import.json` records instruction count,
 chunk-event count, object bytes, exact compatibility query count, lazy traversal count, maximum page rows, and elapsed
 time. The traversal retains one active scope group in the query cache and does not collect the whole-program

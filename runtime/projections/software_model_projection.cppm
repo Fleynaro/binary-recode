@@ -1937,6 +1937,17 @@ public:
         return timestamps;
     }
 
+    /// Resolves current bookmark IDs through the same revision-pinned SQLite reader as this project query.
+    /// @param bookmark_ids Stable candidate identities, capped at the shared project-query batch size.
+    /// @return Only bookmark IDs currently present in this pinned snapshot.
+    [[nodiscard]] core::Result<std::vector<std::string>>
+    existing_listing_bookmark_ids(std::span<const std::string> bookmark_ids) const override {
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->existing_bookmark_ids(bookmark_ids);
+    }
+
     /// Returns a copy of one exact instruction.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
@@ -2098,6 +2109,71 @@ public:
             return std::unexpected(query.error());
         return (*query)->cursor_page(std::move(start_address), std::move(cursor), limit, direction, cancellation,
                                      access);
+    }
+
+    /// Streams the active Listing once and passes compact rows in bounded batches to the caller.
+    /// @param visitor Receives ordered batches whose maximum size is the public 512-row query bound.
+    /// @param cancellation Cooperative stop request forwarded to SQLite and checked before every batch.
+    /// @return Success after one complete pass, or the first storage, callback, or cancellation diagnostic.
+    [[nodiscard]] core::Result<void> for_each_listing_instruction_batch(
+        const core::contracts::ListingInstructionBatchVisitor& visitor,
+        std::stop_token cancellation = {}) const override {
+        telemetry::Span span{"projection.listing.sequential_batch_scan", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        if (!visitor) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "A sequential Listing scan requires a batch visitor");
+            span.fail(error, "validate_visitor");
+            return std::unexpected(error);
+        }
+        auto query = listing_query_handle();
+        if (!query) {
+            log_listing_query_failure("for_each_listing_instruction_batch", query.error());
+            span.fail(query.error(), "open_listing_query");
+            return std::unexpected(query.error());
+        }
+
+        constexpr std::size_t batch_limit{core::contracts::maximum_listing_query_page_size};
+        std::vector<core::contracts::ListingQueryRecord> batch;
+        batch.reserve(batch_limit);
+        std::size_t visited_rows{};
+        std::size_t batch_count{};
+        const auto flush = [&]() -> core::Result<void> {
+            if (batch.empty())
+                return {};
+            if (cancellation.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Sequential Listing scan was cancelled"));
+            const auto delivered = visitor(std::span<const core::contracts::ListingQueryRecord>{batch});
+            if (!delivered)
+                return std::unexpected(delivered.error());
+            visited_rows += batch.size();
+            ++batch_count;
+            batch.clear();
+            return {};
+        };
+        const auto scanned = (*query)->for_each_instruction(
+            [&](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
+                if (cancellation.stop_requested())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                             "Sequential Listing scan was cancelled"));
+                batch.push_back(std::move(record));
+                return batch.size() == batch_limit ? flush() : core::Result<void>{};
+            },
+            cancellation);
+        if (!scanned) {
+            log_listing_query_failure("for_each_listing_instruction_batch", scanned.error());
+            span.fail(scanned.error(), "stream_listing_rows");
+            return std::unexpected(scanned.error());
+        }
+        if (const auto delivered = flush(); !delivered) {
+            span.fail(delivered.error(), "deliver_final_listing_batch");
+            return std::unexpected(delivered.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(visited_rows));
+        span.attribute("recode.project_query.batch_count", static_cast<std::int64_t>(batch_count));
+        span.result("listing_batches_streamed");
+        return {};
     }
 
     /// Returns one bounded page for an exact address-space range, preserving all alternatives and overlaps.
@@ -2478,6 +2554,29 @@ public:
         for (const auto& row : *resolved)
             positions.push_back(row ? std::optional<std::size_t>{row->position} : std::nullopt);
         return positions;
+    }
+
+    /// Resolves exact instruction starts through scope-grouped Listing reads, never one lookup per address.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    listing_instruction_flags_batch(std::span<const core::Address> addresses) const override {
+        if (addresses.size() > core::contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Listing instruction flag batch exceeds 512 addresses"));
+        const auto resolved = listing_view_resolved_positions(addresses, false, false);
+        if (!resolved)
+            return std::unexpected(resolved.error());
+        if (resolved->size() != addresses.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Listing instruction flag lookup returned a misaligned address batch"));
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        for (std::size_t index{}; index < addresses.size(); ++index) {
+            const auto& row = (*resolved)[index];
+            if (row && row->kind == core::contracts::ListingViewRowKind::instruction &&
+                row->address == addresses[index])
+                flags[index] = 1U;
+        }
+        return flags;
     }
 
     /// Resolves one address and returns its compact row identity from the same bounded scope read.
@@ -3235,6 +3334,119 @@ public:
             result[index].function = std::move(namespace_rows[index]);
         span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
         span.result(result.empty() ? "no_owners" : "owners_loaded_in_batch");
+        return result;
+    }
+
+    /// Resolves exact body ownership as compact flags without hydrating function snapshots.
+    /// @param addresses Listing addresses whose current function-body owners are checked.
+    /// @return One byte per input address, set when any current function body contains it.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    function_owner_flags_batch(std::span<const core::Address> addresses) const override {
+        using Match = core::contracts::ProjectModelFunctionContainmentMatch;
+        telemetry::Span span{"projection.function_owner_flags_batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function-owner flag lookup exceeds the 512-address page limit");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return flags;
+        }
+
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || reference_store_) {
+                log_entity_query_failure("function_owner_flags_batch", query.error());
+                span.fail(query.error(), "open_entity_reader");
+                return std::unexpected(query.error());
+            }
+            // Test and ephemeral projections may not have SQLite; retain their bounded in-memory fallback.
+            const auto matches = function_candidates_containing_batch(addresses);
+            if (!matches) {
+                span.fail(matches.error(), "resolve_in_memory_owners");
+                return std::unexpected(matches.error());
+            }
+            for (const Match& match : *matches) {
+                if (match.address_index >= flags.size()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function-owner fallback returned an invalid address index");
+                    span.fail(error, "validate_in_memory_owner_index");
+                    return std::unexpected(error);
+                }
+                flags[match.address_index] = 1U;
+            }
+        } else {
+            const auto result = (*query)->function_owner_flags_batch(addresses);
+            if (!result) {
+                log_entity_query_failure("function_owner_flags_batch", result.error());
+                span.fail(result.error(), "select_owner_flags");
+                return std::unexpected(result.error());
+            }
+            if (result->size() != flags.size()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite function-owner flag query returned a misaligned result batch");
+                span.fail(error, "validate_owner_flag_count");
+                return std::unexpected(error);
+            }
+            flags = *result;
+        }
+        const auto owner_count = static_cast<std::int64_t>(std::ranges::count(flags, std::uint8_t{1U}));
+        span.attribute("recode.project_query.returned_count", owner_count);
+        span.result(owner_count == 0 ? "no_owners" : "owner_flags_loaded");
+        return flags;
+    }
+
+    /// Returns compact exact-entry presence from the pinned current-function projection.
+    /// @param addresses Candidate entries whose exact persisted existence should be checked.
+    /// @return One aligned byte flag per entry; durable reads fail closed when SQLite cannot answer.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    function_entry_flags_batch(std::span<const core::Address> addresses) const override {
+        telemetry::Span span{"projection.function_entry_flags_batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (addresses.size() > core::contracts::maximum_function_entry_flags_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function-entry flags exceed the 512-address limit");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || uses_durable_read_head()) {
+                log_entity_query_failure("function_entry_flags_batch", query.error());
+                span.fail(query.error(), "open_entity_reader");
+                return std::unexpected(query.error());
+            }
+            auto fallback = core::contracts::IProjectQuery::function_entry_flags_batch(addresses);
+            if (!fallback)
+                span.fail(fallback.error(), "fallback_exact_entry_lookup");
+            else
+                span.attribute("recode.project_query.returned_count",
+                               static_cast<std::int64_t>(std::ranges::count(*fallback, std::uint8_t{1U})));
+            return fallback;
+        }
+        auto result = (*query)->function_entry_flags_batch(addresses);
+        if (!result) {
+            log_entity_query_failure("function_entry_flags_batch", result.error());
+            span.fail(result.error(), "select_exact_entry_flags");
+            return std::unexpected(result.error());
+        }
+        if (result->size() != addresses.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite function-entry flags returned a misaligned result batch");
+            span.fail(error, "validate_flag_count");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.project_query.returned_count",
+                       static_cast<std::int64_t>(std::ranges::count(*result, std::uint8_t{1U})));
+        span.result(result->empty() ? "empty_address_batch" : "function_entry_flags_loaded");
         return result;
     }
 
@@ -6840,6 +7052,7 @@ public:
             function.analysis_status = std::move(*status);
             function.no_return = *no_return == "1";
             function.external = *external == "1";
+            function.undefined = fields.contains("is_undefined") && fields.at("is_undefined") == "1";
             function.external_state = static_cast<core::FactState>(*external_state);
             function.thunk_target_state = static_cast<core::FactState>(*thunk_target_state);
             function.stack_frame_state = static_cast<core::FactState>(*stack_frame_state);

@@ -21,11 +21,14 @@ import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.workers.task;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.workers.pool;
+import recode.observability.telemetry;
 import analyzer;
 import std;
 
 namespace recode::runtime::project::tests {
 namespace {
+
+namespace telemetry = recode::observability::telemetry;
 
 /// Creates a deterministic copy-on-test project path under the platform temp directory.
 [[nodiscard]] std::filesystem::path test_directory() {
@@ -1048,10 +1051,55 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     const auto facade = *opened;
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    telemetry::SpanCaptureScope first_legacy_profile_spans{"analysis.legacy_profile"};
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto first_legacy_profile_span = std::ranges::find_if(
+        first_legacy_profile_spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "analysis.legacy_profile" &&
+                   std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                       return attribute.key == "recode.analysis.pe_metadata_cache";
+                   });
+        });
+    ASSERT_NE(first_legacy_profile_span, first_legacy_profile_spans.spans().end())
+        << "Captured " << first_legacy_profile_spans.spans().size()
+        << " same-operation spans, but none records the compatibility PE metadata cache";
+    const auto describe_captured_attributes = [](const auto& attributes) {
+        std::string description;
+        for (const auto& attribute : attributes) {
+            if (!description.empty())
+                description += ", ";
+            description += attribute.key;
+            if (const auto* value = std::get_if<std::string>(&attribute.value)) {
+                description += "=";
+                description += *value;
+            }
+        }
+        return description;
+    };
+    const auto first_pe_cache_attribute = std::ranges::find(first_legacy_profile_span->attributes,
+                                                            "recode.analysis.pe_metadata_cache",
+                                                            &telemetry::Field::key);
+    ASSERT_NE(first_pe_cache_attribute, first_legacy_profile_span->attributes.end())
+        << describe_captured_attributes(first_legacy_profile_span->attributes);
+    const auto* first_pe_cache_status = std::get_if<std::string>(&first_pe_cache_attribute->value);
+    ASSERT_NE(first_pe_cache_status, nullptr);
+    EXPECT_EQ(*first_pe_cache_status, "loaded_and_cached");
+    const auto first_memory_source_attribute = std::ranges::find(
+        first_legacy_profile_span->attributes, "recode.analysis.legacy_memory_source", &telemetry::Field::key);
+    ASSERT_NE(first_memory_source_attribute, first_legacy_profile_span->attributes.end());
+    const auto* first_memory_source = std::get_if<std::string>(&first_memory_source_attribute->value);
+    ASSERT_NE(first_memory_source, nullptr);
+    EXPECT_EQ(*first_memory_source, "project_memory_provider");
+    const auto first_project_query_attribute = std::ranges::find(
+        first_legacy_profile_span->attributes, "recode.analysis.project_model_read_source.query_bound",
+        &telemetry::Field::key);
+    ASSERT_NE(first_project_query_attribute, first_legacy_profile_span->attributes.end());
+    const auto* first_project_query_bound = std::get_if<bool>(&first_project_query_attribute->value);
+    ASSERT_NE(first_project_query_bound, nullptr);
+    EXPECT_TRUE(*first_project_query_bound);
 
     const auto first_event_history = read_project_event_history(config);
     ASSERT_TRUE(first_event_history) << (first_event_history ? "" : first_event_history.error().message);
@@ -1203,10 +1251,96 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     const auto first_stack_variable_count = count_legacy_stack_variables(first_functions);
     ASSERT_GT(first_stack_variable_count, 0U);
 
+    telemetry::SpanCaptureScope repeated_analysis_spans{"analysis.legacy_profile",
+                                                        "analysis.legacy_listing_chunks"};
     const auto repeated = facade->analyze();
     ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto repeated_legacy_profile_span = std::ranges::find_if(
+        repeated_analysis_spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "analysis.legacy_profile" &&
+                   std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                       return attribute.key == "recode.analysis.pe_metadata_cache";
+                   });
+        });
+    ASSERT_NE(repeated_legacy_profile_span, repeated_analysis_spans.spans().end())
+        << "Captured " << repeated_analysis_spans.spans().size()
+        << " same-operation spans, but none records the compatibility PE metadata cache";
+    const auto repeated_pe_cache_attribute = std::ranges::find(repeated_legacy_profile_span->attributes,
+                                                                "recode.analysis.pe_metadata_cache",
+                                                                &telemetry::Field::key);
+    ASSERT_NE(repeated_pe_cache_attribute, repeated_legacy_profile_span->attributes.end());
+    const auto* repeated_pe_cache_status = std::get_if<std::string>(&repeated_pe_cache_attribute->value);
+    ASSERT_NE(repeated_pe_cache_status, nullptr);
+    EXPECT_EQ(*repeated_pe_cache_status, "session_reuse");
+    const auto repeated_memory_source_attribute = std::ranges::find(
+        repeated_legacy_profile_span->attributes, "recode.analysis.legacy_memory_source", &telemetry::Field::key);
+    ASSERT_NE(repeated_memory_source_attribute, repeated_legacy_profile_span->attributes.end());
+    const auto* repeated_memory_source = std::get_if<std::string>(&repeated_memory_source_attribute->value);
+    ASSERT_NE(repeated_memory_source, nullptr);
+    EXPECT_EQ(*repeated_memory_source, "project_memory_provider");
+    const auto repeated_project_query_attribute = std::ranges::find(
+        repeated_legacy_profile_span->attributes, "recode.analysis.project_model_read_source.query_bound",
+        &telemetry::Field::key);
+    ASSERT_NE(repeated_project_query_attribute, repeated_legacy_profile_span->attributes.end());
+    const auto* repeated_project_query_bound = std::get_if<bool>(&repeated_project_query_attribute->value);
+    ASSERT_NE(repeated_project_query_bound, nullptr);
+    EXPECT_TRUE(*repeated_project_query_bound);
+    const auto repeated_listing_chunk_span = std::ranges::find_if(
+        repeated_analysis_spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "analysis.legacy_listing_chunks";
+        });
+    ASSERT_NE(repeated_listing_chunk_span, repeated_analysis_spans.spans().end())
+        << "Captured " << repeated_analysis_spans.spans().size()
+        << " listing reconciliation spans, but none belongs to the repeated profile";
+    const auto repeated_chunk_event_count_attribute = std::ranges::find(
+        repeated_listing_chunk_span->attributes, "recode.storage.listing.chunk_event_count", &telemetry::Field::key);
+    ASSERT_NE(repeated_chunk_event_count_attribute, repeated_listing_chunk_span->attributes.end());
+    const auto* repeated_chunk_event_count =
+        std::get_if<std::int64_t>(&repeated_chunk_event_count_attribute->value);
+    ASSERT_NE(repeated_chunk_event_count, nullptr);
+    EXPECT_EQ(*repeated_chunk_event_count, 0)
+        << "A converged full profile must not republish unchanged Listing scopes";
+    const auto repeated_listing_added_attribute = std::ranges::find(
+        repeated_listing_chunk_span->attributes, "recode.storage.listing.added_instruction_count",
+        &telemetry::Field::key);
+    ASSERT_NE(repeated_listing_added_attribute, repeated_listing_chunk_span->attributes.end());
+    const auto* repeated_listing_added = std::get_if<std::int64_t>(&repeated_listing_added_attribute->value);
+    ASSERT_NE(repeated_listing_added, nullptr);
+    EXPECT_EQ(*repeated_listing_added, 0);
+    const auto repeated_listing_changed_attribute = std::ranges::find(
+        repeated_listing_chunk_span->attributes, "recode.storage.listing.changed_instruction_count",
+        &telemetry::Field::key);
+    ASSERT_NE(repeated_listing_changed_attribute, repeated_listing_chunk_span->attributes.end());
+    const auto* repeated_listing_changed = std::get_if<std::int64_t>(&repeated_listing_changed_attribute->value);
+    ASSERT_NE(repeated_listing_changed, nullptr);
+    const auto repeated_listing_first_difference_attribute = std::ranges::find(
+        repeated_listing_chunk_span->attributes, "recode.storage.listing.first_changed_instruction_field",
+        &telemetry::Field::key);
+    const auto* repeated_listing_first_difference =
+        repeated_listing_first_difference_attribute == repeated_listing_chunk_span->attributes.end()
+            ? nullptr
+            : std::get_if<std::string>(&repeated_listing_first_difference_attribute->value);
+    const auto repeated_listing_first_address_attribute = std::ranges::find(
+        repeated_listing_chunk_span->attributes, "recode.storage.listing.first_changed_instruction_address",
+        &telemetry::Field::key);
+    const auto* repeated_listing_first_address =
+        repeated_listing_first_address_attribute == repeated_listing_chunk_span->attributes.end()
+            ? nullptr
+            : std::get_if<std::int64_t>(&repeated_listing_first_address_attribute->value);
+    const auto repeated_listing_first_detail_attribute = std::ranges::find(
+        repeated_listing_chunk_span->attributes, "recode.storage.listing.first_changed_instruction_detail",
+        &telemetry::Field::key);
+    const auto* repeated_listing_first_detail =
+        repeated_listing_first_detail_attribute == repeated_listing_chunk_span->attributes.end()
+            ? nullptr
+            : std::get_if<std::string>(&repeated_listing_first_detail_attribute->value);
+    EXPECT_EQ(*repeated_listing_changed, 0)
+        << "Changed listing address="
+        << (repeated_listing_first_address ? std::to_string(*repeated_listing_first_address) : "<not reported>")
+        << " field=" << (repeated_listing_first_difference ? *repeated_listing_first_difference : "<not reported>")
+        << " detail=" << (repeated_listing_first_detail ? *repeated_listing_first_detail : "<not reported>");
     const auto repeated_event_history = read_project_event_history(config);
     ASSERT_TRUE(repeated_event_history) << (repeated_event_history ? "" : repeated_event_history.error().message);
     EXPECT_GE(std::ranges::count_if(*repeated_event_history, [](const core::events::EventEnvelope& event) {
@@ -1242,10 +1376,48 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
         }
     }
 
+    telemetry::SpanCaptureScope third_analysis_spans{"analysis.legacy_profile", "analysis.legacy_listing_chunks"};
+    const auto third_repeated = facade->analyze();
+    ASSERT_TRUE(third_repeated) << (third_repeated ? "" : third_repeated.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}));
+    const auto third_listing_span = std::ranges::find_if(
+        third_analysis_spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "analysis.legacy_listing_chunks";
+        });
+    ASSERT_NE(third_listing_span, third_analysis_spans.spans().end());
+    const auto third_chunk_count_attribute = std::ranges::find(
+        third_listing_span->attributes, "recode.storage.listing.chunk_event_count", &telemetry::Field::key);
+    ASSERT_NE(third_chunk_count_attribute, third_listing_span->attributes.end());
+    const auto* third_chunk_count = std::get_if<std::int64_t>(&third_chunk_count_attribute->value);
+    ASSERT_NE(third_chunk_count, nullptr);
+    const auto third_changed_count_attribute = std::ranges::find(
+        third_listing_span->attributes, "recode.storage.listing.changed_instruction_count", &telemetry::Field::key);
+    ASSERT_NE(third_changed_count_attribute, third_listing_span->attributes.end());
+    const auto* third_changed_count = std::get_if<std::int64_t>(&third_changed_count_attribute->value);
+    ASSERT_NE(third_changed_count, nullptr);
+    EXPECT_EQ(*third_chunk_count, 0);
+    EXPECT_EQ(*third_changed_count, 0);
+
     const auto string_before_partial = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
     ASSERT_TRUE(string_before_partial) << (string_before_partial ? "" : string_before_partial.error().message);
     ASSERT_EQ(string_before_partial->size(), 1U);
     EXPECT_EQ(string_before_partial->front().provenance, "legacy-analysis:13:PDB Universal");
+    constexpr std::string_view legacy_analysis_symbol_prefix{"symbol.legacy-analysis."};
+    std::set<std::string> legacy_symbol_ids_before_partial;
+    for (const auto& symbol : facade->query()->symbols())
+        if (symbol.id.value().starts_with(legacy_analysis_symbol_prefix))
+            legacy_symbol_ids_before_partial.insert(symbol.id.value());
+    ASSERT_FALSE(legacy_symbol_ids_before_partial.empty());
+    const auto reference_data_before_partial = facade->query()->data_objects_by_provenance_page(
+        "legacy-analysis:9:Reference", {}, core::contracts::maximum_project_model_enumeration_page_size);
+    ASSERT_TRUE(reference_data_before_partial)
+        << (reference_data_before_partial ? "" : reference_data_before_partial.error().message);
+    ASSERT_FALSE(reference_data_before_partial->empty())
+        << "The complete profile should persist Reference-owned data for the partial-run preservation check";
+    std::set<std::string> reference_data_ids_before_partial;
+    for (const auto& data : *reference_data_before_partial)
+        reference_data_ids_before_partial.insert(data.id.value());
     recode::analyzer::AnalysisOptions selected_profile;
     selected_profile.ascii_minimum_length = 1024U;
     const auto partial = facade->analyze(selected_profile);
@@ -1261,6 +1433,36 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
     ASSERT_TRUE(user_root_after_partial) << (user_root_after_partial ? "" : user_root_after_partial.error().message);
     ASSERT_EQ(user_root_after_partial->size(), 1U);
     EXPECT_EQ(user_root_after_partial->front().id.value(), "user-selected-over-analyzer-test");
+    const auto symbols_after_partial = facade->query()->symbols();
+    const auto partial_event_history = read_project_event_history(config);
+    ASSERT_TRUE(partial_event_history) << (partial_event_history ? "" : partial_event_history.error().message);
+    const auto reference_data_after_partial = facade->query()->data_objects_by_provenance_page(
+        "legacy-analysis:9:Reference", {}, core::contracts::maximum_project_model_enumeration_page_size);
+    ASSERT_TRUE(reference_data_after_partial)
+        << (reference_data_after_partial ? "" : reference_data_after_partial.error().message);
+    std::set<std::string> reference_data_ids_after_partial;
+    for (const auto& data : *reference_data_after_partial)
+        reference_data_ids_after_partial.insert(data.id.value());
+    for (const auto& data_id : reference_data_ids_before_partial) {
+        EXPECT_TRUE(reference_data_ids_after_partial.contains(data_id))
+            << "A selected profile must preserve omitted durable Reference data: " << data_id;
+        EXPECT_FALSE(std::ranges::any_of(*partial_event_history, [&](const auto& event) {
+            return event.event_type == "DataObjectRemoved" && event.aggregate_id == data_id;
+        })) << "A partial analyzer context cannot prove that an omitted Reference output was deleted: " << data_id;
+    }
+    for (const auto& symbol_id : legacy_symbol_ids_before_partial) {
+        EXPECT_TRUE(std::ranges::any_of(symbols_after_partial, [&](const core::Symbol& symbol) {
+            return symbol.id.value() == symbol_id;
+        })) << "A partial analyzer context cannot retire a previously persisted legacy symbol";
+        const auto prior_event_count = std::ranges::count_if(*repeated_event_history, [&](const auto& event) {
+            return event.event_type == "SymbolStateChanged" && event.aggregate_id == symbol_id;
+        });
+        const auto current_event_count = std::ranges::count_if(*partial_event_history, [&](const auto& event) {
+            return event.event_type == "SymbolStateChanged" && event.aggregate_id == symbol_id;
+        });
+        EXPECT_EQ(current_event_count, prior_event_count)
+            << "An identical content-addressed symbol must not receive another persisted event";
+    }
 
     facade->close();
     runtime->shutdown();
@@ -2152,6 +2354,13 @@ TEST(ProjectRuntimeTest, CommittedTriggerEventsScheduleNativeDeltaAnalysisOnly) 
     auto opened = recode::runtime::project::ProjectSession::open(config, workers, bus);
     ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
     auto session = std::move(*opened);
+    session->set_analysis_task_callbacks(
+        [](std::string_view) -> recode::core::Result<recode::analyzer::AnalysisOptions> {
+            return recode::analyzer::AnalysisOptions{};
+        },
+        [](const auto&, const auto&, std::int64_t, std::int64_t) {}, {});
+    const auto enabled_analysis = session->enable_analysis_processing();
+    ASSERT_TRUE(enabled_analysis) << (enabled_analysis ? "" : enabled_analysis.error().message);
 
     // A canonical type write has no registered analysis trigger and must not start background work by itself.
     core::DataTypeDescriptor marker;
@@ -2171,6 +2380,12 @@ TEST(ProjectRuntimeTest, CommittedTriggerEventsScheduleNativeDeltaAnalysisOnly) 
         EXPECT_FALSE(observed_condition.wait_for(lock, std::chrono::milliseconds{150},
                                                  [&] { return analysis_run_event_count != 0U; }));
     }
+    const auto tasks_before_binary_load = session->runtime_task_page(
+        0, 50U, std::nullopt, std::nullopt, std::nullopt, "analysis_delta", "analysis");
+    ASSERT_TRUE(tasks_before_binary_load)
+        << (tasks_before_binary_load ? "" : tasks_before_binary_load.error().message);
+    EXPECT_TRUE(tasks_before_binary_load->empty())
+        << "An unrelated canonical type event must not admit an automatic analysis task";
 
     // Loading commits memory/listing/function events, which must start and complete one native delta run.
     const auto loaded = session->load_primary_binary();
@@ -2191,6 +2406,18 @@ TEST(ProjectRuntimeTest, CommittedTriggerEventsScheduleNativeDeltaAnalysisOnly) 
             << "Every automatic run must persist both its start and completion event";
         EXPECT_LE(analysis_run_event_count, matching_trigger_event_count * 2U)
             << "Run-state events must not recursively retrigger analysis without new matching commits";
+    }
+
+    const auto automatic_tasks = session->runtime_task_page(
+        0, 500U, std::nullopt, std::nullopt, std::nullopt, "analysis_delta", "analysis");
+    ASSERT_TRUE(automatic_tasks) << (automatic_tasks ? "" : automatic_tasks.error().message);
+    ASSERT_FALSE(automatic_tasks->empty())
+        << "Committed trigger events must be represented by durable tasks in the shared analysis queue";
+    for (const auto& task : *automatic_tasks) {
+        EXPECT_EQ(task.queue_name, "analysis");
+        EXPECT_EQ(task.task_kind, "analysis_delta");
+        EXPECT_EQ(task.status, "completed") << task.last_error;
+        EXPECT_EQ(task.attempt_count, 1U) << task.last_error;
     }
 
     bus->unsubscribe(observer);

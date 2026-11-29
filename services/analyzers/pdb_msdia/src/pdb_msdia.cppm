@@ -530,40 +530,77 @@ void PdbMsdiaAnalyzer::analyze(AnalysisContext& context, std::span<const Analysi
     std::size_t mapped_symbols{};
     std::size_t unmapped_symbols{};
     std::size_t functions_materialized{};
+    std::size_t persisted_function_entries{};
     std::size_t data_materialized{};
     std::size_t records_added{};
     bool cancelled = false;
-    for (const auto& symbol : session->symbols()) {
+    const auto& symbols = session->symbols();
+    constexpr std::size_t symbol_batch_size{512U};
+    for (std::size_t batch_begin{}; batch_begin < symbols.size(); batch_begin += symbol_batch_size) {
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
         }
-        if (!context.image().find_memory_region(symbol.virtual_address)) {
-            ++unmapped_symbols;
-            continue;
+        const std::size_t remaining_symbols = symbols.size() - batch_begin;
+        const std::size_t batch_end = batch_begin +
+                                      (remaining_symbols < symbol_batch_size ? remaining_symbols : symbol_batch_size);
+        std::vector<Address> function_entries;
+        function_entries.reserve(batch_end - batch_begin);
+        std::vector<std::optional<std::size_t>> function_flag_index(batch_end - batch_begin);
+        for (std::size_t index = batch_begin; index < batch_end; ++index) {
+            const auto& symbol = symbols[index];
+            if (symbol.function && context.image().find_memory_region(symbol.virtual_address)) {
+                function_flag_index[index - batch_begin] = function_entries.size();
+                function_entries.push_back(symbol.virtual_address);
+            }
         }
-        ++mapped_symbols;
-        const std::string kind = symbol.function ? "function" : "data";
-        // The DIA projection supplies names and extents here but does not expose CodeView's procedure no-return bit.
-        records_added += context.add_pdb_symbol(
-            PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind, symbol.length, symbol.function, false, false});
-        static_cast<void>(context.add_symbol(
-            SymbolRecord{symbol.virtual_address, {}, symbol.name, {}, kind, false, true, SymbolSource::imported}));
-        if (symbol.function) {
-            if (!context.instructions().contains(symbol.virtual_address))
-                static_cast<void>(context.disassemble_flow(symbol.virtual_address));
-            if (!context.functions().contains(symbol.virtual_address))
-                functions_materialized += context.create_function(symbol.virtual_address, symbol.name) ? 1U : 0U;
-            static_cast<void>(context.set_function_name(symbol.virtual_address, symbol.name));
-        } else if (symbol.length != 0U) {
-            data_materialized += context.add_data(DataObject{symbol.virtual_address, symbol.length, "pdb_data"}) ? 1U : 0U;
+        const auto existing_function_flags = context.project_function_entry_flags(function_entries);
+        if (!existing_function_flags) {
+            span.attribute("recode.analysis.failure_stage", "project_function_entry_lookup");
+            span.fail("PDB symbol application could not query persisted function entries");
+            throw std::runtime_error(existing_function_flags.error());
         }
+
+        for (std::size_t index = batch_begin; index < batch_end; ++index) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            const auto& symbol = symbols[index];
+            if (!context.image().find_memory_region(symbol.virtual_address)) {
+                ++unmapped_symbols;
+                continue;
+            }
+            ++mapped_symbols;
+            const std::string kind = symbol.function ? "function" : "data";
+            // The DIA projection supplies names and extents here but does not expose CodeView's procedure no-return bit.
+            records_added += context.add_pdb_symbol(PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind,
+                                                                     symbol.length, symbol.function, false, false});
+            static_cast<void>(context.add_symbol(
+                SymbolRecord{symbol.virtual_address, {}, symbol.name, {}, kind, false, true, SymbolSource::imported}));
+            if (symbol.function) {
+                if (!context.instructions().contains(symbol.virtual_address))
+                    static_cast<void>(context.disassemble_flow(symbol.virtual_address));
+                const auto flag_index = function_flag_index[index - batch_begin];
+                const bool persisted_function = flag_index && (*existing_function_flags)[*flag_index] != 0U;
+                if (persisted_function)
+                    ++persisted_function_entries;
+                if (!context.functions().contains(symbol.virtual_address) && !persisted_function)
+                    functions_materialized += context.create_function(symbol.virtual_address, symbol.name) ? 1U : 0U;
+                static_cast<void>(context.set_function_name(symbol.virtual_address, symbol.name));
+            } else if (symbol.length != 0U) {
+                data_materialized += context.add_data(DataObject{symbol.virtual_address, symbol.length, "pdb_data"}) ? 1U : 0U;
+            }
+        }
+        if (cancelled)
+            break;
     }
     span.attribute("recode.pdb.msdia.symbol_count", static_cast<std::int64_t>(session->symbols().size()));
     span.attribute("recode.pdb.msdia.mapped_symbol_count", static_cast<std::int64_t>(mapped_symbols));
     span.attribute("recode.pdb.msdia.unmapped_symbol_count", static_cast<std::int64_t>(unmapped_symbols));
     span.attribute("recode.pdb.msdia.records_added", static_cast<std::int64_t>(records_added));
     span.attribute("recode.pdb.msdia.functions_materialized", static_cast<std::int64_t>(functions_materialized));
+    span.attribute("recode.pdb.msdia.persisted_function_entries", static_cast<std::int64_t>(persisted_function_entries));
     span.attribute("recode.pdb.msdia.data_materialized", static_cast<std::int64_t>(data_materialized));
     span.attribute("recode.pdb.msdia.cancelled", cancelled);
     span.result(cancelled ? "cancelled" : "applied");

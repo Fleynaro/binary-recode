@@ -708,6 +708,22 @@ struct SourceMaterializationGlobalSymbolIdentityResolutionRequest final {
     std::size_t maximum_type_ids_per_batch{4096U};
 };
 
+/// Resolves one stale or synthetic generated-global identity against the caller's current indexed project view.
+struct SourceMaterializationGlobalCanonicalIdentityRequest final {
+    /// Identity currently stored in the generated artifact or source map.
+    std::string_view requested_id;
+    /// Previously resolved canonical identity, when the caller has one.
+    std::string_view known_canonical_id;
+    /// Detached artifact symbol used to disambiguate same-address aliases by name and namespace.
+    std::optional<GeneratedGlobalSymbol> artifact_symbol;
+    /// Looks up one exact stable symbol identity through the caller's indexed query.
+    std::function<Result<std::optional<Symbol>>(std::string_view)> lookup_by_identity;
+    /// Looks up bounded symbols of one kind at the exact requested address.
+    std::function<Result<std::vector<Symbol>>(SymbolKind, const AddressRange&)> lookup_at_address;
+    /// Checks whether the selected canonical identity already has a generated declaration owner.
+    std::function<Result<bool>(std::string_view)> has_declaration_owner;
+};
+
 /// Supplies runtime-owned overlay lookups for one canonical generated global.
 struct SourceMaterializationGlobalSymbolOverlayRequest final {
     /// Detached declaration whose effective name and type should match the current session overlay.

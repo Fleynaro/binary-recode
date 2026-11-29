@@ -324,6 +324,14 @@ public:
     /// @throws RpcError for invalid pagination, missing project state, or storage failures.
     [[nodiscard]] JsonValue list(const JsonValue& params) const {
         const auto facade = require_facade();
+        const auto requested_queue = optional_string(params, "queue");
+        const std::string_view queue_name = requested_queue.empty() || requested_queue == "decompilation"
+                                                ? "decompilation"
+                                        : requested_queue == "analysis" ? "analysis"
+                                        : requested_queue == "masm_generation" ? "masm_generation"
+                                        : std::string_view{};
+        if (queue_name.empty())
+            throw RpcError{-32602, "queue must be decompilation, analysis, or masm_generation"};
         const auto cursor = optional_nonnegative_integer(params, "afterTaskId", 0);
         const auto limit = bounded_limit(params, 100U);
         const auto state_text = optional_string(params, "status");
@@ -355,7 +363,7 @@ public:
         span.attribute("recode.task_queue.search_enabled", search_filter.has_value());
         span.attribute("recode.task_queue.kind_filter_enabled", kind_filter.has_value());
         const auto selected_records = facade->runtime_task_page(cursor, limit, state_filter, function_filter,
-                                                                 search_filter, kind_filter);
+                                                                 search_filter, kind_filter, queue_name);
         if (!selected_records)
             throw RpcError{-32000, selected_records.error().message};
         auto records = std::move(*selected_records);
@@ -458,7 +466,7 @@ public:
             next_cursor = records.back().task_id;
         span.attribute("recode.task_queue.page_size", static_cast<std::int64_t>(records.size()));
         span.result(records.empty() ? "empty" : "ok");
-        return object({{"queue", "decompilation"},
+        return object({{"queue", std::string{queue_name}},
                        {"tasks", std::move(tasks)},
                        {"nextCursor", next_cursor ? JsonValue{*next_cursor} : JsonValue{}}});
     }

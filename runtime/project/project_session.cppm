@@ -2735,16 +2735,13 @@ public:
         std::scoped_lock lock{region_mutex_};
         if (region_catalog_loaded_)
             return region_catalog_;
-        constexpr std::size_t maximum_cached_region_count{512U};
-        const core::contracts::ProjectModelEnumeration enumeration{
-            core::contracts::ProjectModelEnumerationKind::memory_regions};
-        const auto page = query_->project_model_enumeration_page(enumeration, 0U, maximum_cached_region_count);
-        if (!page || page->total_count > maximum_cached_region_count)
+        const auto catalog = core::contracts::read_project_memory_region_catalog(*query_);
+        if (!catalog) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "project", "memory_region_catalog",
+                                      catalog.error());
             return {};
-        const auto* rows = std::get_if<std::vector<core::MemoryRegion>>(&page->rows);
-        if (rows == nullptr)
-            return {};
-        region_catalog_ = *rows;
+        }
+        region_catalog_ = std::move(*catalog);
         region_catalog_loaded_ = true;
         return region_catalog_;
     }
@@ -2822,13 +2819,20 @@ using GeneratedProjectHeaderLayoutPreparer = std::function<core::Result<void>(st
 /// Persists currentness metadata after all shared-header regeneration children have completed.
 using GeneratedProjectHeaderFinalizer = std::function<core::Result<void>(std::uint64_t)>;
 
+/// Decodes the already-validated request payload captured by a durable analysis task.
+using AnalysisTaskOptionsDecoder = std::function<core::Result<legacy::AnalysisOptions>(std::string_view)>;
+
+/// Publishes one bounded progress snapshot with its stable task correlation and task-local sequence.
+using AnalysisTaskProgressPublisher = std::function<void(
+    const task_queue::TaskRecord&, const legacy::AnalysisProgressSnapshot&, std::int64_t, std::int64_t)>;
+
+/// Runs noncritical output refresh work after analyzer mutations have committed successfully.
+using AnalysisTaskCompletionHandler = std::function<void(const task_queue::TaskRecord&)>;
+
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
 /// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
 inline constexpr std::size_t maximum_automatic_analysis_pending_payload_bytes{32U * 1024U * 1024U};
-/// Stops one automatic drain from looping forever if a producer feedback cycle does not reach quiescence.
-inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
-
 /// Reports durable event, projection, and object-store sizes produced by one project migration.
 struct ProjectMigrationCommitSummary final {
     /// Project revision after the ordinary entity events and listing-chunk publications commit.
@@ -3004,8 +3008,14 @@ public:
         if (const auto configured = (*runtime_queue)->configure_queue("masm_generation", masm_generation_workers);
             !configured)
             return fail_open("runtime_masm_generation_queue_configure", configured.error());
+        // Initial and repeated analyzer passes share one durable project lane so a slow run cannot overlap another
+        // full-state pass or multiply its analyzer working set.
+        constexpr std::uint32_t analysis_workers{1U};
+        if (const auto configured = (*runtime_queue)->configure_queue("analysis", analysis_workers); !configured)
+            return fail_open("runtime_analysis_queue_configure", configured.error());
         open_span.attribute("recode.task_queue.masm_generation_concurrency_limit",
                             static_cast<std::int64_t>(masm_generation_workers));
+        open_span.attribute("recode.task_queue.analysis_concurrency_limit", static_cast<std::int64_t>(analysis_workers));
         open_span.attribute("recode.task_queue.decompilation_concurrency_limit",
                             static_cast<std::int64_t>(decompilation_workers));
         auto dependency_index = decompilation_index::SqliteDependencyIndex::open(config.directory / "runtime.sqlite",
@@ -3057,6 +3067,18 @@ public:
             });
         if (const auto started = session->task_dispatcher_->start(true); !started)
             return fail_open("runtime_task_dispatcher_start", started.error());
+        session->analysis_dispatcher_ = std::make_unique<task_queue::DurableTaskDispatcher>(
+            session->task_queue_, "analysis", session->runtime_session_id_, session->runtime_session_id_,
+            [weak_session](const task_queue::TaskRecord& task, std::stop_token stop)
+                -> core::Result<task_queue::TaskHandlerResult> {
+                const auto owner = weak_session.lock();
+                if (!owner)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                             "Project session ended before analyzer work"));
+                return owner->execute_analysis_task(task, stop);
+            });
+        if (const auto started = session->analysis_dispatcher_->start(true); !started)
+            return fail_open("runtime_analysis_dispatcher_start", started.error());
         session->masm_generation_dispatcher_ = std::make_unique<task_queue::DurableTaskDispatcher>(
             session->task_queue_, "masm_generation", session->runtime_session_id_, session->runtime_session_id_,
             [weak_session](const task_queue::TaskRecord& task, std::stop_token stop)
@@ -3200,6 +3222,8 @@ public:
         // Join any task handler before closing project-owned resources used by its immutable query and providers.
         stop_listing_rank_backfill_worker();
         stop_dependency_backfill_worker();
+        if (analysis_dispatcher_)
+            analysis_dispatcher_->stop();
         if (task_dispatcher_)
             task_dispatcher_->stop();
         if (masm_generation_dispatcher_)
@@ -3282,6 +3306,8 @@ public:
     /// Removes the weak event-bus observer if the owner releases this session without calling close.
     ~ProjectSession() {
         stop_dependency_backfill_worker();
+        if (analysis_dispatcher_)
+            analysis_dispatcher_->stop();
         if (task_dispatcher_)
             task_dispatcher_->stop();
         if (masm_generation_dispatcher_)
@@ -3588,6 +3614,152 @@ public:
         std::scoped_lock lock{generated_source_task_publisher_mutex_};
         generated_project_header_layout_preparer_ = std::move(layout_preparer);
         generated_project_header_finalizer_ = std::move(finalizer);
+    }
+
+    /// Installs the RPC-owned payload decoder and observational lifecycle callbacks before recovered runs are enabled.
+    void set_analysis_task_callbacks(AnalysisTaskOptionsDecoder options_decoder,
+                                    AnalysisTaskProgressPublisher progress_publisher,
+                                    AnalysisTaskCompletionHandler completion_handler) {
+        std::scoped_lock lock{analysis_task_callbacks_mutex_};
+        analysis_task_options_decoder_ = std::move(options_decoder);
+        analysis_task_progress_publisher_ = std::move(progress_publisher);
+        analysis_task_completion_handler_ = std::move(completion_handler);
+    }
+
+    /// Enqueues an explicit analyzer profile as a durable, independently correlated project task.
+    /// @param request_json Versioned JSON containing analyzer IDs and settings, never project entity batches.
+    /// @return The durable task record accepted by the analysis lane.
+    [[nodiscard]] core::Result<task_queue::TaskRecord> enqueue_analysis_run(std::string request_json) {
+        if (!task_queue_ || !analysis_dispatcher_ || !projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project analyzer task runtime is unavailable"));
+        if (!analysis_dispatch_enabled_.load(std::memory_order_acquire))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project analyzer task callbacks are not ready"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Cannot capture the analysis admission revision"));
+        const auto operation_id = telemetry::current_operation_id().empty() ? telemetry::make_operation_id()
+                                                                            : telemetry::current_operation_id();
+        const auto operation_identity = operation_id.value();
+        const auto parameters = nlohmann::json{{"requestId", operation_identity}}.dump();
+        const task_queue::TaskRequest request{
+            .queue_name = "analysis",
+            .task_kind = "analysis_run",
+            .deduplication_key = operation_identity,
+            .payload_json = std::move(request_json),
+            .input_fingerprint = {},
+            .requested_revision = query->current_revision().value,
+            .priority = 0,
+            .parameters_json = parameters,
+            .persistent = false,
+            .task_name = "Analyzer run",
+            .estimated_work_units = 100U,
+        };
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (enqueued->empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Analysis queue did not return the admitted task"));
+        const auto task = task_queue_->read_task(enqueued->front().task_id);
+        if (!task)
+            return std::unexpected(task.error());
+        analysis_dispatcher_->wake();
+        return *task;
+    }
+
+    /// Enqueues one automatic trigger batch into the same serial analyzer lane as user-selected full runs.
+    /// @param full_refresh True when bounded mailbox overflow requires all-current-state native analysis.
+    /// @param events Exact trigger envelopes for a delta task; the queue payload stores only their stable event IDs.
+    /// @param through_sequence Highest matching trigger sequence covered by this task.
+    /// @return The durable task record or a queue/projection diagnostic.
+    [[nodiscard]] core::Result<task_queue::TaskRecord> enqueue_automatic_analysis_task(
+        bool full_refresh, std::span<const core::events::EventEnvelope> events, std::uint64_t through_sequence) {
+        if (!task_queue_ || !analysis_dispatcher_ || !projection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project analyzer task runtime is unavailable"));
+        if (!full_refresh && events.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "An automatic delta task requires at least one trigger event"));
+        if (events.size() > core::contracts::maximum_event_read_batch_event_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Automatic analyzer task exceeds its bounded event-ID count"));
+
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Cannot capture the automatic analysis admission revision"));
+
+        nlohmann::json event_ids = nlohmann::json::array();
+        if (!full_refresh) {
+            event_ids.get_ref<nlohmann::json::array_t&>().reserve(events.size());
+            for (const auto& event : events)
+                event_ids.push_back(event.event_id.value());
+        }
+        const auto first_sequence = events.empty() ? through_sequence : events.front().global_sequence;
+        const auto last_sequence = events.empty() ? through_sequence : events.back().global_sequence;
+        const std::string identity = full_refresh
+                                         ? "automatic-full:" + std::to_string(through_sequence)
+                                         : "automatic-delta:" + std::to_string(first_sequence) + ":" +
+                                               std::to_string(last_sequence);
+        const auto payload = nlohmann::json{{"version", 1U},
+                                            {"fullRefresh", full_refresh},
+                                            {"throughSequence", through_sequence},
+                                            {"eventIds", std::move(event_ids)}}
+                                 .dump();
+        const auto parameters = nlohmann::json{{"kind", "analysis_delta"}, {"identity", identity}}.dump();
+        const task_queue::TaskRequest request{
+            .queue_name = "analysis",
+            .task_kind = "analysis_delta",
+            .deduplication_key = identity,
+            .payload_json = payload,
+            .input_fingerprint = {},
+            .requested_revision = query->current_revision().value,
+            .priority = 100,
+            .parameters_json = parameters,
+            .persistent = false,
+            .restart_if_terminal = true,
+            .retry_failed_terminal_only = true,
+            .task_name = full_refresh ? "Automatic analyzer refresh" : "Automatic analyzer delta",
+            .estimated_work_units = 100U,
+        };
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (enqueued->empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Analysis queue did not return the automatic task"));
+        const auto task = task_queue_->read_task(enqueued->front().task_id);
+        if (!task)
+            return std::unexpected(task.error());
+        return *task;
+    }
+
+    /// Enables analyzer task recovery only after its payload and transport callbacks are registered.
+    [[nodiscard]] core::Result<void> enable_analysis_processing() {
+        {
+            std::scoped_lock session_lock{mutex_};
+            if (state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                         "Project is closing or closed"));
+        }
+        {
+            std::scoped_lock callbacks_lock{analysis_task_callbacks_mutex_};
+            if (!analysis_task_options_decoder_ || !analysis_task_progress_publisher_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Analyzer task callbacks must be installed before analysis processing starts"));
+        }
+        analysis_dispatch_enabled_.store(true, std::memory_order_release);
+        if (analysis_dispatcher_)
+            analysis_dispatcher_->enable_dispatch();
+        telemetry::log(telemetry::Severity::info, "analysis", "Durable analyzer task processing enabled",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.task_queue.name", std::string{"analysis"}},
+                                  telemetry::Field{"recode.task_queue.concurrency_limit", std::int64_t{1}}});
+        return {};
     }
 
     /// Releases deferred decompilation only after the composing backend finishes initial analysis and installs output.
@@ -3910,11 +4082,12 @@ public:
                       std::optional<std::string_view> status = std::nullopt,
                       std::optional<std::string_view> function_identity = std::nullopt,
                       std::optional<std::string_view> search_text = std::nullopt,
-                      std::optional<std::string_view> task_kind = std::nullopt) const {
+                      std::optional<std::string_view> task_kind = std::nullopt,
+                      std::string_view queue_name = "decompilation") const {
         if (!task_queue_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project runtime task queue is unavailable"));
-        return task_queue_->list("decompilation", after_task_id, limit, status, function_identity, search_text,
+        return task_queue_->list(queue_name, after_task_id, limit, status, function_identity, search_text,
                                  task_kind);
     }
 
@@ -7294,6 +7467,145 @@ private:
         return task_queue::TaskHandlerResult{"masm_section_inventory_queued", false};
     }
 
+    /// Runs one durable selected analyzer profile and reports terminal state only after its mutations are committed.
+    /// @param task Queue record containing the analyzer selection/settings captured by analysis/start.
+    /// @param stop Queue shutdown token bridged to the analyzer operation for cooperative cancellation.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_analysis_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        if (task.queue_name != "analysis")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Analysis lane received a task from another queue"));
+        if (task.task_kind == "analysis_delta")
+            return execute_automatic_analysis_task(task, stop);
+
+        telemetry::Span span{"task_queue.analysis_run", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.task.run_id", task.active_run_id);
+        if (task.task_kind != "analysis_run")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Analysis lane received an unsupported task kind"));
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Analyzer task stopped before execution"));
+
+        AnalysisTaskOptionsDecoder options_decoder;
+        AnalysisTaskProgressPublisher progress_publisher;
+        AnalysisTaskCompletionHandler completion_handler;
+        {
+            std::scoped_lock callbacks_lock{analysis_task_callbacks_mutex_};
+            options_decoder = analysis_task_options_decoder_;
+            progress_publisher = analysis_task_progress_publisher_;
+            completion_handler = analysis_task_completion_handler_;
+        }
+        if (!options_decoder || !progress_publisher)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Analyzer task callbacks are unavailable; keep the task queued until the backend is ready"));
+        const auto options = options_decoder(task.payload_json);
+        if (!options)
+            return std::unexpected(options.error());
+
+        const auto started = std::chrono::steady_clock::now();
+        std::int64_t sequence{};
+        std::optional<legacy::AnalysisProgressSnapshot> latest_progress;
+        const auto publish = [&](legacy::AnalysisProgressSnapshot progress) {
+            latest_progress = progress;
+            ++sequence;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+            try {
+                progress_publisher(task, *latest_progress, sequence, elapsed);
+            } catch (const std::exception& error) {
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Analyzer progress delivery failed; continuing the durable task",
+                               std::array{telemetry::Field{"recode.task.id", task.task_id},
+                                          telemetry::Field{"recode.error.message", std::string{error.what()}.substr(0U, 256U)}});
+            } catch (...) {
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Analyzer progress delivery failed; continuing the durable task",
+                               std::array{telemetry::Field{"recode.task.id", task.task_id}});
+            }
+        };
+        publish(legacy::AnalysisProgressSnapshot{.phase = legacy::AnalysisProgressPhase::preparing,
+                                                 .stage = "analysis_task_started",
+                                                 .message = "Analyzer task started"});
+
+        constexpr auto active_analysis_wait = std::chrono::seconds{30};
+        const auto active_analysis_deadline = std::chrono::steady_clock::now() + active_analysis_wait;
+        std::size_t attempts{};
+        std::size_t stale_revision_retries{};
+        core::Result<AnalysisSummary> analyzed = std::unexpected(
+            core::Error::make(core::DiagnosticCode::unknown, "Analyzer task did not start"));
+        for (;;) {
+            if (stop.stop_requested()) {
+                analyzed = std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                             "Analyzer task was cancelled"));
+                break;
+            }
+            ++attempts;
+            analyzed = analyze_impl(*options, std::nullopt, true,
+                                    [&](const legacy::AnalysisProgressSnapshot& progress) { publish(progress); }, stop);
+            if (analyzed)
+                break;
+            const auto& message = analyzed.error().message;
+            if (message.find("Another project analysis run is still active") != std::string::npos) {
+                if (std::chrono::steady_clock::now() >= active_analysis_deadline)
+                    break;
+                publish(legacy::AnalysisProgressSnapshot{
+                    .phase = legacy::AnalysisProgressPhase::preparing,
+                    .stage = "waiting_for_active_analysis",
+                    .message = "Waiting for the active project analysis to finish",
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                continue;
+            }
+            if (stale_revision_retries < 2U && message.find("revision changed") != std::string::npos) {
+                ++stale_revision_retries;
+                continue;
+            }
+            break;
+        }
+        span.attribute("recode.task.attempt_count", static_cast<std::int64_t>(attempts));
+        span.attribute("recode.analysis.stale_revision_retry_count", static_cast<std::int64_t>(stale_revision_retries));
+        if (!analyzed) {
+            auto failed = latest_progress.value_or(legacy::AnalysisProgressSnapshot{});
+            failed.phase = legacy::AnalysisProgressPhase::failed;
+            failed.stage = "analysis_task_failed";
+            failed.message = analyzed.error().message.substr(0U, 512U);
+            publish(std::move(failed));
+            span.fail("Durable analyzer task failed");
+            return std::unexpected(analyzed.error());
+        }
+
+        if (completion_handler) {
+            try {
+                completion_handler(task);
+            } catch (const std::exception& error) {
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Post-analysis source refresh failed after analyzer facts were committed",
+                               std::array{telemetry::Field{"recode.task.id", task.task_id},
+                                          telemetry::Field{"recode.error.message", std::string{error.what()}.substr(0U, 256U)}});
+            } catch (...) {
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Post-analysis source refresh failed after analyzer facts were committed",
+                               std::array{telemetry::Field{"recode.task.id", task.task_id}});
+            }
+        }
+        auto completed = latest_progress.value_or(legacy::AnalysisProgressSnapshot{});
+        completed.phase = legacy::AnalysisProgressPhase::completed;
+        completed.stage = "analysis_task_completed";
+        completed.message = "Analysis results are committed";
+        publish(std::move(completed));
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(analyzed->committed_revision.value));
+        span.result("completed");
+        return task_queue::TaskHandlerResult{"analysis-revision:" +
+                                                 std::to_string(analyzed->committed_revision.value),
+                                             false};
+    }
+
     /// Runs one revision-pinned decompilation and keeps configured tasks leased through function-file publication.
     /// @param task Durable row whose function identity and generation were claimed by the queue.
     /// @param stop Cooperative dispatcher shutdown signal checked before and after the synchronous native call.
@@ -8354,7 +8666,7 @@ public:
     analyze_impl(std::optional<legacy::AnalysisOptions> selected_options,
                  std::optional<core::events::EventBatch> trigger_batch = std::nullopt,
                  bool include_legacy_profile = true,
-                 legacy::AnalysisProgressHandler progress_handler = {}) {
+                 legacy::AnalysisProgressHandler progress_handler = {}, std::stop_token task_stop = {}) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.analysis", operation_id, telemetry::SpanKind::internal, "analysis"};
@@ -8397,16 +8709,21 @@ public:
                 lock.lock();
         };
         auto operation = std::make_shared<workers::OperationControl>();
+        std::stop_callback task_cancellation_bridge{task_stop, [operation] { operation->request_cancel(); }};
+        const auto memory_provider_factory = [this](std::shared_ptr<const core::contracts::IProjectQuery> query)
+            -> std::shared_ptr<const core::contracts::IMemoryProvider> {
+            return std::make_shared<ProjectMemoryProvider>(std::move(query), object_store_);
+        };
         active_analysis_operation_ = operation;
         analysis_running_ = true;
         core::Result<AnalysisSummary> result = std::unexpected(
             core::Error::make(core::DiagnosticCode::unknown, "Analysis coordinator did not return a result"));
         try {
             result = project_analysis::AnalysisCoordinator::run(
-                config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
+                config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
-                commit_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
-                std::move(progress_handler), object_store_);
+                commit_callback, memory_provider_factory, std::move(trigger_batch), include_legacy_profile, 0U, operation,
+                std::move(progress_handler), object_store_, &legacy_pe_image_cache_);
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
                 lock.lock();
@@ -8966,166 +9283,248 @@ private:
         schedule_pending_automatic_analysis();
     }
 
-    /// Submits at most one mailbox drain without blocking the project commit lane.
+    /// Turns the bounded event mailbox into one durable task on the project's serial analysis lane.
     void schedule_pending_automatic_analysis() {
-        std::uint64_t submission_sequence{};
+        core::events::EventBatch batch;
+        bool full_refresh{};
+        std::uint64_t through_sequence{};
         {
             std::scoped_lock lock(automatic_analysis_mutex_);
-            // Only one job owns draining; arrivals during that job stay in the mailbox for its next wave.
+            // Only one durable task owns the lane; arrivals during it remain coalesced in the mailbox.
             if (automatic_analysis_stopping_ || automatic_analysis_worker_scheduled_ ||
                 (automatic_analysis_pending_events_.empty() && !automatic_analysis_full_refresh_required_))
                 return;
             automatic_analysis_worker_scheduled_ = true;
-            submission_sequence = automatic_analysis_last_seen_sequence_;
+            full_refresh = std::exchange(automatic_analysis_full_refresh_required_, false);
+            if (full_refresh) {
+                // A current-state refresh subsumes this mailbox prefix without storing a project-sized event list.
+                automatic_analysis_pending_events_.clear();
+                automatic_analysis_pending_payload_bytes_ = 0U;
+            } else {
+                batch.events.swap(automatic_analysis_pending_events_);
+                automatic_analysis_pending_payload_bytes_ = 0U;
+            }
+            through_sequence = automatic_analysis_last_trigger_sequence_;
         }
 
-        // The bounded deferred lane absorbs ordinary queue saturation without blocking the event callback; if both
-        // lanes reject work, a later event or manual analysis completion retries the retained mailbox.
-        const std::weak_ptr<ProjectSession> weak_session = weak_from_this();
-        auto submitted = workers_->submit(
-            config_.id, workers::WorkPriority::background,
-            [weak_session](workers::CancellationToken cancellation) {
-                if (const auto session = weak_session.lock())
-                    session->run_automatic_analysis_waves(cancellation);
-            },
-            telemetry::capture_context(), false, true);
-        if (!submitted) {
-            bool retry_after_concurrent_delivery{};
+        auto enqueued = enqueue_automatic_analysis_task(full_refresh, batch.events, through_sequence);
+        if (!enqueued) {
+            bool retry_after_newer_triggers{};
             {
                 std::scoped_lock lock(automatic_analysis_mutex_);
                 automatic_analysis_worker_scheduled_ = false;
-                retry_after_concurrent_delivery =
-                    !automatic_analysis_stopping_ &&
-                    automatic_analysis_last_seen_sequence_ > submission_sequence &&
-                    (!automatic_analysis_pending_events_.empty() || automatic_analysis_full_refresh_required_);
-            }
-            telemetry::log(telemetry::Severity::warning, "analysis",
-                           "Automatic analysis was deferred by worker queue backpressure",
-                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
-                                      telemetry::Field{"recode.error.code",
-                                                       static_cast<std::int64_t>(submitted.error().code)}});
-            // A new commit that arrived while the bounded queue rejected this submission is a fresh retry signal.
-            if (retry_after_concurrent_delivery)
-                schedule_pending_automatic_analysis();
-        }
-    }
-
-    /// Drains bounded delta waves until no registered analyzer matches a newly committed event.
-    /// @param cancellation Worker-pool cancellation token checked between complete analysis waves.
-    void run_automatic_analysis_waves(workers::CancellationToken cancellation) {
-        const auto operation_id = telemetry::make_operation_id();
-        telemetry::Span span{"project.analysis.post_commit_delta", operation_id, telemetry::SpanKind::internal,
-                             "analysis"};
-        span.attribute("recode.program.id", config_.id.value());
-        std::size_t completed_waves{};
-
-        while (completed_waves < maximum_automatic_analysis_waves) {
-            if (cancellation.stop_requested()) {
-                // Do not consume a pending delta after pool shutdown; close owns final cleanup of this session.
-                std::scoped_lock lock(automatic_analysis_mutex_);
-                automatic_analysis_worker_scheduled_ = false;
-                span.result("cancelled_between_waves");
-                return;
-            }
-
-            core::events::EventBatch batch;
-            bool full_refresh{};
-            std::uint64_t drained_through_trigger_sequence{};
-            {
-                std::scoped_lock lock(automatic_analysis_mutex_);
-                if (automatic_analysis_stopping_) {
-                    automatic_analysis_worker_scheduled_ = false;
-                    span.result("session_closing");
-                    return;
-                }
-                if (automatic_analysis_pending_events_.empty() && !automatic_analysis_full_refresh_required_) {
-                    automatic_analysis_worker_scheduled_ = false;
-                    span.attribute("recode.analysis.wave_count", static_cast<std::int64_t>(completed_waves));
-                    span.result("quiescent");
-                    return;
-                }
-                full_refresh = std::exchange(automatic_analysis_full_refresh_required_, false);
                 if (full_refresh) {
-                    // The full-history refresh subsumes every queued envelope and avoids an unbounded retained batch.
-                    automatic_analysis_pending_events_.clear();
-                    automatic_analysis_pending_payload_bytes_ = 0U;
+                    automatic_analysis_full_refresh_required_ = true;
                 } else {
-                    batch.events.swap(automatic_analysis_pending_events_);
-                    automatic_analysis_pending_payload_bytes_ = 0U;
-                }
-                drained_through_trigger_sequence = automatic_analysis_last_trigger_sequence_;
-            }
-
-            span.attribute("recode.analysis.wave.event_count", static_cast<std::int64_t>(batch.events.size()));
-            auto trigger_batch = full_refresh ? std::optional<core::events::EventBatch>{}
-                                              : std::optional<core::events::EventBatch>{batch};
-            auto result = analyze_impl(std::nullopt, std::move(trigger_batch), false);
-            if (!result) {
-                bool retry_after_newer_triggers{};
-                {
-                    std::scoped_lock lock(automatic_analysis_mutex_);
-                    if (full_refresh) {
-                        automatic_analysis_full_refresh_required_ = true;
+                    std::size_t restored_payload_bytes{};
+                    for (const auto& event : batch.events)
+                        restored_payload_bytes += event.payload.size();
+                    if (automatic_analysis_pending_events_.size() + batch.events.size() <=
+                            maximum_automatic_analysis_pending_events &&
+                        restored_payload_bytes <= maximum_automatic_analysis_pending_payload_bytes -
+                                                      automatic_analysis_pending_payload_bytes_) {
+                        automatic_analysis_pending_events_.insert(automatic_analysis_pending_events_.begin(),
+                                                                  std::make_move_iterator(batch.events.begin()),
+                                                                  std::make_move_iterator(batch.events.end()));
+                        automatic_analysis_pending_payload_bytes_ += restored_payload_bytes;
+                    } else {
                         automatic_analysis_pending_events_.clear();
                         automatic_analysis_pending_payload_bytes_ = 0U;
-                    } else {
-                        std::size_t restored_payload_bytes{};
-                        for (const auto& event : batch.events)
-                            restored_payload_bytes += event.payload.size();
-                        if (automatic_analysis_pending_events_.size() + batch.events.size() <=
-                                maximum_automatic_analysis_pending_events &&
-                            restored_payload_bytes <= maximum_automatic_analysis_pending_payload_bytes -
-                                                          automatic_analysis_pending_payload_bytes_) {
-                            // Put the failed earlier wave before newer arrivals to retain causal event order.
-                            automatic_analysis_pending_events_.insert(automatic_analysis_pending_events_.begin(),
-                                                                      std::make_move_iterator(batch.events.begin()),
-                                                                      std::make_move_iterator(batch.events.end()));
-                            automatic_analysis_pending_payload_bytes_ += restored_payload_bytes;
-                        } else {
-                            automatic_analysis_pending_events_.clear();
-                            automatic_analysis_pending_payload_bytes_ = 0U;
-                            automatic_analysis_full_refresh_required_ = true;
-                        }
+                        automatic_analysis_full_refresh_required_ = true;
                     }
-                    // Retry once when a newer causative commit arrived during this failed wave; otherwise leave the
-                    // failed trigger retained for the next external/manual retry instead of spinning on one error.
-                    retry_after_newer_triggers =
-                        automatic_analysis_last_trigger_sequence_ > drained_through_trigger_sequence;
-                    automatic_analysis_worker_scheduled_ = false;
                 }
-                span.fail(result.error(), "delta_wave");
-                telemetry::log(telemetry::Severity::warning, "analysis",
-                               "Automatic analysis wave failed and its trigger batch was retained",
-                               std::array{telemetry::Field{"recode.program.id", config_.id.value()},
-                                          telemetry::Field{"recode.error.code",
-                                                           static_cast<std::int64_t>(result.error().code)},
-                                          telemetry::Field{"recode.analysis.wave_index",
-                                                           static_cast<std::int64_t>(completed_waves)}});
-                if (retry_after_newer_triggers)
-                    schedule_pending_automatic_analysis();
-                return;
+                retry_after_newer_triggers = !automatic_analysis_stopping_ &&
+                                             automatic_analysis_last_trigger_sequence_ > through_sequence;
             }
-            ++completed_waves;
+            telemetry::log(telemetry::Severity::warning, "analysis",
+                           "Automatic analysis task admission failed; its bounded trigger scope was retained",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                      telemetry::Field{"recode.error.code", static_cast<std::int64_t>(
+                                                                               enqueued.error().code)}});
+            if (retry_after_newer_triggers)
+                schedule_pending_automatic_analysis();
+            return;
         }
+        if (enqueued->status == "completed") {
+            // A stable event-ID task already completed; its trigger facts are satisfied idempotently.
+            finish_automatic_analysis_task(enqueued->task_id);
+            return;
+        }
+        analysis_dispatcher_->wake();
+    }
 
-        bool pending_work{};
+    /// Restores one terminally failed automatic task's trigger scope for a later event or manual retry.
+    /// @param task_id Durable task identity whose in-memory admission marker is cleared.
+    /// @param full_refresh Whether the failed task represented current-state rather than event-scoped work.
+    /// @param batch Trigger envelopes that the task could not commit.
+    /// @param through_sequence Latest trigger sequence covered by that task.
+    /// @param payload_valid False when durable task input was corrupt; recover conservatively with a full refresh.
+    void restore_failed_automatic_analysis_task(std::int64_t task_id, bool full_refresh,
+                                                core::events::EventBatch batch, std::uint64_t through_sequence,
+                                                bool payload_valid) {
+        bool retry_after_newer_triggers{};
         {
             std::scoped_lock lock(automatic_analysis_mutex_);
+            if (automatic_analysis_active_task_id_ == task_id)
+                automatic_analysis_active_task_id_.reset();
             automatic_analysis_worker_scheduled_ = false;
-            pending_work = !automatic_analysis_pending_events_.empty() || automatic_analysis_full_refresh_required_;
+            if (full_refresh || !payload_valid) {
+                automatic_analysis_full_refresh_required_ = true;
+                automatic_analysis_pending_events_.clear();
+                automatic_analysis_pending_payload_bytes_ = 0U;
+            } else {
+                std::size_t restored_payload_bytes{};
+                for (const auto& event : batch.events)
+                    restored_payload_bytes += event.payload.size();
+                if (automatic_analysis_pending_events_.size() + batch.events.size() <=
+                        maximum_automatic_analysis_pending_events &&
+                    restored_payload_bytes <= maximum_automatic_analysis_pending_payload_bytes -
+                                                  automatic_analysis_pending_payload_bytes_) {
+                    automatic_analysis_pending_events_.insert(automatic_analysis_pending_events_.begin(),
+                                                              std::make_move_iterator(batch.events.begin()),
+                                                              std::make_move_iterator(batch.events.end()));
+                    automatic_analysis_pending_payload_bytes_ += restored_payload_bytes;
+                } else {
+                    automatic_analysis_pending_events_.clear();
+                    automatic_analysis_pending_payload_bytes_ = 0U;
+                    automatic_analysis_full_refresh_required_ = true;
+                }
+            }
+            automatic_analysis_last_seen_sequence_ = std::max(automatic_analysis_last_seen_sequence_, through_sequence);
+            automatic_analysis_last_trigger_sequence_ =
+                std::max(automatic_analysis_last_trigger_sequence_, through_sequence);
+            retry_after_newer_triggers = !automatic_analysis_stopping_ &&
+                                         automatic_analysis_last_trigger_sequence_ > through_sequence;
         }
-        span.attribute("recode.analysis.wave_count", static_cast<std::int64_t>(completed_waves));
-        span.attribute("recode.analysis.pending_after_wave_limit", pending_work);
-        if (pending_work)
-            telemetry::log(telemetry::Severity::warning, "analysis",
-                           "Automatic analysis reached its bounded wave limit with triggers retained",
-                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
-                                      telemetry::Field{"recode.analysis.wave_limit",
-                                                       static_cast<std::int64_t>(maximum_automatic_analysis_waves)}});
-        span.result(pending_work ? "wave_limit" : "quiescent");
-        // Continue a finite causal chain in another worker task so one drain never monopolizes a worker indefinitely.
-        if (pending_work)
+        if (retry_after_newer_triggers)
             schedule_pending_automatic_analysis();
+    }
+
+    /// Marks one successful durable automatic analysis task complete and admits any newer mailbox events.
+    /// @param task_id Durable task identity whose analysis scope has committed.
+    void finish_automatic_analysis_task(std::int64_t task_id) {
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            if (automatic_analysis_active_task_id_ == task_id)
+                automatic_analysis_active_task_id_.reset();
+            automatic_analysis_worker_scheduled_ = false;
+        }
+        schedule_pending_automatic_analysis();
+    }
+
+    /// Runs one durable automatic delta task through the same coordinator and mutation lane as full profiles.
+    /// @param task Queue row containing only event IDs or an all-current-state marker.
+    /// @param stop Durable queue cancellation signal.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_automatic_analysis_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.analysis_delta", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.task.attempt", static_cast<std::int64_t>(task.attempt_count));
+        if (task.queue_name != "analysis" || task.task_kind != "analysis_delta")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Analysis lane received an unsupported delta task"));
+
+        bool full_refresh{};
+        std::uint64_t through_sequence{};
+        core::events::EventBatch batch;
+        std::vector<core::EventId> event_ids;
+        bool payload_valid{};
+        try {
+            const auto payload = nlohmann::json::parse(task.payload_json);
+            if (!payload.is_object() || payload.value("version", 0U) != 1U ||
+                !payload.contains("fullRefresh") || !payload.at("fullRefresh").is_boolean() ||
+                !payload.contains("throughSequence") || !payload.at("throughSequence").is_number_unsigned() ||
+                !payload.contains("eventIds") || !payload.at("eventIds").is_array())
+                throw std::invalid_argument("Automatic analysis task payload is malformed");
+            full_refresh = payload.at("fullRefresh").get<bool>();
+            through_sequence = payload.at("throughSequence").get<std::uint64_t>();
+            const auto& ids_json = payload.at("eventIds");
+            if ((full_refresh && !ids_json.empty()) ||
+                (!full_refresh && (ids_json.empty() ||
+                                   ids_json.size() > core::contracts::maximum_event_read_batch_event_count)))
+                throw std::invalid_argument("Automatic analysis task event-ID count is invalid");
+            event_ids.reserve(ids_json.size());
+            for (const auto& id : ids_json) {
+                if (!id.is_string() || id.get_ref<const std::string&>().empty())
+                    throw std::invalid_argument("Automatic analysis task contains an invalid event ID");
+                event_ids.emplace_back(id.get<std::string>());
+            }
+            if (!full_refresh) {
+                const auto resolved = log_->read_events(config_.id, event_ids);
+                if (!resolved)
+                    throw std::runtime_error(resolved.error().message);
+                if (resolved->size() != event_ids.size())
+                    throw std::invalid_argument("Automatic analysis task references missing event records");
+                batch.events = *resolved;
+                std::uint64_t previous_sequence{};
+                for (const auto& event : batch.events) {
+                    if (event.project != config_.id || event.global_sequence <= previous_sequence ||
+                        event.global_sequence > through_sequence ||
+                        automatic_analysis_trigger_index_.triggered(std::span{&event, 1U}).empty())
+                        throw std::invalid_argument("Automatic analysis task contains an invalid trigger scope");
+                    previous_sequence = event.global_sequence;
+                }
+                if (batch.events.back().global_sequence != through_sequence)
+                    throw std::invalid_argument("Automatic analysis task sequence boundary does not match its events");
+            }
+            payload_valid = true;
+        } catch (const std::exception& error) {
+            const auto failure = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                   "Automatic analysis task payload is invalid", error.what());
+            restore_failed_automatic_analysis_task(task.task_id, full_refresh, std::move(batch), through_sequence,
+                                                   payload_valid);
+            span.fail(failure, "decode_task_payload");
+            return std::unexpected(failure);
+        }
+
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            automatic_analysis_worker_scheduled_ = true;
+            automatic_analysis_active_task_id_ = task.task_id;
+        }
+
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Automatic analysis task was cancelled"));
+        span.attribute("recode.analysis.full_refresh", full_refresh);
+        span.attribute("recode.analysis.trigger_event_count", static_cast<std::int64_t>(batch.events.size()));
+        span.attribute("recode.analysis.through_sequence", static_cast<std::int64_t>(through_sequence));
+        auto trigger_batch = full_refresh ? std::optional<core::events::EventBatch>{}
+                                          : std::optional<core::events::EventBatch>{std::move(batch)};
+        const auto analyzed = analyze_impl(std::nullopt, std::move(trigger_batch), false, {}, stop);
+        if (!analyzed) {
+            const auto& error = analyzed.error();
+            const bool retryable = error.code != core::DiagnosticCode::invalid_argument &&
+                                   error.code != core::DiagnosticCode::unsupported &&
+                                   error.code != core::DiagnosticCode::generation_failed;
+            const bool terminal_failure = !retryable || task.attempt_count >= 5U;
+            if (terminal_failure) {
+                // The task queue handles transient retries; terminal failures return their bounded scope to the
+                // mailbox for the next causative event or explicit full profile to retry.
+                core::events::EventBatch restore_batch;
+                bool restore_payload_valid = full_refresh || payload_valid;
+                if (!full_refresh && payload_valid) {
+                    const auto resolved = log_->read_events(config_.id, event_ids);
+                    if (resolved)
+                        restore_batch.events = std::move(*resolved);
+                    else
+                        restore_payload_valid = false;
+                }
+                restore_failed_automatic_analysis_task(task.task_id, full_refresh, std::move(restore_batch),
+                                                       through_sequence, restore_payload_valid);
+            }
+            span.fail(error, terminal_failure ? "terminal_delta_failure" : "delta_retry_scheduled");
+            return std::unexpected(error);
+        }
+
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(analyzed->committed_revision.value));
+        span.result("completed");
+        finish_automatic_analysis_task(task.task_id);
+        return task_queue::TaskHandlerResult{"analysis-revision:" +
+                                                 std::to_string(analyzed->committed_revision.value),
+                                             false};
     }
 
     /// Durably queues bounded function refresh pages behind a gate before the matching event-log append.
@@ -11856,8 +12255,10 @@ private:
     std::uint64_t automatic_analysis_last_trigger_sequence_{};
     /// Requests one full native refresh after the bounded pending mailbox cannot retain every causative event.
     bool automatic_analysis_full_refresh_required_{};
-    /// Indicates that a worker currently owns or is queued to drain the trigger mailbox.
+    /// Indicates that a durable analysis-lane task owns or is queued to drain the trigger mailbox.
     bool automatic_analysis_worker_scheduled_{};
+    /// Durable task currently executing this session's automatic trigger scope, when claimed.
+    std::optional<std::int64_t> automatic_analysis_active_task_id_;
     /// Keeps a fresh onboarding project idle until its first explicit full analysis profile.
     bool automatic_analysis_enabled_{true};
     /// Prevents new scheduling after close even when EventBus already copied a callback for delivery.
@@ -11894,8 +12295,20 @@ private:
     GeneratedProjectHeaderLayoutPreparer generated_project_header_layout_preparer_;
     /// Source-layer callback that records manifests after all shared-header file tasks complete.
     GeneratedProjectHeaderFinalizer generated_project_header_finalizer_;
+    /// Protects callbacks copied by active analysis tasks while the backend reconfigures project services.
+    mutable std::mutex analysis_task_callbacks_mutex_;
+    /// Backend-owned request decoder installed before a recovered durable analysis task may run.
+    AnalysisTaskOptionsDecoder analysis_task_options_decoder_;
+    /// Best-effort RPC publisher for per-run progress snapshots.
+    AnalysisTaskProgressPublisher analysis_task_progress_publisher_;
+    /// Backend-owned completion callback that refreshes generated source after facts commit.
+    AnalysisTaskCompletionHandler analysis_task_completion_handler_;
+    /// True after request validation and callbacks are ready for analyzer task admission.
+    std::atomic_bool analysis_dispatch_enabled_{false};
     /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
+    /// Single-worker durable lane shared by initial and repeated analyzer runs.
+    std::unique_ptr<task_queue::DurableTaskDispatcher> analysis_dispatcher_;
     /// Dedicated one-slot lane that bounds concurrent section symbol vectors and staged MASM output.
     std::unique_ptr<task_queue::DurableTaskDispatcher> masm_generation_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.
@@ -11914,6 +12327,8 @@ private:
     pe_service::PeLoaderService loader_;
     /// Binary image associated with the selected process or project.
     std::shared_ptr<pe_service::PeImage> image_;
+    /// Parsed compatibility PE metadata reused across analyzer tasks for this session; project bytes stay query-backed.
+    project_analysis::LegacyPeImageCache legacy_pe_image_cache_;
     /// P-code decoder used to interpret instruction bytes.
     std::shared_ptr<sleigh_service::SleighService> decoder_;
     /// Decompiler service used to lift analyzed functions.

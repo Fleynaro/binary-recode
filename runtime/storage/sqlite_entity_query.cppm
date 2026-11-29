@@ -1320,7 +1320,7 @@ public:
             (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
             (request.category_filter != "" && request.category_filter != "all" &&
              request.category_filter != "internal" && request.category_filter != "import" &&
-             request.category_filter != "export")) {
+             request.category_filter != "export" && request.category_filter != "undefined")) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Indexed function text search is outside its supported bounds");
             span.fail(error, "validate_function_text_search");
@@ -1373,11 +1373,13 @@ public:
             "AND substr(export_ordinal.name,1,8)='Ordinal_'))))";
         std::string external_predicate = request.exclude_external ? " AND n.external=0" : "";
         if (request.category_filter == "internal")
-            external_predicate += " AND n.external=0 AND NOT " + export_predicate;
+            external_predicate += " AND n.external=0 AND n.is_undefined=0 AND NOT " + export_predicate;
         else if (request.category_filter == "import")
             external_predicate += " AND n.external=1";
         else if (request.category_filter == "export")
-            external_predicate += " AND n.external=0 AND " + export_predicate;
+            external_predicate += " AND n.external=0 AND n.is_undefined=0 AND " + export_predicate;
+        else if (request.category_filter == "undefined")
+            external_predicate += " AND n.is_undefined=1";
         const std::string qualified_direct_predicate = !qualified_query
             ? std::string{}
             : !qualified_name_fragment
@@ -5345,6 +5347,167 @@ public:
         span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
         span.result(result.empty() ? "no_owners" : "owners_loaded_in_batch");
         return result;
+    }
+
+    /// Returns compact function-owner flags without loading or decoding function events.
+    /// @param addresses Distinct or repeated addresses in one caller-owned Listing page.
+    /// @return One byte per input address, set when any current function body contains that address.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    function_owner_flags_batch(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_owner_flags_batch",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (!connection_ || addresses.size() > contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Function-owner flags require a reader and no more than one bounded Listing page");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return flags;
+        }
+
+        // Keep below SQLite's historical 999 bind-parameter limit (two values per address plus project ID).
+        constexpr std::size_t address_batch_size{300U};
+        for (std::size_t offset{}; offset < addresses.size(); offset += address_batch_size) {
+            const auto count = std::min(address_batch_size, addresses.size() - offset);
+            std::string sql{"WITH requested(ordinal,space,address_key) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count * 2U + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?,?)";
+                parameters.push_back(addresses[offset + index].space.name());
+                parameters.push_back(padded_decimal(addresses[offset + index].offset));
+            }
+            sql += "), bounds AS MATERIALIZED (SELECT space,MIN(address_key) AS min_key,"
+                   "MAX(address_key) AS max_key FROM requested GROUP BY space), "
+                   "candidates AS MATERIALIZED (SELECT range.space,range.start_key,range.end_key "
+                   "FROM bounds CROSS JOIN function_current_by_range AS range "
+                   "INDEXED BY function_current_by_range_address JOIN current_entity_events AS current "
+                   "ON current.project_id=range.project_id AND current.aggregate_kind='function' "
+                   "AND current.entity_id=range.entity_id AND current.event_id=range.event_id "
+                   "WHERE range.project_id=? AND range.space=bounds.space "
+                   "AND range.start_key<=bounds.max_key AND range.end_key>=bounds.min_key) "
+                   "SELECT requested.ordinal FROM requested WHERE EXISTS (SELECT 1 FROM candidates "
+                   "WHERE candidates.space=requested.space AND candidates.start_key<=requested.address_key "
+                   "AND candidates.end_key>=requested.address_key) ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows) {
+                span.fail(rows.error(), "select_owner_flags");
+                return std::unexpected(rows.error());
+            }
+            std::optional<std::size_t> previous_ordinal;
+            for (const auto& row : *rows) {
+                std::size_t local_ordinal{};
+                if (row.size() != 1U || row.front().empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function-owner flag query returned a malformed indexed row");
+                    span.fail(error, "validate_owner_flag_row");
+                    return std::unexpected(error);
+                }
+                const auto [end, parse_error] =
+                    std::from_chars(row.front().data(), row.front().data() + row.front().size(), local_ordinal);
+                if (parse_error != std::errc{} || end != row.front().data() + row.front().size() ||
+                    local_ordinal >= count || (previous_ordinal && local_ordinal <= *previous_ordinal)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function-owner flag query returned unordered or out-of-range address ordinals");
+                    span.fail(error, "validate_owner_flag_ordinal");
+                    return std::unexpected(error);
+                }
+                previous_ordinal = local_ordinal;
+                flags[offset + local_ordinal] = 1U;
+            }
+        }
+        const auto owner_count = static_cast<std::int64_t>(std::ranges::count(flags, std::uint8_t{1U}));
+        span.attribute("recode.project_query.returned_count", owner_count);
+        span.result(owner_count == 0 ? "no_owners" : "owner_flags_loaded");
+        return flags;
+    }
+
+    /// Resolves exact function-entry presence through the current function-entry index.
+    /// @param addresses Requested addresses; repeated addresses retain distinct result positions.
+    /// @return One byte per input address without reading function events or bodies.
+    [[nodiscard]] core::Result<std::vector<std::uint8_t>>
+    function_entry_flags_batch(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_entry_flags_batch",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (!connection_ || addresses.size() > contracts::maximum_function_entry_flags_batch_size) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Function-entry flags require a reader and no more than 512 addresses");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::uint8_t> flags(addresses.size(), 0U);
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return flags;
+        }
+
+        // SQLite builds with the historical 999-variable limit can bind two address fields for 300 rows.
+        constexpr std::size_t address_batch_size{300U};
+        for (std::size_t offset{}; offset < addresses.size(); offset += address_batch_size) {
+            const std::size_t count = std::min(address_batch_size, addresses.size() - offset);
+            std::string sql{"WITH requested(ordinal,space,entry_key) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count * 2U + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?,?)";
+                parameters.push_back(addresses[offset + index].space.name());
+                parameters.push_back(padded_decimal(addresses[offset + index].offset));
+            }
+            sql += ") SELECT DISTINCT requested.ordinal FROM requested JOIN function_current_by_entry AS current "
+                   "ON current.project_id=? AND current.space=requested.space "
+                   "AND current.entry_key=requested.entry_key ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows) {
+                span.fail(rows.error(), "select_function_entry_flags");
+                return std::unexpected(rows.error());
+            }
+            std::optional<std::size_t> previous_ordinal;
+            for (const auto& row : *rows) {
+                std::size_t local_ordinal{};
+                if (row.size() != 1U || row.front().empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function-entry flag query returned a malformed indexed row");
+                    span.fail(error, "validate_function_entry_flag_row");
+                    return std::unexpected(error);
+                }
+                const auto [end, parse_error] =
+                    std::from_chars(row.front().data(), row.front().data() + row.front().size(), local_ordinal);
+                if (parse_error != std::errc{} || end != row.front().data() + row.front().size() ||
+                    local_ordinal >= count || (previous_ordinal && local_ordinal <= *previous_ordinal)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Function-entry flag query returned unordered or out-of-range address ordinals");
+                    span.fail(error, "validate_function_entry_flag_ordinal");
+                    return std::unexpected(error);
+                }
+                previous_ordinal = local_ordinal;
+                flags[offset + local_ordinal] = 1U;
+            }
+        }
+        const auto function_count = static_cast<std::int64_t>(std::ranges::count(flags, std::uint8_t{1U}));
+        span.attribute("recode.project_query.returned_count", function_count);
+        span.result(function_count == 0 ? "no_function_entries" : "function_entry_flags_loaded");
+        return flags;
     }
 
     /// Finds one direct instruction event at an address; chunk publications remain owned by the listing provider.
