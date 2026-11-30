@@ -699,6 +699,38 @@ TEST(DecompilerLowPcode, EmitsReadOnlyUntypedCStringSymbolsAsLiterals) {
     EXPECT_EQ(run->result.c_source.find("string_data_symbol"), std::string::npos) << run->result.c_source;
 }
 
+/// Uses a selected symbol's string marker to recover a character-pointer return type without an imported type.
+TEST(DecompilerLowPcode, InfersCharacterPointerReturnFromUntypedSelectedString) {
+    constexpr std::uint64_t entry = 0x40b8;
+    constexpr std::uint64_t string_address = 0x2100;
+    constexpr std::string_view literal = "Entity";
+
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::COPY(advanced_reg(0, 8), advanced_const(string_address, 8)));
+    program.add(low_pcode::RETURN(advanced_reg(0, 8)));
+
+    SymbolDescription string_symbol;
+    string_symbol.address = string_address;
+    string_symbol.name = "DAT_2100";
+    string_symbol.kind = SymbolKind::data;
+    string_symbol.size = static_cast<std::uint32_t>(literal.size() + 1U);
+    string_symbol.read_only = true;
+    string_symbol.string_data = true;
+    auto providers = make_metadata({std::move(string_symbol)}, {}, {});
+    std::vector<std::uint8_t> image(0x4000U);
+    std::ranges::copy(literal, image.begin() + static_cast<std::ptrdiff_t>(string_address));
+    providers.memory = std::make_shared<SparseMemory>(0U, std::move(image));
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "undefined_string_return", std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("char * generic_lowpcode_cc undefined_string_return(void)"),
+              std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("return \"Entity\";"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("unkbyte"), std::string::npos) << run->result.c_source;
+    EXPECT_EQ(run->result.c_source.find("&\"Entity\""), std::string::npos) << run->result.c_source;
+}
+
 /// Uses imported string metadata for untyped string storage without reinterpreting read-only binary data.
 TEST(DecompilerLowPcode, EmitsMarkedUntypedStringsWithoutConvertingBinaryData) {
     constexpr std::uint64_t entry = 0x40b2;

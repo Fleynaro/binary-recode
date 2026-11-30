@@ -6102,7 +6102,20 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         };
         ghidra::Datatype* type = nullptr;
         if (symbol.type_name.empty()) {
-            type = unknown_storage_type();
+            if (symbol.string_data) {
+                // A selected string without an imported type still has stronger element-type evidence than an
+                // opaque byte extent. Materialize the provider's string marker as `char[N]` so native pointer and
+                // return-type recovery sees the same character element type used by ordinary typed C strings.
+                const std::uint32_t size = symbol.size == 0U ? 1U : symbol.size;
+                if (size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+                    throw std::invalid_argument("Provider string symbol has an invalid size: " + symbol.name);
+                ghidra::Datatype* character_type = state_->architecture->types->findByName("char");
+                if (character_type == nullptr || character_type->getSize() != 1)
+                    throw std::runtime_error("Native architecture has no one-byte char type for string symbols");
+                type = state_->architecture->types->getTypeArray(static_cast<ghidra::int4>(size), character_type);
+            } else {
+                type = unknown_storage_type();
+            }
         } else {
             type = detail::resolve_provider_type(state_->context, state_->architecture->types, symbol.type_name,
                                                  state_->type_cache, state_->description.pointer_size,
