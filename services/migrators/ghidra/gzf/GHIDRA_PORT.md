@@ -43,7 +43,7 @@ The paths below are relative to `GHIDRA_SOURCE_DIR`.
 
 - **Complete when Ghidra saved an IAT association.** External DATA references (`RefType.DATA`, value 100) from the IAT to an imported external symbol associate that external identity with the RAM IAT address. When a direct reference is absent, the extractor uses the matching archived `__imp_<name>` Symbol row. The imported FunctionSnapshot uses the resolved IAT address, and a missing `__imp_*` label is materialized as a searchable `GLOBAL_VAR` symbol there. If neither record exists, extraction fails instead of retaining a synthetic `ghidra-external` address. Existing source `__imp_*` symbols are preserved without a duplicate.
 - **Limits.** This mapping depends on Ghidra's saved external DATA reference or named IAT Symbol; no PE parsing or PDB lookup is used. Generated C++ source already filters `__imp_*` globals.
-- **Validation.** [`tests/gzf_migrator_tests.cppm`](tests/gzf_migrator_tests.cppm) checks the fixture's `WriteFile` function entry and `__imp_WriteFile` global at `0x14000c1a0`. The no-PDB integration profile is run against a fresh project, where the archive has the `FROM REFS` relationship but no explicit `__imp_*` Symbol row.
+- **Validation.** [`tests/gzf_migrator_tests.cppm`](tests/gzf_migrator_tests.cppm) checks that the fixture's `WriteFile` function entry matches the address of its `__imp_WriteFile` global (currently `0x14000e1a8`). The no-PDB integration profile is run against a fresh project, where the archive has the `FROM REFS` relationship but no explicit `__imp_*` Symbol row.
 
 ### Built-in scalar alias mapping
 
