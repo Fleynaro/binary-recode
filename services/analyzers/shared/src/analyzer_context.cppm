@@ -4635,8 +4635,15 @@ public:
                             case recode::core::ReferenceKind::conditional_computed_call:
                             case recode::core::ReferenceKind::computed_jump:
                             case recode::core::ReferenceKind::conditional_computed_jump:
-                            case recode::core::ReferenceKind::data:
                                 flags[index] = 1U;
+                                break;
+                            case recode::core::ReferenceKind::data:
+                                // Executable code can materialize its next PC as data (for example, call-next
+                                // position discovery). It does not independently prove a function entry. Pointer
+                                // data from non-executable loaded memory remains valid candidate evidence.
+                                if (reference.source.space.name() == "ram" &&
+                                    !image_->is_executable(reference.source.offset))
+                                    flags[index] = 1U;
                                 break;
                             default:
                                 break;
@@ -5949,7 +5956,9 @@ public:
     /// @param body_end Inclusive end of the final instruction in a contiguous persisted instruction run.
     /// @param analysis_provenance Stable source label such as `inferred` or `coverage-fallback`.
     /// @param rejection_reason Optional bounded diagnostic string populated when the candidate is rejected.
-    /// @param undefined Whether the owner is a semantically inferred undefined function. Coverage-only owners pass false.
+    /// @param undefined Whether the owner is classified as an undefined function. The Undefined Function Coverage
+    ///        analyzer sets this for both inferred and residual fallback owners; callers may pass false for other
+    ///        coverage-only bookkeeping owners.
     /// @return True when a new body owner is indexed; false when a duplicate, existing owner, non-executable boundary,
     ///         or instruction offcut blocks it.
     /// @sideeffects Adds one function and its exact range to the context's body index and emits a function-added event.
@@ -5977,7 +5986,7 @@ public:
     /// @param instruction_starts Exact starts used to verify persisted and current-run body ownership in batches.
     /// @param analysis_provenance Stable source label such as `inferred` or `coverage-fallback`.
     /// @param rejection_reason Optional bounded diagnostic populated when the candidate is rejected.
-    /// @param undefined Whether this owner represents an inferred undefined function rather than residual coverage.
+    /// @param undefined Whether this owner is classified as an undefined function.
     /// @return True when a new function body owner is indexed; false when invalid, duplicated, or overlapping.
     /// @sideeffects Adds one function owner and its exact ranges to the context body index and emits one event.
     /// @remarks Persisted owner checks are batched to 512 instruction starts. The caller retains only one bounded

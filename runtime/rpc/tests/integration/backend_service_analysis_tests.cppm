@@ -63,6 +63,19 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     const auto selected_undefined_options = AnalysisRpcService::validate_and_select_options(
         object({{"analyzerIds", JsonValue{strings({"undefined-function-coverage"})}}}));
     EXPECT_TRUE(selected_undefined_options.undefined_function_coverage);
+    EXPECT_TRUE(selected_undefined_options.undefined_function_require_entry_reference);
+    const auto undefined_analyzer = std::ranges::find_if(catalog.array(), [](const auto& analyzer) {
+        return analyzer.at("id").string() == "undefined-function-coverage";
+    });
+    ASSERT_NE(undefined_analyzer, catalog.array().end());
+    ASSERT_EQ(undefined_analyzer->at("settings").array().size(), 1U);
+    EXPECT_EQ(undefined_analyzer->at("settings").array().front().at("id").string(), "requireEntryReference");
+    EXPECT_EQ(undefined_analyzer->at("settings").array().front().at("kind").string(), "checkbox");
+    EXPECT_TRUE(undefined_analyzer->at("settings").array().front().at("defaultValue").boolean());
+    const auto relaxed_undefined_options = AnalysisRpcService::validate_and_select_options(
+        object({{"analyzerIds", JsonValue{strings({"undefined-function-coverage"})}},
+                {"settings", object({{"undefined-function-coverage", object({{"requireEntryReference", false}})}})}}));
+    EXPECT_FALSE(relaxed_undefined_options.undefined_function_require_entry_reference);
     EXPECT_FALSE(selected_undefined_options.function_start_pre_search)
         << "A selected analyzer profile must not inherit the default-on Function Start Pre Search stage";
     EXPECT_FALSE(selected_undefined_options.pdb_universal)

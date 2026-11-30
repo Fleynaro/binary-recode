@@ -3148,7 +3148,16 @@ private:
         // automatic-analysis delta queue when enabled, and users can request a new full profile through analysis/start.
         if (!project_state_.descriptor.fixtureProfile.empty()) {
             // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
+            telemetry::Span automatic_analysis_span{"project.analysis.fixture_automatic_enable",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "analysis"};
+            automatic_analysis_span.attribute("recode.project.id", project_state_.descriptor.id);
+            automatic_analysis_span.attribute("recode.project.fixture_profile",
+                                              project_state_.descriptor.fixtureProfile);
+            automatic_analysis_span.attribute("recode.project.migrated", migrated_project);
+            automatic_analysis_span.attribute("recode.analysis.automatic_enabled", true);
             project_state_.facade->enable_automatic_analysis();
+            automatic_analysis_span.result("enabled_after_project_initialization");
         }
         // Migration opens defer queue activation until the imported event and native context are both committed.
         // Otherwise dependency backfill can observe an empty model and permanently mark its first scan complete.

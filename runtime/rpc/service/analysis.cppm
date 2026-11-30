@@ -527,7 +527,10 @@ private:
                                 "Seeds reachable callees during automatic analysis.", true),
             analyzer_definition("undefined-function-coverage", "Undefined Function Coverage",
                                 "Creates low-confidence entries for indirect targets and decoded executable code without an owner.",
-                                "Runs late; residual entries guarantee ownership only for already-decoded instructions.", true),
+                                "Runs late; residual entries guarantee ownership only for already-decoded instructions.", true,
+                                {analyzer_setting("requireEntryReference", "Require a reference at the entry",
+                                                  "Create an inferred undefined function only when a reference targets the entry selected by its block model.",
+                                                  "checkbox", true)}),
             analyzer_definition("variadic-function-signature-override", "Variadic Function Signature Override",
                                 "Infers variadic call signatures from format strings.",
                                 "Applies overrides only when a supported format string is validated.", false),
@@ -785,9 +788,10 @@ private:
                 options.create_stack_parameters = boolean("createParameters", false);
             } else if (id == "subroutine-references")
                 options.subroutine_references = true;
-            else if (id == "undefined-function-coverage")
+            else if (id == "undefined-function-coverage") {
                 options.undefined_function_coverage = true;
-            else if (id == "variadic-function-signature-override")
+                options.undefined_function_require_entry_reference = boolean("requireEntryReference", true);
+            } else if (id == "variadic-function-signature-override")
                 options.variadic_function_signature_override = true;
             else if (id == "windows-pe-x86-propagate-external-parameters")
                 options.windows_pe_x86_propagate_external_parameters = true;

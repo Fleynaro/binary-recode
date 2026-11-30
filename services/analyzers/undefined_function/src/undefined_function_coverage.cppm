@@ -197,6 +197,164 @@ namespace undefined_function_detail {
     return undefined_function_detail::isolated_body(graph, entry, stop_entries);
 }
 
+/// Returns reference-presence flags for a bounded entry batch, merging the live snapshot and persisted project index.
+/// @param context Analysis snapshot with its local reference index and pinned query for persisted references.
+/// @param entries Final function entries returned by the simple or isolated block models.
+/// @return One aligned flag per entry; malformed/query failures are propagated.
+inline constexpr std::size_t undefined_function_entry_reference_batch_limit{32U};
+inline constexpr std::size_t undefined_function_entry_reference_page_size{64U};
+
+/// A computed transfer or pointer stored outside executable code can support an inferred function boundary.
+[[nodiscard]] inline bool qualifies_as_undefined_function_entry_reference(
+    ReferenceKind kind, Address source, const AnalysisContext& context) noexcept {
+    switch (kind) {
+    case ReferenceKind::computed_call:
+    case ReferenceKind::computed_jump:
+        return true;
+    case ReferenceKind::data:
+        // A code instruction can materialize the next PC as data (for example, call-next position discovery). That
+        // address-taking relationship is not independent evidence that the fallthrough instruction starts a function.
+        return !context.image().is_executable(source) && !context.instructions().contains(source);
+    default:
+        return false;
+    }
+}
+
+/// Applies the same entry-evidence rule to durable project references.
+[[nodiscard]] inline bool qualifies_as_undefined_function_entry_reference(
+    recode::core::ReferenceKind kind, const recode::core::Address& source,
+    const AnalysisContext& context) noexcept {
+    switch (kind) {
+    case recode::core::ReferenceKind::computed_call:
+    case recode::core::ReferenceKind::conditional_computed_call:
+    case recode::core::ReferenceKind::computed_jump:
+    case recode::core::ReferenceKind::conditional_computed_jump:
+        return true;
+    case recode::core::ReferenceKind::data:
+        return source.space.name() == "ram" && !context.image().is_executable(source.offset) &&
+               !context.instructions().contains(source.offset);
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline std::expected<std::vector<std::uint8_t>, std::string>
+undefined_function_entry_reference_flags(const AnalysisContext& context, std::span<const Address> entries) {
+    if (entries.size() > undefined_function_entry_reference_batch_limit)
+        return std::unexpected(std::string{"Undefined-function entry-reference query exceeded its 32-entry batch bound"});
+
+    std::vector<std::uint8_t> result(entries.size());
+    std::vector<Address> persisted_targets;
+    std::vector<std::size_t> persisted_result_indices;
+    persisted_targets.reserve(entries.size());
+    persisted_result_indices.reserve(entries.size());
+    for (std::size_t index{}; index < entries.size(); ++index) {
+        const Address entry = entries[index];
+        if (const auto* incoming = context.reference_indices_to(entry); incoming != nullptr) {
+            for (const std::size_t reference_index : *incoming) {
+                if (reference_index >= context.references().size())
+                    return std::unexpected(std::string{"Reference-target index points outside the local relation store"});
+                const Reference& reference = context.references()[reference_index];
+                if (qualifies_as_undefined_function_entry_reference(reference.kind, reference.source, context)) {
+                    result[index] = 1U;
+                    break;
+                }
+            }
+        }
+        if (result[index] == 0U) {
+            persisted_targets.push_back(entry);
+            persisted_result_indices.push_back(index);
+        }
+    }
+    if (persisted_targets.empty())
+        return result;
+
+    const auto& source = context.project_model_read_source();
+    const auto* query = source && source->query ? source->query.get() : nullptr;
+    if (query == nullptr && (!source || !source->references_to_pages))
+        return result;
+
+    std::vector<recode::core::Address> project_targets;
+    project_targets.reserve(persisted_targets.size());
+    for (const Address target : persisted_targets)
+        project_targets.emplace_back(recode::core::AddressSpaceId{"ram"}, target);
+
+    std::size_t offset{};
+    while (!project_targets.empty()) {
+        const auto pages = query != nullptr
+                               ? [&]() -> std::expected<std::vector<recode::core::ReferencePage>, std::string> {
+                                     const auto read = query->references_to_pages(
+                                         project_targets, offset, undefined_function_entry_reference_page_size);
+                                     if (!read)
+                                         return std::unexpected(read.error().message);
+                                     return *read;
+                                 }()
+                               : source->references_to_pages(project_targets, offset,
+                                                             undefined_function_entry_reference_page_size);
+        if (!pages)
+            return std::unexpected(pages.error());
+        if (pages->size() != project_targets.size())
+            return std::unexpected(std::string{"Project query returned misaligned undefined-function entry references"});
+
+        std::vector<recode::core::Address> unresolved_targets;
+        std::vector<std::size_t> unresolved_result_indices;
+        unresolved_targets.reserve(project_targets.size());
+        unresolved_result_indices.reserve(persisted_result_indices.size());
+        for (std::size_t index{}; index < pages->size(); ++index) {
+            const auto& page = (*pages)[index];
+            const std::size_t page_end = offset + page.references.size();
+            if (page.offset != offset || page.references.size() > undefined_function_entry_reference_page_size ||
+                page_end < offset || (page.references.empty() && (!page.total_count_is_exact || page.total_count > offset)) ||
+                (!page.references.empty() && page.total_count == 0U) ||
+                (page.total_count_is_exact && page_end > page.total_count))
+                return std::unexpected(std::string{"Project query returned an inconsistent undefined-function reference page"});
+
+            bool qualifying_reference{};
+            for (const auto& reference : page.references) {
+                if (reference.target != project_targets[index])
+                    return std::unexpected(std::string{"Project query returned a reference for the wrong undefined-function entry"});
+                qualifying_reference = qualifying_reference ||
+                                       qualifies_as_undefined_function_entry_reference(reference.kind,
+                                                                                       reference.source, context);
+            }
+            if (qualifying_reference) {
+                result[persisted_result_indices[index]] = 1U;
+                continue;
+            }
+
+            const bool has_more = page_end < page.total_count ||
+                                  (!page.total_count_is_exact &&
+                                   page.references.size() == undefined_function_entry_reference_page_size);
+            if (has_more) {
+                unresolved_targets.push_back(project_targets[index]);
+                unresolved_result_indices.push_back(persisted_result_indices[index]);
+            }
+        }
+        if (unresolved_targets.empty())
+            break;
+        if (offset > std::numeric_limits<std::size_t>::max() - undefined_function_entry_reference_page_size)
+            return std::unexpected(std::string{"Undefined-function entry-reference page offset overflowed"});
+        offset += undefined_function_entry_reference_page_size;
+        project_targets = std::move(unresolved_targets);
+        persisted_result_indices = std::move(unresolved_result_indices);
+    }
+    return result;
+}
+
+/// Checks whether any current-run or persisted reference targets the exact entry chosen by a block model.
+/// @param context Analysis snapshot with its local reference index and pinned query for persisted references.
+/// @param entry Final function entry returned by the simple or isolated block model.
+/// @return Whether an address-bearing reference other than fallthrough or scalar targets the entry; query failures
+/// are propagated.
+[[nodiscard]] inline std::expected<bool, std::string> has_reference_at_undefined_function_entry(
+    const AnalysisContext& context, Address entry) {
+    const std::array entries{entry};
+    const auto flags = undefined_function_entry_reference_flags(context, entries);
+    if (!flags)
+        return std::unexpected(flags.error());
+    return flags->front() != 0U;
+}
+
 /// Creates inferred function entries and low-confidence coverage owners for decoded executable code.
 class UndefinedFunctionCoverageAnalyzer final : public Analyzer {
 public:
@@ -221,6 +379,8 @@ public:
                              telemetry::SpanKind::internal, "analyzer"};
         span.attribute("recode.analysis.priority", static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()));
         span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.size()));
+        span.attribute("recode.analysis.undefined_function.require_entry_reference",
+                       context.options().undefined_function_require_entry_reference);
         if (!context.options().undefined_function_coverage) {
             span.result("disabled");
             return;
@@ -229,7 +389,7 @@ public:
     }
 
     /// Reconciles executable-code ownership after every analyzer callback has drained.
-    /// @param context Mutable analysis view whose final decoded code state must satisfy ownership coverage.
+    /// @param context Mutable analysis view whose final decoded state follows the configured entry-reference policy.
     /// @param cancelled True when manager cancellation prevents the final reconciliation from completing.
     void analysis_ended(AnalysisContext& context, bool cancelled) override {
         CancellationToken cancellation;
@@ -239,7 +399,7 @@ public:
     }
 
     /// Reconciles persisted and local Listing coverage while observing cancellation during bounded scans.
-    /// @param context Mutable analysis view whose final decoded code state must satisfy ownership coverage.
+    /// @param context Mutable analysis view whose final decoded state follows the configured entry-reference policy.
     /// @param cancelled True when manager cancellation prevents final reconciliation from completing.
     /// @param cancellation Shared manager token that may change while a project Listing page is processed.
     void analysis_ended(AnalysisContext& context, bool cancelled, CancellationToken& cancellation) override {
@@ -251,10 +411,12 @@ public:
         std::uint64_t project_inferred{};
         std::uint64_t project_fallback{};
         std::uint64_t project_failures{};
+        std::uint64_t project_entry_reference_rejections{};
         std::vector<std::string> project_failure_samples;
         if (const auto& source = context.project_model_read_source(); source) {
             project_counts = materialize_project_listing(context, *source, project_inferred, project_fallback,
-                                                         project_failures, project_failure_samples, cancellation);
+                                                         project_failures, project_failure_samples,
+                                                         project_entry_reference_rejections, cancellation);
             project_span.attribute("recode.analysis.project_listing_scan.executable_instruction_count",
                                    static_cast<std::int64_t>(project_counts.executable_instructions));
             project_span.attribute("recode.analysis.project_listing_scan.uncovered_instruction_count",
@@ -265,11 +427,14 @@ public:
                                    static_cast<std::int64_t>(project_fallback));
             project_span.attribute("recode.analysis.project_listing_scan.function_creation_failure_count",
                                    static_cast<std::int64_t>(project_failures));
+            project_span.attribute("recode.analysis.project_listing_scan.entry_reference_rejection_count",
+                                   static_cast<std::int64_t>(project_entry_reference_rejections));
             if (cancellation.is_cancelled()) {
                 project_span.result("cancelled");
                 return;
             }
-            if (project_counts.uncovered_after != 0U || project_failures != 0U) {
+            if (project_failures != 0U ||
+                (project_counts.uncovered_after != 0U && !context.options().undefined_function_require_entry_reference)) {
                 std::string failure_message =
                     "Persisted Listing coverage could not assign every executable instruction to a function; "
                     "executable=" + std::to_string(project_counts.executable_instructions) +
@@ -288,7 +453,8 @@ public:
                 project_span.fail(failure_message);
                 throw std::runtime_error(std::move(failure_message));
             }
-            project_span.result("covered");
+            project_span.result(project_counts.uncovered_after == 0U ? "covered"
+                                                                    : "left_uncovered_without_entry_reference");
         } else {
             project_span.result("no_project_listing_source");
         }
@@ -299,7 +465,9 @@ public:
         std::uint64_t inferred{};
         std::uint64_t fallback{};
         std::uint64_t failed_creations{};
-        const auto final = materialize_uncovered(context, cancellation, inferred, fallback, failed_creations);
+        std::uint64_t entry_reference_rejections{};
+        const auto final = materialize_uncovered(context, cancellation, inferred, fallback, failed_creations,
+                                                 entry_reference_rejections);
         local_span.attribute("recode.analysis.local_listing_scan.executable_instruction_count",
                              static_cast<std::int64_t>(final.executable_instructions));
         local_span.attribute("recode.analysis.local_listing_scan.uncovered_instruction_count",
@@ -310,18 +478,33 @@ public:
                              static_cast<std::int64_t>(fallback));
         local_span.attribute("recode.analysis.local_listing_scan.function_creation_failure_count",
                              static_cast<std::int64_t>(failed_creations));
+        local_span.attribute("recode.analysis.local_listing_scan.entry_reference_rejection_count",
+                             static_cast<std::int64_t>(entry_reference_rejections));
         if (cancellation.is_cancelled()) {
             local_span.result("cancelled");
             return;
         }
-        if (final.uncovered_after != 0U || failed_creations != 0U) {
+        if (failed_creations != 0U ||
+            (final.uncovered_after != 0U && !context.options().undefined_function_require_entry_reference)) {
             local_span.fail("Final coverage reconciliation found executable instructions without owners");
             throw std::runtime_error("Final coverage reconciliation found executable instructions without owners");
         }
-        local_span.result("covered");
+        local_span.result(final.uncovered_after == 0U ? "covered" : "left_uncovered_without_entry_reference");
     }
 
 private:
+    /// Bounded result of resolving one reference candidate before the batch reference check and persistence step.
+    struct InferredFunctionPlan final {
+        Address target{};
+        Address entry{};
+        std::vector<AddressRange> ranges;
+        std::vector<Address> body_instructions;
+        std::string provenance;
+    };
+
+    static constexpr std::size_t inferred_function_reference_batch_size{
+        undefined_function_entry_reference_batch_limit};
+
     /// Holds bounded counters for one scan without retaining a project-sized instruction or ownership copy.
     struct CoverageCounts final {
         /// Number of executable decoded instructions examined by the last coverage pass.
@@ -341,9 +524,8 @@ private:
         for (const std::size_t index : *incoming) {
             if (index >= context.references().size())
                 throw std::runtime_error("Reference-target index points outside the local relation store");
-            const ReferenceKind kind = context.references()[index].kind;
-            if (kind == ReferenceKind::computed_call || kind == ReferenceKind::computed_jump ||
-                kind == ReferenceKind::data)
+            const Reference& reference = context.references()[index];
+            if (qualifies_as_undefined_function_entry_reference(reference.kind, reference.source, context))
                 return true;
         }
         return false;
@@ -364,6 +546,7 @@ private:
                                                                      std::uint64_t& fallback,
                                                                      std::uint64_t& failed_creations,
                                                                      std::vector<std::string>& failure_samples,
+                                                                     std::uint64_t& entry_reference_rejections,
                                                                      CancellationToken& cancellation) {
         const auto has_listing_reader = source.visit_instruction_batches || source.instruction_page ||
                                         context.project_query() != nullptr;
@@ -471,6 +654,8 @@ private:
                                        telemetry::current_operation_id(), telemetry::SpanKind::internal, "analyzer"};
         candidate_span.attribute("recode.analysis.undefined_function.candidate_count",
                                  static_cast<std::int64_t>(candidates.size()));
+        candidate_span.attribute("recode.analysis.undefined_function.require_entry_reference",
+                                 context.options().undefined_function_require_entry_reference);
         for (std::size_t base{}; base < candidates.size(); base += page_limit) {
             if (cancellation.is_cancelled()) {
                 candidate_span.result("cancelled");
@@ -483,6 +668,8 @@ private:
                 fail_query("candidate-owner", owners.error());
             if (owners->size() != batch.size())
                 throw std::runtime_error("Persisted coverage candidate-owner query returned a misaligned result batch");
+            std::vector<Address> available_candidates;
+            available_candidates.reserve(batch.size());
             for (std::size_t index{}; index < batch.size(); ++index) {
                 if (cancellation.is_cancelled()) {
                     candidate_span.result("cancelled");
@@ -491,8 +678,17 @@ private:
                 const Address candidate = batch[index];
                 if ((*owners)[index] != 0U || context.function_containing(candidate) != nullptr)
                     continue;
-                if (create_inferred_function(context, candidate, "inferred", cancellation))
-                    ++inferred;
+                available_candidates.push_back(candidate);
+            }
+            for (std::size_t candidate_base{}; candidate_base < available_candidates.size();
+                 candidate_base += inferred_function_reference_batch_size) {
+                const std::size_t candidate_count = std::min(inferred_function_reference_batch_size,
+                                                             available_candidates.size() - candidate_base);
+                const auto created = create_inferred_function_batch(
+                    context, std::span<const Address>{available_candidates.data() + candidate_base, candidate_count},
+                    "inferred", cancellation, inferred, entry_reference_rejections);
+                if (!created)
+                    fail_query("entry-reference", created.error());
             }
         }
         candidate_span.attribute("recode.analysis.undefined_function.created_count", static_cast<std::int64_t>(inferred));
@@ -507,9 +703,31 @@ private:
         const auto flush_pending = [&] {
             if (pending_instruction_count == 0U || cancellation.is_cancelled())
                 return;
+            const bool has_entry_reference = std::ranges::binary_search(candidates, pending_start);
+            if (context.options().undefined_function_require_entry_reference && !has_entry_reference) {
+                ++entry_reference_rejections;
+                counts.uncovered_after += pending_instruction_count;
+                context.report_function_candidate_decision(pending_start, "Undefined Function Coverage", "rejected",
+                                                           "coverage_fallback_entry_has_no_qualifying_reference");
+                if (pending_start == 0x14000B6DFU) {
+                    telemetry::Span provenance_span{"analyzer.undefined_function_coverage.diagnosed_fallback",
+                                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                    "analyzer"};
+                    provenance_span.attribute("recode.analysis.function_entry", std::string{"0x14000B6DF"});
+                    provenance_span.attribute("recode.analysis.function_provenance", "coverage-fallback");
+                    provenance_span.attribute("recode.analysis.function_instruction_count",
+                                              static_cast<std::int64_t>(pending_instruction_count));
+                    provenance_span.attribute("recode.analysis.function_entry_reference_present", false);
+                    provenance_span.attribute("recode.analysis.undefined_function.require_entry_reference", true);
+                    provenance_span.result("rejected_missing_entry_reference");
+                }
+                pending_instruction_count = 0U;
+                pending_fallthrough.reset();
+                return;
+            }
             std::string rejection_reason;
             if (context.create_project_coverage_function(pending_start, pending_end, "coverage-fallback",
-                                                         &rejection_reason, false)) {
+                                                         &rejection_reason, true)) {
                 ++fallback;
             } else {
                 failed_creations += pending_instruction_count;
@@ -1017,13 +1235,12 @@ private:
         return candidate;
     }
 
-    /// Resolves a candidate with Ghidra's two entry models and persists its complete reachable body without overlap.
-    [[nodiscard]] static bool create_inferred_function(AnalysisContext& context, Address target,
-                                                       std::string provenance, CancellationToken& cancellation,
-                                                       std::string* rejection_reason = nullptr) {
+    /// Resolves a candidate with Ghidra's two entry models without yet checking references or mutating the snapshot.
+    [[nodiscard]] static std::expected<std::optional<InferredFunctionPlan>, std::string> resolve_inferred_function(
+        const AnalysisContext& context, Address target, std::string provenance, CancellationToken& cancellation) {
         auto built = build_candidate_graph(context, target, cancellation);
         if (!built || built->truncated)
-            return false;
+            return std::optional<InferredFunctionPlan>{};
         auto entry = find_function_using_simple_block_model(built->graph, target);
         bool isolated{};
         if (!entry) {
@@ -1031,7 +1248,7 @@ private:
             isolated = entry.has_value();
         }
         if (!entry || context.function_containing(*entry) != nullptr)
-            return false;
+            return std::optional<InferredFunctionPlan>{};
         std::set<Address> entries;
         if (isolated)
             entries = undefined_function_detail::isolated_entries(built->graph, target);
@@ -1052,9 +1269,77 @@ private:
         }
         if (body_instructions.empty() || !std::ranges::binary_search(body_instructions, *entry) ||
             !std::ranges::binary_search(body_instructions, target))
-            return false;
-        return context.create_project_coverage_function(*entry, std::move(ranges), body_instructions,
-                                                        std::move(provenance), rejection_reason, true);
+            return std::optional<InferredFunctionPlan>{};
+        return std::optional<InferredFunctionPlan>{InferredFunctionPlan{
+            target, *entry, std::move(ranges), std::move(body_instructions), std::move(provenance)}};
+    }
+
+    /// Resolves and commits a bounded candidate batch, using one indexed incoming-reference query for shifted entries.
+    [[nodiscard]] static std::expected<void, std::string> create_inferred_function_batch(
+        AnalysisContext& context, std::span<const Address> targets, std::string_view provenance,
+        CancellationToken& cancellation, std::uint64_t& inferred, std::uint64_t& entry_reference_rejections) {
+        if (targets.size() > inferred_function_reference_batch_size)
+            return std::unexpected(std::string{"Undefined-function candidate batch exceeded its 32-entry bound"});
+
+        std::vector<InferredFunctionPlan> plans;
+        plans.reserve(targets.size());
+        for (const Address target : targets) {
+            if (cancellation.is_cancelled())
+                return {};
+            if (context.function_containing(target) != nullptr)
+                continue;
+            auto plan = resolve_inferred_function(context, target, std::string{provenance}, cancellation);
+            if (!plan)
+                return std::unexpected(plan.error());
+            if (*plan)
+                plans.push_back(std::move(**plan));
+        }
+
+        constexpr std::size_t no_reference_query{std::numeric_limits<std::size_t>::max()};
+        std::vector<std::size_t> reference_query_indices(plans.size(), no_reference_query);
+        std::vector<Address> entries_to_check;
+        entries_to_check.reserve(plans.size());
+        if (context.options().undefined_function_require_entry_reference) {
+            for (std::size_t index{}; index < plans.size(); ++index) {
+                const InferredFunctionPlan& plan = plans[index];
+                // Candidate discovery can seed a target from a reference that is not evidence for this exact entry
+                // (for example, sequential flow). Recheck every model-selected entry, even when it equals the seed.
+                reference_query_indices[index] = entries_to_check.size();
+                entries_to_check.push_back(plan.entry);
+            }
+        }
+        std::vector<std::uint8_t> entry_reference_flags;
+        if (!entries_to_check.empty()) {
+            const auto flags = undefined_function_entry_reference_flags(context, entries_to_check);
+            if (!flags)
+                return std::unexpected(flags.error());
+            entry_reference_flags = std::move(*flags);
+        }
+
+        for (std::size_t index{}; index < plans.size(); ++index) {
+            if (cancellation.is_cancelled())
+                return {};
+            InferredFunctionPlan& plan = plans[index];
+            // Earlier plans in this batch may already have claimed this target or an overlapping body.
+            if (context.function_containing(plan.target) != nullptr)
+                continue;
+            const std::size_t reference_index = reference_query_indices[index];
+            if (reference_index != no_reference_query && entry_reference_flags[reference_index] == 0U) {
+                ++entry_reference_rejections;
+                context.report_function_candidate_decision(plan.entry, "Undefined Function Coverage", "rejected",
+                                                           "selected_entry_has_no_qualifying_reference");
+                continue;
+            }
+            context.report_function_candidate_decision(
+                plan.entry, "Undefined Function Coverage", "accepted",
+                reference_index == no_reference_query ? "entry_reference_filter_disabled"
+                                                     : "selected_entry_has_qualifying_reference");
+            if (context.create_project_coverage_function(plan.entry, std::move(plan.ranges),
+                                                         std::move(plan.body_instructions),
+                                                         std::move(plan.provenance), nullptr, true))
+                ++inferred;
+        }
+        return {};
     }
 
     /// Creates reference-backed CFG bodies first, then contiguous fallthrough bodies for residual decoded code.
@@ -1068,7 +1353,8 @@ private:
                                                                CancellationToken& cancellation,
                                                                std::uint64_t& inferred,
                                                                std::uint64_t& fallback,
-                                                               std::uint64_t& failed_creations) {
+                                                               std::uint64_t& failed_creations,
+                                                               std::uint64_t& entry_reference_rejections) {
         std::vector<Address> candidates;
         // At the planning baseline this holds at most one compact address for each relevant reference (500,000 rows,
         // roughly 4 MiB), rather than copying instruction records or building an instruction-to-owner hash table.
@@ -1078,7 +1364,8 @@ private:
                 return {};
             const bool indirect_target = reference.kind == ReferenceKind::computed_call ||
                                          reference.kind == ReferenceKind::computed_jump;
-            const bool code_pointer = reference.kind == ReferenceKind::data;
+            const bool code_pointer = reference.kind == ReferenceKind::data &&
+                                      !context.image().is_executable(reference.source);
             if ((!indirect_target && !code_pointer) ||
                 !context.image().is_executable(reference.target) ||
                 !context.instructions().contains(reference.target) ||
@@ -1094,14 +1381,25 @@ private:
             const std::size_t count = std::min<std::size_t>(512U, candidates.size() - base);
             const std::span<const Address> batch{candidates.data() + base, count};
             const auto persisted_owners = persisted_owner_flags(context, batch);
+            std::vector<Address> available_candidates;
+            available_candidates.reserve(count);
             for (std::size_t index{}; index < count; ++index) {
                 if (cancellation.is_cancelled())
                     return {};
                 const Address candidate = batch[index];
                 if (persisted_owners[index] != 0U || context.function_containing(candidate) != nullptr)
                     continue;
-                if (create_inferred_function(context, candidate, "inferred", cancellation))
-                    ++inferred;
+                available_candidates.push_back(candidate);
+            }
+            for (std::size_t candidate_base{}; candidate_base < available_candidates.size();
+                 candidate_base += inferred_function_reference_batch_size) {
+                const std::size_t candidate_count = std::min(inferred_function_reference_batch_size,
+                                                             available_candidates.size() - candidate_base);
+                const auto created = create_inferred_function_batch(
+                    context, std::span<const Address>{available_candidates.data() + candidate_base, candidate_count},
+                    "inferred", cancellation, inferred, entry_reference_rejections);
+                if (!created)
+                    throw std::runtime_error("Undefined-function entry-reference query failed: " + created.error());
             }
         }
 
@@ -1116,9 +1414,44 @@ private:
         const auto flush_pending = [&] {
             if (pending_instruction_starts.empty() || cancellation.is_cancelled())
                 return;
+            const bool has_entry_reference = std::ranges::binary_search(candidates, pending_start);
+            if (context.options().undefined_function_require_entry_reference && !has_entry_reference) {
+                ++entry_reference_rejections;
+                if (pending_start == 0x14000B6DFU) {
+                    telemetry::Span provenance_span{"analyzer.undefined_function_coverage.diagnosed_fallback",
+                                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                    "analyzer"};
+                    provenance_span.attribute("recode.analysis.function_entry", std::string{"0x14000B6DF"});
+                    provenance_span.attribute("recode.analysis.function_provenance", "coverage-fallback");
+                    provenance_span.attribute("recode.analysis.function_instruction_count",
+                                              static_cast<std::int64_t>(pending_instruction_starts.size()));
+                    provenance_span.attribute("recode.analysis.function_entry_reference_present", false);
+                    provenance_span.attribute("recode.analysis.undefined_function.require_entry_reference", true);
+                    provenance_span.result("rejected_missing_entry_reference");
+                }
+                pending_instruction_starts.clear();
+                pending_fallthrough.reset();
+                return;
+            }
+            if (pending_start == 0x14000B6DFU) {
+                telemetry::Span provenance_span{"analyzer.undefined_function_coverage.diagnosed_fallback",
+                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                "analyzer"};
+                provenance_span.attribute("recode.analysis.function_entry", std::string{"0x14000B6DF"});
+                provenance_span.attribute("recode.analysis.function_provenance", "coverage-fallback");
+                provenance_span.attribute("recode.analysis.function_instruction_count",
+                                          static_cast<std::int64_t>(pending_instruction_starts.size()));
+                provenance_span.attribute("recode.analysis.function_body_end",
+                                          static_cast<std::int64_t>(pending_end));
+                provenance_span.attribute("recode.analysis.function_entry_reference_present", has_entry_reference);
+                provenance_span.attribute("recode.analysis.undefined_function.require_entry_reference",
+                                          context.options().undefined_function_require_entry_reference);
+                provenance_span.attribute("recode.analysis.function_undefined", true);
+                provenance_span.result("creation_attempted");
+            }
             if (context.create_project_coverage_function(
                     pending_start, std::vector<AddressRange>{{pending_start, pending_end}},
-                    pending_instruction_starts, "coverage-fallback", nullptr, false)) {
+                    pending_instruction_starts, "coverage-fallback", nullptr, true)) {
                 ++fallback;
             } else {
                 ++failed_creations;

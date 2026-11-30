@@ -267,6 +267,12 @@
                                                                                        "type":  "boolean",
                                                                                        "description":  "EntryPointAnalyzer option controlling executable-memory validation for suspect and delayed entry seeds."
                                                                                    },
+                                                          "undefined_function_require_entry_reference":  {
+                                                                                                             "title":  "Undefined Function Require Entry Reference",
+                                                                                                             "default":  true,
+                                                                                                             "type":  "boolean",
+                                                                                                             "description":  "Require at least one reference to the final entry selected by the undefined-function block model before creating a semantic undefined function."
+                                                                                                         },
                                                           "restrict_disassembly_to_execute_memory":  {
                                                                                                           "title":  "Restrict Disassembly to Execute Memory",
                                                                                                           "default":  false,

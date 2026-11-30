@@ -246,3 +246,8 @@ Feature-specific implementations are sibling directories under [`../`](../), and
 Both paths validate exact normalized body ranges against persisted and current-run owners before emitting a function
 event. The Undefined Function Coverage analyzer documents the CFG selection and residual coverage policy in
 [`../undefined_function/README.md`](../undefined_function/README.md).
+
+Undefined Function Coverage checks `project_incoming_reference_flags()` after its simple or isolated block model has
+chosen and validated a complete candidate entry. It needs only one indexed reference at that exact target; same-run
+references are read from `reference_indices_to()` first. The check accepts persisted data/vtable references and flow
+references, while an xref to an interior candidate cannot substitute for evidence at the selected function start.

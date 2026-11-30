@@ -44,6 +44,7 @@
                   },
     "options":  {
                     "respect_execute_flag":  true,
+                    "undefined_function_require_entry_reference":  true,
                     "restrict_disassembly_to_execute_memory":  false,
                     "create_analysis_bookmarks":  false,
                     "seed_provider_functions":  true,

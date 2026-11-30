@@ -450,6 +450,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(non_returning_functions) \
     X(known_non_returning_functions) \
     X(discovered_non_returning_functions) \
+    X(undefined_function_require_entry_reference) \
     X(non_returning_repair_flow_damage) \
     X(create_analysis_bookmarks) \
     X(seed_provider_functions) \

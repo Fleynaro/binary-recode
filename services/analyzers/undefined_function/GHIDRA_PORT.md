@@ -54,19 +54,26 @@ checkout), not to the ReCode checkout.
 | Simple-model entry selection | **Implemented as a bounded approximation** | Reverse traversal ignores call and indirect-flow edges and selects a reached vertex with no ordinary predecessor. ReCode graph vertices are instruction starts rather than Ghidra `CodeBlock`s, so language-specific block boundaries are not identical. |
 | Isolated-entry model fallback | **Implemented as a bounded approximation** | Builds a jump/fallthrough component, marks source-less and call-target entries, selects an entry whose isolated body reaches the candidate, and falls back to the lowest component address when no entry exists. ReCode omits Ghidra's exact source iterator and block model semantics. |
 | Priority of the two models | **Implemented** | ReCode tries the simple model first and invokes the isolated model only if the simple model cannot find an entry, matching `UndefinedFunction.findFunction`. |
-| Reachable body construction | **Intentionally extended** | Ghidra's `UndefinedFunction` object is transient and initially has a one-address body. ReCode stores the discovered instruction extents because its product invariant requires decoded executable instructions to belong to persistent functions. |
+| Selected-entry reference requirement | **ReCode-specific confidence filter** | When enabled (default), ReCode requires qualifying incoming evidence at the final entry chosen by either block model after resolving and validating the candidate body. Computed call/jump references qualify. Data references qualify only when their source is outside executable RAM memory and is not a decoded instruction (for example, a pointer table in `.rdata`); this also rejects code-derived next-PC values when PE execute metadata is incomplete. Sequential `fallthrough`, direct-flow, and `scalar` references are excluded. A reference to an interior seed is insufficient if the model selected an earlier entry. The local index is checked first; persisted entries are queried through indexed, set-oriented `ProjectQuery` pages for at most 32 targets and 64 references per target per page, continuing until qualifying evidence is found or the target's references are exhausted. This filter is configurable in the analyzer catalog. |
+| Reachable body construction | **Intentionally extended** | Ghidra's `UndefinedFunction` object is transient and initially has a one-address body. ReCode stores the discovered instruction extents to give accepted candidates persistent ownership. The strict default entry-reference policy may intentionally leave unrelated decoded padding uncovered. |
 | No nested or overlapping function bodies | **Stricter ReCode invariant** | Ghidra's isolated model allows overlapping/shared code bodies. ReCode rejects an inferred candidate if its entry is already owned or any proposed body range intersects an existing function. This avoids nested ownership and preserves one owner per instruction. |
 | Function persistence and database integration | **Intentionally different** | The pass writes ReCode domain events and SQLite projection rows; it does not use Ghidra `ProgramDB` or Ghidra runtime classes. The Ghidra helper itself does not persist the transient object. |
-| Full residual instruction coverage | **ReCode-specific** | After semantic candidates, ReCode groups remaining consecutive decoded executable instructions connected by fallthrough. These low-confidence `coverage-fallback` owners are persisted as ordinary (`undefined=false`) coverage owners; they guarantee ownership of already-decoded instructions without presenting reference-free one-byte gaps as inferred Undefined Functions. They are excluded from the Undefined search category, orange listing styling, and undefined source directory. Undecoded bytes remain outside the guarantee. |
+| Full residual instruction coverage | **ReCode-specific, policy-bounded** | After semantic candidates, ReCode groups remaining consecutive decoded executable instructions connected by fallthrough. With the default-on entry-reference option, the first instruction of each fallback component must also have qualifying incoming evidence. A component without it remains unowned and is reported as uncovered; this prevents reference-free padding such as a standalone NOP from becoming a function. When the option is disabled, ReCode may persist a low-confidence `coverage-fallback` owner. It remains marked/indexed as undefined because it was created by this uncertain-function pass, even when the entry-reference confidence gate is disabled. Undecoded bytes remain outside the guarantee. |
 | Search/listing/source classification | **Implemented in ReCode** | An explicit `undefined` flag separates these functions from internal/import/export categories, is indexed in SQLite, colors listing headers orange, and selects `recode/functions/undefined/...` output paths. These are ReCode presentation and materialization requirements, not behavior of the Ghidra helper. |
 
 ## Bounds, invariants, and known limitations
 
 - One candidate graph is capped at 65,536 instruction vertices and 262,144 edges. A graph that reaches either cap is
-  discarded rather than creating a partial inferred body; residual coverage may later own the remaining instructions.
+  discarded rather than creating a partial inferred body; residual coverage may later own the remaining instructions
+  if the entry-reference policy permits it.
 - Listing and owner lookups are processed in pages of at most 512 addresses, and control-flow reference pages are at
   most 64 references. Sequential x86 fallthrough predecessors are derived with a 15-byte look-behind when no explicit
   reference exists.
+- Resolved candidate plans are retained in batches of at most 32 so selected-entry reference checks use bounded
+  set-oriented SQLite queries instead of per-candidate queries. Reference pages contain at most 64 rows per target;
+  they continue only when a page contains no qualifying entry evidence and more rows remain. At the
+  65,536-instruction graph cap, body-start arrays in one full plan batch are bounded to roughly 16 MiB before vector
+  and range overhead.
 - Existing persisted owners and same-run function bodies are both checked before creation. Exact body ranges—not only
   entry addresses—must not intersect another function. If a body cannot be created without overlap, the analyzer
   reports the uncovered instruction as a creation failure instead of silently nesting it.
@@ -74,6 +81,9 @@ checkout), not to the ReCode checkout.
   Peak memory for one graph at both configured caps is estimated at roughly 30–60 MiB including map, vector, and
   temporary endpoint containers; this has not been measured on a maximum-size graph. The containing legacy
   `AnalysisContext` still retains project analysis state, so total process RAM is not bounded by this module alone.
+- The default-on selected-entry xref filter ignores sequential fallthrough and scalar-value relations. It also gates
+  residual fallback owners: instructions in components without a qualifying entry reference remain uncovered. This
+  deliberate exception to the full ownership goal is required to avoid false function records at unreferenced padding.
 - This port does not reproduce Ghidra's exact `SimpleBlockModel` instruction grouping, delay slots, external blocks,
   reference iterator behavior, or shared-body representation. Those differences can change candidate roots and bodies;
   ReCode's tests cover the selected rules and known fixtures, not full behavioral equivalence.
@@ -86,7 +96,8 @@ checkout), not to the ReCode checkout.
 [`tests/undefined_function_coverage_tests.cppm`](tests/undefined_function_coverage_tests.cppm) covers ordinary-root
 selection while ignoring calls and indirect jumps, rejection of source-less cycles by the simple model, isolated-entry
 body splitting at another call entry, LEA-to-RET fallthrough grouping, overlap rejection, idempotence, bounded project
-pages, and merging pinned persisted state with same-run instructions/references. Build and run with
+pages, rejection of persisted residual coverage without an entry reference, and merging pinned persisted state with
+same-run instructions/references. Build and run with
 `cmake --build build --target analyzer_undefined_function_tests` and
 `ctest --test-dir build -R "^analyzer_undefined_function_tests$" --output-on-failure`.
 
