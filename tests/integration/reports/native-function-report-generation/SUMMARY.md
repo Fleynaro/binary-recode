@@ -86,6 +86,8 @@
 - `stack` - Stack
   - `createParameters` default: `false`
 - `subroutine-references` - Subroutine References
+- `undefined-function-coverage` - Undefined Function Coverage
+  - `requireEntryReference` default: `true`
 - `variadic-function-signature-override` - Variadic Function Signature Override
 - `windows-pe-x86-propagate-external-parameters` - Windows PE x86 External Parameters
 - `windows-resource-reference` - Windows Resource Reference

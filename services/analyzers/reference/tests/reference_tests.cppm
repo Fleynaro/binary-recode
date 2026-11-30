@@ -3106,6 +3106,7 @@ TEST(ReferenceAnalyzerTest, AlignsAsciiStringAfterStoredPointerReference) {
     options = {};
     options.constant_propagation = true;
     options.reference = true;
+    options.reference_ascii_strings = false;
     options.ascii_strings = true;
     options.seed_provider_functions = false;
     ASSERT_TRUE(context.instructions().empty())

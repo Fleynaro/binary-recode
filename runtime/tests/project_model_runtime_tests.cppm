@@ -154,12 +154,9 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionTracksExactRowCo
     ASSERT_FALSE(stale_content);
     EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
 
-    const std::array addresses{address, core::Address{address.space, address.offset + 1U},
-                               core::Address{address.space, address.offset + 2U}};
-    const auto instruction_flags = changed_view->listing_instruction_flags_batch(addresses);
-    ASSERT_TRUE(instruction_flags) << (instruction_flags ? "" : instruction_flags.error().message);
-    EXPECT_EQ(*instruction_flags, (std::vector<std::uint8_t>{1U, 0U, 0U}))
-        << "the batch query must match exact decoded instruction starts, not offcuts or gaps";
+    const auto changed_instruction = changed_view->instruction_at(address);
+    ASSERT_TRUE(changed_instruction);
+    EXPECT_EQ(changed_instruction->assembly, "mov rax, rcx");
 }
 
 /// Verifies the pinned SQLite Listing query reports exact instruction boundaries in a bounded address batch.

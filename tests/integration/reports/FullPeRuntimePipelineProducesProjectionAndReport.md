@@ -7,10 +7,10 @@
 - **Sampling seed:** `0x415243485f504531`
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
 - **Load revision:** 102
-- **Analysis revision:** 108
-- **Analyzer profile:** full (34 registered)
+- **Analysis revision:** 104
+- **Analyzer profile:** full (35 registered)
 - **Entity profile:** complete
-- **SQLite checkpoint:** 108
+- **SQLite checkpoint:** 104
 
 ## Pipeline
 
@@ -50,6 +50,7 @@
 - `Shared Return Calls - Instruction`
 - `Stack`
 - `Subroutine References`
+- `Undefined Function Coverage`
 - `Variadic Function Signature Override`
 - `WindowsPE x86 Propagate External Parameters`
 - `WindowsResourceReference`
@@ -71,7 +72,7 @@
 
 ## In-Memory Projection
 
-- Revision: 108
+- Revision: 104
 - Functions: 34
 - Instructions: 513
 - Memory regions: 7
@@ -129,7 +130,7 @@
 
 | Event type | Rows |
 | --- | --- |
-| AnalysisRunStateChanged | 6 |
+| AnalysisRunStateChanged | 2 |
 | FunctionStateChanged | 34 |
 | ListingChunkPublished | 1 |
 | MemoryStateChanged | 7 |
@@ -140,13 +141,12 @@
 
 ### SQLite Event History
 
-- Total rows: 108
+- Total rows: 104
 - Rows shown: 100
 - Sampling: stable-random
 
 | Sequence | Event type | Service | Summary |
 | --- | --- | --- | --- |
-| 1 | ProjectCreated | runtime |  |
 | 2 | ProjectInputsChanged | pe_loader | fixture.exe |
 | 3 | MemoryStateChanged | project_memory | Headers |
 | 4 | MemoryStateChanged | project_memory | .text |
@@ -178,13 +178,13 @@
 | 30 | SymbolStateChanged | symbol | engine_global_ticks |
 | 31 | SymbolStateChanged | symbol | engine_midi |
 | 32 | SymbolStateChanged | symbol | engine_non_ascii |
+| 33 | SymbolStateChanged | symbol | engine_png |
 | 34 | SymbolStateChanged | symbol | engine_pointer_data |
 | 35 | SymbolStateChanged | symbol | engine_selector |
 | 36 | SymbolStateChanged | symbol | engine_short |
 | 37 | SymbolStateChanged | symbol | engine_state |
 | 38 | SymbolStateChanged | symbol | engine_table_sentinel |
 | 39 | SymbolStateChanged | symbol | engine_tick |
-| 40 | SymbolStateChanged | symbol | engine_unterminated |
 | 41 | SymbolStateChanged | symbol | engine_wave |
 | 42 | SymbolStateChanged | symbol | filler_engine_a |
 | 43 | SymbolStateChanged | symbol | filler_engine_b |
@@ -195,6 +195,9 @@
 | 48 | SymbolStateChanged | symbol | mutual_alpha |
 | 49 | SymbolStateChanged | symbol | mutual_beta |
 | 50 | SymbolStateChanged | symbol | overloaded_sum |
+| 51 | SymbolStateChanged | symbol | overloaded_sum_float |
+| 52 | SymbolStateChanged | symbol | recursive_score |
+| 53 | SymbolStateChanged | symbol | resource_lookup |
 | 54 | SymbolStateChanged | symbol | shutdown_engine |
 | 55 | SymbolStateChanged | symbol | snapshot_damage |
 | 56 | SymbolStateChanged | symbol | snapshot_eight_argument_callee |
@@ -202,6 +205,7 @@
 | 58 | SymbolStateChanged | symbol | sparse_mode |
 | 59 | SymbolStateChanged | symbol | switch_mode |
 | 60 | SymbolStateChanged | symbol | system_calls |
+| 61 | SymbolStateChanged | symbol | update_entity |
 | 62 | SymbolStateChanged | symbol | update_entity_pointer |
 | 63 | SymbolStateChanged | symbol | update_packet_control_flags |
 | 64 | SymbolStateChanged | symbol | GetTickCount · KERNEL32_dll |
@@ -216,22 +220,23 @@
 | 73 | FunctionStateChanged | sleigh | _scale_Calculator_demangle_fixture_SAHH_Z |
 | 74 | FunctionStateChanged | sleigh | abort_path_one |
 | 75 | FunctionStateChanged | sleigh | abort_path_three |
+| 76 | FunctionStateChanged | sleigh | abort_path_two |
 | 77 | FunctionStateChanged | sleigh | callback_add |
 | 78 | FunctionStateChanged | sleigh | callback_mask |
 | 79 | FunctionStateChanged | sleigh | callback_rotate |
+| 80 | FunctionStateChanged | sleigh | engine_abort |
 | 81 | FunctionStateChanged | sleigh | engine_tick |
 | 82 | FunctionStateChanged | sleigh | filler_engine_a |
 | 83 | FunctionStateChanged | sleigh | filler_engine_b |
 | 84 | FunctionStateChanged | sleigh | filler_engine_c |
 | 85 | FunctionStateChanged | sleigh | filler_engine_d |
 | 86 | FunctionStateChanged | sleigh | invoke_callback |
-| 87 | FunctionStateChanged | sleigh | mutual_alpha |
 | 88 | FunctionStateChanged | sleigh | mutual_beta |
 | 89 | FunctionStateChanged | sleigh | overloaded_sum |
 | 90 | FunctionStateChanged | sleigh | overloaded_sum_float |
 | 91 | FunctionStateChanged | sleigh | recursive_score |
-| 92 | FunctionStateChanged | sleigh | resource_lookup |
 | 93 | FunctionStateChanged | sleigh | shutdown_engine |
+| 94 | FunctionStateChanged | sleigh | snapshot_damage |
 | 95 | FunctionStateChanged | sleigh | snapshot_eight_argument_callee |
 | 96 | FunctionStateChanged | sleigh | snapshot_eight_argument_caller |
 | 97 | FunctionStateChanged | sleigh | sparse_mode |
@@ -242,10 +247,6 @@
 | 102 | FunctionStateChanged | sleigh | update_packet_control_flags |
 | 103 | AnalysisRunStateChanged | runtime.analysis | started |
 | 104 | AnalysisRunStateChanged | runtime.analysis | completed |
-| 105 | AnalysisRunStateChanged | runtime.analysis | started |
-| 106 | AnalysisRunStateChanged | runtime.analysis | completed |
-| 107 | AnalysisRunStateChanged | runtime.analysis | started |
-| 108 | AnalysisRunStateChanged | runtime.analysis | completed |
 
 ### SQLite Memory Regions
 
@@ -388,15 +389,13 @@
 
 ### SQLite Analysis Runs
 
-- Total rows: 3
-- Rows shown: 3
+- Total rows: 1
+- Rows shown: 1
 - Sampling: all
 
 | Run | Status | Sequence |
 | --- | --- | --- |
 | analysis-7 | completed | 104 |
-| analysis-9 | completed | 106 |
-| analysis-11 | completed | 108 |
 
 ### SQLite References
 
@@ -488,7 +487,7 @@
 ### `0x140001040` filler_engine_c
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -530,7 +529,7 @@ type.undefined8 filler_engine_c(void)
 ### `0x1400010f0` callback_rotate
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 callback_rotate(uint4 param_1)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -571,7 +570,7 @@ type.undefined8 callback_rotate(uint4 param_1)
 ### `0x140001100` callback_mask
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -612,7 +611,7 @@ type.undefined8 callback_mask(uint4 param_1)
 ### `0x140001120` overloaded_sum
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 overloaded_sum(int4 param_1,int4 param_2)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -653,7 +652,7 @@ type.undefined8 overloaded_sum(int4 param_1,int4 param_2)
 ### `0x140001180` mutual_alpha
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 mutual_alpha(int4 param_1)`
 - Raw instructions: 11
 - Control-flow chars: 169
@@ -703,7 +702,7 @@ type.undefined8 mutual_alpha(int4 param_1)
 ### `0x140001260` sparse_mode
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 sparse_mode(int4 param_1)`
 - Raw instructions: 13
 - Control-flow chars: 449
@@ -767,7 +766,7 @@ type.undefined8 sparse_mode(int4 param_1)
 ### `0x140001300` update_entity_pointer
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
@@ -817,7 +816,7 @@ type.undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 ### `0x140001320` snapshot_damage
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 snapshot_damage(int8 param_1,int4 param_2)`
 - Raw instructions: 8
 - Control-flow chars: 169
@@ -868,7 +867,7 @@ type.undefined8 snapshot_damage(int8 param_1,int4 param_2)
 ### `0x140001340` engine_abort
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
@@ -914,7 +913,7 @@ type.undefined8 engine_abort(void)
 ### `0x140001360` abort_path_one
 
 - Status: `complete`
-- Read revision: 108
+- Read revision: 104
 - Signature: `C source: type.undefined8 abort_path_one(void)`
 - Raw instructions: 11
 - Control-flow chars: 169

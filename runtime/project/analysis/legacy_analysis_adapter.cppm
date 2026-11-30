@@ -2006,6 +2006,7 @@ public:
                                                          std::string{listing_candidate}};
             constexpr auto replacement_semantics = core::events::ListingChunkReplacementSemantics::replace_producer_scope;
             std::set<std::uint64_t> published_scopes;
+            std::set<std::uint64_t> removed_owned_scopes;
             std::vector<core::Instruction> scope_instructions;
             std::optional<std::uint64_t> active_scope;
             bool active_scope_needs_publication{};
@@ -2094,7 +2095,8 @@ public:
                     active_scope_needs_publication = false;
                     return {};
                 }
-                if (!active_scope_needs_publication) {
+                const bool scope_has_removed_owned_instructions = removed_owned_scopes.contains(*active_scope);
+                if (!active_scope_needs_publication && !scope_has_removed_owned_instructions) {
                     ++unchanged_scope_count;
                     scope_instructions.clear();
                     active_scope.reset();
@@ -2293,6 +2295,23 @@ public:
                     }
                     existing_instruction = std::move(*next);
                 } else if (has_existing && (!has_local || existing_address < local_address)) {
+                    if (matches_target_owner(*existing_instruction)) {
+                        // A complete profile owns this producer scope. If its fresh analysis removed a decoded
+                        // instruction (for example, no-return flow repair cleared a call fallthrough), do not carry
+                        // the stale row forward. Replace the scope with the surviving decoded rows, or unpublish it
+                        // below when no rows remain. Other producers, including migrated Listing data, are retained.
+                        removed_owned_scopes.insert(existing_address -
+                                                    existing_address % listing::instruction_chunk_scope_size);
+                        ++existing_instruction_count;
+                        auto next = next_existing_instruction();
+                        if (!next) {
+                            chunk_span.fail(next.error(), "read_existing_listing");
+                            span.fail(next.error(), "publish_listing_chunks");
+                            return std::unexpected(next.error());
+                        }
+                        existing_instruction = std::move(*next);
+                        continue;
+                    }
                     instruction_needs_publication = !matches_target_owner(*existing_instruction);
                     instruction = std::move(existing_instruction->instruction);
                     ++existing_instruction_count;
@@ -2334,6 +2353,15 @@ public:
                 chunk_span.fail(flushed.error(), "publish_final_scope");
                 span.fail(flushed.error(), "publish_listing_chunks");
                 return std::unexpected(flushed.error());
+            }
+            for (const auto scope_start : removed_owned_scopes) {
+                if (published_scopes.contains(scope_start))
+                    continue;
+                promoted_mutations.push_back(core::events::listing_chunk_unpublished(
+                    config.id, "ram", module_id, scope_start,
+                    scope_start + listing::instruction_chunk_scope_size - 1U, listing_candidate, listing_producer,
+                    effective_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
+                ++chunk_event_count;
             }
             chunk_span.attribute("recode.storage.listing.cursor_page_count",
                                  static_cast<std::int64_t>(project_listing_page_count));

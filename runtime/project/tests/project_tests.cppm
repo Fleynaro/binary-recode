@@ -1571,7 +1571,8 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         if (initial.key.address.space.name() == "ram" &&
             no_return_fallthrough_addresses.contains(initial.key.address.offset)) {
             EXPECT_EQ(at_address, promoted_by_address.end())
-                << "Default analysis should remove the loader's speculative instruction after a non-returning call";
+                << "Default analysis should remove the loader's speculative instruction after a non-returning call at "
+                << core::format_address(initial.key.address);
             continue;
         }
         ASSERT_NE(at_address, promoted_by_address.end())
@@ -1607,7 +1608,32 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         << "Repeated full profiles must keep reusing the canonical candidate owner";
     const auto analysis_end = facade->state().revision;
     const auto repeated_functions = facade->query()->functions();
-    ASSERT_EQ(repeated_functions.size(), first_functions.size());
+    ASSERT_EQ(repeated_functions.size(), first_functions.size())
+        << "Repeated analysis added " << (repeated_functions.size() > first_functions.size()
+                                              ? repeated_functions.size() - first_functions.size()
+                                              : 0U)
+        << " functions; first keys="
+        << ([&] {
+               std::string keys;
+               for (const auto& function : first_functions) {
+                   if (!keys.empty()) keys += ", ";
+                   keys += function.key.entity.value() + "@" + core::format_address(function.key.entry);
+               }
+               return keys;
+           })()
+        << "; repeated-only keys="
+        << ([&] {
+               std::string keys;
+               for (const auto& function : repeated_functions) {
+                   if (std::ranges::none_of(first_functions, [&](const auto& first) {
+                           return first.key == function.key;
+                       })) {
+                       if (!keys.empty()) keys += ", ";
+                       keys += function.key.entity.value() + "@" + core::format_address(function.key.entry);
+                   }
+               }
+               return keys;
+           })();
     for (std::size_t index = 0; index < first_functions.size(); ++index) {
         EXPECT_EQ(repeated_functions[index].key, first_functions[index].key);
         EXPECT_EQ(repeated_functions[index].body.ranges(), first_functions[index].body.ranges());

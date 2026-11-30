@@ -586,6 +586,12 @@ TEST_F(BackendServiceIntegrationTest, NamespaceRenameUsesTheSelectedIndexedHeade
 
 /// Verifies selecting an already published function in a deferred listing does not invalidate or requeue it.
 TEST_F(BackendServiceIntegrationTest, EnsureSelectedFunctionSourceDoesNotRequeueMaterializedArtifact) {
+    // This assertion exercises the first materialized function artifact in a project. Other shared-service tests may
+    // leave stale function-file publication metadata behind, so give this case a fresh project root and queue.
+    const auto closed = service().handle("project/close", object({}));
+    ASSERT_EQ(closed.at("state").string(), "closed") << closed.stringify();
+    reopen_after_close();
+    ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("filler_engine_a");
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));

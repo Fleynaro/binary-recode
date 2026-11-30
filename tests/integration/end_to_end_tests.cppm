@@ -519,9 +519,11 @@ protected:
     [[nodiscard]] recode::runtime::rpc::JsonValue start_analysis_when_idle(
         recode::runtime::rpc::JsonValue params) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        recode::runtime::rpc::JsonValue accepted;
         while (true) {
             try {
-                return service().handle("analysis/start", params);
+                accepted = service().handle("analysis/start", params);
+                break;
             } catch (const std::exception& error) {
                 // Project creation can enqueue a native-only delta; retry only that documented transient conflict.
                 if (std::string_view{error.what()}.find("Another project analysis run is still active") ==
@@ -533,6 +535,45 @@ protected:
                 std::this_thread::sleep_for(std::chrono::milliseconds{25});
             }
         }
+        const auto task_id = accepted.at("taskId").integer();
+        const auto analysis_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{2};
+        while (std::chrono::steady_clock::now() < analysis_deadline) {
+            const auto page = service().handle(
+                "taskQueue/list", object({{"queue", "analysis"}, {"afterTaskId", task_id + 1},
+                                           {"limit", std::int64_t{1}}, {"taskKind", "analysis_run"}}));
+            const auto& tasks = page.at("tasks").array();
+            const auto task = std::ranges::find_if(tasks, [&](const JsonValue& row) {
+                return row.at("taskId").integer() == task_id;
+            });
+            if (task == tasks.end())
+                throw std::runtime_error("Analysis task disappeared from durable queue history");
+            const auto status = task->at("status").string();
+            if (status == "completed") {
+                // The response is the queue-acceptance DTO. This helper waits for its terminal state, so report
+                // snapshots should record the outcome rather than the transient status returned at admission.
+                accepted.object()["status"] = "completed";
+                const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+                auto project = service().handle("project/status", object({}));
+                while (project.at("analysisStatus").string() != "ready" &&
+                       std::chrono::steady_clock::now() < ready_deadline) {
+                    if (project.at("state").string() != "open")
+                        throw std::runtime_error("Project closed before analysis readiness was published");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    project = service().handle("project/status", object({}));
+                }
+                if (project.at("analysisStatus").string() != "ready")
+                    throw std::runtime_error("Analysis task completed without project readiness: " +
+                                             project.stringify());
+                return accepted;
+            }
+            if (status == "failed" || status == "cancelled" || status == "superseded") {
+                const auto* error = task->find("lastError");
+                throw std::runtime_error("Durable analysis task " + status +
+                                         (error == nullptr ? std::string{} : ": " + error->string()));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for durable analysis task #" + std::to_string(task_id));
     }
 
     /// Explicitly materializes every indexed internal function before comparing its report with oracle snapshots.

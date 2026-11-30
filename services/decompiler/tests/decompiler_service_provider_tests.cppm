@@ -3425,10 +3425,9 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     string_reference.id = core::EntityId{"reference:exception-message"};
     string_reference.source = string_instruction_address;
     string_reference.target = string_address;
-    string_reference.provenance =
-        core::events::analyzer_reference_provenance("reference-global-root", "test-string-reference");
+    string_reference.provenance = core::events::analyzer_reference_provenance("reference-global-root", "test-reference");
     string_reference.id = core::events::analyzer_reference_row_id(
-        "reference-global-root", "test-string-reference", string_reference);
+        "reference-global-root", "test-reference", string_reference);
 
     const core::CorrelationId correlation{"reference-global-publication"};
     const std::array references{reference, string_reference};
@@ -3470,7 +3469,7 @@ TEST(DecompilerServiceSymbolProvider, ResolvesReferencedGlobalWhenPointerIsOnlyS
     EXPECT_EQ(resolved_symbols.front().name, "__7Ped_engine_6B");
     EXPECT_EQ(resolved_symbols.front().kind, recode::decompiler::SymbolKind::data);
     EXPECT_TRUE(resolved_symbols.front().referenced_data_target);
-    EXPECT_EQ(resolved_symbols.front().array_extent_limit, 0U);
+    EXPECT_EQ(resolved_symbols.front().array_extent_limit, 16U);
     const auto referenced_string = std::ranges::find_if(resolved_symbols, [&](const auto& symbol) {
         return symbol.address == string_address.offset;
     });

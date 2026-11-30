@@ -2190,9 +2190,10 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto recovered_coordinator =
         projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
     ASSERT_TRUE(recovered_coordinator.rebuild(project));
-    // The replacement chunk is recovered from its manifest; chunk records do not become legacy instruction rows.
+    // The replacement chunk is recovered from its manifest and exposed by the compatibility instruction view.
     const auto recovered_instructions = recovered_projection->instructions();
-    EXPECT_TRUE(recovered_instructions.empty());
+    ASSERT_EQ(recovered_instructions.size(), 1U);
+    EXPECT_EQ(recovered_instructions.front().mnemonic, "ret");
     const auto recovered_instruction = recovered_projection->instruction_at(replacement.key.address);
     ASSERT_TRUE(recovered_instruction);
     EXPECT_EQ(recovered_instruction->mnemonic, "ret");

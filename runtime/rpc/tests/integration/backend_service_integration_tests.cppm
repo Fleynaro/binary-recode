@@ -1202,8 +1202,15 @@ protected:
     /// @return True when the available integration analyzers complete without an error; failures are reported by the
     /// current call and a later test may retry.
     [[nodiscard]] static bool ensure_analyzed() {
-        if (analyzed_)
-            return analysis_error_.empty();
+        if (analyzed_) {
+            // The suite cache belongs to the current project lifecycle. A preceding test can replace or reopen the
+            // project while preserving this process-wide fixture, so confirm that the live backend still reports
+            // analysis readiness before reusing the cached result.
+            const auto status = service().handle("project/status", object({}));
+            if (status.at("state").string() == "open" && status.at("analysisStatus").string() == "ready")
+                return analysis_error_.empty();
+            analyzed_ = false;
+        }
         analysis_error_.clear();
         try {
             wait_for_background_decompilation_to_drain();
