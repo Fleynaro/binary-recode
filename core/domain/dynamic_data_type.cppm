@@ -68,6 +68,11 @@ struct DynamicDataTypeContext final {
     bool big_endian{};
     /// Maximum total component nodes the provider may return for this instance.
     std::size_t maximum_component_nodes{128U};
+    /// Optional bounded reader for Ghidra providers whose component layout depends on referenced program memory.
+    /// The caller must enforce `maximum_dynamic_data_type_read_size` for every request; the callback is scoped to
+    /// one resolution and must not be retained by a provider.
+    std::function<std::expected<std::optional<std::vector<std::uint8_t>>, std::string>(std::uint64_t,
+                                                                                        std::size_t)> memory_reader;
 };
 
 /// Ghidra-style dynamic datatype: components and length are generated from one bounded memory sample.
@@ -83,7 +88,7 @@ public:
     /// @return Required byte count, in the range from one byte through the domain cap.
     [[nodiscard]] virtual std::size_t maximum_read_size() const noexcept = 0;
     /// Resolves the immediate components for this exact memory instance.
-    /// @param context Address, architecture, and response-budget data for the selected instance.
+    /// @param context Address, architecture, bounded memory-reader, and response-budget data for the selected instance.
     /// @param bytes Bounded source bytes whose size does not exceed `maximum_read_size()`.
     /// @return A candidate layout, or an error when the sample is incomplete or invalid.
     /// Child offsets are relative to their parent component; the layout size covers the parsed instance.

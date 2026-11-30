@@ -29,11 +29,21 @@ using contracts::MigrationSource;
 using contracts::MigrationSourceInspection;
 using contracts::MigrationSourceKind;
 
+/// Selects whether the importer retains Ghidra's memory-dependent datatype descriptors as dynamic ReCode types.
+/// The default converts each saved instance into an ordinary fixed-layout datatype during migration.
+struct GzfProjectMigrationOptions final {
+    /// Keep provider identity on the shared descriptor and defer layout resolution to Listing when true.
+    bool preserve_dynamic_data_types{};
+};
+
 /// Implements native validation and entity extraction for Ghidra's packed Program database format.
 /// The only owned transient is the expanded `.gbf`; source archive data remains read-only and the common migration
 /// sink receives typed entities directly from the C++ DBHandle table reader.
 class GzfProjectMigrator final : public contracts::IProjectMigrator {
 public:
+    /// Keeps the migration policy explicit while preserving the default ordinary-type conversion.
+    explicit GzfProjectMigrator(GzfProjectMigrationOptions options = {}) : options_(options) {}
+
     /// Returns stable provider identity and file-picker metadata for Ghidra packed Program archives.
     /// @return Format descriptor for one `.gzf` file source.
     [[nodiscard]] MigrationFormat format() const override {
@@ -209,7 +219,8 @@ public:
                 "Open the archive in Ghidra and verify that it contains a saved Program."));
 
         publish_stage(report, "database", "Native Ghidra database ready", 1U, 1U, {});
-        auto manifest = GzfEntityExtractor::extract(database_image.path(), inspection, accept, report);
+        auto manifest = GzfEntityExtractor::extract(database_image.path(), inspection, accept, report,
+                                                    options_.preserve_dynamic_data_types);
         if (!manifest) {
             publish_stage(report, "failed", manifest.error().message, 0U, 0U, {});
             return std::unexpected(manifest.error());
@@ -218,6 +229,8 @@ public:
     }
 
 private:
+    GzfProjectMigrationOptions options_;
+
     /// Owns the transient `.gbf` image so migrations never leave expanded database payloads in the temp folder.
     class TemporaryDatabaseFile final {
     public:

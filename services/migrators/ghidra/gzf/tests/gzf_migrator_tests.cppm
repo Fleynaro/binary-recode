@@ -124,6 +124,72 @@ TEST(GzfDynamicDataTypeTest, ResourceProvidersRejectIncompleteAndInvalidHeaders)
         "ghidra.app.util.bin.format.pe.rich.PERichTableDataType", context, invalid_rich));
 }
 
+/// Verifies every public built-in Ghidra DynamicDataType class has a GZF provider registration.
+TEST(GzfDynamicDataTypeTest, RegistryCoversAllBuiltInDynamicDataTypes) {
+    const auto registry = gzf::dynamic_data_type_registry();
+    ASSERT_NE(registry, nullptr);
+    constexpr std::array provider_ids{
+        std::string_view{"ghidra.program.model.data.BitmapResourceDataType"},
+        std::string_view{"ghidra.program.model.data.IconResourceDataType"},
+        std::string_view{"ghidra.program.model.data.IconMaskResourceDataType"},
+        std::string_view{"ghidra.program.model.data.DialogResourceDataType"},
+        std::string_view{"ghidra.program.model.data.MenuResourceDataType"},
+        std::string_view{"ghidra.program.model.data.RepeatedStringDataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.WEVTResourceDataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.RTTI0DataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.RTTI1DataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.RTTI2DataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.RTTI3DataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.RTTI4DataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.MUIResourceDataType"},
+        std::string_view{"ghidra.app.util.datatype.microsoft.GroupIconResourceDataType"},
+        std::string_view{"ghidra.app.util.bin.format.pe.rich.PERichTableDataType"},
+        std::string_view{"ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType"},
+        std::string_view{"ghidra.app.util.bin.format.elf.AndroidElfRelocationTableDataType"},
+    };
+    for (const auto provider_id : provider_ids)
+        EXPECT_NE(registry->find(provider_id), nullptr) << provider_id;
+}
+
+/// Verifies Android APS2 packed relocation groups become ordinary nested components, including signed LEB128 edges.
+TEST(GzfDynamicDataTypeTest, AndroidAps2RelocationsResolveBoundedGroupsAndSignedLeb128) {
+    const auto registry = gzf::dynamic_data_type_registry();
+    const core::DynamicDataTypeContext context{
+        .data_type_id = "ghidra.type.fixture", .address_offset = 0x1000U, .architecture = "ARM:LE:64:v8A",
+        .big_endian = false, .maximum_component_nodes = 64U};
+    const std::array<std::uint8_t, 10U> bytes{
+        'A', 'P', 'S', '2', 1U, 0U, 1U, 0U, 5U, 0U,
+    };
+    const auto layout = registry->get_all_components(
+        "ghidra.app.util.bin.format.elf.AndroidElfRelocationTableDataType", context, bytes);
+    ASSERT_TRUE(layout) << layout.error();
+    EXPECT_EQ(layout->byte_length, bytes.size());
+    ASSERT_EQ(layout->components.size(), 4U);
+    EXPECT_EQ(layout->components[0U].display_value, "APS2");
+    EXPECT_EQ(layout->components[1U].display_value, "1");
+    EXPECT_EQ(layout->components[3U].name, "reloc_group_0");
+    ASSERT_EQ(layout->components[3U].children.size(), 4U);
+    EXPECT_EQ(layout->components[3U].children[0U].name, "group_size");
+    EXPECT_EQ(layout->components[3U].children[2U].name, "reloc_offset_0");
+    EXPECT_EQ(layout->components[3U].children[2U].display_value, "5");
+    EXPECT_EQ(layout->components[3U].children[3U].name, "reloc_info_0");
+
+    // A ten-byte SLEB128 encodes INT64_MIN; the sign bit must survive the 64-bit boundary.
+    std::array<std::uint8_t, 19U> minimum_value_bytes{
+        'A', 'P', 'S', '2', 1U, 0U, 1U, 3U,
+        0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x80U, 0x7fU, 0U,
+    };
+    // The test stream contains only the fixed group delta; grouped info and offset omit per-relocation values.
+    const auto minimum_value = registry->get_all_components(
+        "ghidra.app.util.bin.format.elf.AndroidElfRelocationTableDataType", context,
+        minimum_value_bytes);
+    ASSERT_TRUE(minimum_value) << minimum_value.error();
+    ASSERT_EQ(minimum_value->components.size(), 4U);
+    ASSERT_EQ(minimum_value->components[3U].children.size(), 4U);
+    EXPECT_EQ(minimum_value->components[3U].children[2U].display_value,
+              "-9223372036854775808");
+}
+
 /// Verifies UNWIND_INFO chooses the handler and chained-function tails from per-instance flags.
 TEST(GzfDynamicDataTypeTest, UnwindProviderResolvesOptionalHandlerAndChainedTails) {
     const auto registry = gzf::dynamic_data_type_registry();
@@ -154,6 +220,61 @@ TEST(GzfDynamicDataTypeTest, UnwindProviderResolvesOptionalHandlerAndChainedTail
     EXPECT_FALSE(registry->get_all_components(
         "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType", context,
         std::span<const std::uint8_t>{handler_bytes}.first(7U)));
+}
+
+/// Verifies one generic lowerer converts nested and repeated provider components to ordinary descriptors.
+TEST(GzfDynamicDataTypeTest, MaterializesPerInstanceLayoutsAsOrdinaryTypes) {
+    const core::DynamicDataTypeComponent version{
+        .id = "version", .name = "Version", .type_id = "type.uint1", .type_name = "byte",
+        .offset = 0U, .length = 1U};
+    const core::DynamicDataTypeComponent flags{
+        .id = "flags", .name = "Flags", .type_id = "type.uint1", .type_name = "byte",
+        .offset = 1U, .length = 1U, .bit_offset = 3U, .bit_size = 5U};
+    const core::DynamicDataTypeComponent header{
+        .id = "header", .name = "Header", .type_id = "ghidra.runtime.header", .type_name = "Header",
+        .offset = 0U, .length = 2U, .children = {version, flags}};
+    const core::DynamicDataTypeComponent first_code{
+        .id = "code-0", .name = "[0]", .type_id = "ghidra.runtime.code", .type_name = "Code",
+        .offset = 0U, .length = 2U, .children = {version, flags}};
+    const core::DynamicDataTypeComponent second_code{
+        .id = "code-1", .name = "[1]", .type_id = "ghidra.runtime.code", .type_name = "Code",
+        .offset = 2U, .length = 2U, .children = {version, flags}};
+    const core::DynamicDataTypeComponent codes{
+        .id = "codes", .name = "Codes", .type_id = "ghidra.runtime.code[]", .type_name = "Code[]",
+        .offset = 2U, .length = 4U, .children = {first_code, second_code}};
+    const core::DynamicDataTypeLayout layout{
+        .display_name = "Fixture", .byte_length = 6U, .alignment = 1U, .components = {header, codes}};
+    const auto materialized = gzf::materialize_dynamic_data_type_layout(
+        layout, "ghidra.dynamic.instance.7.1400", "Fixture_1400");
+    ASSERT_TRUE(materialized) << materialized.error();
+    EXPECT_EQ(materialized->root.kind, core::DataTypeKind::structure);
+    EXPECT_EQ(materialized->root.name, "Fixture_1400");
+    EXPECT_EQ(materialized->root.size, 6U);
+    ASSERT_EQ(materialized->root.fields.size(), 2U);
+    EXPECT_EQ(materialized->root.fields[0].name, "Header");
+    EXPECT_EQ(materialized->root.fields[1].name, "Codes");
+    ASSERT_EQ(materialized->supporting_types.size(), 3U);
+    const auto nested = std::ranges::find(materialized->supporting_types, core::DataTypeKind::structure,
+                                          &core::DataTypeDescriptor::kind);
+    ASSERT_NE(nested, materialized->supporting_types.end());
+    ASSERT_EQ(nested->fields.size(), 2U);
+    EXPECT_EQ(nested->fields[1].bit_offset, 3U);
+    EXPECT_EQ(nested->fields[1].bit_size, 5U);
+    const auto array = std::ranges::find(materialized->supporting_types, core::DataTypeKind::array,
+                                         &core::DataTypeDescriptor::kind);
+    ASSERT_NE(array, materialized->supporting_types.end());
+    EXPECT_EQ(array->element_count, 2U);
+    EXPECT_EQ(array->size, 4U);
+
+    auto truncated = layout;
+    truncated.components_truncated = true;
+    EXPECT_FALSE(gzf::materialize_dynamic_data_type_layout(truncated, "ghidra.dynamic.truncated", "Truncated"));
+}
+
+/// Verifies the migration's source switch defaults to ordinary per-instance materialization.
+TEST(GzfDynamicDataTypeTest, DynamicPreservationIsExplicitAndDefaultsOff) {
+    EXPECT_FALSE(gzf::GzfProjectMigrationOptions{}.preserve_dynamic_data_types);
+    EXPECT_TRUE(gzf::GzfProjectMigrationOptions{.preserve_dynamic_data_types = true}.preserve_dynamic_data_types);
 }
 
 /// Verifies Ghidra's encoded bitfield IDs retain ranges and resolve their original base-type table identity.
@@ -1246,8 +1367,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::set<std::string> generated_source_file_ids;
     std::set<std::string> generated_source_paths;
     std::size_t pointer_type_count{};
-    std::set<std::string> registered_dynamic_type_ids;
-    bool unwind_dynamic_type_id_found{};
+    std::set<std::string> materialized_dynamic_type_names;
     bool unwind_info_static_type_found{};
     bool named_global_symbol_found{};
     std::string named_global_payload;
@@ -1281,7 +1401,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::size_t decoded_string_count{};
     std::size_t typed_defined_data_count{};
     std::size_t sized_defined_data_count{};
-    bool rich_header_extent_deferred_to_listing{};
+    bool rich_header_extent_materialized{};
+    std::string rich_header_instance_type_id;
     bool image_header_bytes_found{};
     bool source_file_header_bytes_found{};
     std::string program_payload;
@@ -1432,11 +1553,14 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
             const auto dynamic_type_id = model.value("dynamic_type_id", std::string{});
             if (!dynamic_type_id.empty()) {
-                registered_dynamic_type_ids.emplace(dynamic_type_id);
-                EXPECT_EQ(model.value("kind", std::string{}), "unknown") << model.dump();
-                EXPECT_EQ(model.value("size", 0U), 0U) << model.dump();
-                unwind_dynamic_type_id_found |=
-                    dynamic_type_id == "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType";
+                ADD_FAILURE() << "Default GZF migration must lower dynamic descriptors: " << model.dump();
+            }
+            if (model.value("id", std::string{}).starts_with("ghidra.dynamic.instance.")) {
+                EXPECT_TRUE(model.value("kind", std::string{}) == "structure" ||
+                            model.value("kind", std::string{}) == "array") << model.dump();
+                if (model.value("kind", std::string{}) == "structure" &&
+                    model.value("size", 0U) > 0U && !model.at("fields").empty())
+                    materialized_dynamic_type_names.emplace(model.value("name", std::string{}));
             }
             unwind_info_static_type_found |= model.value("namespace_name", std::string{}) == "UNWIND" &&
                                              model.value("name", std::string{}) == "INFO" &&
@@ -1469,8 +1593,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ++typed_defined_data_count;
             if (payload.value("byte_length", 0U) > 0U)
                 ++sized_defined_data_count;
-            rich_header_extent_deferred_to_listing |= payload.value("address", std::string{}) == "0x140000080" &&
-                                                      payload.value("byte_length", 0U) == 0U;
+            if (payload.value("address", std::string{}) == "0x140000080") {
+                rich_header_instance_type_id = payload.value("data_type_id", std::string{});
+                rich_header_extent_materialized = payload.value("byte_length", 0U) > 0U &&
+                                                  rich_header_instance_type_id.starts_with(
+                                                      "ghidra.dynamic.instance.");
+            }
         } else if (entity.kind == "generated_source_file") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1484,7 +1612,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             inferred_crt_unique_namespace_header_found |=
                 relative_path.starts_with("types/ghidra/crt/unique/");
             EXPECT_TRUE(file_id.starts_with("generated-source:")) << model.dump();
-            EXPECT_TRUE(relative_path.starts_with("types/ghidra/")) << model.dump();
+            EXPECT_TRUE(relative_path.starts_with("types/ghidra/") ||
+                        relative_path.starts_with("types/dynamic_types/")) << model.dump();
             EXPECT_TRUE(relative_path.ends_with(".h")) << model.dump();
             EXPECT_EQ(relative_path.find("ghidra_type_"), std::string::npos) << model.dump();
             EXPECT_EQ(relative_path.find(".."), std::string::npos) << model.dump();
@@ -1647,10 +1776,15 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(rich_header.value("kind", std::string{}), "unknown") << rich_header.dump();
     EXPECT_EQ(rich_header.value("size", 0U), 0U) << rich_header.dump();
     EXPECT_TRUE(rich_header.at("fields").empty()) << rich_header.dump();
-    EXPECT_EQ(rich_header.value("dynamic_type_id", std::string{}),
-              "ghidra.app.util.bin.format.pe.rich.PERichTableDataType") << rich_header.dump();
-    EXPECT_TRUE(rich_header_extent_deferred_to_listing)
-        << "Dynamic instance extent must be derived at its address, not collapsed into the shared type descriptor";
+    EXPECT_TRUE(rich_header.value("dynamic_type_id", std::string{}).empty()) << rich_header.dump();
+    EXPECT_TRUE(rich_header_extent_materialized)
+        << "The saved RICH_HEADER Data row must point to an address-specific ordinary descriptor";
+    ASSERT_TRUE(data_type_models_by_id.contains(rich_header_instance_type_id)) << rich_header_instance_type_id;
+    const auto& rich_instance = data_type_models_by_id.at(rich_header_instance_type_id);
+    EXPECT_EQ(rich_instance.value("name", std::string{}), "IMAGE_RICH_HEADER_140000080") << rich_instance.dump();
+    EXPECT_EQ(rich_instance.value("kind", std::string{}), "structure") << rich_instance.dump();
+    EXPECT_GT(rich_instance.value("size", 0U), 0U) << rich_instance.dump();
+    EXPECT_FALSE(rich_instance.at("fields").empty()) << rich_instance.dump();
 
     const auto image_base_offset = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
         return entry.second.value("name", std::string{}) == "ImageBaseOffset32";
@@ -1775,11 +1909,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << "An imported GZF FunctionSnapshot must use the corresponding __imp_WriteFile IAT slot";
     EXPECT_TRUE(imported_write_file_global_found)
         << "The __imp_WriteFile IAT slot must be promoted as a searchable global symbol";
-    EXPECT_TRUE(unwind_dynamic_type_id_found)
-        << "PEx64_UnwindInfo must retain its registered DynamicDataType identity";
-    EXPECT_TRUE(registered_dynamic_type_ids.contains("ghidra.program.model.data.DialogResourceDataType"));
-    EXPECT_TRUE(registered_dynamic_type_ids.contains("ghidra.program.model.data.MenuResourceDataType"));
-    EXPECT_TRUE(registered_dynamic_type_ids.contains("ghidra.app.util.bin.format.pe.rich.PERichTableDataType"));
+    EXPECT_FALSE(materialized_dynamic_type_names.empty())
+        << "The GZF fixture must produce ordinary descriptors from its dynamic datatype instances";
     EXPECT_TRUE(unwind_info_static_type_found)
         << "The static UNWIND::INFO header type must remain available alongside the dynamic data type";
     EXPECT_TRUE(one_byte_ret_body_range_found)
@@ -1860,23 +1991,43 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(dec_namespace_type_names.contains("u_8")) << dec_namespace_diagnostic;
     EXPECT_TRUE(dec_namespace_type_names.contains("u_2_s_0")) << dec_namespace_diagnostic;
     EXPECT_TRUE(dec_namespace_type_names.contains("u_8_s_0")) << dec_namespace_diagnostic;
-    EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
+    for (const auto& type_id : data_type_ids) {
         const auto file = generated_source_file_ids_by_type_id.find(type_id);
-        if (type_id.starts_with("type."))
-            return file == generated_source_file_ids_by_type_id.end();
-        return file != generated_source_file_ids_by_type_id.end();
-    }));
+        bool expected_file{};
+        if (type_id.starts_with("type.")) {
+            expected_file = false;
+        } else {
+            const auto model = data_type_models_by_id.find(type_id);
+            if (model != data_type_models_by_id.end() &&
+                model->second.value("kind", std::string{}) == "unknown" &&
+                model->second.value("size", 0U) == 0U)
+                continue;
+            expected_file = model == data_type_models_by_id.end() ||
+                            !(model->second.value("kind", std::string{}) == "unknown" &&
+                              model->second.value("size", 0U) == 0U);
+        }
+        EXPECT_EQ(file != generated_source_file_ids_by_type_id.end(), expected_file)
+            << type_id << (data_type_models_by_id.contains(type_id) ? data_type_models_by_id.at(type_id).dump()
+                                                                   : std::string{});
+    }
     for (const auto& [type_id, model] : data_type_models_by_id) {
         const auto category = model.value("namespace_name", std::string{});
         if (category.empty())
             continue;
         const auto path = generated_source_paths_by_type_id.find(type_id);
+        if (model.value("kind", std::string{}) == "unknown" && model.value("size", 0U) == 0U) {
+            EXPECT_EQ(path, generated_source_paths_by_type_id.end()) << model.dump();
+            continue;
+        }
         ASSERT_NE(path, generated_source_paths_by_type_id.end()) << model.dump();
-        EXPECT_TRUE(path->second.starts_with("types/ghidra/")) << model.dump();
+        EXPECT_TRUE(path->second.starts_with("types/ghidra/") ||
+                    path->second.starts_with("types/dynamic_types/")) << model.dump();
     }
-    EXPECT_TRUE(std::ranges::all_of(generated_source_file_member_counts, [](const auto& file) {
-        return file.second <= gzf::GzfSourceFileGrouping::maximum_members_per_file;
-    }));
+    for (const auto& [file_id, member_count] : generated_source_file_member_counts) {
+        if (file_id.starts_with("generated-source:types/dynamic_types/"))
+            continue;
+        EXPECT_LE(member_count, gzf::GzfSourceFileGrouping::maximum_members_per_file) << file_id;
+    }
     bool entity_type_has_category_path{};
     for (const auto& [type_id, model] : data_type_models_by_id) {
         if (model.value("name", std::string{}) != "Entity" ||
@@ -2040,6 +2191,46 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             return total + static_cast<std::uint64_t>(entity.record_count());
         });
     EXPECT_EQ(manifest_total, emitted_record_total);
+}
+
+/// Verifies the explicit preservation switch still emits the shared dynamic descriptor unchanged.
+TEST_F(GzfArchiveReaderTest, ExplicitDynamicPreservationRetainsProviderIdentity) {
+    const TemporaryFile output{temporary_path("-preserve-dynamic.gbf")};
+    const auto unpacked = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, output.path());
+    ASSERT_TRUE(unpacked.has_value()) << (unpacked ? "" : unpacked.error().message);
+    const auto archive = gzf::GzfArchiveReader::inspect(GZF_TEST_FIXTURE_PATH);
+    ASSERT_TRUE(archive.has_value()) << (archive ? "" : archive.error().message);
+    recode::core::contracts::MigrationSourceInspection inspection;
+    inspection.format = recode::core::contracts::MigrationFormat{
+        "ghidra.gzf", "Ghidra (GZF)",
+        {recode::core::contracts::MigrationSourceKind::file}, {".gzf"}};
+    inspection.path = std::filesystem::canonical(GZF_TEST_FIXTURE_PATH);
+    inspection.source_kind = recode::core::contracts::MigrationSourceKind::file;
+    inspection.source_name = archive->item_name;
+    inspection.source_size_bytes = archive->source_size_bytes;
+    inspection.metadata_json = "{}";
+
+    bool dynamic_descriptor_seen{};
+    const recode::core::contracts::MigrationEntityHandler accept =
+        [&](recode::core::contracts::MigrationEntity entity) -> recode::core::Result<void> {
+            if (entity.kind != "data_type")
+                return {};
+            const auto payload = parse_json_with_context(entity.payload_json, "preserved dynamic datatype");
+            const auto& model = payload.at("model");
+            if (!model.contains("dynamic_type_id"))
+                return {};
+            EXPECT_EQ(model.value("kind", std::string{}), "unknown") << model.dump();
+            EXPECT_EQ(model.value("size", 0U), 0U) << model.dump();
+            EXPECT_FALSE(model.value("dynamic_type_id", std::string{}).empty()) << model.dump();
+            dynamic_descriptor_seen = true;
+            return std::unexpected(recode::core::Error::make(
+                recode::core::DiagnosticCode::cancelled,
+                "Stop once the preserved dynamic descriptor has been observed"));
+        };
+    const auto result = gzf::GzfEntityExtractor::extract(output.path(), inspection, accept, {}, true);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_TRUE(dynamic_descriptor_seen);
 }
 
 /// Verifies native unpacking rejects a corrupt streamed ZIP descriptor and removes its partial database output.

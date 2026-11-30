@@ -3,6 +3,7 @@
 export module recode.services.migrators.ghidra.gzf.dynamic_data_types;
 
 import recode.core.dynamic_data_type;
+import recode.core.data_type;
 import std;
 
 namespace recode::services::migrators::ghidra::gzf {
@@ -792,6 +793,889 @@ public:
     }
 };
 
+using GzfDynamicLayoutResolver = std::function<std::expected<DynamicDataTypeLayout, std::string>(
+    const DynamicDataTypeContext&, std::span<const std::uint8_t>)>;
+
+/// Adapts a format resolver to the shared Ghidra-style provider contract without coupling it to RPC or storage.
+class GzfRegisteredDynamicDataType final : public core::DynamicDataType {
+public:
+    GzfRegisteredDynamicDataType(std::string provider_id, std::size_t maximum_read_size,
+                                 GzfDynamicLayoutResolver resolver)
+        : provider_id_(std::move(provider_id)), maximum_read_size_(maximum_read_size),
+          resolver_(std::move(resolver)) {}
+
+    [[nodiscard]] std::string_view provider_id() const noexcept override { return provider_id_; }
+    [[nodiscard]] std::size_t maximum_read_size() const noexcept override { return maximum_read_size_; }
+    [[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> get_all_components(
+        const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) const override {
+        return resolver_(context, bytes);
+    }
+
+private:
+    std::string provider_id_;
+    std::size_t maximum_read_size_{};
+    GzfDynamicLayoutResolver resolver_;
+};
+
+/// Resolves Ghidra's WORD-counted GroupIcon resource into its header and fixed-size directory-entry array.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_group_icon(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    if (context.big_endian)
+        return std::unexpected("PE GroupIcon resources use little-endian fields");
+    if (bytes.size() < 6U)
+        return std::unexpected("GroupIcon resource is shorter than its six-byte header");
+    const auto signed_count = static_cast<std::int16_t>(*read_u16(bytes, 4U));
+    if (signed_count < 0)
+        return std::unexpected("GroupIcon resource has a negative entry count");
+    const auto count = static_cast<std::size_t>(signed_count);
+    if (count > (bytes.size() - 6U) / 14U)
+        return std::unexpected("GroupIcon resource is truncated before its directory entries end");
+    if (count * 9U + 5U > context.maximum_component_nodes)
+        return std::unexpected("GroupIcon resource exceeds the bounded component-node budget");
+
+    auto remaining_nodes = context.maximum_component_nodes;
+    const auto id = std::string{context.data_type_id} + ".dynamic.group-icon.";
+    DynamicDataTypeComponent header = component(id + "header", "GroupIcon Header", "ghidra.dynamic.group_icon_header",
+                                                "GRPICONDIR", 0U, 6U);
+    if (!reserve_node(remaining_nodes, header.children_truncated))
+        return std::unexpected("GroupIcon resource exceeds the bounded component-node budget");
+    append(header.children, component(id + "reserved", "idReserved", "type.uint2", "word", 0U, 2U,
+                                      decimal(*read_u16(bytes, 0U))),
+           remaining_nodes, header.children_truncated);
+    append(header.children, component(id + "type", "idType", "type.uint2", "word", 2U, 2U,
+                                      decimal(*read_u16(bytes, 2U))),
+           remaining_nodes, header.children_truncated);
+    append(header.children, component(id + "count", "idCount", "type.uint2", "word", 4U, 2U,
+                                      decimal(count)),
+           remaining_nodes, header.children_truncated);
+
+    DynamicDataTypeComponent entries = component(
+        id + "entries", "GroupIcon Entries", "ghidra.dynamic.group_icon_entry_array",
+        std::format("GRPICONDIRENTRY[{}]", count), 6U, static_cast<std::uint32_t>(count * 14U));
+    if (count != 0U && !reserve_node(remaining_nodes, entries.children_truncated))
+        return std::unexpected("GroupIcon resource exceeds the bounded component-node budget");
+    for (std::size_t index{}; index < count; ++index) {
+        if (!reserve_node(remaining_nodes, entries.children_truncated))
+            break;
+        const auto offset = 6U + index * 14U;
+        DynamicDataTypeComponent entry = component(
+            id + std::format("entry-{}", index), "[" + std::to_string(index) + "]",
+            "ghidra.dynamic.group_icon_entry", "GRPICONDIRENTRY", static_cast<std::uint32_t>(index * 14U), 14U);
+        static constexpr std::array<std::pair<std::string_view, std::size_t>, 4U> byte_fields{{
+            {"bWidth", 0U}, {"bHeight", 1U}, {"bColorCount", 2U}, {"bReserved", 3U}}};
+        for (const auto& [name, field_offset] : byte_fields)
+            append(entry.children,
+                   component(id + std::format("entry-{}-{}", index, field_offset), std::string{name},
+                             "type.uint1", "byte", static_cast<std::uint32_t>(field_offset), 1U,
+                             decimal(bytes[offset + field_offset])),
+                   remaining_nodes, entry.children_truncated);
+        static constexpr std::array<std::string_view, 3U> word_fields{"wPlanes", "wBitCount", "nId"};
+        static constexpr std::array<std::size_t, 3U> word_offsets{4U, 6U, 12U};
+        for (std::size_t field{}; field < word_fields.size(); ++field)
+            append(entry.children,
+                   component(id + std::format("entry-{}-{}", index, field + 4U),
+                             std::string{word_fields[field]}, "type.uint2", "word",
+                             static_cast<std::uint32_t>(word_offsets[field]), 2U,
+                             decimal(*read_u16(bytes, offset + word_offsets[field]))),
+                   remaining_nodes, entry.children_truncated);
+        append(entry.children,
+               component(id + std::format("entry-{}-bytes", index), "dwBytesInResource", "type.uint4",
+                         "dword", 8U, 4U, decimal(*read_u32(bytes, offset + 8U))),
+               remaining_nodes, entry.children_truncated);
+        entries.children.push_back(std::move(entry));
+    }
+    entries.children_truncated = entries.children_truncated || entries.children.size() != count;
+    DynamicDataTypeLayout layout{
+        .display_name = "GroupIcon", .byte_length = static_cast<std::uint32_t>(6U + count * 14U), .alignment = 2U};
+    layout.components.push_back(std::move(header));
+    if (count != 0U)
+        layout.components.push_back(std::move(entries));
+    return layout;
+}
+
+/// Resolves the FILEMUIINFO header and its address-aligned variable data payloads.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_mui_resource(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t header_size{132U};
+    if (bytes.size() < header_size)
+        return std::unexpected("MUI resource is shorter than its 132-byte FILEMUIINFO header");
+    if (bytes[0] != 0xcdU || bytes[1] != 0xfeU || bytes[2] != 0xcdU || bytes[3] != 0xfeU)
+        return std::unexpected("MUI resource does not start with the FILEMUIINFO signature");
+    const auto size = read_u32(bytes, 4U, context.big_endian);
+    if (!size || *size < header_size || *size > bytes.size())
+        return std::unexpected("MUI resource declares a truncated or invalid FILEMUIINFO size");
+
+    auto remaining_nodes = context.maximum_component_nodes;
+    const auto id = std::string{context.data_type_id} + ".dynamic.mui.";
+    DynamicDataTypeComponent header = component(id + "header", "muiResourceHeader",
+                                                "ghidra.dynamic.file_mui_info", "FILEMUIINFO", 0U,
+                                                header_size);
+    if (!reserve_node(remaining_nodes, header.children_truncated))
+        return std::unexpected("MUI resource exceeds the bounded component-node budget");
+    static constexpr std::array<std::string_view, 7U> leading_fields{
+        "signature", "dwSize", "dwVersion", "padding", "dwFileType", "systemAttributes",
+        "ultimateFallbackLocation"};
+    for (std::size_t index{}; index < leading_fields.size(); ++index) {
+        const auto value = read_u32(bytes, index * 4U, context.big_endian);
+        append(header.children,
+               component(id + std::format("header-{}", index), std::string{leading_fields[index]},
+                         "type.uint4", "dword", static_cast<std::uint32_t>(index * 4U), 4U,
+                         value ? decimal(*value) : std::string{}),
+               remaining_nodes, header.children_truncated);
+    }
+    static constexpr std::array<std::pair<std::string_view, std::size_t>, 3U> byte_arrays{{
+        {"serviceChecksum", 16U}, {"checksum", 16U}, {"padding60", 24U}}};
+    std::size_t header_offset{28U};
+    for (std::size_t index{}; index < byte_arrays.size(); ++index) {
+        const auto [name, length] = byte_arrays[index];
+        append(header.children,
+               component(id + std::format("header-array-{}", index), std::string{name}, "type.uint1",
+                         "byte", static_cast<std::uint32_t>(header_offset), static_cast<std::uint32_t>(length)),
+               remaining_nodes, header.children_truncated);
+        header_offset += length;
+    }
+    static constexpr std::array<std::string_view, 12U> offset_size_fields{
+        "dwMainNameOffset", "dwMainNameSize", "dwMainIDOffset", "dwMainIDSize", "dwMUINameOffset",
+        "dwMUINameSize", "dwMUIIDOffset", "dwMUIIDSize", "dwLanguageOffset", "dwLanguageSize",
+        "dwFallbackLanguageOffset", "dwFallbackLanguageSize"};
+    std::array<std::uint32_t, 6U> data_sizes{};
+    for (std::size_t index{}; index < offset_size_fields.size(); ++index) {
+        const auto value = read_u32(bytes, 84U + index * 4U, context.big_endian);
+        if (!value)
+            return std::unexpected("MUI resource has a truncated FILEMUIINFO offset/size table");
+        append(header.children,
+               component(id + std::format("header-field-{}", index), std::string{offset_size_fields[index]},
+                         "type.uint4", "dword", static_cast<std::uint32_t>(84U + index * 4U), 4U,
+                         decimal(*value)),
+               remaining_nodes, header.children_truncated);
+        if ((index & 1U) != 0U)
+            data_sizes[index / 2U] = *value;
+    }
+
+    std::size_t data_length{};
+    DynamicDataTypeComponent data = component(id + "data", "muiResourceData", "ghidra.dynamic.mui_data",
+                                              "MUIDATA", header_size, 0U);
+    if (!reserve_node(remaining_nodes, data.children_truncated))
+        return std::unexpected("MUI resource exceeds the bounded component-node budget");
+    static constexpr std::array<std::string_view, 6U> data_names{
+        "dwMainName", "dwMainID", "dwMUIName", "dwMUIID", "dwLanguage", "dwFallbackLanguage"};
+    for (std::size_t index{}; index < data_names.size(); ++index) {
+        const auto absolute_address = context.address_offset + header_size + data_length;
+        const auto padding = static_cast<std::size_t>((8U - (absolute_address & 7U)) & 7U);
+        if (padding != 0U) {
+            append(data.children,
+                   component(id + std::format("padding-{}", index), "padding_" + std::to_string(index),
+                             "type.uint1", "byte", static_cast<std::uint32_t>(data_length),
+                             static_cast<std::uint32_t>(padding)),
+                   remaining_nodes, data.children_truncated);
+            data_length += padding;
+        }
+        const auto length = static_cast<std::size_t>(data_sizes[index]);
+        if (length == 0U)
+            continue;
+        const bool unicode = index == 0U || index == 2U || index == 4U || index == 5U;
+        if (unicode && (length & 1U) != 0U)
+            return std::unexpected("MUI resource has an odd-sized UTF-16 data field");
+        if (length > bytes.size() - header_size - data_length)
+            return std::unexpected("MUI resource data fields exceed the available bounded sample");
+        append(data.children,
+               component(id + std::format("data-{}", index), std::string{data_names[index]},
+                         unicode ? "type.uint2" : "type.uint1", unicode ? "Unicode" : "byte",
+                         static_cast<std::uint32_t>(data_length), static_cast<std::uint32_t>(length)),
+               remaining_nodes, data.children_truncated);
+        data_length += length;
+    }
+    const auto layout_size = header_size + data_length;
+    if (layout_size > *size)
+        return std::unexpected("MUI resource computed fields exceed the declared FILEMUIINFO size");
+    data.length = static_cast<std::uint32_t>(data_length);
+    DynamicDataTypeLayout layout{
+        .display_name = "MUI", .byte_length = static_cast<std::uint32_t>(layout_size), .alignment = 8U};
+    layout.components.push_back(std::move(header));
+    if (data_length != 0U)
+        layout.components.push_back(std::move(data));
+    return layout;
+}
+
+/// Reads Ghidra's architecture-dependent pointer width used by Microsoft RTTI0.
+[[nodiscard]] std::size_t rtti_pointer_size(const DynamicDataTypeContext& context) noexcept {
+    return context.architecture.find(":64:") != std::string_view::npos ||
+                   context.architecture.find("x86-64") != std::string_view::npos ||
+                   context.architecture.find("aarch64") != std::string_view::npos
+               ? 8U
+               : 4U;
+}
+
+/// Resolves RTTI0's two pointers, terminated class-name string, and pointer-alignment tail.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_rtti0(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    const auto pointer_size = rtti_pointer_size(context);
+    const auto name_offset = pointer_size * 2U;
+    if (bytes.size() <= name_offset)
+        return std::unexpected("RTTI0 is truncated before its class-name string");
+    const auto name_begin = bytes.begin() + static_cast<std::ptrdiff_t>(name_offset);
+    const auto name_end = std::find(name_begin, bytes.end(), 0U);
+    if (name_end == bytes.end() || static_cast<std::size_t>(name_end - name_begin) >= 1024U)
+        return std::unexpected("RTTI0 has no bounded terminated class-name string");
+    const auto string_length = static_cast<std::size_t>(name_end - name_begin) + 1U;
+    const auto unaligned_size = name_offset + string_length;
+    const auto padding = (pointer_size - (unaligned_size % pointer_size)) % pointer_size;
+    const auto total_size = unaligned_size + padding;
+    if (total_size > bytes.size())
+        return std::unexpected("RTTI0 alignment tail is truncated");
+
+    const auto id = std::string{context.data_type_id} + ".dynamic.rtti0.";
+    const auto pointer_type = pointer_size == 8U ? "type.uint8" : "type.uint4";
+    DynamicDataTypeLayout layout{
+        .display_name = "RTTI_0", .byte_length = static_cast<std::uint32_t>(total_size),
+        .alignment = static_cast<std::uint32_t>(pointer_size)};
+    layout.components.push_back(component(id + "vftable", "pVFTable", pointer_type, "pointer", 0U,
+                                          static_cast<std::uint32_t>(pointer_size)));
+    layout.components.push_back(component(id + "spare", "spare", pointer_type, "pointer",
+                                          static_cast<std::uint32_t>(pointer_size),
+                                          static_cast<std::uint32_t>(pointer_size)));
+    layout.components.push_back(component(id + "name", "name", "type.uint1", "char",
+                                          static_cast<std::uint32_t>(name_offset),
+                                          static_cast<std::uint32_t>(string_length)));
+    if (padding != 0U)
+        layout.components.push_back(component(id + "alignment", "alignmentBytes", "type.uint1", "byte",
+                                              static_cast<std::uint32_t>(unaligned_size),
+                                              static_cast<std::uint32_t>(padding)));
+    return layout;
+}
+
+/// Resolves Microsoft's fixed 28-byte RTTI1 base-class descriptor and its PMD substructure.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_rtti1(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t length{28U};
+    if (bytes.size() < length)
+        return std::unexpected("RTTI1 is shorter than its 28-byte base-class descriptor");
+    const auto id = std::string{context.data_type_id} + ".dynamic.rtti1.";
+    DynamicDataTypeLayout layout{.display_name = "RTTI_1", .byte_length = length, .alignment = 4U};
+    layout.components.push_back(component(id + "type-descriptor", "pTypeDescriptor", "type.uint4",
+                                          "RTTI0 reference", 0U, 4U));
+    layout.components.push_back(component(id + "contained-bases", "numContainedBases", "type.uint4",
+                                          "dword", 4U, 4U,
+                                          decimal(*read_u32(bytes, 4U, context.big_endian))));
+    DynamicDataTypeComponent pmd = component(id + "pmd", "where", "ghidra.dynamic.microsoft_pmd", "PMD",
+                                             8U, 12U);
+    auto remaining_nodes = context.maximum_component_nodes;
+    if (!reserve_node(remaining_nodes, pmd.children_truncated))
+        return std::unexpected("RTTI1 PMD exceeds the bounded component-node budget");
+    static constexpr std::array<std::string_view, 3U> pmd_fields{"mdisp", "pdisp", "vdisp"};
+    for (std::size_t index{}; index < pmd_fields.size(); ++index) {
+        const auto raw = *read_u32(bytes, 8U + index * 4U, context.big_endian);
+        append(pmd.children,
+               component(id + std::format("pmd-{}", index), std::string{pmd_fields[index]}, "type.int4",
+                         "int", static_cast<std::uint32_t>(index * 4U), 4U,
+                         std::to_string(std::bit_cast<std::int32_t>(raw))),
+               remaining_nodes, pmd.children_truncated);
+    }
+    layout.components.push_back(std::move(pmd));
+    layout.components.push_back(component(id + "attributes", "attributes", "type.uint4", "dword", 20U,
+                                          4U, decimal(*read_u32(bytes, 20U, context.big_endian))));
+    layout.components.push_back(component(id + "hierarchy", "pClassHierarchyDescriptor", "type.uint4",
+                                          "RTTI3 reference", 24U, 4U));
+    return layout;
+}
+
+/// Resolves RTTI2's address-validated array of 32-bit references to RTTI1 records.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_rtti2(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 4U)
+        return std::unexpected("RTTI2 has no complete four-byte base-class reference");
+    if (!context.memory_reader)
+        return std::unexpected("RTTI2 resolution requires the Ghidra Program-memory reader");
+    const bool relative_references = rtti_pointer_size(context) == 8U;
+    const auto id = std::string{context.data_type_id} + ".dynamic.rtti2.";
+    DynamicDataTypeComponent entries = component(id + "entries", "BaseClassDescriptors",
+                                                 "ghidra.dynamic.rtti1_reference_array",
+                                                 "RTTI1 reference[]", 0U, 0U);
+    for (std::size_t index{}; index < bytes.size() / 4U; ++index) {
+        const auto raw_value = read_u32(bytes, index * 4U, context.big_endian);
+        if (!raw_value)
+            break;
+        if (*raw_value == 0U)
+            break;
+        const auto field_address = context.address_offset + index * 4U;
+        if (field_address < context.address_offset)
+            return std::unexpected("RTTI2 reference address overflows the source address space");
+        std::uint64_t target_address{};
+        if (relative_references) {
+            const auto displacement = static_cast<std::int64_t>(std::bit_cast<std::int32_t>(*raw_value));
+            if (displacement < 0) {
+                const auto magnitude = static_cast<std::uint64_t>(-displacement);
+                if (magnitude > field_address)
+                    break;
+                target_address = field_address - magnitude;
+            } else {
+                const auto positive = static_cast<std::uint64_t>(displacement);
+                if (positive > std::numeric_limits<std::uint64_t>::max() - field_address)
+                    break;
+                target_address = field_address + positive;
+            }
+        } else {
+            target_address = *raw_value;
+        }
+        const auto target = context.memory_reader(target_address, 4U);
+        if (!target)
+            return std::unexpected("Unable to validate an RTTI2 base-class reference: " + target.error());
+        if (!target->has_value() || target->value().size() < 4U)
+            break;
+        if (entries.children.size() + 1U >= context.maximum_component_nodes)
+            return std::unexpected("RTTI2 base-class array exceeds the bounded component-node budget");
+        entries.children.push_back(component(id + std::format("entry-{}", index),
+                                             "[" + std::to_string(index) + "]", "type.uint4",
+                                             "RTTI1 reference", static_cast<std::uint32_t>(index * 4U), 4U,
+                                             std::format("0x{:X}", target_address)));
+    }
+    if (entries.children.empty())
+        return std::unexpected("RTTI2 does not contain a valid referenced RTTI1 entry");
+    entries.length = static_cast<std::uint32_t>(entries.children.size() * 4U);
+    DynamicDataTypeLayout layout{
+        .display_name = "RTTI_2", .byte_length = entries.length, .alignment = 4U};
+    layout.components.push_back(std::move(entries));
+    return layout;
+}
+
+/// Resolves the fixed 16-byte RTTI3 class-hierarchy descriptor.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_rtti3(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t length{16U};
+    if (bytes.size() < length)
+        return std::unexpected("RTTI3 is shorter than its 16-byte class-hierarchy descriptor");
+    const auto id = std::string{context.data_type_id} + ".dynamic.rtti3.";
+    static constexpr std::array<std::string_view, 4U> names{
+        "signature", "attributes", "numBaseClasses", "pBaseClassArray"};
+    DynamicDataTypeLayout layout{.display_name = "RTTI_3", .byte_length = length, .alignment = 4U};
+    for (std::size_t index{}; index < names.size(); ++index)
+        layout.components.push_back(component(id + std::to_string(index), std::string{names[index]},
+                                              "type.uint4", index == 3U ? "RTTI2 reference" : "dword",
+                                              static_cast<std::uint32_t>(index * 4U), 4U,
+                                              decimal(*read_u32(bytes, index * 4U, context.big_endian))));
+    return layout;
+}
+
+/// Resolves the fixed 20-byte RTTI4 complete-object locator.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_rtti4(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t length{20U};
+    if (bytes.size() < length)
+        return std::unexpected("RTTI4 is shorter than its 20-byte complete-object locator");
+    const auto id = std::string{context.data_type_id} + ".dynamic.rtti4.";
+    static constexpr std::array<std::string_view, 5U> names{
+        "signature", "offset", "cdOffset", "pTypeDescriptor", "pClassDescriptor"};
+    DynamicDataTypeLayout layout{.display_name = "RTTI_4", .byte_length = length, .alignment = 4U};
+    for (std::size_t index{}; index < names.size(); ++index)
+        layout.components.push_back(component(id + std::to_string(index), std::string{names[index]},
+                                              "type.uint4", index >= 3U ? "RTTI reference" : "dword",
+                                              static_cast<std::uint32_t>(index * 4U), 4U,
+                                              decimal(*read_u32(bytes, index * 4U, context.big_endian))));
+    return layout;
+}
+
+/// Resolves Ghidra's RepeatCountDataType wire count and its bounded sequence of NUL-terminated strings.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_repeated_string(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 2U)
+        return std::unexpected("RepeatedString is shorter than its two-byte count prefix");
+    const auto count = static_cast<std::size_t>(bytes[0]) * 16U + bytes[1] + 1U;
+    if (count > context.maximum_component_nodes)
+        return std::unexpected("RepeatedString exceeds the bounded component-node budget");
+    const auto id = std::string{context.data_type_id} + ".dynamic.repeated-string.";
+    DynamicDataTypeLayout layout{.display_name = "RepString", .byte_length = 2U, .alignment = 2U};
+    layout.components.push_back(component(id + "size", "Size", "type.uint2", "word", 0U, 2U,
+                                          decimal(count)));
+    std::size_t offset{2U};
+    for (std::size_t index{1U}; index < count; ++index) {
+        if (offset >= bytes.size())
+            return std::unexpected("RepeatedString ends before all of its counted strings");
+        const auto end = std::find(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.end(), 0U);
+        if (end == bytes.end())
+            return std::unexpected("RepeatedString contains an unterminated string");
+        const auto length = static_cast<std::size_t>(end - (bytes.begin() + static_cast<std::ptrdiff_t>(offset))) + 1U;
+        layout.components.push_back(component(id + std::format("string-{}", index),
+                                              "String" + std::to_string(index), "type.uint1", "char",
+                                              static_cast<std::uint32_t>(offset),
+                                              static_cast<std::uint32_t>(length)));
+        offset += length;
+    }
+    layout.byte_length = static_cast<std::uint32_t>(offset);
+    return layout;
+}
+
+/// Finds the encoded extent of one Windows RLE4/RLE8 bitmap payload, including EOB padding rules.
+[[nodiscard]] std::expected<std::size_t, std::string> rle_bitmap_payload_size(
+    std::span<const std::uint8_t> bytes, std::size_t offset, std::size_t maximum_bytes,
+    bool four_bit) {
+    if (offset > bytes.size() || maximum_bytes > bytes.size() - offset)
+        return std::unexpected("Bitmap RLE payload exceeds the available sample");
+    std::size_t cursor{};
+    while (cursor + 1U < maximum_bytes) {
+        const auto count = bytes[offset + cursor];
+        const auto value = bytes[offset + cursor + 1U];
+        cursor += 2U;
+        if (count != 0U)
+            continue;
+        if (value == 1U)
+            return cursor;
+        if (value == 0U)
+            continue;
+        if (value == 2U) {
+            if (cursor + 2U > maximum_bytes)
+                return std::unexpected("Bitmap RLE delta command is truncated");
+            cursor += 2U;
+            continue;
+        }
+        const auto literal_bytes = four_bit ? (static_cast<std::size_t>(value) + 1U) / 2U
+                                            : static_cast<std::size_t>(value);
+        const auto padded_bytes = literal_bytes + (literal_bytes & 1U);
+        if (padded_bytes > maximum_bytes - cursor)
+            return std::unexpected("Bitmap RLE absolute run is truncated");
+        cursor += padded_bytes;
+    }
+    return std::unexpected("Bitmap RLE payload has no end-of-bitmap marker in its declared extent");
+}
+
+/// Resolves the common bitmap/icon resource fields and optional color, pixel, and mask arrays.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_bitmap_resource(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes,
+    bool icon, bool include_mask) {
+    if (context.big_endian)
+        return std::unexpected("Ghidra's Windows bitmap resource parser expects little-endian DIB fields");
+    if (bytes.size() < 40U)
+        return std::unexpected("Bitmap resource is shorter than its 40-byte DIB header");
+    const auto header_size = read_u32(bytes, 0U);
+    const auto raw_width = read_u32(bytes, 4U);
+    const auto raw_height = read_u32(bytes, 8U);
+    const auto bit_count = read_u16(bytes, 14U);
+    const auto compression = read_u32(bytes, 16U);
+    const auto size_image = read_u32(bytes, 20U);
+    const auto colors_used = read_u32(bytes, 32U);
+    if (!header_size || !raw_width || !raw_height || !bit_count || !compression || !size_image || !colors_used)
+        return std::unexpected("Bitmap resource has a truncated DIB header");
+    const auto width = std::bit_cast<std::int32_t>(*raw_width);
+    const auto height = std::bit_cast<std::int32_t>(*raw_height);
+    if (*header_size < 40U || *header_size > bytes.size() || width <= 0 || height <= 0 ||
+        width > 4096 || height > 4096 || *bit_count > 32U || *size_image > core::maximum_dynamic_data_type_read_size)
+        return std::unexpected("Bitmap resource has invalid DIB dimensions or sizes");
+    if (icon && (height & 1) != 0)
+        return std::unexpected("Icon resource has an odd combined XOR/AND bitmap height");
+
+    const auto palette_entries = (*bit_count == 24U || *bit_count == 32U)
+                                     ? 0U
+                                     : (*colors_used == 0U ? (1U << *bit_count) : *colors_used);
+    if (palette_entries > 0x10000U || palette_entries > (std::size_t{1U} << *bit_count))
+        return std::unexpected("Bitmap resource declares an invalid color-map length");
+    const auto color_map_length = static_cast<std::size_t>(palette_entries) * 4U;
+    const auto effective_height = static_cast<std::size_t>(icon ? height / 2 : height);
+    const auto row_bits = static_cast<std::size_t>(width) * *bit_count;
+    std::size_t line_length{};
+    if (*bit_count == 4U)
+        line_length = (row_bits + 4U) / 8U;
+    else
+        line_length = row_bits / 8U;
+    line_length = (line_length + 3U) & ~std::size_t{3U};
+    const auto computed_image_length = line_length * effective_height;
+    const auto image_data_length = icon || *size_image == 0U
+                                       ? computed_image_length
+                                       : static_cast<std::size_t>(*size_image);
+    if (image_data_length > core::maximum_dynamic_data_type_read_size)
+        return std::unexpected("Bitmap image data exceeds the bounded GZF migration sample");
+    const auto data_offset = static_cast<std::size_t>(*header_size) + color_map_length;
+    if (data_offset > bytes.size())
+        return std::unexpected("Bitmap color map exceeds the available sample");
+    std::size_t raw_image_length{};
+    if (*compression == 0U) {
+        raw_image_length = image_data_length;
+    } else if (*compression == 1U || *compression == 2U) {
+        if ((*compression == 1U && *bit_count != 8U) || (*compression == 2U && *bit_count != 4U))
+            return std::unexpected("Bitmap RLE compression does not match its pixel bit depth");
+        const auto available = bytes.size() - data_offset;
+        const auto bounded = *size_image == 0U ? available : std::min<std::size_t>(*size_image, available);
+        const auto encoded = rle_bitmap_payload_size(bytes, data_offset, bounded, *compression == 2U);
+        if (!encoded)
+            return std::unexpected(encoded.error());
+        raw_image_length = *encoded;
+    } else {
+        return std::unexpected("Bitmap resource uses a compression format not supported by Ghidra's layout parser");
+    }
+    const auto mask_line_length = ((static_cast<std::size_t>(width) + 7U) / 8U + 3U) & ~std::size_t{3U};
+    const auto mask_length = include_mask ? mask_line_length * effective_height : 0U;
+    const auto total_size = data_offset + raw_image_length + mask_length;
+    if (total_size > bytes.size() || total_size > core::maximum_dynamic_data_type_read_size)
+        return std::unexpected("Bitmap pixel or mask data is truncated or exceeds the bounded sample");
+
+    const auto id = std::string{context.data_type_id} + ".dynamic.bitmap.";
+    DynamicDataTypeLayout layout{
+        .display_name = icon ? "IconResource" : "BitmapResource",
+        .byte_length = static_cast<std::uint32_t>(total_size), .alignment = 1U};
+    static constexpr std::array<std::string_view, 11U> header_names{
+        "size", "width", "height", "planes", "bitCount", "compression", "sizeImage", "XpelsPerMeter",
+        "YpelsPerMeter", "clrUsed", "clrImportant"};
+    std::size_t header_offset{};
+    for (std::size_t index{}; index < header_names.size(); ++index) {
+        const bool word = index == 3U || index == 4U;
+        const auto field_length = word ? 2U : 4U;
+        const auto value = word ? std::optional<std::uint32_t>{*read_u16(bytes, header_offset)}
+                                : read_u32(bytes, header_offset);
+        layout.components.push_back(component(
+            id + std::format("header-{}", index), std::string{header_names[index]},
+            word ? "type.uint2" : "type.uint4", word ? "word" : "dword",
+            static_cast<std::uint32_t>(header_offset), field_length,
+            value ? decimal(*value) : std::string{}));
+        header_offset += field_length;
+    }
+    if (*header_size > 40U)
+        layout.components.push_back(component(id + "header-extension", "headerExtension", "type.uint1", "byte",
+                                              40U, *header_size - 40U));
+    if (color_map_length != 0U)
+        layout.components.push_back(component(id + "color-map", "ColorMap", "type.uint1", "byte",
+                                              *header_size, static_cast<std::uint32_t>(color_map_length)));
+    if (raw_image_length != 0U)
+        layout.components.push_back(component(id + "image-data", "ImageData", "type.uint1", "byte",
+                                              static_cast<std::uint32_t>(data_offset),
+                                              static_cast<std::uint32_t>(raw_image_length)));
+    if (mask_length != 0U)
+        layout.components.push_back(component(id + "mask", "BitMask", "type.uint1", "byte",
+                                              static_cast<std::uint32_t>(data_offset + raw_image_length),
+                                              static_cast<std::uint32_t>(mask_length)));
+    return layout;
+}
+
+/// Resolves the WEVT resource's provider directory and signature-sized provider-element payloads.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_wevt_resource(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 16U || bytes[0] != 'C' || bytes[1] != 'R' || bytes[2] != 'I' || bytes[3] != 'M')
+        return std::unexpected("WEVT resource has no CRIM header");
+    const auto declared_size = read_u32(bytes, 4U, context.big_endian);
+    const auto provider_count = read_u32(bytes, 12U, context.big_endian);
+    if (!declared_size || !provider_count || *declared_size < 16U || *declared_size > bytes.size())
+        return std::unexpected("WEVT resource declares an invalid or truncated size");
+    const auto descriptor_bytes = static_cast<std::uint64_t>(*provider_count) * 20U;
+    if (descriptor_bytes > *declared_size - 16U)
+        return std::unexpected("WEVT provider directory exceeds its declared resource size");
+    const auto id = std::string{context.data_type_id} + ".dynamic.wevt.";
+    auto remaining_nodes = context.maximum_component_nodes;
+    DynamicDataTypeLayout layout{
+        .display_name = "WEVTResource", .byte_length = *declared_size, .alignment = 4U};
+    DynamicDataTypeComponent header = component(id + "header", "WEVT_Template Header",
+                                                "ghidra.dynamic.wevt_header", "WEVT_Header", 0U, 16U);
+    if (!reserve_node(remaining_nodes, header.children_truncated))
+        return std::unexpected("WEVT resource exceeds the bounded component-node budget");
+    static constexpr std::array<std::string_view, 5U> header_fields{
+        "Signature", "Size", "MajorVersion", "MinorVersion", "Number of event providers"};
+    static constexpr std::array<std::size_t, 5U> header_offsets{0U, 4U, 8U, 10U, 12U};
+    static constexpr std::array<std::uint32_t, 5U> header_lengths{4U, 4U, 2U, 2U, 4U};
+    for (std::size_t index{}; index < header_fields.size(); ++index) {
+        const bool word = header_lengths[index] == 2U;
+        const auto value = word ? std::optional<std::uint32_t>{*read_u16(bytes, header_offsets[index])}
+                                : read_u32(bytes, header_offsets[index], context.big_endian);
+        append(header.children,
+               component(id + std::format("header-{}", index), std::string{header_fields[index]},
+                         word ? "type.uint2" : "type.uint4", word ? "word" : "dword",
+                         static_cast<std::uint32_t>(header_offsets[index]), header_lengths[index],
+                         value ? decimal(*value) : std::string{}),
+               remaining_nodes, header.children_truncated);
+    }
+    layout.components.push_back(std::move(header));
+
+    const auto descriptor_start = std::size_t{16U};
+    DynamicDataTypeComponent providers = component(
+        id + "providers", "Event Provider Descriptors", "ghidra.dynamic.wevt_provider_array",
+        std::format("EventProviderDescriptor[{}]", *provider_count), descriptor_start,
+        static_cast<std::uint32_t>(descriptor_bytes));
+    if (!reserve_node(remaining_nodes, providers.children_truncated))
+        return std::unexpected("WEVT resource exceeds the bounded component-node budget");
+    for (std::size_t index{}; index < *provider_count; ++index) {
+        const auto offset = descriptor_start + index * 20U;
+        DynamicDataTypeComponent descriptor = component(
+            id + std::format("provider-{}", index), "[" + std::to_string(index) + "]",
+            "ghidra.dynamic.wevt_provider_descriptor", "Event Provider Descriptor",
+            static_cast<std::uint32_t>(index * 20U), 20U);
+        append(descriptor.children,
+               component(id + std::format("provider-{}-guid", index), "Provider Identifier GUID",
+                         "type.uint1", "byte", 0U, 16U),
+               remaining_nodes, descriptor.children_truncated);
+        const auto provider_offset = read_u32(bytes, offset + 16U, context.big_endian);
+        if (!provider_offset || *provider_offset >= *declared_size)
+            return std::unexpected("WEVT provider directory contains an invalid provider offset");
+        append(descriptor.children,
+               component(id + std::format("provider-{}-offset", index), "Provider Data Offset", "type.uint4",
+                         "dword", 16U, 4U, decimal(*provider_offset)),
+               remaining_nodes, descriptor.children_truncated);
+        if (!reserve_node(remaining_nodes, providers.children_truncated))
+            break;
+        providers.children.push_back(std::move(descriptor));
+    }
+    providers.children_truncated = providers.children_truncated || providers.children.size() != *provider_count;
+    layout.components.push_back(std::move(providers));
+
+    std::vector<std::uint32_t> element_offsets;
+    std::size_t top_provider_offset = descriptor_start + static_cast<std::size_t>(descriptor_bytes);
+    if (top_provider_offset > *declared_size || *declared_size - top_provider_offset < 20U)
+        return std::unexpected("WEVT event-provider structure is truncated");
+    if (bytes[top_provider_offset] != 'W' || bytes[top_provider_offset + 1U] != 'E' ||
+        bytes[top_provider_offset + 2U] != 'V' || bytes[top_provider_offset + 3U] != 'T')
+        return std::unexpected("WEVT event-provider structure has no WEVT signature");
+    const auto structure_size = read_u32(bytes, top_provider_offset + 4U, context.big_endian);
+    const auto element_count = read_u32(bytes, top_provider_offset + 12U, context.big_endian);
+    const auto unknown_count = read_u32(bytes, top_provider_offset + 16U, context.big_endian);
+    if (!structure_size || !element_count || !unknown_count || *structure_size < 20U)
+        return std::unexpected("WEVT event-provider header is truncated or invalid");
+    const auto provider_structure_size = 20ULL + static_cast<std::uint64_t>(*element_count) * 8ULL +
+                                         static_cast<std::uint64_t>(*unknown_count) * 4ULL;
+    if (provider_structure_size > *declared_size - top_provider_offset ||
+        *structure_size > *declared_size - top_provider_offset)
+        return std::unexpected("WEVT event-provider descriptors exceed the declared resource size");
+    DynamicDataTypeComponent provider = component(
+        id + "provider-structure", "Event Provider Structure", "ghidra.dynamic.wevt_provider",
+        "Event Provider", static_cast<std::uint32_t>(top_provider_offset),
+        static_cast<std::uint32_t>(provider_structure_size));
+    const auto add_provider_scalar = [&](std::string suffix, std::string name, std::size_t field_offset) {
+        append(provider.children,
+               component(id + "provider-" + suffix, std::move(name), "type.uint4", "dword",
+                         static_cast<std::uint32_t>(field_offset), 4U,
+                         decimal(*read_u32(bytes, top_provider_offset + field_offset, context.big_endian))),
+               remaining_nodes, provider.children_truncated);
+    };
+    append(provider.children,
+           component(id + "provider-signature", "Signature", "type.uint1", "byte", 0U, 4U, "WEVT"),
+           remaining_nodes, provider.children_truncated);
+    add_provider_scalar("size", "Size", 4U);
+    add_provider_scalar("message-table", "Message-table identifier", 8U);
+    add_provider_scalar("descriptor-count", "Number of provider element descriptors", 12U);
+    add_provider_scalar("unknown-count", "Number of Unknown 32-bit values", 16U);
+    const auto descriptor_offset = top_provider_offset + 20U;
+    for (std::size_t index{}; index < *element_count; ++index) {
+        const auto offset = descriptor_offset + index * 8U;
+        const auto element_offset = read_u32(bytes, offset, context.big_endian);
+        if (!element_offset || *element_offset >= *declared_size)
+            return std::unexpected("WEVT provider-element descriptor has an invalid offset");
+        element_offsets.push_back(*element_offset);
+        DynamicDataTypeComponent descriptor = component(
+            id + std::format("element-descriptor-{}", index), "Provider Element Descriptor",
+            "ghidra.dynamic.wevt_element_descriptor", "Provider Element Descriptor",
+            static_cast<std::uint32_t>(20U + index * 8U), 8U);
+        append(descriptor.children,
+               component(id + std::format("element-offset-{}", index), "Provider element offset",
+                         "type.uint4", "dword", 0U, 4U, decimal(*element_offset)),
+               remaining_nodes, descriptor.children_truncated);
+        append(descriptor.children,
+               component(id + std::format("element-unknown-{}", index), "Unknown", "type.uint4",
+                         "dword", 4U, 4U, decimal(*read_u32(bytes, offset + 4U, context.big_endian))),
+               remaining_nodes, descriptor.children_truncated);
+        if (!reserve_node(remaining_nodes, provider.children_truncated))
+            break;
+        provider.children.push_back(std::move(descriptor));
+    }
+    const auto unknown_start = descriptor_offset + static_cast<std::size_t>(*element_count) * 8U;
+    if (*unknown_count != 0U)
+        append(provider.children,
+               component(id + "unknown-dwords", "Unknown 32-bit values", "type.uint4", "dword",
+                         static_cast<std::uint32_t>(unknown_start), *unknown_count * 4U),
+               remaining_nodes, provider.children_truncated);
+    if (provider.children_truncated || provider.children.size() != 5U + *element_count + (*unknown_count != 0U))
+        return std::unexpected("WEVT provider structure exceeds the bounded component-node budget");
+    layout.components.push_back(std::move(provider));
+    top_provider_offset += static_cast<std::size_t>(provider_structure_size);
+
+    for (std::size_t index{}; index < element_offsets.size(); ++index) {
+        const auto offset = static_cast<std::size_t>(element_offsets[index]);
+        if (offset > *declared_size || *declared_size - offset < 8U)
+            return std::unexpected("WEVT provider element is truncated before its signature and size");
+        const auto element_size = read_u32(bytes, offset + 4U, context.big_endian);
+        if (!element_size || *element_size < 8U || *element_size > *declared_size - offset)
+            return std::unexpected("WEVT provider element has an invalid declared size");
+        DynamicDataTypeComponent element = component(
+            id + std::format("element-{}", index), "ProviderElement_" + std::to_string(index),
+            "ghidra.dynamic.wevt_element", "WEVT provider element", static_cast<std::uint32_t>(offset),
+            *element_size);
+        const auto signature = std::string(bytes.begin() + static_cast<std::ptrdiff_t>(offset),
+                                           bytes.begin() + static_cast<std::ptrdiff_t>(offset + 4U));
+        append(element.children,
+               component(id + std::format("element-signature-{}", index), "Signature", "type.uint1", "byte",
+                         0U, 4U, signature),
+               remaining_nodes, element.children_truncated);
+        append(element.children,
+               component(id + std::format("element-size-{}", index), "Size", "type.uint4", "dword", 4U, 4U,
+                         decimal(*element_size)),
+               remaining_nodes, element.children_truncated);
+        if (*element_size > 8U)
+            append(element.children,
+                   component(id + std::format("element-payload-{}", index), "Payload", "type.uint1", "byte",
+                             8U, *element_size - 8U),
+                   remaining_nodes, element.children_truncated);
+        if (!reserve_node(remaining_nodes, layout.components_truncated))
+            return std::unexpected("WEVT resource exceeds the bounded component-node budget");
+        layout.components.push_back(std::move(element));
+    }
+    return layout;
+}
+
+struct SignedLeb128Value final {
+    std::int64_t value{};
+    std::size_t length{};
+};
+
+/// Decodes one bounded signed LEB128 value used by Android's packed APS2 relocation stream.
+[[nodiscard]] std::expected<SignedLeb128Value, std::string> read_signed_leb128(
+    std::span<const std::uint8_t> bytes, std::size_t& cursor) {
+    std::uint64_t raw{};
+    unsigned shift{};
+    for (std::size_t index{}; index < 10U; ++index) {
+        if (cursor >= bytes.size())
+            return std::unexpected("Android APS2 stream ends inside a signed LEB128 value");
+        const auto byte = bytes[cursor++];
+        const auto payload = static_cast<std::uint8_t>(byte & 0x7fU);
+        if (shift == 63U) {
+            if (payload != 0U && payload != 1U && payload != 0x7eU && payload != 0x7fU)
+                return std::unexpected("Android APS2 signed LEB128 value overflows 64 bits");
+            raw |= static_cast<std::uint64_t>(payload & 1U) << 63U;
+        }
+        else {
+            raw |= static_cast<std::uint64_t>(payload) << shift;
+        }
+        shift += 7U;
+        if ((byte & 0x80U) != 0U)
+            continue;
+        if (index == 9U && (payload & 0x40U) != 0U)
+            raw |= std::uint64_t{1U} << 63U;
+        if (shift < 64U && (byte & 0x40U) != 0U)
+            raw |= (~std::uint64_t{}) << shift;
+        return SignedLeb128Value{std::bit_cast<std::int64_t>(raw), index + 1U};
+    }
+    return std::unexpected("Android APS2 signed LEB128 value is longer than ten bytes");
+}
+
+/// Resolves packed Android APS2 relocation groups, including the flag-controlled repeated values.
+[[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> resolve_android_elf_relocations(
+    const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+    constexpr std::array<std::uint8_t, 4U> signature{'A', 'P', 'S', '2'};
+    if (bytes.size() < signature.size() || !std::equal(signature.begin(), signature.end(), bytes.begin()))
+        return std::unexpected("Android ELF relocation table does not start with the APS2 signature");
+    const auto id = std::string{context.data_type_id} + ".dynamic.android-relocations.";
+    auto remaining_nodes = context.maximum_component_nodes;
+    DynamicDataTypeLayout layout{.display_name = "AndroidElfRelocationTable", .byte_length = 4U, .alignment = 1U};
+    layout.components.push_back(component(id + "format", "format", "type.uint1", "byte", 0U, 4U, "APS2"));
+
+    std::size_t cursor{4U};
+    const auto read_root_value = [&](std::string suffix, std::string name,
+                                     std::size_t& input_cursor) -> std::expected<void, std::string> {
+        const auto start = input_cursor;
+        const auto decoded = read_signed_leb128(bytes, input_cursor);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        if (input_cursor - start != decoded->length)
+            return std::unexpected("Android APS2 decoder returned an inconsistent LEB128 extent");
+        layout.components.push_back(component(
+            id + suffix, std::move(name), "ghidra.dynamic.signed_leb128", "Signed LEB128",
+            static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(decoded->length),
+            std::to_string(decoded->value)));
+        return {};
+    };
+    auto root_count = read_signed_leb128(bytes, cursor);
+    if (!root_count || root_count->value < 0 || root_count->value > 1000000)
+        return std::unexpected("Android APS2 relocation count is invalid");
+    layout.components.push_back(component(id + "count", "reloc_count", "ghidra.dynamic.signed_leb128",
+                                          "Signed LEB128", 4U,
+                                          static_cast<std::uint32_t>(root_count->length),
+                                          std::to_string(root_count->value)));
+    const auto base_start = cursor;
+    const auto base_offset = read_signed_leb128(bytes, cursor);
+    if (!base_offset)
+        return std::unexpected(base_offset.error());
+    layout.components.push_back(component(id + "base", "reloc_baseOffset", "ghidra.dynamic.signed_leb128",
+                                          "Signed LEB128", static_cast<std::uint32_t>(base_start),
+                                          static_cast<std::uint32_t>(base_offset->length),
+                                          std::to_string(base_offset->value)));
+    auto remaining_relocations = root_count->value;
+    std::size_t group_index{};
+    while (remaining_relocations > 0) {
+        const auto group_start = cursor;
+        auto group = component(id + std::format("group-{}", group_index),
+                               "reloc_group_" + std::to_string(group_index),
+                               "ghidra.dynamic.android_relocation_group", "AndroidElfRelocationGroup", 0U, 0U);
+        if (!reserve_node(remaining_nodes, group.children_truncated))
+            return std::unexpected("Android APS2 relocation stream exceeds the bounded component-node budget");
+        const auto add_group_value = [&](std::string suffix, std::string name,
+                                         std::size_t& input_cursor) -> std::expected<std::int64_t, std::string> {
+            const auto start = input_cursor;
+            const auto decoded = read_signed_leb128(bytes, input_cursor);
+            if (!decoded)
+                return std::unexpected(decoded.error());
+            append(group.children,
+                   component(id + std::format("group-{}-{}", group_index, suffix), std::move(name),
+                             "ghidra.dynamic.signed_leb128", "Signed LEB128",
+                             static_cast<std::uint32_t>(start - group_start),
+                             static_cast<std::uint32_t>(decoded->length), std::to_string(decoded->value)),
+                   remaining_nodes, group.children_truncated);
+            if (group.children_truncated)
+                return std::unexpected("Android APS2 relocation group exceeds the bounded component-node budget");
+            return decoded->value;
+        };
+        const auto group_size = add_group_value("size", "group_size", cursor);
+        const auto group_flags = add_group_value("flags", "group_flags", cursor);
+        if (!group_size || !group_flags || *group_size <= 0 || *group_size > remaining_relocations ||
+            *group_flags < 0)
+            return std::unexpected("Android APS2 relocation group has invalid size or flags");
+        const auto flags = static_cast<std::uint64_t>(*group_flags);
+        constexpr std::uint64_t grouped_by_info{1U};
+        constexpr std::uint64_t grouped_by_delta{2U};
+        constexpr std::uint64_t grouped_by_addend{4U};
+        constexpr std::uint64_t group_has_addend{8U};
+        const bool same_info = (flags & grouped_by_info) != 0U;
+        const bool same_delta = (flags & grouped_by_delta) != 0U;
+        const bool same_addend = (flags & grouped_by_addend) != 0U;
+        const bool has_addend = (flags & group_has_addend) != 0U;
+        if (same_delta) {
+            const auto offset_delta = add_group_value("offset-delta", "group_offsetDelta", cursor);
+            if (!offset_delta)
+                return std::unexpected(offset_delta.error());
+        }
+        if (same_info) {
+            const auto info = add_group_value("info", "group_info", cursor);
+            if (!info)
+                return std::unexpected(info.error());
+        }
+        if (same_addend && has_addend) {
+            const auto addend = add_group_value("addend", "group_addend", cursor);
+            if (!addend)
+                return std::unexpected(addend.error());
+        }
+        const bool no_individual_values = same_delta && same_info && (!has_addend || same_addend);
+        if (!no_individual_values) {
+            for (std::int64_t relocation{}; relocation < *group_size; ++relocation) {
+                if (!same_delta) {
+                    const auto delta = add_group_value("offset-" + std::to_string(relocation),
+                                                      "reloc_offset_" + std::to_string(relocation), cursor);
+                    if (!delta)
+                        return std::unexpected(delta.error());
+                }
+                if (!same_info) {
+                    const auto info = add_group_value("info-" + std::to_string(relocation),
+                                                      "reloc_info_" + std::to_string(relocation), cursor);
+                    if (!info)
+                        return std::unexpected(info.error());
+                }
+                if (has_addend && !same_addend) {
+                    const auto addend = add_group_value("addend-" + std::to_string(relocation),
+                                                        "reloc_addend_" + std::to_string(relocation), cursor);
+                    if (!addend)
+                        return std::unexpected(addend.error());
+                }
+            }
+        }
+        group.length = static_cast<std::uint32_t>(cursor - group_start);
+        group.offset = static_cast<std::uint32_t>(group_start);
+        layout.components.push_back(std::move(group));
+        remaining_relocations -= *group_size;
+        ++group_index;
+    }
+    layout.byte_length = static_cast<std::uint32_t>(cursor);
+    return layout;
+}
+
 } // namespace
 
 /// Creates the shared registry of native Ghidra dynamic datatype providers.
@@ -800,6 +1684,13 @@ public:
 export [[nodiscard]] std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_type_registry() {
     static const auto registry = [] {
         auto result = std::make_shared<core::DynamicDataTypeRegistry>();
+        const auto add = [&](std::string provider_id, GzfDynamicLayoutResolver resolver,
+                             std::size_t maximum_read_size = core::maximum_dynamic_data_type_read_size) {
+            auto provider = std::make_shared<GzfRegisteredDynamicDataType>(
+                std::move(provider_id), maximum_read_size, std::move(resolver));
+            if (const auto registered = result->register_type(std::move(provider)); !registered)
+                throw std::logic_error(registered.error());
+        };
         if (const auto added = result->register_type(std::make_shared<PeX64UnwindInfoDynamicDataType>()); !added)
             throw std::logic_error(added.error());
         if (const auto added = result->register_type(std::make_shared<DialogResourceDynamicDataType>()); !added)
@@ -808,9 +1699,315 @@ export [[nodiscard]] std::shared_ptr<const core::DynamicDataTypeRegistry> dynami
             throw std::logic_error(added.error());
         if (const auto added = result->register_type(std::make_shared<PeRichTableDynamicDataType>()); !added)
             throw std::logic_error(added.error());
+        add("ghidra.app.util.datatype.microsoft.GroupIconResourceDataType", resolve_group_icon);
+        add("ghidra.app.util.datatype.microsoft.MUIResourceDataType", resolve_mui_resource);
+        add("ghidra.app.util.datatype.microsoft.RTTI0DataType", resolve_rtti0, 2048U);
+        add("ghidra.app.util.datatype.microsoft.RTTI1DataType", resolve_rtti1, 28U);
+        add("ghidra.app.util.datatype.microsoft.RTTI2DataType", resolve_rtti2);
+        add("ghidra.app.util.datatype.microsoft.RTTI3DataType", resolve_rtti3, 16U);
+        add("ghidra.app.util.datatype.microsoft.RTTI4DataType", resolve_rtti4, 20U);
+        add("ghidra.program.model.data.RepeatedStringDataType", resolve_repeated_string);
+        add("ghidra.program.model.data.BitmapResourceDataType",
+            [](const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+                return resolve_bitmap_resource(context, bytes, false, false);
+            });
+        add("ghidra.program.model.data.IconResourceDataType",
+            [](const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+                return resolve_bitmap_resource(context, bytes, true, true);
+            });
+        add("ghidra.program.model.data.IconMaskResourceDataType",
+            [](const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) {
+                return resolve_bitmap_resource(context, bytes, true, true);
+            });
+        add("ghidra.app.util.datatype.microsoft.WEVTResourceDataType", resolve_wevt_resource);
+        add("ghidra.app.util.bin.format.elf.AndroidElfRelocationTableDataType",
+            resolve_android_elf_relocations);
         return std::shared_ptr<const core::DynamicDataTypeRegistry>{std::move(result)};
     }();
     return registry;
+}
+
+export struct GzfMaterializedDynamicDataType final {
+    /// Supporting concrete arrays and nested structures emitted before the address-specific root.
+    std::vector<core::DataTypeDescriptor> supporting_types;
+    /// Ordinary fixed-layout structure for one resolved memory instance.
+    core::DataTypeDescriptor root;
+};
+
+namespace {
+
+/// Converts an untrusted display name into a stable C++ identifier fragment.
+[[nodiscard]] std::string dynamic_cpp_identifier(std::string_view text) {
+    std::string result;
+    result.reserve(text.size() + 1U);
+    for (const auto character : text) {
+        const auto value = static_cast<unsigned char>(character);
+        result.push_back((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                                 (value >= '0' && value <= '9') || value == '_'
+                             ? static_cast<char>(value)
+                             : '_');
+    }
+    if (result.empty())
+        result = "component";
+    if (result.front() >= '0' && result.front() <= '9')
+        result.insert(result.begin(), '_');
+    return result;
+}
+
+/// Maps Ghidra's simple provider spellings to canonical ReCode primitive identities.
+[[nodiscard]] std::optional<std::string> dynamic_primitive_type(
+    const core::DynamicDataTypeComponent& component) {
+    if (component.type_id.starts_with("type."))
+        return component.type_id;
+    const auto& name = component.type_name;
+    if (name == "byte" || name == "byte:4" || name == "UNW_FLAGS:5" || name == "UNWIND_CODE_OPCODE:4")
+        return "type.uint1";
+    if (name == "word" || name == "short" || name == "Alignment")
+        return name == "short" ? "type.int2" : "type.uint2";
+    if (name == "dword" || name == "IBO32")
+        return "type.uint4";
+    if (name == "qword")
+        return "type.uint8";
+    if (name == "Unicode" && component.length >= 2U && component.length % 2U == 0U)
+        return std::nullopt;
+    return std::nullopt;
+}
+
+/// Returns true for provider components whose children are ordered elements of one concrete array instance.
+[[nodiscard]] bool dynamic_component_is_array(const core::DynamicDataTypeComponent& component) {
+    if (component.children.empty())
+        return false;
+    for (std::size_t index{}; index < component.children.size(); ++index)
+        if (component.children[index].name != "[" + std::to_string(index) + "]")
+            return false;
+    return true;
+}
+
+/// Builds the ordinary datatype graph from a provider's bounded per-instance component tree.
+class GzfDynamicDataTypeLowerer final {
+public:
+    GzfDynamicDataTypeLowerer(std::string root_id, std::string root_name, std::string namespace_name)
+        : root_id_(std::move(root_id)), root_name_(std::move(root_name)),
+          namespace_name_(std::move(namespace_name)) {}
+
+    [[nodiscard]] std::expected<GzfMaterializedDynamicDataType, std::string> lower(
+        const core::DynamicDataTypeLayout& layout) {
+        if (layout.components_truncated)
+            return std::unexpected("The dynamic datatype component tree is truncated and cannot become an ordinary type");
+        GzfMaterializedDynamicDataType result;
+        result.root = core::DataTypeDescriptor{
+            .id = root_id_, .name = root_name_, .namespace_name = namespace_name_,
+            .kind = core::DataTypeKind::structure, .size = layout.byte_length, .alignment = layout.alignment,
+            .source_archive = std::string{"ghidra.gzf"},
+        };
+        if (layout.components.empty() && layout.byte_length != 0U) {
+            auto storage = make_byte_array(root_id_ + ".storage", root_name_ + "_storage", layout.byte_length);
+            result.supporting_types.push_back(storage);
+            result.root.fields.push_back(core::DataTypeField{
+                .id = root_id_ + ".field.storage", .name = "storage", .type_id = storage.id,
+                .offset = 0U, .length = layout.byte_length, .ordinal = 0U,
+            });
+        } else {
+            const auto fields = append_fields(result.root.fields, result.supporting_types, layout.components,
+                                              root_id_, root_name_, layout.byte_length);
+            if (!fields)
+                return std::unexpected(fields.error());
+        }
+        core::resolve_data_type_field_names(result.root);
+        return result;
+    }
+
+private:
+    /// Carries either one emitted graph edge identity or a bounded lowering diagnostic.
+    struct TypeIdentityResult final {
+        std::string value;
+        std::string error;
+        [[nodiscard]] explicit operator bool() const noexcept { return error.empty(); }
+    };
+
+    [[nodiscard]] core::DataTypeDescriptor make_byte_array(
+        std::string id, std::string name, std::uint32_t length) const {
+        return core::DataTypeDescriptor{
+            .id = std::move(id), .name = std::move(name), .kind = core::DataTypeKind::array,
+            .size = length, .alignment = 1U, .element_type = "type.uint1", .element_count = length,
+            .source_archive = std::string{"ghidra.gzf"},
+        };
+    }
+
+    [[nodiscard]] std::string next_type_id(std::string_view role) {
+        return root_id_ + "." + std::string{role} + "." + std::to_string(next_type_++);
+    }
+
+    [[nodiscard]] std::string nested_type_name(std::string_view owner, std::string_view component_name) const {
+        return dynamic_cpp_identifier(owner) + "_" + dynamic_cpp_identifier(component_name);
+    }
+
+    [[nodiscard]] std::expected<void, std::string> append_fields(
+        std::vector<core::DataTypeField>& fields, std::vector<core::DataTypeDescriptor>& supporting_types,
+        std::span<const core::DynamicDataTypeComponent> components, std::string_view owner_id,
+        std::string_view owner_name, std::uint32_t owner_size) {
+        std::uint32_t ordinal{};
+        for (const auto& component : components) {
+            if (component.length == 0U)
+                continue;
+            if (component.offset > owner_size || component.length > owner_size - component.offset)
+                return std::unexpected("A dynamic datatype field exceeds its containing ordinary type");
+            std::string type_id;
+            if (dynamic_component_is_array(component)) {
+                const auto& element = component.children.front();
+                auto element_id = materialize_component_type(element, supporting_types, owner_name,
+                                                             component.name + "_element");
+                if (!element_id)
+                    return std::unexpected(element_id.error);
+                const auto element_count = static_cast<std::uint32_t>(component.children.size());
+                if (element_count == 0U || component.length % element_count != 0U)
+                    return std::unexpected("A dynamic datatype array has an invalid element extent");
+                const auto array_id = next_type_id("array");
+                const auto element_length = component.length / element_count;
+                const auto element_descriptor = std::ranges::find(
+                    supporting_types, element_id.value, &core::DataTypeDescriptor::id);
+                const auto element_alignment = element_descriptor == supporting_types.end()
+                                                  ? std::max<std::uint32_t>(1U, element_length)
+                                                  : std::max<std::uint32_t>(1U, element_descriptor->alignment);
+                supporting_types.push_back(core::DataTypeDescriptor{
+                    .id = array_id,
+                    .name = nested_type_name(owner_name, component.name + "_array"),
+                    .kind = core::DataTypeKind::array,
+                    .size = component.length,
+                    .alignment = std::has_single_bit(element_alignment) ? element_alignment : 1U,
+                    .element_type = element_id.value,
+                    .element_count = element_count,
+                    .source_archive = std::string{"ghidra.gzf"},
+                });
+                type_id = array_id;
+            } else if (!component.children.empty()) {
+                auto nested_id = materialize_component_type(component, supporting_types, owner_name, component.name);
+                if (!nested_id)
+                    return std::unexpected(nested_id.error);
+                type_id = std::move(nested_id.value);
+            } else {
+                const auto primitive = dynamic_primitive_type(component);
+                if (primitive && component.bit_size != 0U) {
+                    type_id = *primitive;
+                } else if (primitive && component.length == primitive_width(*primitive)) {
+                    type_id = *primitive;
+                } else if (component.type_name == "Unicode" && component.length % 2U == 0U) {
+                    const auto array_id = next_type_id("unicode");
+                    supporting_types.push_back(core::DataTypeDescriptor{
+                        .id = array_id,
+                        .name = nested_type_name(owner_name, component.name),
+                        .kind = core::DataTypeKind::array,
+                        .size = component.length,
+                        .alignment = 2U,
+                        .element_type = "type.uint2",
+                        .element_count = component.length / 2U,
+                        .source_archive = std::string{"ghidra.gzf"},
+                    });
+                    type_id = array_id;
+                } else {
+                    const auto byte_width = primitive ? primitive_width(*primitive) : 1U;
+                    if (component.length % byte_width != 0U)
+                        return std::unexpected("A dynamic datatype scalar has an incompatible byte extent");
+                    const auto array_id = next_type_id("bytes");
+                    supporting_types.push_back(core::DataTypeDescriptor{
+                        .id = array_id,
+                        .name = nested_type_name(owner_name, component.name),
+                        .kind = core::DataTypeKind::array,
+                        .size = component.length,
+                        .alignment = byte_width,
+                        .element_type = primitive.value_or("type.uint1"),
+                        .element_count = component.length / byte_width,
+                        .source_archive = std::string{"ghidra.gzf"},
+                    });
+                    type_id = array_id;
+                }
+            }
+            fields.push_back(core::DataTypeField{
+                .id = std::string{owner_id} + ".field." + std::to_string(ordinal),
+                .name = component.name,
+                .type_id = std::move(type_id),
+                .offset = component.offset,
+                .length = component.length,
+                .bit_offset = component.bit_offset,
+                .bit_size = component.bit_size,
+                .ordinal = ordinal++,
+                .comment = component.comment,
+            });
+        }
+        return {};
+    }
+
+    [[nodiscard]] TypeIdentityResult materialize_component_type(
+        const core::DynamicDataTypeComponent& component, std::vector<core::DataTypeDescriptor>& supporting_types,
+        std::string_view owner_name, std::string_view role) {
+        if (component.children_truncated)
+            return {{}, "A nested dynamic datatype component is truncated"};
+        const auto primitive = dynamic_primitive_type(component);
+        if (component.children.empty() && primitive && component.length == primitive_width(*primitive))
+            return {*primitive, {}};
+        if (component.length == 0U)
+            return {{}, "A zero-length dynamic datatype component cannot define an ordinary type"};
+        core::DataTypeDescriptor nested{
+            .id = next_type_id("nested"),
+            .name = nested_type_name(owner_name, role),
+            .namespace_name = namespace_name_,
+            .kind = core::DataTypeKind::structure,
+            .size = component.length,
+            .alignment = 1U,
+            .source_archive = std::string{"ghidra.gzf"},
+        };
+        const auto fields = append_fields(nested.fields, supporting_types, component.children,
+                                          nested.id, nested.name, nested.size);
+        if (!fields)
+            return {{}, fields.error()};
+        if (nested.fields.empty()) {
+            auto storage = make_byte_array(nested.id + ".storage", nested.name + "_storage", nested.size);
+            supporting_types.push_back(storage);
+            nested.fields.push_back(core::DataTypeField{
+                .id = nested.id + ".field.storage", .name = "storage", .type_id = storage.id,
+                .offset = 0U, .length = nested.size, .ordinal = 0U,
+            });
+        }
+        core::resolve_data_type_field_names(nested);
+        const auto id = nested.id;
+        supporting_types.push_back(std::move(nested));
+        return {id, {}};
+    }
+
+    [[nodiscard]] static std::uint32_t primitive_width(std::string_view type_id) noexcept {
+        if (type_id.ends_with("uint1") || type_id.ends_with("int1"))
+            return 1U;
+        if (type_id.ends_with("uint2") || type_id.ends_with("int2"))
+            return 2U;
+        if (type_id.ends_with("uint4") || type_id.ends_with("int4") || type_id.ends_with("float4"))
+            return 4U;
+        if (type_id.ends_with("uint8") || type_id.ends_with("int8") || type_id.ends_with("float8"))
+            return 8U;
+        return 1U;
+    }
+
+    std::string root_id_;
+    std::string root_name_;
+    std::string namespace_name_;
+    std::uint32_t next_type_{};
+};
+
+} // namespace
+
+/// Converts one resolved Ghidra dynamic layout into an ordinary descriptor graph for one saved address instance.
+/// The returned descriptors are fixed-size snapshots; the original dynamic provider remains available separately.
+/// @param layout Validated components from the provider registry.
+/// @param instance_id Stable ReCode identity unique to the address-backed instance.
+/// @param instance_name Generated type name, normally the source datatype name followed by its address.
+/// @param namespace_name Original imported namespace, if any.
+/// @return Supporting nested types and the fixed-layout root, or a diagnostic for incomplete/unrepresentable layouts.
+export [[nodiscard]] std::expected<GzfMaterializedDynamicDataType, std::string> materialize_dynamic_data_type_layout(
+    const core::DynamicDataTypeLayout& layout, std::string instance_id, std::string instance_name,
+    std::string namespace_name = {}) {
+    if (layout.byte_length == 0U || !std::has_single_bit(layout.alignment))
+        return std::unexpected("A dynamic datatype instance has an invalid size or alignment");
+    return GzfDynamicDataTypeLowerer{std::move(instance_id), std::move(instance_name), std::move(namespace_name)}
+        .lower(layout);
 }
 
 } // namespace recode::services::migrators::ghidra::gzf
