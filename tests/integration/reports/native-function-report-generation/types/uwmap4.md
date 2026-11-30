@@ -1,9 +1,9 @@
-# Type `FH4::UWMap4`
+# Type `FH4::UWMap4_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.183460c4c3ed40c5eaa1d978f39bb075aa30fca4d50bac1fb6e663bda7ec7ddd`
-- **Name:** `FH4::UWMap4`
+- **Name:** `FH4::UWMap4_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -30,7 +30,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct UWMap4;
+struct UWMap4_;
 struct UnwindMapEntry4_;
 } // namespace FH4
 
@@ -43,7 +43,7 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_a69d52adf3b0a3b2
 #define RECODE_TYPE_DECL_a69d52adf3b0a3b2
 #pragma pack(push, 1)
-struct alignas(8) UWMap4 {
+struct alignas(8) UWMap4_ {
     int4 _numEntries; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_bufferStart; // offset 8 | No comment
@@ -51,11 +51,11 @@ struct alignas(8) UWMap4 {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(UWMap4) == 32, "ReCode type size mismatch: UWMap4");
-static_assert(alignof(UWMap4) == 8, "ReCode type alignment mismatch: UWMap4");
-static_assert(offsetof(UWMap4, _numEntries) == 0, "ReCode field offset mismatch: _numEntries");
-static_assert(offsetof(UWMap4, _bufferStart) == 8, "ReCode field offset mismatch: _bufferStart");
-static_assert(offsetof(UWMap4, _UWEntry) == 16, "ReCode field offset mismatch: _UWEntry");
+static_assert(sizeof(UWMap4_) == 32, "ReCode type size mismatch: UWMap4_");
+static_assert(alignof(UWMap4_) == 8, "ReCode type alignment mismatch: UWMap4_");
+static_assert(offsetof(UWMap4_, _numEntries) == 0, "ReCode field offset mismatch: _numEntries");
+static_assert(offsetof(UWMap4_, _bufferStart) == 8, "ReCode field offset mismatch: _bufferStart");
+static_assert(offsetof(UWMap4_, _UWEntry) == 16, "ReCode field offset mismatch: _UWEntry");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

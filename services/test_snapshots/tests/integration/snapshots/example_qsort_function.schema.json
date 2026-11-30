@@ -2,10 +2,10 @@
   "format": "recode.snapshot_recording_schema",
   "version": 1,
   "target": {
-    "key": "FUN_140002200",
+    "key": "FUN_1400022B0",
     "identity": {
       "module": "test_analyzers_integration.exe",
-      "relativeAddress": 8704
+      "relativeAddress": 8880
     },
     "enterSchemaId": "target.enter",
     "leaveSchemaId": "target.leave"
@@ -66,7 +66,7 @@
       ]
     },
     {
-      "id": "callee.11004.enter",
+      "id": "callee.11196.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [],
@@ -74,13 +74,13 @@
       "cells": []
     },
     {
-      "id": "callee.11004.leave",
+      "id": "callee.11196.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [],
       "bindings": [
         {
-          "id": "callee.11004.result",
+          "id": "callee.11196.result",
           "role": "result",
           "typeId": "type.int8",
           "width": 8,
@@ -95,13 +95,13 @@
       "cells": []
     },
     {
-      "id": "callee.10620.enter",
+      "id": "callee.10812.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [],
       "bindings": [
         {
-          "id": "callee.10620.arg.0",
+          "id": "callee.10812.arg.0",
           "role": "argument",
           "typeId": "undefined4",
           "width": 4,
@@ -114,7 +114,7 @@
           "argumentIndex": 0
         },
         {
-          "id": "callee.10620.arg.1",
+          "id": "callee.10812.arg.1",
           "role": "argument",
           "typeId": "undefined4",
           "width": 4,
@@ -127,7 +127,7 @@
           "argumentIndex": 1
         },
         {
-          "id": "callee.10620.arg.2",
+          "id": "callee.10812.arg.2",
           "role": "argument",
           "typeId": "undefined4",
           "width": 4,
@@ -140,7 +140,7 @@
           "argumentIndex": 2
         },
         {
-          "id": "callee.10620.arg.3",
+          "id": "callee.10812.arg.3",
           "role": "argument",
           "typeId": "undefined4",
           "width": 4,
@@ -156,7 +156,7 @@
       "cells": []
     },
     {
-      "id": "callee.10620.leave",
+      "id": "callee.10812.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [],
@@ -164,17 +164,17 @@
       "cells": []
     },
     {
-      "id": "callee.11040.enter",
+      "id": "callee.11232.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [
         {
-          "id": "callee.11040.global_memory.0",
+          "id": "callee.11232.global_memory.0",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 49632
+              "relativeAddress": 57832
             },
             "steps": []
           },
@@ -189,8 +189,8 @@
       "bindings": [],
       "cells": [
         {
-          "id": "callee.11040.global_memory.0.cell.0",
-          "objectId": "callee.11040.global_memory.0",
+          "id": "callee.11232.global_memory.0.cell.0",
+          "objectId": "callee.11232.global_memory.0",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -205,17 +205,17 @@
       ]
     },
     {
-      "id": "callee.11040.leave",
+      "id": "callee.11232.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [
         {
-          "id": "callee.11040.global_memory.0",
+          "id": "callee.11232.global_memory.0",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.11040.enter",
-              "objectId": "callee.11040.global_memory.0"
+              "schemaId": "callee.11232.enter",
+              "objectId": "callee.11232.global_memory.0"
             },
             "steps": []
           },
@@ -230,8 +230,8 @@
       "bindings": [],
       "cells": [
         {
-          "id": "callee.11040.global_memory.0.cell.0",
-          "objectId": "callee.11040.global_memory.0",
+          "id": "callee.11232.global_memory.0.cell.0",
+          "objectId": "callee.11232.global_memory.0",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -246,17 +246,17 @@
       ]
     },
     {
-      "id": "callee.23680.enter",
+      "id": "callee.27296.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [
         {
-          "id": "callee.23680.global_memory.0",
+          "id": "callee.27296.global_memory.0",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96240
+              "relativeAddress": 104432
             },
             "steps": []
           },
@@ -268,12 +268,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.1",
+          "id": "callee.27296.global_memory.1",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96248
+              "relativeAddress": 104440
             },
             "steps": []
           },
@@ -285,12 +285,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.2",
+          "id": "callee.27296.global_memory.2",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96256
+              "relativeAddress": 104448
             },
             "steps": []
           },
@@ -302,12 +302,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.3",
+          "id": "callee.27296.global_memory.3",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 99716
+              "relativeAddress": 107940
             },
             "steps": []
           },
@@ -321,7 +321,7 @@
       ],
       "bindings": [
         {
-          "id": "callee.23680.arg.0",
+          "id": "callee.27296.arg.0",
           "role": "argument",
           "typeId": "undefined8",
           "width": 8,
@@ -334,7 +334,7 @@
           "argumentIndex": 0
         },
         {
-          "id": "callee.23680.arg.1",
+          "id": "callee.27296.arg.1",
           "role": "argument",
           "typeId": "undefined1",
           "width": 1,
@@ -347,7 +347,7 @@
           "argumentIndex": 1
         },
         {
-          "id": "callee.23680.arg.2",
+          "id": "callee.27296.arg.2",
           "role": "argument",
           "typeId": "undefined8",
           "width": 8,
@@ -362,8 +362,8 @@
       ],
       "cells": [
         {
-          "id": "callee.23680.global_memory.0.cell.0",
-          "objectId": "callee.23680.global_memory.0",
+          "id": "callee.27296.global_memory.0.cell.0",
+          "objectId": "callee.27296.global_memory.0",
           "offset": 0,
           "elementWidth": 4,
           "stride": 4,
@@ -376,8 +376,8 @@
           "write": true
         },
         {
-          "id": "callee.23680.global_memory.1.cell.0",
-          "objectId": "callee.23680.global_memory.1",
+          "id": "callee.27296.global_memory.1.cell.0",
+          "objectId": "callee.27296.global_memory.1",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -390,8 +390,8 @@
           "write": true
         },
         {
-          "id": "callee.23680.global_memory.2.cell.0",
-          "objectId": "callee.23680.global_memory.2",
+          "id": "callee.27296.global_memory.2.cell.0",
+          "objectId": "callee.27296.global_memory.2",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -404,8 +404,8 @@
           "write": true
         },
         {
-          "id": "callee.23680.global_memory.3.cell.0",
-          "objectId": "callee.23680.global_memory.3",
+          "id": "callee.27296.global_memory.3.cell.0",
+          "objectId": "callee.27296.global_memory.3",
           "offset": 0,
           "elementWidth": 1,
           "stride": 1,
@@ -420,17 +420,17 @@
       ]
     },
     {
-      "id": "callee.23680.leave",
+      "id": "callee.27296.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [
         {
-          "id": "callee.23680.global_memory.0",
+          "id": "callee.27296.global_memory.0",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.23680.enter",
-              "objectId": "callee.23680.global_memory.0"
+              "schemaId": "callee.27296.enter",
+              "objectId": "callee.27296.global_memory.0"
             },
             "steps": []
           },
@@ -442,12 +442,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.1",
+          "id": "callee.27296.global_memory.1",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.23680.enter",
-              "objectId": "callee.23680.global_memory.1"
+              "schemaId": "callee.27296.enter",
+              "objectId": "callee.27296.global_memory.1"
             },
             "steps": []
           },
@@ -459,12 +459,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.2",
+          "id": "callee.27296.global_memory.2",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.23680.enter",
-              "objectId": "callee.23680.global_memory.2"
+              "schemaId": "callee.27296.enter",
+              "objectId": "callee.27296.global_memory.2"
             },
             "steps": []
           },
@@ -476,12 +476,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.23680.global_memory.3",
+          "id": "callee.27296.global_memory.3",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.23680.enter",
-              "objectId": "callee.23680.global_memory.3"
+              "schemaId": "callee.27296.enter",
+              "objectId": "callee.27296.global_memory.3"
             },
             "steps": []
           },
@@ -496,8 +496,8 @@
       "bindings": [],
       "cells": [
         {
-          "id": "callee.23680.global_memory.0.cell.0",
-          "objectId": "callee.23680.global_memory.0",
+          "id": "callee.27296.global_memory.0.cell.0",
+          "objectId": "callee.27296.global_memory.0",
           "offset": 0,
           "elementWidth": 4,
           "stride": 4,
@@ -510,8 +510,8 @@
           "write": true
         },
         {
-          "id": "callee.23680.global_memory.1.cell.0",
-          "objectId": "callee.23680.global_memory.1",
+          "id": "callee.27296.global_memory.1.cell.0",
+          "objectId": "callee.27296.global_memory.1",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -524,8 +524,8 @@
           "write": true
         },
         {
-          "id": "callee.23680.global_memory.2.cell.0",
-          "objectId": "callee.23680.global_memory.2",
+          "id": "callee.27296.global_memory.2.cell.0",
+          "objectId": "callee.27296.global_memory.2",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -538,8 +538,8 @@
           "write": true
         },
         {
-          "id": "callee.23680.global_memory.3.cell.0",
-          "objectId": "callee.23680.global_memory.3",
+          "id": "callee.27296.global_memory.3.cell.0",
+          "objectId": "callee.27296.global_memory.3",
           "offset": 0,
           "elementWidth": 1,
           "stride": 1,
@@ -736,17 +736,17 @@
       ]
     },
     {
-      "id": "callee.46144.enter",
+      "id": "callee.55184.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [
         {
-          "id": "callee.46144.global_memory.0",
+          "id": "callee.55184.global_memory.0",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96224
+              "relativeAddress": 104416
             },
             "steps": []
           },
@@ -760,7 +760,7 @@
       ],
       "bindings": [
         {
-          "id": "callee.46144.arg.0",
+          "id": "callee.55184.arg.0",
           "role": "argument",
           "typeId": "type.uint8",
           "width": 8,
@@ -775,8 +775,8 @@
       ],
       "cells": [
         {
-          "id": "callee.46144.global_memory.0.cell.0",
-          "objectId": "callee.46144.global_memory.0",
+          "id": "callee.55184.global_memory.0.cell.0",
+          "objectId": "callee.55184.global_memory.0",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -791,17 +791,17 @@
       ]
     },
     {
-      "id": "callee.46144.leave",
+      "id": "callee.55184.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [
         {
-          "id": "callee.46144.global_memory.0",
+          "id": "callee.55184.global_memory.0",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.46144.enter",
-              "objectId": "callee.46144.global_memory.0"
+              "schemaId": "callee.55184.enter",
+              "objectId": "callee.55184.global_memory.0"
             },
             "steps": []
           },
@@ -816,8 +816,8 @@
       "bindings": [],
       "cells": [
         {
-          "id": "callee.46144.global_memory.0.cell.0",
-          "objectId": "callee.46144.global_memory.0",
+          "id": "callee.55184.global_memory.0.cell.0",
+          "objectId": "callee.55184.global_memory.0",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -879,7 +879,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 49632
+              "relativeAddress": 104416
             },
             "steps": []
           },
@@ -896,24 +896,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96224
-            },
-            "steps": []
-          },
-          "extent": {
-            "kind": "fixed",
-            "bytes": 8
-          },
-          "alignment": 1,
-          "onNull": "absent"
-        },
-        {
-          "id": "target.memory.4",
-          "base": {
-            "root": {
-              "kind": "module_symbol",
-              "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96240
+              "relativeAddress": 104432
             },
             "steps": []
           },
@@ -925,12 +908,29 @@
           "onNull": "absent"
         },
         {
+          "id": "target.memory.4",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 104440
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
           "id": "target.memory.5",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96248
+              "relativeAddress": 104448
             },
             "steps": []
           },
@@ -947,13 +947,13 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96256
+              "relativeAddress": 107940
             },
             "steps": []
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 8
+            "bytes": 1
           },
           "alignment": 1,
           "onNull": "absent"
@@ -964,13 +964,13 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 99716
+              "relativeAddress": 57832
             },
             "steps": []
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 1
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1301,8 +1301,8 @@
           "id": "target.memory.3.cell.0",
           "objectId": "target.memory.3",
           "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
+          "elementWidth": 4,
+          "stride": 4,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1315,8 +1315,8 @@
           "id": "target.memory.4.cell.0",
           "objectId": "target.memory.4",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1343,8 +1343,8 @@
           "id": "target.memory.6.cell.0",
           "objectId": "target.memory.6",
           "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
+          "elementWidth": 1,
+          "stride": 1,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1357,8 +1357,8 @@
           "id": "target.memory.7.cell.0",
           "objectId": "target.memory.7",
           "offset": 0,
-          "elementWidth": 1,
-          "stride": 1,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1437,7 +1437,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 8
+            "bytes": 4
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1454,7 +1454,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 4
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1488,7 +1488,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 8
+            "bytes": 1
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1505,7 +1505,7 @@
           },
           "extent": {
             "kind": "fixed",
-            "bytes": 1
+            "bytes": 8
           },
           "alignment": 1,
           "onNull": "absent"
@@ -1783,8 +1783,8 @@
           "id": "target.memory.3.cell.0",
           "objectId": "target.memory.3",
           "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
+          "elementWidth": 4,
+          "stride": 4,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1797,8 +1797,8 @@
           "id": "target.memory.4.cell.0",
           "objectId": "target.memory.4",
           "offset": 0,
-          "elementWidth": 4,
-          "stride": 4,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1825,8 +1825,8 @@
           "id": "target.memory.6.cell.0",
           "objectId": "target.memory.6",
           "offset": 0,
-          "elementWidth": 8,
-          "stride": 8,
+          "elementWidth": 1,
+          "stride": 1,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1839,8 +1839,8 @@
           "id": "target.memory.7.cell.0",
           "objectId": "target.memory.7",
           "offset": 0,
-          "elementWidth": 1,
-          "stride": 1,
+          "elementWidth": 8,
+          "stride": 8,
           "repeat": {
             "kind": "fixed",
             "count": 1
@@ -1857,13 +1857,13 @@
       "id": "call.55",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8759
+        "relativeAddress": 8935
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8764
+        "relativeAddress": 8940
       },
-      "calleeKey": "callee.11004",
+      "calleeKey": "callee.11196",
       "mode": "mock",
       "postCallSchemaId": "target.call.55.after_call"
     },
@@ -1871,63 +1871,63 @@
       "id": "call.66",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8770
+        "relativeAddress": 8946
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8775
+        "relativeAddress": 8951
       },
-      "calleeKey": "callee.10620",
+      "calleeKey": "callee.10812",
       "mode": "mock"
     },
     {
       "id": "call.89",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8793
+        "relativeAddress": 8969
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8798
+        "relativeAddress": 8974
       },
-      "calleeKey": "callee.11040",
+      "calleeKey": "callee.11232",
       "mode": "mock"
     },
     {
       "id": "call.107",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8811
+        "relativeAddress": 8987
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8816
+        "relativeAddress": 8992
       },
-      "calleeKey": "callee.23680",
+      "calleeKey": "callee.27296",
       "mode": "mock"
     },
     {
       "id": "call.128",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8832
+        "relativeAddress": 9008
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8837
+        "relativeAddress": 9013
       },
-      "calleeKey": "callee.23680",
+      "calleeKey": "callee.27296",
       "mode": "mock"
     },
     {
       "id": "call.246",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8950
+        "relativeAddress": 9126
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8953
+        "relativeAddress": 9129
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -1936,11 +1936,11 @@
       "id": "call.373",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9077
+        "relativeAddress": 9253
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9080
+        "relativeAddress": 9256
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -1949,11 +1949,11 @@
       "id": "call.433",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9137
+        "relativeAddress": 9313
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9140
+        "relativeAddress": 9316
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -1962,11 +1962,11 @@
       "id": "call.494",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9198
+        "relativeAddress": 9374
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9201
+        "relativeAddress": 9377
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -1975,11 +1975,11 @@
       "id": "call.579",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9283
+        "relativeAddress": 9459
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9286
+        "relativeAddress": 9462
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -1988,11 +1988,11 @@
       "id": "call.606",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9310
+        "relativeAddress": 9486
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9313
+        "relativeAddress": 9489
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -2001,11 +2001,11 @@
       "id": "call.630",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9334
+        "relativeAddress": 9510
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9337
+        "relativeAddress": 9513
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -2014,11 +2014,11 @@
       "id": "call.718",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9422
+        "relativeAddress": 9598
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9425
+        "relativeAddress": 9601
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -2027,11 +2027,11 @@
       "id": "call.741",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9445
+        "relativeAddress": 9621
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9448
+        "relativeAddress": 9624
       },
       "calleeKey": "callee.5648",
       "mode": "mock"
@@ -2040,52 +2040,52 @@
       "id": "call.899",
       "instruction": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9603
+        "relativeAddress": 9779
       },
       "continuation": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 9608
+        "relativeAddress": 9784
       },
-      "calleeKey": "callee.46144",
+      "calleeKey": "callee.55184",
       "mode": "mock"
     }
   ],
   "callees": [
     {
-      "key": "callee.11004",
+      "key": "callee.11196",
       "identity": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 11004
+        "relativeAddress": 11196
       },
-      "enterSchemaId": "callee.11004.enter",
-      "leaveSchemaId": "callee.11004.leave"
+      "enterSchemaId": "callee.11196.enter",
+      "leaveSchemaId": "callee.11196.leave"
     },
     {
-      "key": "callee.10620",
+      "key": "callee.10812",
       "identity": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 10620
+        "relativeAddress": 10812
       },
-      "enterSchemaId": "callee.10620.enter",
-      "leaveSchemaId": "callee.10620.leave"
+      "enterSchemaId": "callee.10812.enter",
+      "leaveSchemaId": "callee.10812.leave"
     },
     {
-      "key": "callee.11040",
+      "key": "callee.11232",
       "identity": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 11040
+        "relativeAddress": 11232
       },
-      "enterSchemaId": "callee.11040.enter",
-      "leaveSchemaId": "callee.11040.leave"
+      "enterSchemaId": "callee.11232.enter",
+      "leaveSchemaId": "callee.11232.leave"
     },
     {
-      "key": "callee.23680",
+      "key": "callee.27296",
       "identity": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 23680
+        "relativeAddress": 27296
       },
-      "enterSchemaId": "callee.23680.enter",
-      "leaveSchemaId": "callee.23680.leave"
+      "enterSchemaId": "callee.27296.enter",
+      "leaveSchemaId": "callee.27296.leave"
     },
     {
       "key": "callee.5648",
@@ -2097,19 +2097,19 @@
       "leaveSchemaId": "callee.5648.leave"
     },
     {
-      "key": "callee.46144",
+      "key": "callee.55184",
       "identity": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 46144
+        "relativeAddress": 55184
       },
-      "enterSchemaId": "callee.46144.enter",
-      "leaveSchemaId": "callee.46144.leave"
+      "enterSchemaId": "callee.55184.enter",
+      "leaveSchemaId": "callee.55184.leave"
     }
   ],
   "returnSites": [
     {
       "module": "test_analyzers_integration.exe",
-      "relativeAddress": 9623
+      "relativeAddress": 9799
     }
   ]
 }

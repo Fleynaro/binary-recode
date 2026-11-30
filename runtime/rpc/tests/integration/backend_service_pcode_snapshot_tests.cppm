@@ -105,7 +105,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesAndStart
     EXPECT_EQ(code.at("requestedSize").integer(), 16) << code.stringify();
     EXPECT_EQ(code.at("transferredSize").integer(), 16) << code.stringify();
     EXPECT_TRUE(code.at("complete").boolean()) << code.stringify();
-    EXPECT_EQ(code.at("hexBytes").string(), "0x8b05ae6a010083c0118905a56a0100c3") << code.stringify();
+    EXPECT_EQ(code.at("hexBytes").string(), "0x8b05be8a010083c0118905b58a0100c3") << code.stringify();
 
     // The adjacent analyzed function is outside the selected VM body, so its zero-filled VM view must preserve its PE decode.
     const auto image = image_id();

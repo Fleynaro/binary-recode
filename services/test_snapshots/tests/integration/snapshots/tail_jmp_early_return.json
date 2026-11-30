@@ -134,7 +134,7 @@
         "values": [
           {
             "cellId": "callee.4784.arg_memory.0.value",
-            "hex": "60c32dd0f77f0000160000007a2b000090c22dd0f77f0000"
+            "hex": "60e34115f77f0000160000004a04000090e24115f77f0000"
           },
           {
             "cellId": "callee.4784.global_memory.0.cell.0",
@@ -160,7 +160,7 @@
         "values": [
           {
             "cellId": "callee.4784.arg_memory.0.value",
-            "hex": "60c32dd0f77f0000160000007a2b000090c22dd0f77f0000"
+            "hex": "60e34115f77f0000160000004a04000090e24115f77f0000"
           },
           {
             "cellId": "callee.4784.global_memory.0.cell.0",
@@ -211,5 +211,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-6f46657becde3337.schema.json"
+  "schemaPath": "schemas/tail_jmp_early_return.schema.json"
 }

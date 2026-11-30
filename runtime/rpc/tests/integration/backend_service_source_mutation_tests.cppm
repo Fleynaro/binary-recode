@@ -39,7 +39,7 @@ namespace {
 TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStableSourceMapIdentity) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     // The following targeted PDB import names one export but must retain unrelated fully analyzed function state.
-    const auto unrelated_function_id = function_id_at_entry("0x140002200");
+    const auto unrelated_function_id = function_id_for_pdb_name("qsort");
     const auto workspace_before_targeted_pdb = service().handle("workspace/load", object({}));
     const auto unrelated_function_before = std::ranges::find_if(
         workspace_before_targeted_pdb.at("functions").array(), [&](const JsonValue& candidate) {
@@ -47,7 +47,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
         });
     ASSERT_NE(unrelated_function_before, workspace_before_targeted_pdb.at("functions").array().end())
         << workspace_before_targeted_pdb.stringify();
-    ASSERT_NE(unrelated_function_before->at("end").string(), "0x140002200")
+    ASSERT_NE(unrelated_function_before->at("end").string(), fixture_function_entry("qsort"))
         << "The expanded fixture's qsort body must extend past its entry before a targeted PDB import";
     ASSERT_GT(unrelated_function_before->at("blockCount").integer(), 1)
         << "The qsort body must have its analyzed control-flow blocks before a targeted PDB import";
@@ -487,7 +487,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
 /// multidimensional pointer-array replacement while retaining the local's original stack extent.
 TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAcceptsMultidimensionalPointerType) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto function_id = function_id_at_entry("0x140002200");
+    const auto function_id = function_id_for_pdb_name("qsort");
     const auto previous_initial_source_run_id = latest_function_source_run_id(function_id);
     const auto refreshed =
         service().handle("source/refreshEntity", object({{"entityId", function_id}}));

@@ -2,10 +2,10 @@
   "format": "recode.snapshot_recording_schema",
   "version": 1,
   "target": {
-    "key": "FUN_1400020F0",
+    "key": "FUN_140002110",
     "identity": {
       "module": "test_analyzers_integration.exe",
-      "relativeAddress": 8432
+      "relativeAddress": 8464
     },
     "enterSchemaId": "target.enter",
     "leaveSchemaId": "target.leave"
@@ -111,7 +111,7 @@
   "returnSites": [
     {
       "module": "test_analyzers_integration.exe",
-      "relativeAddress": 8436
+      "relativeAddress": 8468
     }
   ]
 }

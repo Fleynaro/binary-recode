@@ -26,12 +26,12 @@
   },
   "schemas": [
     {
-      "id": "callee.8704.enter",
+      "id": "callee.8880.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [
         {
-          "id": "callee.8704.arg_memory.0",
+          "id": "callee.8880.arg_memory.0",
           "base": {
             "root": {
               "kind": "register",
@@ -41,7 +41,7 @@
           },
           "extent": {
             "kind": "count_binding",
-            "bindingId": "callee.8704.arg.1",
+            "bindingId": "callee.8880.arg.1",
             "elementStride": 4,
             "maximumElements": 20
           },
@@ -49,12 +49,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.8704.global_memory.0",
+          "id": "callee.8880.global_memory.0",
           "base": {
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96224
+              "relativeAddress": 104416
             },
             "steps": []
           },
@@ -68,7 +68,7 @@
       ],
       "bindings": [
         {
-          "id": "callee.8704.arg.0",
+          "id": "callee.8880.arg.0",
           "role": "argument",
           "typeId": "type.pdb.primitive.void_pointer",
           "width": 8,
@@ -81,7 +81,7 @@
           "argumentIndex": 0
         },
         {
-          "id": "callee.8704.arg.1",
+          "id": "callee.8880.arg.1",
           "role": "argument",
           "typeId": "type.uint8",
           "width": 8,
@@ -94,7 +94,7 @@
           "argumentIndex": 1
         },
         {
-          "id": "callee.8704.arg.2",
+          "id": "callee.8880.arg.2",
           "role": "argument",
           "typeId": "type.uint8",
           "width": 8,
@@ -107,7 +107,7 @@
           "argumentIndex": 2
         },
         {
-          "id": "callee.8704.arg.3",
+          "id": "callee.8880.arg.3",
           "role": "argument",
           "typeId": "type.pdb.node.4232",
           "width": 8,
@@ -122,14 +122,14 @@
       ],
       "cells": [
         {
-          "id": "callee.8704.arg_memory.0.value",
-          "objectId": "callee.8704.arg_memory.0",
+          "id": "callee.8880.arg_memory.0.value",
+          "objectId": "callee.8880.arg_memory.0",
           "offset": 0,
           "elementWidth": 4,
           "stride": 4,
           "repeat": {
             "kind": "binding",
-            "bindingId": "callee.8704.arg.1",
+            "bindingId": "callee.8880.arg.1",
             "maximumCount": 20
           },
           "encoding": "bytes",
@@ -137,8 +137,8 @@
           "write": true
         },
         {
-          "id": "callee.8704.global_memory.0.cell.0",
-          "objectId": "callee.8704.global_memory.0",
+          "id": "callee.8880.global_memory.0.cell.0",
+          "objectId": "callee.8880.global_memory.0",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -153,17 +153,17 @@
       ]
     },
     {
-      "id": "callee.8704.leave",
+      "id": "callee.8880.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [
         {
-          "id": "callee.8704.arg_memory.0",
+          "id": "callee.8880.arg_memory.0",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.8704.enter",
-              "objectId": "callee.8704.arg_memory.0"
+              "schemaId": "callee.8880.enter",
+              "objectId": "callee.8880.arg_memory.0"
             },
             "steps": []
           },
@@ -176,12 +176,12 @@
           "onNull": "absent"
         },
         {
-          "id": "callee.8704.global_memory.0",
+          "id": "callee.8880.global_memory.0",
           "base": {
             "root": {
               "kind": "bound_object",
-              "schemaId": "callee.8704.enter",
-              "objectId": "callee.8704.global_memory.0"
+              "schemaId": "callee.8880.enter",
+              "objectId": "callee.8880.global_memory.0"
             },
             "steps": []
           },
@@ -196,8 +196,8 @@
       "bindings": [],
       "cells": [
         {
-          "id": "callee.8704.arg_memory.0.value",
-          "objectId": "callee.8704.arg_memory.0",
+          "id": "callee.8880.arg_memory.0.value",
+          "objectId": "callee.8880.arg_memory.0",
           "offset": 0,
           "elementWidth": 4,
           "stride": 4,
@@ -210,8 +210,8 @@
           "write": true
         },
         {
-          "id": "callee.8704.global_memory.0.cell.0",
-          "objectId": "callee.8704.global_memory.0",
+          "id": "callee.8880.global_memory.0.cell.0",
+          "objectId": "callee.8880.global_memory.0",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,
@@ -254,7 +254,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96224
+              "relativeAddress": 104416
             },
             "steps": []
           },
@@ -577,19 +577,19 @@
         "module": "test_analyzers_integration.exe",
         "relativeAddress": 5732
       },
-      "calleeKey": "callee.8704",
+      "calleeKey": "callee.8880",
       "mode": "mock"
     }
   ],
   "callees": [
     {
-      "key": "callee.8704",
+      "key": "callee.8880",
       "identity": {
         "module": "test_analyzers_integration.exe",
-        "relativeAddress": 8704
+        "relativeAddress": 8880
       },
-      "enterSchemaId": "callee.8704.enter",
-      "leaveSchemaId": "callee.8704.leave"
+      "enterSchemaId": "callee.8880.enter",
+      "leaveSchemaId": "callee.8880.leave"
     }
   ],
   "returnSites": [

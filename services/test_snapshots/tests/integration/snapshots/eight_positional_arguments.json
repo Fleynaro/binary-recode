@@ -206,5 +206,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-519f16b776e35f39.schema.json"
+  "schemaPath": "schemas/eight_positional_arguments.schema.json"
 }

@@ -18,8 +18,8 @@ import std;
 namespace recode::analyzer::tests {
 namespace {
 
-/// Loads the shared PE containing the Ghidra-probed data pointer at 0x14000C320 and its executable target.
-/// @return An analysis context for the integration fixture before any analysis disassembles the target at 0x140002090.
+/// Loads the shared PE containing the Ghidra-probed data pointer and the named executable target.
+/// @return An analysis context for the integration fixture before any analysis disassembles engine::Entity::kind.
 /// @throws std::runtime_error When the fixture is missing or rejected by the production PE loader.
 [[nodiscard]] AnalysisContext load_integration_fixture() {
     const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
@@ -94,15 +94,35 @@ TEST(AnalyzerPipelineTest, FollowsDataSectionPointers) {
 }
 
 /// Verifies Data Reference decodes a Ghidra-validated executable destination from a pointer CodeUnit without creating
-/// a function, then allows the processor LEA pass to add its DATA relation. The small integration PE's
-/// 0x14000C320 -> 0x140002090 relation is produced by Ghidra's Create Address Tables plus Data Reference pair.
+/// a function, then allows the processor LEA pass to add its DATA relation. The integration PE's data pointer to
+/// engine::Entity::kind is produced by Ghidra's Create Address Tables plus Data Reference pair.
 TEST(AnalyzerPipelineTest, DisassemblesExecutableTargetReachedFromDataReference) {
     auto context = load_integration_fixture();
-    constexpr Address pointer_cell = 0x14000C320ULL;
-    constexpr Address code_target = 0x140002090ULL;
-    ASSERT_TRUE(context.image().find_memory_region(pointer_cell, sizeof(Address)));
-    ASSERT_TRUE(context.image().is_executable(code_target));
-    ASSERT_FALSE(context.instructions().contains(code_target));
+    const auto code_target = find_pdb_function_address(context, "engine::Entity::kind");
+    ASSERT_TRUE(code_target.has_value());
+    std::optional<Address> pointer_cell_address;
+    for (const auto& block : context.image().relocations()) {
+        for (const auto& relocation : block.entries) {
+            if (relocation.type != 10U)
+                continue;
+            const auto bytes = context.image().read_memory(relocation.target_va, sizeof(Address));
+            if (!bytes)
+                continue;
+            Address value{};
+            for (std::size_t index = 0; index < bytes->size(); ++index)
+                value |= static_cast<Address>((*bytes)[index]) << (index * 8U);
+            if (value == *code_target) {
+                pointer_cell_address = relocation.target_va;
+                break;
+            }
+        }
+        if (pointer_cell_address)
+            break;
+    }
+    ASSERT_TRUE(pointer_cell_address.has_value());
+    ASSERT_TRUE(context.image().find_memory_region(*pointer_cell_address, sizeof(Address)));
+    ASSERT_TRUE(context.image().is_executable(*code_target));
+    ASSERT_FALSE(context.instructions().contains(*code_target));
 
     auto& options = context.options();
     options = {};
@@ -117,7 +137,7 @@ TEST(AnalyzerPipelineTest, DisassemblesExecutableTargetReachedFromDataReference)
     options.scalar_operand_references = false;
     options.stack = false;
     options.non_returning_functions = false;
-    ASSERT_TRUE(context.add_pointer_data(pointer_cell, sizeof(Address), code_target));
+    ASSERT_TRUE(context.add_pointer_data(*pointer_cell_address, sizeof(Address), *code_target));
 
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
@@ -128,13 +148,12 @@ TEST(AnalyzerPipelineTest, DisassemblesExecutableTargetReachedFromDataReference)
 
     ASSERT_TRUE(result.completed)
         << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
-    EXPECT_TRUE(context.instructions().contains(code_target))
+    EXPECT_TRUE(context.instructions().contains(*code_target))
         << "Ghidra DataOperandReferenceAnalyzer decodes this valid pointer target as Listing code";
-    EXPECT_TRUE(std::ranges::any_of(context.references(), [](const Reference& reference) {
-        return reference.source == 0x140002090ULL && reference.target == 0x14000C328ULL &&
-               reference.kind == ReferenceKind::data;
-    })) << "The reprocessed code callback lets the x86 LEA analyzer retain Ghidra's outgoing DATA relation";
-    EXPECT_EQ(context.function_at(code_target), nullptr)
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == *code_target && reference.kind == ReferenceKind::data;
+    })) << "The reprocessed code callback lets the x86 LEA analyzer retain its outgoing DATA relation";
+    EXPECT_EQ(context.function_at(*code_target), nullptr)
         << "Data Reference's createFunctions() override must not promote data pointers to functions";
 }
 

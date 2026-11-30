@@ -1,9 +1,9 @@
-# Type `FH4::TryBlockMap4`
+# Type `FH4::TryBlockMap4_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.da6e8ae0c52453985844b2eb43e99201d8ffa44430456eb3bc2c8c07c4178a12`
-- **Name:** `FH4::TryBlockMap4`
+- **Name:** `FH4::TryBlockMap4_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -31,7 +31,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct TryBlockMap4;
+struct TryBlockMap4_;
 struct TryBlockMapEntry4;
 } // namespace FH4
 
@@ -44,7 +44,7 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_3ec054ccf270360e
 #define RECODE_TYPE_DECL_3ec054ccf270360e
 #pragma pack(push, 1)
-struct alignas(8) TryBlockMap4 {
+struct alignas(8) TryBlockMap4_ {
     uint4 _numTryBlocks; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_buffer; // offset 8 | No comment
@@ -53,12 +53,12 @@ struct alignas(8) TryBlockMap4 {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(TryBlockMap4) == 40, "ReCode type size mismatch: TryBlockMap4");
-static_assert(alignof(TryBlockMap4) == 8, "ReCode type alignment mismatch: TryBlockMap4");
-static_assert(offsetof(TryBlockMap4, _numTryBlocks) == 0, "ReCode field offset mismatch: _numTryBlocks");
-static_assert(offsetof(TryBlockMap4, _buffer) == 8, "ReCode field offset mismatch: _buffer");
-static_assert(offsetof(TryBlockMap4, _bufferStart) == 16, "ReCode field offset mismatch: _bufferStart");
-static_assert(offsetof(TryBlockMap4, _tryBlock) == 24, "ReCode field offset mismatch: _tryBlock");
+static_assert(sizeof(TryBlockMap4_) == 40, "ReCode type size mismatch: TryBlockMap4_");
+static_assert(alignof(TryBlockMap4_) == 8, "ReCode type alignment mismatch: TryBlockMap4_");
+static_assert(offsetof(TryBlockMap4_, _numTryBlocks) == 0, "ReCode field offset mismatch: _numTryBlocks");
+static_assert(offsetof(TryBlockMap4_, _buffer) == 8, "ReCode field offset mismatch: _buffer");
+static_assert(offsetof(TryBlockMap4_, _bufferStart) == 16, "ReCode field offset mismatch: _bufferStart");
+static_assert(offsetof(TryBlockMap4_, _tryBlock) == 24, "ReCode field offset mismatch: _tryBlock");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

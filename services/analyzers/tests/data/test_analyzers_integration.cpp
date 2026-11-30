@@ -34,6 +34,31 @@
 #pragma section(".rdata$media", read)
 #pragma section(".rdata$engine", read)
 
+#if defined(RECODE_EXCEPTION_FIXTURE_ONLY)
+/// Throws negative values to exercise native unwind and exception metadata for analyzer coverage.
+__declspec(dllexport) __declspec(noinline) int exception_throwing_fixture(int value) {
+    if (value < 0)
+        throw value;
+    return value;
+}
+
+/// Calls the throwing fixture path and catches both a typed value and an unknown exception type.
+extern "C" __declspec(dllexport) __declspec(noinline) int exception_handling_fixture(int value) {
+    try {
+        return exception_throwing_fixture(value);
+    } catch (int exception_value) {
+        return exception_value;
+    } catch (...) {
+        return 0;
+    }
+}
+#else
+
+/// Exposes the separately compiled exception handler to the primary fixture entry point.
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
+extern "C" int exception_handling_fixture(int value);
+#endif
+
 extern "C" __declspec(dllimport) int __stdcall LoadStringW(void* instance, unsigned int identifier, wchar_t* buffer,
                                                            int buffer_length);
 extern "C" __declspec(dllimport) void __stdcall OutputDebugStringA(const char* message);
@@ -822,6 +847,10 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     for (unsigned int index = 0; index < 4U; ++index) {
         engine_state ^= invoke_callback(index, engine_state);
     }
+#if defined(RECODE_SNAPSHOT_UNIVERSALITY_FIXTURE)
+    // Keep both exception functions reachable in the primary universal PE and pass the state from prior fixture paths.
+    engine_state ^= static_cast<unsigned int>(exception_handling_fixture(static_cast<int>(engine_state)));
+#endif
     // Keep the full-width ABI fixture reachable in the TTD recording without affecting its arguments.
     engine_state ^= snapshot_eight_argument_caller(1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U);
     // Record both sides of snapshot_damage's null guard so the standalone replacement must preserve the branch and
@@ -880,3 +909,4 @@ snapshot_eight_argument_caller(unsigned int first, unsigned int second, unsigned
                                unsigned int fifth, unsigned int sixth, unsigned int seventh, unsigned int eighth) {
     return snapshot_eight_argument_callee(first, second, third, fourth, fifth, sixth, seventh, eighth) + 1U;
 }
+#endif // RECODE_EXCEPTION_FIXTURE_ONLY

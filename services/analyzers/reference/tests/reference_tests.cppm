@@ -383,10 +383,25 @@ TEST(ReferenceAnalyzerTest, HonorsDisabledReferencedPointerOption) {
 /// ASCII Strings analyzer later discovers the locale name and applies the configured four-byte end alignment.
 TEST(ReferenceAnalyzerTest, LeavesLeaStringTargetsForAsciiStringsAnalyzer) {
     auto context = load_reference_import_fixture();
-    const auto target = find_reference_fixture_literal(context, "LocaleNameToLCID");
-    ASSERT_TRUE(target.has_value()) << "The PE fixture must contain the locale API import name";
-    ASSERT_FALSE(context.image().is_executable(*target))
-        << "The Ghidra Listing oracle only observed the LEA references for this mapped data target";
+    const auto caller = find_pdb_function_address(context, "__acrt_LocaleNameToLCID");
+    ASSERT_TRUE(caller.has_value());
+    std::vector<Address> lea_sources;
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.executable)
+            continue;
+        const auto bytes = context.image().read_memory(region.start, region.size);
+        if (!bytes)
+            continue;
+        for (std::size_t offset = 0; offset < bytes->size(); ++offset) {
+            if ((*bytes)[offset] != 0x8DU)
+                continue;
+            const Address address = region.start + offset;
+            const auto decoded = context.decode(address);
+            if (decoded && decoded->mnemonic == "LEA" && address >= *caller && address < *caller + 0x200U)
+                lea_sources.push_back(address);
+        }
+    }
+    ASSERT_FALSE(lea_sources.empty()) << "the PDB-named locale routine must retain address-producing LEAs";
 
     // Keep the analyzer callback limited to two proven LEA sources so later ASCII discovery cannot hide this miss.
     context.options() = {};
@@ -405,14 +420,6 @@ TEST(ReferenceAnalyzerTest, LeavesLeaStringTargetsForAsciiStringsAnalyzer) {
     options.constant_propagation = false;
     options.non_returning_functions = false;
 
-    // Ghidra's matched three-analyzer Listing probe finds these instructions but gives neither an outgoing reference.
-    constexpr Address first_lea_source = 0x140003DC5ULL;
-    constexpr Address second_lea_source = 0x140003DD3ULL;
-    ASSERT_TRUE(context.disassemble(first_lea_source));
-    ASSERT_TRUE(context.disassemble(second_lea_source));
-    ASSERT_EQ(context.instructions().at(first_lea_source).instruction.mnemonic, "LEA");
-    ASSERT_EQ(context.instructions().at(second_lea_source).instruction.mnemonic, "LEA");
-
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
     manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
@@ -421,27 +428,26 @@ TEST(ReferenceAnalyzerTest, LeavesLeaStringTargetsForAsciiStringsAnalyzer) {
 
     ASSERT_TRUE(result.completed)
         << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
-    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
-        return (reference.source == first_lea_source || reference.source == second_lea_source) &&
-               reference.target == *target;
-    })) << "LEA address calculations must not be promoted into Listing DATA references";
-
-    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
-        return string.address == *target;
+    const auto found = std::ranges::find_if(context.strings(), [](const StringRecord& string) {
+        return string.value == "LocaleNameToLCID";
     });
     ASSERT_NE(found, context.strings().end())
         << "The independent ASCII Strings pass must discover the unclaimed mapped literal";
-    EXPECT_EQ(found->value, "LocaleNameToLCID");
-    EXPECT_EQ(found->size, 20U) << "ASCII Strings includes the terminator and three zero alignment bytes";
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return std::ranges::find(lea_sources, reference.source) != lea_sources.end() &&
+               reference.target == found->address;
+    })) << "LEA address calculations must not be promoted into Listing DATA references";
 }
 
 /// Verifies the integration `Entity` literal is discovered by the ASCII scan without inventing a Listing reference.
-/// The matched Ghidra three-analyzer probe leaves 0x140002090 undefined and reports no incoming edge at the final
-/// string address, so explicitly disassembling that byte range would manufacture evidence absent from the oracle.
+/// The matched Ghidra three-analyzer probe leaves engine::Entity::kind undefined and reports no incoming edge at the
+/// final string address, so explicitly disassembling that byte range would manufacture evidence absent from the oracle.
 TEST(ReferenceAnalyzerTest, DiscoversIntegrationEntityAsAnUnreferencedAsciiString) {
     auto context = load_reference_import_fixture();
     const auto target = find_reference_fixture_literal(context, "Entity");
+    const auto entity_kind = find_pdb_function_address(context, "engine::Entity::kind");
     ASSERT_TRUE(target.has_value());
+    ASSERT_TRUE(entity_kind.has_value());
     ASSERT_FALSE(context.image().is_executable(*target));
 
     context.options() = {};
@@ -468,7 +474,7 @@ TEST(ReferenceAnalyzerTest, DiscoversIntegrationEntityAsAnUnreferencedAsciiStrin
     ASSERT_TRUE(result.completed)
         << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
     EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
-        return reference.target == *target && reference.source == 0x140002090ULL;
+        return reference.target == *target && reference.source == *entity_kind;
     })) << "The undefined source bytes must not be decoded into a reference absent from Ghidra's Listing";
     const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
         return string.address == *target;

@@ -20,7 +20,7 @@
       "typeId": "type.uint4",
       "value": {
         "kind": "bytes",
-        "hex": "b9010000"
+        "hex": "99000000"
       }
     }
   ],
@@ -44,7 +44,7 @@
         "typeId": "type.uint4",
         "value": {
           "kind": "bytes",
-          "hex": "1ca4a500"
+          "hex": "3ca5a500"
         }
       }
     ],
@@ -52,5 +52,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-c123857434c1d509.schema.json"
+  "schemaPath": "schemas/example_callback_mask.schema.json"
 }

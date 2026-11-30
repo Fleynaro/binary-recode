@@ -1,0 +1,674 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "FUN_14000D790",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "4088716bc4d15e18",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [],
+  "layout": {
+    "objects": [
+      {
+        "id": "target.memory.0",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.1",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.10",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.11",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.12",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.13",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.14",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.15",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.16",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.2",
+        "byteSize": 4,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.3",
+        "byteSize": 4,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.4",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.5",
+        "byteSize": 4,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.6",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.7",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.8",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      },
+      {
+        "id": "target.memory.9",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.1",
+        "objectId": "target.memory.1",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.10",
+        "objectId": "target.memory.10",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.11",
+        "objectId": "target.memory.11",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.12",
+        "objectId": "target.memory.12",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.13",
+        "objectId": "target.memory.13",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.14",
+        "objectId": "target.memory.14",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.15",
+        "objectId": "target.memory.15",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.16",
+        "objectId": "target.memory.16",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.2",
+        "objectId": "target.memory.2",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.3",
+        "objectId": "target.memory.3",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.4",
+        "objectId": "target.memory.4",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.5",
+        "objectId": "target.memory.5",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.6",
+        "objectId": "target.memory.6",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.7",
+        "objectId": "target.memory.7",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.8",
+        "objectId": "target.memory.8",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.target.memory.9",
+        "objectId": "target.memory.9",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.0",
+        "objectId": "target.memory.0",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.1",
+        "objectId": "target.memory.1",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.10",
+        "objectId": "target.memory.10",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.11",
+        "objectId": "target.memory.11",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.12",
+        "objectId": "target.memory.12",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.13",
+        "objectId": "target.memory.13",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.14",
+        "objectId": "target.memory.14",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.15",
+        "objectId": "target.memory.15",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.16",
+        "objectId": "target.memory.16",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.2",
+        "objectId": "target.memory.2",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.3",
+        "objectId": "target.memory.3",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.4",
+        "objectId": "target.memory.4",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.5",
+        "objectId": "target.memory.5",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.6",
+        "objectId": "target.memory.6",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.7",
+        "objectId": "target.memory.7",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.8",
+        "objectId": "target.memory.8",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.9",
+        "objectId": "target.memory.9",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "target.memory.0.cell.0",
+        "objectId": "target.memory.0",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.1.cell.0",
+        "objectId": "target.memory.1",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.10.cell.0",
+        "objectId": "target.memory.10",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.11.cell.0",
+        "objectId": "target.memory.11",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.12.cell.0",
+        "objectId": "target.memory.12",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.13.cell.0",
+        "objectId": "target.memory.13",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.14.cell.0",
+        "objectId": "target.memory.14",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.15.cell.0",
+        "objectId": "target.memory.15",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.16.cell.0",
+        "objectId": "target.memory.16",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.2.cell.0",
+        "objectId": "target.memory.2",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.3.cell.0",
+        "objectId": "target.memory.3",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.4.cell.0",
+        "objectId": "target.memory.4",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.5.cell.0",
+        "objectId": "target.memory.5",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.6.cell.0",
+        "objectId": "target.memory.6",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.7.cell.0",
+        "objectId": "target.memory.7",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.8.cell.0",
+        "objectId": "target.memory.8",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "target.memory.9.cell.0",
+        "objectId": "target.memory.9",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "target.memory.0.cell.0",
+      "target.memory.1.cell.0",
+      "target.memory.10.cell.0",
+      "target.memory.11.cell.0",
+      "target.memory.12.cell.0",
+      "target.memory.13.cell.0",
+      "target.memory.14.cell.0",
+      "target.memory.15.cell.0",
+      "target.memory.16.cell.0",
+      "target.memory.2.cell.0",
+      "target.memory.3.cell.0",
+      "target.memory.4.cell.0",
+      "target.memory.5.cell.0",
+      "target.memory.6.cell.0",
+      "target.memory.7.cell.0",
+      "target.memory.8.cell.0",
+      "target.memory.9.cell.0"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "target.memory.0.cell.0",
+      "hex": "6bf25c1d69c50000"
+    },
+    {
+      "cellId": "target.memory.1.cell.0",
+      "hex": "cd5d20d266d4ffff"
+    },
+    {
+      "cellId": "target.memory.10.cell.0",
+      "hex": "606b3505fa7f0000"
+    },
+    {
+      "cellId": "target.memory.11.cell.0",
+      "hex": "10c83305fa7f0000"
+    },
+    {
+      "cellId": "target.memory.12.cell.0",
+      "hex": "90813205fa7f0000"
+    },
+    {
+      "cellId": "target.memory.13.cell.0",
+      "hex": "c0c03505fa7f0000"
+    },
+    {
+      "cellId": "target.memory.14.cell.0",
+      "hex": "00353405fa7f0000"
+    },
+    {
+      "cellId": "target.memory.15.cell.0",
+      "hex": "403e3205fa7f0000"
+    },
+    {
+      "cellId": "target.memory.16.cell.0",
+      "hex": "a0243405fa7f0000"
+    },
+    {
+      "cellId": "target.memory.2.cell.0",
+      "hex": "00000000"
+    },
+    {
+      "cellId": "target.memory.3.cell.0",
+      "hex": "00000000"
+    },
+    {
+      "cellId": "target.memory.4.cell.0",
+      "hex": "0000000000000000"
+    },
+    {
+      "cellId": "target.memory.5.cell.0",
+      "hex": "00000000"
+    },
+    {
+      "cellId": "target.memory.6.cell.0",
+      "hex": "0000000000000000"
+    },
+    {
+      "cellId": "target.memory.7.cell.0",
+      "hex": "0000000000000000"
+    },
+    {
+      "cellId": "target.memory.8.cell.0",
+      "hex": "0000000000000000"
+    },
+    {
+      "cellId": "target.memory.9.cell.0",
+      "hex": "0000000000000000"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [],
+    "values": [
+      {
+        "cellId": "target.memory.0.cell.0",
+        "hex": "6bf25c1d69c50000"
+      },
+      {
+        "cellId": "target.memory.1.cell.0",
+        "hex": "cd5d20d266d4ffff"
+      },
+      {
+        "cellId": "target.memory.10.cell.0",
+        "hex": "606b3505fa7f0000"
+      },
+      {
+        "cellId": "target.memory.11.cell.0",
+        "hex": "10c83305fa7f0000"
+      },
+      {
+        "cellId": "target.memory.12.cell.0",
+        "hex": "90813205fa7f0000"
+      },
+      {
+        "cellId": "target.memory.13.cell.0",
+        "hex": "c0c03505fa7f0000"
+      },
+      {
+        "cellId": "target.memory.14.cell.0",
+        "hex": "00353405fa7f0000"
+      },
+      {
+        "cellId": "target.memory.15.cell.0",
+        "hex": "403e3205fa7f0000"
+      },
+      {
+        "cellId": "target.memory.16.cell.0",
+        "hex": "a0243405fa7f0000"
+      },
+      {
+        "cellId": "target.memory.2.cell.0",
+        "hex": "00000000"
+      },
+      {
+        "cellId": "target.memory.3.cell.0",
+        "hex": "00000000"
+      },
+      {
+        "cellId": "target.memory.4.cell.0",
+        "hex": "0000000000000000"
+      },
+      {
+        "cellId": "target.memory.5.cell.0",
+        "hex": "00000000"
+      },
+      {
+        "cellId": "target.memory.6.cell.0",
+        "hex": "0000000000000000"
+      },
+      {
+        "cellId": "target.memory.7.cell.0",
+        "hex": "0000000000000000"
+      },
+      {
+        "cellId": "target.memory.8.cell.0",
+        "hex": "0000000000000000"
+      },
+      {
+        "cellId": "target.memory.9.cell.0",
+        "hex": "0000000000000000"
+      }
+    ],
+    "writeCells": [
+      "target.memory.0.cell.0",
+      "target.memory.1.cell.0",
+      "target.memory.10.cell.0",
+      "target.memory.11.cell.0",
+      "target.memory.12.cell.0",
+      "target.memory.13.cell.0",
+      "target.memory.14.cell.0",
+      "target.memory.15.cell.0",
+      "target.memory.16.cell.0",
+      "target.memory.2.cell.0",
+      "target.memory.3.cell.0",
+      "target.memory.4.cell.0",
+      "target.memory.5.cell.0",
+      "target.memory.6.cell.0",
+      "target.memory.7.cell.0",
+      "target.memory.8.cell.0",
+      "target.memory.9.cell.0"
+    ]
+  },
+  "completion": "normal_return",
+  "schemaPath": "schemas/native_report___security_check_cookie.schema.json"
+}

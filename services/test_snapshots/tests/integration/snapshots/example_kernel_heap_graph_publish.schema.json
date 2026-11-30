@@ -94,13 +94,13 @@
       ]
     },
     {
-      "id": "callee.49176.enter",
+      "id": "callee.57368.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
       "objects": [],
       "bindings": [
         {
-          "id": "callee.49176.arg.0",
+          "id": "callee.57368.arg.0",
           "role": "argument",
           "typeId": "undefined4",
           "width": 4,
@@ -113,7 +113,7 @@
           "argumentIndex": 0
         },
         {
-          "id": "callee.49176.arg.1",
+          "id": "callee.57368.arg.1",
           "role": "argument",
           "typeId": "undefined8",
           "width": 8,
@@ -129,13 +129,13 @@
       "cells": []
     },
     {
-      "id": "callee.49176.leave",
+      "id": "callee.57368.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
       "objects": [],
       "bindings": [
         {
-          "id": "callee.49176.result",
+          "id": "callee.57368.result",
           "role": "result",
           "typeId": "undefined8",
           "width": 8,
@@ -200,7 +200,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 49176
+              "relativeAddress": 105144
             },
             "steps": []
           },
@@ -217,7 +217,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 96936
+              "relativeAddress": 57368
             },
             "steps": []
           },
@@ -358,7 +358,7 @@
         "module": "test_analyzers_integration.exe",
         "relativeAddress": 5476
       },
-      "calleeKey": "callee.49176",
+      "calleeKey": "callee.57368",
       "mode": "mock",
       "postCallSchemaId": "target.call.14.after_call"
     },
@@ -372,20 +372,20 @@
         "module": "test_analyzers_integration.exe",
         "relativeAddress": 5493
       },
-      "calleeKey": "callee.49176",
+      "calleeKey": "callee.57368",
       "mode": "mock",
       "postCallSchemaId": "target.call.31.after_call"
     }
   ],
   "callees": [
     {
-      "key": "callee.49176",
+      "key": "callee.57368",
       "identity": {
         "module": "KERNEL32.dll",
         "symbol": "KERNEL32.dll!LocalAlloc"
       },
-      "enterSchemaId": "callee.49176.enter",
-      "leaveSchemaId": "callee.49176.leave"
+      "enterSchemaId": "callee.57368.enter",
+      "leaveSchemaId": "callee.57368.leave"
     }
   ],
   "returnSites": [

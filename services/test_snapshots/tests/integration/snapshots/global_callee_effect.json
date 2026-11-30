@@ -168,5 +168,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-6d83950ae4e217b2.schema.json"
+  "schemaPath": "schemas/global_callee_effect.schema.json"
 }

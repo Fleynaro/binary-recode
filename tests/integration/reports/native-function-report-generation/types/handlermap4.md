@@ -1,9 +1,9 @@
-# Type `FH4::HandlerMap4`
+# Type `FH4::HandlerMap4_`
 
 ## Type information
 
 - **Identity:** `type.pdb.named.ca248e345b6877fd942c842d3286c8efa6e28cecbabf91816bb0b6ad6c969387`
-- **Name:** `FH4::HandlerMap4`
+- **Name:** `FH4::HandlerMap4_`
 - **Namespace:** `FH4`
 - **Kind:** `structure`
 - **Path:** `PDB`
@@ -33,7 +33,7 @@
 #include <cstdint>
 // Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.
 namespace FH4 {
-struct HandlerMap4;
+struct HandlerMap4_;
 struct HandlerType4;
 } // namespace FH4
 
@@ -46,7 +46,7 @@ namespace FH4 {
 #ifndef RECODE_TYPE_DECL_9463e87a7976e1df
 #define RECODE_TYPE_DECL_9463e87a7976e1df
 #pragma pack(push, 1)
-struct alignas(8) HandlerMap4 {
+struct alignas(8) HandlerMap4_ {
     uint4 _numHandlers; // offset 0 | No comment
     ::std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     uint1 *_buffer; // offset 8 | No comment
@@ -58,14 +58,14 @@ struct alignas(8) HandlerMap4 {
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
-static_assert(sizeof(HandlerMap4) == 80, "ReCode type size mismatch: HandlerMap4");
-static_assert(alignof(HandlerMap4) == 8, "ReCode type alignment mismatch: HandlerMap4");
-static_assert(offsetof(HandlerMap4, _numHandlers) == 0, "ReCode field offset mismatch: _numHandlers");
-static_assert(offsetof(HandlerMap4, _buffer) == 8, "ReCode field offset mismatch: _buffer");
-static_assert(offsetof(HandlerMap4, _bufferStart) == 16, "ReCode field offset mismatch: _bufferStart");
-static_assert(offsetof(HandlerMap4, _handler) == 24, "ReCode field offset mismatch: _handler");
-static_assert(offsetof(HandlerMap4, _imageBase) == 64, "ReCode field offset mismatch: _imageBase");
-static_assert(offsetof(HandlerMap4, _functionStart) == 72, "ReCode field offset mismatch: _functionStart");
+static_assert(sizeof(HandlerMap4_) == 80, "ReCode type size mismatch: HandlerMap4_");
+static_assert(alignof(HandlerMap4_) == 8, "ReCode type alignment mismatch: HandlerMap4_");
+static_assert(offsetof(HandlerMap4_, _numHandlers) == 0, "ReCode field offset mismatch: _numHandlers");
+static_assert(offsetof(HandlerMap4_, _buffer) == 8, "ReCode field offset mismatch: _buffer");
+static_assert(offsetof(HandlerMap4_, _bufferStart) == 16, "ReCode field offset mismatch: _bufferStart");
+static_assert(offsetof(HandlerMap4_, _handler) == 24, "ReCode field offset mismatch: _handler");
+static_assert(offsetof(HandlerMap4_, _imageBase) == 64, "ReCode field offset mismatch: _imageBase");
+static_assert(offsetof(HandlerMap4_, _functionStart) == 72, "ReCode field offset mismatch: _functionStart");
 #endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
 // </recode-type>
 

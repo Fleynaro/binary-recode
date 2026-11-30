@@ -102,15 +102,15 @@
   "base": [
     {
       "cellId": "target.memory.0.cell.0",
-      "hex": "18702ed0f77f0000"
+      "hex": "18904215f77f0000"
     },
     {
       "cellId": "target.memory.0.cell.1",
-      "hex": "08702ed0"
+      "hex": "08904215"
     },
     {
       "cellId": "target.memory.1.cell.0",
-      "hex": "08702ed0f77f0000"
+      "hex": "08904215f77f0000"
     },
     {
       "cellId": "target.memory.1.cell.1",
@@ -124,12 +124,12 @@
       {
         "cellId": "target.memory.0.cell.1",
         "offset": 0,
-        "hex": "18702ed0"
+        "hex": "18904215"
       },
       {
         "cellId": "target.memory.1.cell.0",
         "offset": 0,
-        "hex": "18702ed0f77f0000"
+        "hex": "18904215f77f0000"
       }
     ],
     "referenceChanges": []
@@ -148,15 +148,15 @@
     "values": [
       {
         "cellId": "target.memory.0.cell.0",
-        "hex": "18702ed0f77f0000"
+        "hex": "18904215f77f0000"
       },
       {
         "cellId": "target.memory.0.cell.1",
-        "hex": "18702ed0"
+        "hex": "18904215"
       },
       {
         "cellId": "target.memory.1.cell.0",
-        "hex": "18702ed0f77f0000"
+        "hex": "18904215f77f0000"
       },
       {
         "cellId": "target.memory.1.cell.1",
@@ -171,5 +171,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-b7b5b954aacf68ce.schema.json"
+  "schemaPath": "schemas/example_pointer_retarget.schema.json"
 }

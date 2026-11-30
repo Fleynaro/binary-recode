@@ -110,5 +110,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-98173a36553ca61a.schema.json"
+  "schemaPath": "schemas/damage_mutation_branch.schema.json"
 }

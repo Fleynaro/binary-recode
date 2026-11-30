@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "FUN_1400015C0",
   "schemaId": "target.enter",
-  "schemaFingerprint": "3e17c21fc9e6aa89",
+  "schemaFingerprint": "451626e2ce3bcb3f",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -26,7 +26,7 @@
     {
       "ordinal": 0,
       "siteKey": "call.0",
-      "calleeKey": "callee.49168",
+      "calleeKey": "callee.57360",
       "callerDelta": {
         "byteChanges": [],
         "referenceChanges": []
@@ -39,11 +39,11 @@
       "calleeLeave": {
         "bindings": [
           {
-            "id": "callee.49168.result",
+            "id": "callee.57360.result",
             "typeId": "undefined4",
             "value": {
               "kind": "bytes",
-              "hex": "e8320100"
+              "hex": "749b0000"
             }
           }
         ],
@@ -68,7 +68,7 @@
         "typeId": "type.uint4",
         "value": {
           "kind": "bytes",
-          "hex": "e8320100"
+          "hex": "749b0000"
         }
       }
     ],
@@ -76,5 +76,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-cb4cb40b9dc637a6.schema.json"
+  "schemaPath": "schemas/example_kernel_api_tail.schema.json"
 }

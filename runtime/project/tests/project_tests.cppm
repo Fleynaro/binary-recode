@@ -1135,7 +1135,13 @@ TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
                (!data.display.empty() || !data.value.empty());
     })) << "Analyzer-created pointer/media data must be available through the bounded address query";
 
-    const core::Address string_address{core::AddressSpaceId{"ram"}, 0x14000C290U};
+    // The fixture is rebuilt with the active compiler, so a fixed PE VA is not a stable identity for this PDB global.
+    // Select one typed PDB root from the bounded event-derived address set collected above.
+    const auto typed_string_root = std::ranges::find_if(*generic_data_roots, [](const core::DataObject& data) {
+        return data.provenance == "legacy-analysis:13:PDB Universal" && data.type_state == core::FactState::present;
+    });
+    ASSERT_NE(typed_string_root, generic_data_roots->end()) << "PDB's declared global array is a typed data root";
+    const auto string_address = typed_string_root->range.start;
     const std::array<core::Address, 2> repeated_string_addresses{string_address, string_address};
     const auto typed_string_roots = facade->query()->data_objects_starting_at(repeated_string_addresses);
     ASSERT_TRUE(typed_string_roots) << (typed_string_roots ? "" : typed_string_roots.error().message);

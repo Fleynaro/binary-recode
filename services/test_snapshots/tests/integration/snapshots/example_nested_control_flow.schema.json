@@ -92,7 +92,7 @@
             "root": {
               "kind": "module_symbol",
               "module": "test_analyzers_integration.exe",
-              "relativeAddress": 80384
+              "relativeAddress": 88832
             },
             "steps": []
           },

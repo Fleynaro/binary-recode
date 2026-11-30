@@ -546,17 +546,22 @@ TEST(ConstantPropagationAnalyzer, ResolvesGuardCheckIndirectCallWithoutReference
     context.options().constant_propagation = true;
     context.options().seed_provider_functions = false;
 
-    constexpr Address caller_entry = 0x140002B20U;
-    constexpr Address indirect_call = 0x140002B2BU;
-    constexpr Address expected_target = 0x140005040U;
+    const auto caller = find_pdb_function_address(context, "_guard_check_icall");
+    const auto target = find_pdb_function_address(context, "_guard_check_icall_nop");
+    ASSERT_TRUE(caller.has_value());
+    ASSERT_TRUE(target.has_value());
+    const Address caller_entry = *caller;
+    const Address expected_target = *target;
     ASSERT_GT(context.disassemble_flow(caller_entry), 0U)
         << "The integration image contains Ghidra's CALL RAX path and must decode it before CP runs";
     ASSERT_TRUE(context.create_function(caller_entry));
-    ASSERT_TRUE(std::any_of(context.instructions().at(indirect_call).instruction.pcode.begin(),
-                            context.instructions().at(indirect_call).instruction.pcode.end(),
-                            [](const sleigh_runtime::PcodeOp& operation) {
-                                return operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
-                            })) << "The test address must retain Ghidra's CALLIND p-code semantics";
+    const auto indirect_call = std::ranges::find_if(context.instructions(), [](const auto& item) {
+        return std::ranges::any_of(item.second.instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+            return operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+        });
+    });
+    ASSERT_NE(indirect_call, context.instructions().end()) << "The named function must contain a CALLIND";
+    const Address call_source = indirect_call->first;
 
     std::vector<AnalyzerWorkProgressSnapshot> work_checkpoints;
     context.set_analyzer_work_progress_handler(
@@ -571,7 +576,7 @@ TEST(ConstantPropagationAnalyzer, ResolvesGuardCheckIndirectCallWithoutReference
     EXPECT_EQ(work_checkpoints.back().total, 1U);
     EXPECT_NE(work_checkpoints.back().phase.find("flow_targets=1"), std::string::npos);
     EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
-        return reference.source == indirect_call && reference.target == expected_target &&
+        return reference.source == call_source && reference.target == expected_target &&
                reference.kind == ReferenceKind::computed_call && reference.analysis_source;
     })) << "The initialized guard-check pointer should resolve to Ghidra's computed-call destination";
     EXPECT_TRUE(context.instructions().contains(expected_target))
@@ -590,11 +595,21 @@ TEST(ConstantPropagationAnalyzer, DoesNotRequeueSubroutineReferencesFromLateComp
     context.options().subroutine_references = true;
     context.options().seed_provider_functions = false;
 
-    constexpr Address caller_entry = 0x140002B20U;
-    constexpr Address call_source = 0x140002B2BU;
-    constexpr Address expected_target = 0x140005040U;
+    const auto caller = find_pdb_function_address(context, "_guard_check_icall");
+    const auto target = find_pdb_function_address(context, "_guard_check_icall_nop");
+    ASSERT_TRUE(caller.has_value());
+    ASSERT_TRUE(target.has_value());
+    const Address caller_entry = *caller;
+    const Address expected_target = *target;
     ASSERT_GT(context.disassemble_flow(caller_entry), 0U);
     ASSERT_TRUE(context.create_function(caller_entry));
+    const auto indirect_call = std::ranges::find_if(context.instructions(), [](const auto& item) {
+        return std::ranges::any_of(item.second.instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+            return operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+        });
+    });
+    ASSERT_NE(indirect_call, context.instructions().end()) << "The named function must contain a CALLIND";
+    const Address call_source = indirect_call->first;
     const Function* target_function_before_initial_code_event = context.function_at(expected_target);
 
     SubroutineReferencesAnalyzer subroutine_references;
@@ -643,7 +658,7 @@ TEST(ConstantPropagationAnalyzer, DoesNotRequeueSubroutineReferencesFromLateComp
     ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
         return reference.source == call_source && reference.target == expected_target &&
                reference.kind == ReferenceKind::computed_call;
-    })) << "Ghidra's oracle contains a call from CALLIND to _guard_check_icall at 0x140005040";
+    })) << "Ghidra's oracle contains a call from CALLIND to _guard_check_icall_nop";
     EXPECT_FALSE(std::any_of(scheduled_subroutine_events.begin(), scheduled_subroutine_events.end(),
                             [&](const AnalysisEvent& event) {
                                 return event.kind == EventKind::reference_added &&

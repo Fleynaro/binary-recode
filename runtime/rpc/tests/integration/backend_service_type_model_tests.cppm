@@ -524,6 +524,19 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
         content << file.rdbuf();
         return content.str();
     };
+    /// Waits for the published file contents as well as task completion; task status can precede filesystem visibility.
+    const auto wait_for_header_contents = [&](std::string_view expected) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        std::string latest;
+        do {
+            latest = read_header();
+            if (latest.find(expected) != std::string::npos)
+                return latest;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("Generated bit-field header did not publish expected text '" + std::string{expected} +
+                                 "': " + latest);
+    };
     const auto initial_header = read_header();
     EXPECT_NE(initial_header.find("uint32_t ready : 1;"), std::string::npos) << initial_header;
     EXPECT_NE(initial_header.find("uint32_t mode : 3;"), std::string::npos) << initial_header;
@@ -602,7 +615,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitSize").integer(), 5);
     // type/update queues publication for its generated header without a follow-up refresh request.
     wait_for_type_header(type_update_requested_unix_ms);
-    const auto edited_header = read_header();
+    const auto edited_header = wait_for_header_contents("uint32_t mode : 5;");
     EXPECT_NE(edited_header.find("uint32_t mode : 5;"), std::string::npos) << edited_header;
     EXPECT_NE(edited_header.find("bit offset 4 | Mode bits"), std::string::npos) << edited_header;
 

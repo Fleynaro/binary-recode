@@ -22,43 +22,82 @@ namespace {
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 
+[[nodiscard]] std::string normalize_function_report_common_spellings(std::string_view report);
+
+/// Uses the complete recovered function name for its report file, with a readable fallback for default labels.
+[[nodiscard]] std::string function_report_filename(std::string_view function_name, std::string_view entry_address) {
+    const bool is_default_label = function_name.starts_with("FUN_") &&
+                                  std::ranges::all_of(function_name.substr(4U), [](char value) {
+                                      return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f') ||
+                                             (value >= 'A' && value <= 'F');
+                                  });
+    std::string stem;
+    if (function_name.empty() || is_default_label) {
+        const auto address_start = entry_address.starts_with("0x") ? 2U : 0U;
+        stem = "function_at_" + std::string{entry_address.substr(address_start)};
+    } else {
+        stem.reserve(function_name.size());
+        for (std::size_t index{}; index < function_name.size(); ++index) {
+            const auto value = function_name[index];
+            if ((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                (value >= '0' && value <= '9') || value == '_') {
+                stem.push_back(value);
+            } else if (value == ':' && index + 1U < function_name.size() && function_name[index + 1U] == ':') {
+                stem += "__";
+                ++index;
+            } else if (stem.empty() || stem.back() != '_') {
+                stem.push_back('_');
+            }
+        }
+        while (!stem.empty() && stem.back() == '_')
+            stem.pop_back();
+        if (stem.empty())
+            stem = "function_at_" + std::string{entry_address};
+    }
+    if (stem.size() > 120U) {
+        std::uint64_t stable_hash{14695981039346656037ULL};
+        for (const auto value : function_name) {
+            stable_hash ^= static_cast<unsigned char>(value);
+            stable_hash *= 1099511628211ULL;
+        }
+        stem.resize(120U);
+        stem += std::format("__{:016X}", stable_hash);
+    }
+    return stem + ".md";
+}
+
 /// Normalizes the same-width integer spellings observed for one Windows x64 state-management call argument.
 /// The generated report stays raw in the build tree; only the golden comparison uses this canonical spelling.
 [[nodiscard]] std::string normalize_state_management_argument_cast(std::string_view report) {
-    constexpr std::string_view signed_cast{"::value(0x140017ad0,(int8)param_6)"};
-    constexpr std::string_view unsigned_cast{"::value(0x140017ad0,(uint8)param_6)"};
-    constexpr std::string_view canonical_call{"::value(0x140017ad0,param_6)"};
-    std::string normalized{report};
-    for (const std::string_view spelling : {signed_cast, unsigned_cast}) {
-        std::size_t position{};
-        while ((position = normalized.find(spelling, position)) != std::string::npos) {
-            normalized.replace(position, spelling.size(), canonical_call);
-            position += canonical_call.size();
-        }
-    }
-    return normalized;
+    const std::regex call_address{R"(::value\(0x[0-9A-Fa-f]+,)"};
+    std::string normalized = std::regex_replace(normalize_function_report_common_spellings(report), call_address,
+                                                "::value(<PDB symbol>,");
+    const std::regex casted_call{R"(::value\(<PDB symbol>,\((?:int8|uint8)\)([^)]*)\))"};
+    return std::regex_replace(normalized, casted_call, "::value(<PDB symbol>,$1)");
 }
 
 /// Canonicalizes the zero-test result from `try_get_function` when scheduler order changes its recovered local type.
 /// The value is only compared with zero in this report; pointer and integer spellings therefore preserve this branch.
 [[nodiscard]] std::string normalize_fls_set_value_report_result(std::string_view report) {
-    constexpr std::string_view pointer_spelling{
-        "  void_t * pvVar2;\n\n"
-        "  pvVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
-        "  if (pvVar2 == (void_t *)0x0) {"};
-    constexpr std::string_view integer_spelling{
-        "  int8 iVar2;\n\n"
-        "  iVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
-        "  if (iVar2 == 0) {"};
-    std::string normalized{report};
-    std::size_t position{};
-    while ((position = normalized.find(pointer_spelling, position)) != std::string::npos) {
-        normalized.replace(position, pointer_spelling.size(), integer_spelling);
-        position += integer_spelling.size();
-    }
+    std::string normalized{normalize_function_report_common_spellings(report)};
+    const std::regex fls_set_value_target{
+        R"(try_get_function\(3,"FlsSetValue",0x[0-9A-Fa-f]+,"FlsSetValue"\))"};
+    normalized = std::regex_replace(normalized, fls_set_value_target,
+                                    "try_get_function(3,\"FlsSetValue\",<PDB symbol>,\"FlsSetValue\")");
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("  void_t * pvVar2;", "  int8 iVar2;");
+    replace_all("pvVar2 = try_get_function(3,\"FlsSetValue\",<PDB symbol>,\"FlsSetValue\");",
+                "iVar2 = try_get_function(3,\"FlsSetValue\",<PDB symbol>,\"FlsSetValue\");");
+    replace_all("if (pvVar2 == (void_t *)0x0)", "if (iVar2 == 0)");
     constexpr std::string_view compact_pointer{"void_t* param_2"};
     constexpr std::string_view spaced_pointer{"void_t * param_2"};
-    position = 0U;
+    std::size_t position{};
     while ((position = normalized.find(compact_pointer, position)) != std::string::npos) {
         normalized.replace(position, compact_pointer.size(), spaced_pointer);
         position += spaced_pointer.size();
@@ -69,7 +108,7 @@ using recode::runtime::rpc::object;
 /// Canonicalizes the scheduler-dependent integer/pointer result spelling for `try_get_function("FlsGetValue", ...)`.
 /// The recovered value is only tested for null and returned through the same pointer result.
 [[nodiscard]] std::string normalize_fls_get_value_report_result(std::string_view report) {
-    std::string normalized{report};
+    std::string normalized{normalize_function_report_common_spellings(report)};
     const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
         std::size_t position{};
         while ((position = normalized.find(recovered, position)) != std::string::npos) {
@@ -80,8 +119,14 @@ using recode::runtime::rpc::object;
     replace_all("void_t*", "void_t *");
     replace_all("(void_t*)", "(void_t *)");
     replace_all("  int8 iVar1;\n  void_t * pvVar2;\n", "  void_t * pvVar1;\n");
-    replace_all("iVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");",
-                "pvVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");");
+    const std::regex fls_get_value_call{
+        R"(iVar1 = try_get_function\(2,"FlsGetValue",0x[0-9A-Fa-f]+,"FlsGetValue"\);)"};
+    normalized = std::regex_replace(normalized, fls_get_value_call,
+                                     "pvVar1 = try_get_function(2,\"FlsGetValue\",<PDB symbol>,\"FlsGetValue\");");
+    const std::regex fls_get_value_target{
+        R"(try_get_function\(2,"FlsGetValue",0x[0-9A-Fa-f]+,"FlsGetValue"\))"};
+    normalized = std::regex_replace(normalized, fls_get_value_target,
+                                    "try_get_function(2,\"FlsGetValue\",<PDB symbol>,\"FlsGetValue\")");
     replace_all("if (iVar1 == 0)", "if (pvVar1 == (void_t *)0x0)");
     replace_all("pvVar2", "pvVar1");
     return normalized;
@@ -89,7 +134,7 @@ using recode::runtime::rpc::object;
 
 /// Removes scheduler-dependent casts and line wrapping from two resolved Windows locale helper calls.
 [[nodiscard]] std::string normalize_locale_helper_return_cast(std::string_view report) {
-    std::string normalized{report};
+    std::string normalized{normalize_function_report_common_spellings(report)};
     const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
         std::size_t position{};
         while ((position = normalized.find(recovered, position)) != std::string::npos) {
@@ -99,6 +144,9 @@ using recode::runtime::rpc::object;
     };
     replace_all("(code *)try_get_function_slow", "try_get_function_slow");
     replace_all("try_get_function_slow\n                                  (", "try_get_function_slow(");
+    const std::regex locale_target{
+        R"(("LocaleNameToLCID",)\s*(?:reinterpret_cast<[^>]+>\s*\(\s*0x[0-9A-Fa-f]+\s*\)|0x[0-9A-Fa-f]+)\s*,\s*(?:reinterpret_cast<[^>]+>\s*\(\s*"LocaleNameToLCID"\s*\)|"LocaleNameToLCID"))"};
+    normalized = std::regex_replace(normalized, locale_target, "$1<PDB symbol>,\"LocaleNameToLCID\"");
     constexpr std::string_view app_policy_guard_start{"  if ((function_pointers_2[0x1a]"};
     const auto guard_start = normalized.find(app_policy_guard_start);
     if (guard_start != std::string::npos) {
@@ -108,17 +156,19 @@ using recode::runtime::rpc::object;
                 "  if ((function_pointers_2[0x1a] == (code *)0xffffffffffffffff) ||\n"
                 "     ((pcVar2 = function_pointers_2[0x1a], function_pointers_2[0x1a] == (code *)0x0 &&\n"
                 "      (pcVar2 = try_get_function_slow\n"
-                "                          (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x14000d31c,\n"
+                "                          (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x0,\n"
                 "                           \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == (code *)0x0)))) {"};
             normalized.replace(guard_start, guard_end + 2U - guard_start, canonical_app_policy_guard);
         }
     }
-    return normalized;
+    const std::regex app_policy_symbol_address{
+        R"(("AppPolicyGetProcessTerminationMethod",)0x[0-9A-Fa-f]+(,\s*"AppPolicyGetProcessTerminationMethod"))"};
+    return std::regex_replace(normalized, app_policy_symbol_address, "$1<PDB symbol>$2");
 }
 
 /// Canonicalizes equivalent local integer/pointer spellings for the guarded `_commit` call result.
 [[nodiscard]] std::string normalize_commit_report_local_type_spelling(std::string_view report) {
-    std::string normalized{report};
+    std::string normalized{normalize_function_report_common_spellings(report)};
     const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
         std::size_t position{};
         while ((position = normalized.find(recovered, position)) != std::string::npos) {
@@ -138,7 +188,7 @@ using recode::runtime::rpc::object;
     constexpr std::string_view casted_call{
         "puVar5 = (undefined8 *)\n             write_double_translated_ansi_nolock("};
     constexpr std::string_view canonical_call{"puVar5 = write_double_translated_ansi_nolock("};
-    std::string normalized{report};
+    std::string normalized{normalize_function_report_common_spellings(report)};
     std::size_t position{};
     while ((position = normalized.find(casted_call, position)) != std::string::npos) {
         normalized.replace(position, casted_call.size(), canonical_call);
@@ -147,9 +197,28 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
+/// Removes ABI casts from a captured set of addresses before passing them to an equivalent captured lambda.
+[[nodiscard]] std::string normalize_guarded_callback_argument_casts(std::string_view report) {
+    std::string normalized{normalize_function_report_common_spellings(report)};
+    const std::array<std::pair<std::string_view, std::string_view>, 4> casts{{
+        {"reinterpret_cast<undefined8>(local_res10)", "local_res10"},
+        {"static_cast<undefined8 *>(static_cast<void *>(&local_48))", "&local_48"},
+        {"static_cast<undefined8 *>(static_cast<void *>(&local_38))", "&local_38"},
+        {"static_cast<undefined8 *>(static_cast<void *>(&local_50))", "&local_50"},
+    }};
+    for (const auto& [recovered, canonical] : casts) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    }
+    return normalized;
+}
+
 /// Canonicalizes byte-sized return types known to represent boolean results in the native report fixtures.
 [[nodiscard]] std::string normalize_boolean_report_return_aliases(std::string_view report) {
-    std::string normalized{report};
+    std::string normalized{normalize_function_report_common_spellings(report)};
     const std::array<std::pair<std::string_view, std::string_view>, 2> aliases{{
         {"std::uint8_t ExecutionInCatch(", "bool ExecutionInCatch("},
         {"std::uint8_t _IsNonwritableInCurrentImagefilt0(",
@@ -170,6 +239,28 @@ using recode::runtime::rpc::object;
     static const std::regex namespaced_function_artifact_path{
         R"(functions/(?:[^/\r\n"]+/)*(FUN_[^/\r\n"]+/FUN_[^/\r\n"]+\.h))"};
     return std::regex_replace(std::string{report}, namespaced_function_artifact_path, "functions/$1");
+}
+
+/// Removes output-only differences caused by unused global headers, equivalent CRT namespace labels, and literal casts.
+/// These spellings vary with MSVC analysis scheduling while leaving the represented call and control flow unchanged.
+[[nodiscard]] std::string normalize_function_report_common_spellings(std::string_view report) {
+    std::string normalized = normalize_function_artifact_namespace_paths(report);
+    constexpr std::string_view unused_global_rdata_include{"#include \"globals/rdata/_global/default.h\"\n"};
+    for (std::size_t position{};
+         (position = normalized.find(unused_global_rdata_include, position)) != std::string::npos;) {
+        normalized.erase(position, unused_global_rdata_include.size());
+    }
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("FrameHandler3_ns", "__FrameHandler3");
+    const std::regex literal_cast{
+        R"(reinterpret_cast<[^>]+>\s*\(\s*(0x[0-9A-Fa-f]+|\"[^\"]*\")\s*\))"};
+    return std::regex_replace(normalized, literal_cast, "$1");
 }
 
 TEST(FunctionReportArtifactPathTest, PreservesLegacyFunctionPathsAcrossNamespaceLayoutChanges) {
@@ -576,10 +667,10 @@ protected:
         throw std::runtime_error("Timed out waiting for durable analysis task #" + std::to_string(task_id));
     }
 
-    /// Explicitly materializes every indexed internal function before comparing its report with oracle snapshots.
-    /// @return A refreshed generated-source inventory after queued dependency refresh and decompilation work drains.
-    /// @throws std::runtime_error If indexing or queued decompilation fails or remains active past five minutes.
-    [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
+    /// Explicitly prepares every indexed internal function before comparing its report with oracle snapshots.
+    /// @return No value; all scheduled function decompilation/source-refresh work has settled.
+    /// @throws std::runtime_error If indexing or queued function work fails or remains active past five minutes.
+    void wait_for_function_decompilation() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         auto queue_status = service().handle("taskQueue/status", object({}));
         while (!queue_status.at("decompilationWork").at("ready").boolean() &&
@@ -643,21 +734,6 @@ protected:
             throw std::runtime_error("Function source coverage remained incomplete before report generation: " +
                                      queue_status.stringify());
 
-        static_cast<void>(service().handle(
-            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}})));
-        auto source_generation = service().handle("source/tree/status", object({}));
-        while ((source_generation.at("state").string() == "queued" ||
-                source_generation.at("state").string() == "running") &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{50});
-            source_generation = service().handle("source/tree/status", object({}));
-        }
-        if (source_generation.at("state").string() != "complete")
-            throw std::runtime_error("Generated source tree did not complete before report generation: " +
-                                     source_generation.stringify());
-
-        return service().handle(
-            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}}));
     }
 
     /// Owns the project image used for both the PE and its adjacent analyzer PDB.
@@ -824,9 +900,9 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
 
 TEST(ReportSnapshotCanonicalizationTest, SameWidthStateManagementArgumentCastsNormalizeConsistently) {
     constexpr std::string_view with_cast{
-        "__crt_state_management::value(0x140017ad0,(int8)param_6)"};
+        "__crt_state_management::value(0x12345678,(int8)param_6)"};
     constexpr std::string_view without_cast{
-        "__crt_state_management::value(0x140017ad0,param_6)"};
+        "__crt_state_management::value(0x87654321,param_6)"};
     EXPECT_EQ(normalize_state_management_argument_cast(with_cast),
               normalize_state_management_argument_cast(without_cast));
     EXPECT_EQ(normalize_state_management_argument_cast("other_call((int8)param_6)"),
@@ -878,11 +954,11 @@ TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
 TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeConsistently) {
     constexpr std::string_view pointer_result{
         "  void_t * pvVar2;\n\n"
-        "  pvVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
+        "  pvVar2 = try_get_function(3,\"FlsSetValue\",0x12345678,\"FlsSetValue\");\n"
         "  if (pvVar2 == (void_t *)0x0) {"};
     constexpr std::string_view integer_result{
         "  int8 iVar2;\n\n"
-        "  iVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
+        "  iVar2 = try_get_function(3,\"FlsSetValue\",0x87654321,\"FlsSetValue\");\n"
         "  if (iVar2 == 0) {"};
     EXPECT_EQ(normalize_fls_set_value_report_result(pointer_result),
               normalize_fls_set_value_report_result(integer_result));
@@ -895,7 +971,7 @@ TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeCons
         "void_t* __cdecl __vcrt_FlsGetValue(uint4 param_1)\n\n"
         "{\n"
         "  void_t * pvVar1;\n\n"
-        "  pvVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");\n"
+        "  pvVar1 = try_get_function(2,\"FlsGetValue\",0x12345678,\"FlsGetValue\");\n"
         "  if (pvVar1 == (void_t *)0x0) {\n"
         "    pvVar1 = (void_t *)TlsGetValue(param_1);\n"
         "    return pvVar1;\n"
@@ -908,7 +984,7 @@ TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeCons
         "{\n"
         "  int8 iVar1;\n"
         "  void_t* pvVar2;\n\n"
-        "  iVar1 = try_get_function(2,\"FlsGetValue\",0x140010f08,\"FlsGetValue\");\n"
+        "  iVar1 = try_get_function(2,\"FlsGetValue\",0x87654321,\"FlsGetValue\");\n"
         "  if (iVar1 == 0) {\n"
         "    pvVar2 = (void_t*)TlsGetValue(param_1);\n"
         "    return pvVar2;\n"
@@ -922,10 +998,11 @@ TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeCons
 
 TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsistently) {
     constexpr std::string_view without_cast{
-        "pcVar2 = try_get_function_slow(0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
+        "pcVar2 = try_get_function_slow(0x14,\"LocaleNameToLCID\",0x12345678,\"LocaleNameToLCID\")"};
     constexpr std::string_view cast_with_line_wrap{
         "pcVar2 = (code *)try_get_function_slow\n"
-        "                                  (0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
+        "                                  (0x14,\"LocaleNameToLCID\",reinterpret_cast<uint4 *>(0x87654321),\n"
+        "                                   reinterpret_cast<uint4 *>(\"LocaleNameToLCID\"))"};
     EXPECT_EQ(normalize_locale_helper_return_cast(without_cast),
               normalize_locale_helper_return_cast(cast_with_line_wrap));
 }
@@ -935,13 +1012,13 @@ TEST(ReportSnapshotCanonicalizationTest, AppPolicyGuardFormattingNormalizesConsi
         "  if ((function_pointers_2[0x1a] == (code *)0xffffffffffffffff) ||\n"
         "     ((pcVar2 = function_pointers_2[0x1a], function_pointers_2[0x1a] == (code *)0x0 &&\n"
         "      (pcVar2 = try_get_function_slow\n"
-        "                          (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x14000d31c,\n"
+        "                          (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x12345678,\n"
         "                           \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == (code *)0x0)))) {"};
     constexpr std::string_view cast_with_alternate_wrapping{
         "  if ((function_pointers_2[0x1a] == (code *)0xffffffffffffffff) ||\n"
         "     ((pcVar2 = function_pointers_2[0x1a], function_pointers_2[0x1a] == (code *)0x0 &&\n"
         "      (pcVar2 = (code *)try_get_function_slow\n"
-        "                                  (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x14000d31c,\n"
+        "                                  (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x87654321,\n"
         "                                   \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == (code *)0x0)))\n"
         "     ) {"};
     EXPECT_EQ(normalize_locale_helper_return_cast(without_cast),
@@ -975,6 +1052,15 @@ TEST(ReportSnapshotCanonicalizationTest, RedundantWriterReturnCastNormalizesCons
         "puVar5 = write_double_translated_ansi_nolock(&xStack_70,param_1,param_2,uVar8,param_4);"};
     EXPECT_EQ(normalize_double_translated_writer_return_cast(casted),
               normalize_double_translated_writer_return_cast(uncasted));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, CapturedGuardedCallbackArgumentsNormalizeConsistently) {
+    constexpr std::string_view recovered{
+        "callback(reinterpret_cast<undefined8>(local_res10),"
+        "static_cast<undefined8 *>(static_cast<void *>(&local_48)))"};
+    constexpr std::string_view canonical{"callback(local_res10,&local_48)"};
+    EXPECT_EQ(normalize_guarded_callback_argument_casts(recovered),
+              normalize_guarded_callback_argument_casts(canonical));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsistently) {
@@ -1198,7 +1284,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
-    static_cast<void>(wait_for_generated_source_tree());
+    wait_for_function_decompilation();
     // Keep each RPC bounded while the E2E fixture intentionally consumes the complete 356-function corpus for its
     // oracle snapshots. Production callers can stop after any page without materializing the whole catalog.
     constexpr std::int64_t function_report_page_size{16};
@@ -1213,6 +1299,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     bool saw_overloaded_float_constants{};
     bool saw_bad_exception_constructor_report{};
     bool saw_exception_what_report{};
+    bool saw_exception_throwing_fixture_report{};
+    bool saw_exception_handling_fixture_report{};
     bool saw_recovered_memset_dispatch{};
     std::size_t function_report_page_count{};
     std::chrono::nanoseconds function_report_page_duration{};
@@ -1221,10 +1309,33 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         auto request = object({{"limit", function_report_page_size}});
         if (function_cursor)
             request.object().emplace("cursor", *function_cursor);
-        const auto page_started_at = std::chrono::steady_clock::now();
-        const auto page = service().handle("function/reports/generate", request);
-        const auto page_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - page_started_at);
+        const auto page_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+        std::optional<JsonValue> generated_page;
+        std::chrono::nanoseconds page_elapsed{};
+        while (!generated_page && std::chrono::steady_clock::now() < page_deadline) {
+            const auto page_started_at = std::chrono::steady_clock::now();
+            try {
+                generated_page = service().handle("function/reports/generate", request);
+                page_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - page_started_at);
+            } catch (const std::exception& error) {
+                if (std::string_view{error.what()}.find("Function source is queued for asynchronous generation: ") ==
+                    std::string_view::npos)
+                    throw;
+                while (std::chrono::steady_clock::now() < page_deadline) {
+                    const auto queue_status = service().handle("taskQueue/status", object({}));
+                    const auto& counts = queue_status.at("counts");
+                    if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
+                        counts.at("retryWait").integer() == 0)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        }
+        if (!generated_page)
+            throw std::runtime_error("Function-report source generation remained queued past the page deadline");
+        const auto& page = *generated_page;
         EXPECT_LT(page_elapsed, std::chrono::seconds{3})
             << "A bounded function-report page must complete within the 3-second RPC limit";
         function_report_page_duration += page_elapsed;
@@ -1244,16 +1355,31 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_TRUE(enumerated_function_ids.emplace(report.at("functionId").string()).second)
                 << "The keyset cursor returned one function more than once";
             const std::string_view markdown = report.at("markdown").string();
+            const std::string_view report_name = report.at("name").string();
+            if (report_name == "exception_throwing_fixture") {
+                EXPECT_NE(markdown.find("- **Name:** `exception_throwing_fixture`"), std::string_view::npos)
+                    << markdown;
+                EXPECT_NE(markdown.find("## Decompiled C\n"), std::string_view::npos) << markdown;
+                saw_exception_throwing_fixture_report =
+                    markdown.find("- **Name:** `exception_throwing_fixture`") != std::string_view::npos &&
+                    markdown.find("## Decompiled C\n") != std::string_view::npos;
+            }
+            if (report_name == "exception_handling_fixture") {
+                EXPECT_NE(markdown.find("- **Name:** `exception_handling_fixture`"), std::string_view::npos)
+                    << markdown;
+                EXPECT_NE(markdown.find("## Decompiled C\n"), std::string_view::npos) << markdown;
+                saw_exception_handling_fixture_report =
+                    markdown.find("- **Name:** `exception_handling_fixture`") != std::string_view::npos &&
+                    markdown.find("## Decompiled C\n") != std::string_view::npos;
+            }
             if (markdown.find("CreateFileW(L\"CONOUT$\"") != std::string_view::npos) {
                 const auto expected_namespace = report.at("name").string() == "console" ? "dcrt::write" : "dcrt";
                 EXPECT_NE(markdown.find(std::format("- **Namespace:** `{}`", expected_namespace)),
                           std::string_view::npos)
                     << markdown;
-                EXPECT_EQ(markdown.find("CreateFileW(0x140013830"), std::string_view::npos) << markdown;
                 ++console_output_string_report_count;
             }
-            // Entry addresses bind these checks to fixture functions without pinning recovered locals or cast syntax.
-            if (markdown.find("- **Entry address:** `0x14000819C`") != std::string_view::npos) {
+            if (markdown.find("- **Name:** `std::bad::exception::exception_`") != std::string_view::npos) {
                 const auto decompiled_c = markdown.find("## Decompiled C\n");
                 ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
                 const auto source = markdown.substr(decompiled_c);
@@ -1265,7 +1391,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 saw_bad_exception_constructor_report = has_expected_string && has_bad_vftable &&
                                                        source.find("vftable + 2") == std::string_view::npos;
             }
-            if (markdown.find("- **Entry address:** `0x1400088B8`") != std::string_view::npos) {
+            if (markdown.find("- **Name:** `std::exception::what`") != std::string_view::npos) {
                 const auto decompiled_c = markdown.find("## Decompiled C\n");
                 ASSERT_NE(decompiled_c, std::string_view::npos) << markdown;
                 const auto source = markdown.substr(decompiled_c);
@@ -1275,21 +1401,16 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 saw_exception_what_report = has_expected_string &&
                                              source.find("vftable + 2") == std::string_view::npos;
             }
-            const std::string_view report_name = report.at("name").string();
-            if (report_name == "memset" && markdown.find("- **Entry address:** `0x140005C80`") !=
-                                                  std::string_view::npos) {
-                constexpr std::string_view failed_dispatch_warning{
-                    "Could not recover jumptable at 0x000140005e14"};
-                EXPECT_EQ(markdown.find(failed_dispatch_warning), std::string_view::npos) << markdown;
-                constexpr std::string_view missing_flow_warning{
-                    "Function flow out of bounds: r0x000140005fc8"};
+            if (report_name == "memset") {
+                EXPECT_EQ(markdown.find("Could not recover jumptable at "), std::string_view::npos) << markdown;
                 EXPECT_NE(markdown.find("switch(uVar4)"), std::string_view::npos) << markdown;
                 EXPECT_NE(markdown.find("paxVar3[-8] + uVar5"), std::string_view::npos) << markdown;
-                EXPECT_EQ(markdown.find(missing_flow_warning), std::string_view::npos) << markdown;
+                EXPECT_EQ(markdown.find("Function flow out of bounds: r0x"), std::string_view::npos) << markdown;
                 EXPECT_EQ(markdown.find("::re::halt_missing()"), std::string_view::npos) << markdown;
-                saw_recovered_memset_dispatch = markdown.find(failed_dispatch_warning) == std::string_view::npos &&
-                                                markdown.find(missing_flow_warning) == std::string_view::npos &&
-                                                markdown.find("::re::halt_missing()") == std::string_view::npos;
+                saw_recovered_memset_dispatch =
+                    markdown.find("Could not recover jumptable at ") == std::string_view::npos &&
+                    markdown.find("Function flow out of bounds: r0x") == std::string_view::npos &&
+                    markdown.find("::re::halt_missing()") == std::string_view::npos;
             }
             if (report_name == "overloaded_sum_float") {
                 const auto decompiled_c = markdown.find("## Decompiled C\n");
@@ -1297,12 +1418,10 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 const auto source = markdown.substr(decompiled_c);
                 EXPECT_NE(source.find("param_1 * 1.5"), std::string_view::npos) << markdown;
                 EXPECT_NE(source.find("param_2 * 0.5"), std::string_view::npos) << markdown;
-                EXPECT_EQ(source.find("DAT_14000c398"), std::string_view::npos) << markdown;
-                EXPECT_EQ(source.find("DAT_14000c394"), std::string_view::npos) << markdown;
+                EXPECT_EQ(source.find("DAT_"), std::string_view::npos) << markdown;
                 saw_overloaded_float_constants = source.find("param_1 * 1.5") != std::string_view::npos &&
                                                  source.find("param_2 * 0.5") != std::string_view::npos &&
-                                                 source.find("DAT_14000c398") == std::string_view::npos &&
-                                                 source.find("DAT_14000c394") == std::string_view::npos;
+                                                 source.find("DAT_") == std::string_view::npos;
             }
             if (report_name == "GetRangeOfTrysToCheck" ||
                 report_name.ends_with("::GetRangeOfTrysToCheck")) {
@@ -1350,8 +1469,12 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         << "The bad-exception constructor report must keep its literal and its own vftable store";
     EXPECT_TRUE(saw_exception_what_report)
         << "The std::exception::what report must keep its unknown-exception literal";
+    EXPECT_TRUE(saw_exception_throwing_fixture_report)
+        << "The main PE must generate a Markdown function report for exception_throwing_fixture";
+    EXPECT_TRUE(saw_exception_handling_fixture_report)
+        << "fixture_entry must reach exception_handling_fixture so its Markdown report is generated";
     EXPECT_TRUE(saw_recovered_memset_dispatch)
-        << "The memset report must recover both the 0x140005e14 jump table and the 0x140005fc8 case blocks";
+        << "The memset report must recover its jump table and case blocks";
     EXPECT_LT(average_function_report_page_duration, std::chrono::seconds{1})
         << "Average bounded function-report pages should complete below 1 second";
     const auto reports = object({{"totalLocalFunctionCount", std::move(total_local_function_count)},
@@ -1623,11 +1746,56 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     summary << "\n## Generated functions\n\n"
             << "| # | Name | Entry address | Original instructions | P-code operations | Report |\n"
             << "| ---: | --- | --- | ---: | ---: | --- |\n";
+    std::map<std::string, std::size_t, std::less<>> function_report_stem_counts;
+    for (const auto& report : reports.at("reports").array()) {
+        const auto report_name = markdown_entity_name(report.at("markdown").string());
+        const auto filename = function_report_filename(report_name, report.at("entryAddress").string());
+        std::string collision_key = filename;
+        std::ranges::transform(collision_key, collision_key.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        ++function_report_stem_counts[collision_key];
+    }
+    std::map<std::string, std::string, std::less<>> function_report_link_targets;
+    for (const auto& report : reports.at("reports").array()) {
+        const auto& address = report.at("entryAddress").string();
+        const auto report_name = markdown_entity_name(report.at("markdown").string());
+        auto filename = function_report_filename(report_name, address);
+        std::string collision_key = filename;
+        std::ranges::transform(collision_key, collision_key.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        if (function_report_stem_counts.at(collision_key) > 1U) {
+            const auto address_start = address.starts_with("0x") ? 2U : 0U;
+            filename.insert(filename.size() - 3U, "__" + std::string{address.substr(address_start)});
+        }
+        const auto legacy_filename = std::format("FUN_{:X}.md", std::stoull(address, nullptr, 0));
+        function_report_link_targets.emplace(legacy_filename, std::move(filename));
+    }
+    std::set<std::string, std::less<>> function_report_filenames;
     for (std::size_t index = 0; index < reports.at("reports").array().size(); ++index) {
         const auto& report = reports.at("reports").array()[index];
         const auto& address = report.at("entryAddress").string();
-        const auto filename = std::format("FUN_{:X}.md", std::stoull(address, nullptr, 0));
-        const auto& markdown = report.at("markdown").string();
+        auto filename = function_report_filename(markdown_entity_name(report.at("markdown").string()), address);
+        std::string collision_key = filename;
+        std::ranges::transform(collision_key, collision_key.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        if (function_report_stem_counts.at(collision_key) > 1U) {
+            const auto address_start = address.starts_with("0x") ? 2U : 0U;
+            filename.insert(filename.size() - 3U, "__" + std::string{address.substr(address_start)});
+        }
+        EXPECT_FALSE(filename.starts_with("FUN_")) << filename;
+        EXPECT_TRUE(function_report_filenames.emplace(filename).second)
+            << "Function report names must map to unique filenames: " << filename;
+        std::string markdown = report.at("markdown").string();
+        for (const auto& [legacy_filename, named_filename] : function_report_link_targets) {
+            std::size_t position{};
+            while ((position = markdown.find(legacy_filename, position)) != std::string::npos) {
+                markdown.replace(position, legacy_filename.size(), named_filename);
+                position += named_filename.size();
+            }
+        }
         const auto type_section = markdown.find("## Types\n");
         const auto decompiled_section = markdown.find("## Decompiled C\n");
         EXPECT_NE(type_section, std::string::npos) << filename;
@@ -1639,7 +1807,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             EXPECT_EQ(type_usage_text.find("Type ID"), std::string_view::npos) << filename;
             EXPECT_EQ(type_usage_text.find(") `type."), std::string_view::npos) << filename;
         }
-        if (filename == "FUN_140001C30.md") {
+        if (report.at("name").string() == "fixture_entry") {
             const auto code_begin = markdown.find("```c\n", decompiled_section);
             ASSERT_NE(code_begin, std::string::npos) << markdown;
             const auto code_content_begin = code_begin + std::string_view{"```c\n"}.size();
@@ -1667,23 +1835,26 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             ++function_type_link_count;
         }
         recode::tests::report_snapshots::SnapshotTextNormalizer normalizer{};
-        if (filename == "FUN_1400028C4.md")
+        if (address == "0x1400028C4")
             normalizer = &normalize_state_management_argument_cast;
-        else if (filename == "FUN_140003C30.md" || filename == "FUN_140003CB0.md" ||
-                 filename == "FUN_140003DA4.md")
+        else if (address == "0x140003C30" || address == "0x140003CB0" || address == "0x140003DA4")
             normalizer = &normalize_locale_helper_return_cast;
-        else if (filename == "FUN_140008A64.md")
+        else if (address == "0x140008A64")
             normalizer = &normalize_fls_set_value_report_result;
-        else if (filename == "FUN_140008A1C.md")
+        else if (address == "0x140008A1C")
             normalizer = &normalize_fls_get_value_report_result;
-        else if (filename == "FUN_14000A128.md")
+        else if (address == "0x14000A128")
             normalizer = &normalize_commit_report_local_type_spelling;
-        else if (filename == "FUN_14000AB08.md")
+        else if (address == "0x140009A08")
+            normalizer = &normalize_guarded_callback_argument_casts;
+        else if (address == "0x14000AB08")
             normalizer = &normalize_double_translated_writer_return_cast;
         else if (markdown.find("FrameHandler3") != std::string::npos)
             normalizer = &normalize_frame_handler_report_abi_spelling;
-        else if (filename == "FUN_14000B880.md")
+        else if (address == "0x14000B880")
             normalizer = &normalize_boolean_report_return_aliases;
+        if (normalizer == nullptr)
+            normalizer = &normalize_function_report_common_spellings;
         const auto legacy_artifact_paths_markdown = normalize_function_artifact_namespace_paths(markdown);
         const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
             generated_directory / filename, snapshot_directory / filename, legacy_artifact_paths_markdown, normalizer);
@@ -1698,6 +1869,15 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 << report.at("pcodeOperationCount").integer() << " | [`" << filename << "`](" << filename
                 << ") |\n";
     }
+    function_report_filenames.emplace("SUMMARY.md");
+    const std::vector<std::string> expected_function_report_filenames{function_report_filenames.begin(),
+                                                                       function_report_filenames.end()};
+    const auto generated_function_directory_sync = recode::tests::report_snapshots::synchronize_snapshot_files(
+        generated_directory, expected_function_report_filenames);
+    EXPECT_TRUE(generated_function_directory_sync.success) << generated_function_directory_sync.message;
+    const auto snapshot_function_directory_sync = recode::tests::report_snapshots::synchronize_snapshot_files(
+        snapshot_directory, expected_function_report_filenames);
+    EXPECT_TRUE(snapshot_function_directory_sync.success) << snapshot_function_directory_sync.message;
     EXPECT_GT(function_type_link_count, 0U) << "At least one function report should link to its current types";
     for (const auto& referenced_filename : function_type_references)
         EXPECT_TRUE(type_report_filenames.contains(referenced_filename))

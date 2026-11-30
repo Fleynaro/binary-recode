@@ -52,7 +52,7 @@
         "typeId": "type.uint4",
         "value": {
           "kind": "bytes",
-          "hex": "e0102dd0"
+          "hex": "e0104115"
         }
       }
     ],
@@ -60,5 +60,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-4b3be648db43d80b.schema.json"
+  "schemaPath": "schemas/callback_indirect.schema.json"
 }

@@ -8,6 +8,7 @@ import analyzer_test_support;
 import analyzer_non_returning_functions_discovered;
 import analyzer_non_returning_functions_known;
 import analyzer_cancellation_token;
+import analyzer_pdb_universal;
 import std;
 
 namespace recode::analyzer::tests {
@@ -225,6 +226,37 @@ struct AnalysisFingerprint {
     return iterator == context.functions().end() ? nullptr : &iterator->second;
 }
 
+/// Resolves a PDB symbol by its readable or decorated name and returns the matching analyzed function.
+[[nodiscard]] const Function* function_for_symbol(const AnalysisContext& context, std::string_view name) {
+    const auto symbol = std::find_if(context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& item) {
+        return item.kind == "function" && (item.demangled_name == name || item.mangled_name == name);
+    });
+    if (symbol != context.symbols().end())
+        return context.function_at(symbol->address);
+    const auto pdb_symbol = std::find_if(context.pdb_symbols().begin(), context.pdb_symbols().end(),
+                                         [&](const auto& item) { return item.function && item.name == name; });
+    return pdb_symbol == context.pdb_symbols().end() ? nullptr : context.function_at(pdb_symbol->address);
+}
+
+/// Resolves one private fixture procedure through its sibling PDB instead of encoding its image address in a test.
+[[nodiscard]] std::optional<Address> pdb_function_address(const AnalysisContext& context, std::string_view name) {
+    auto pdb_path = context.image().source_path();
+    pdb_path.replace_extension(".pdb");
+    const auto parsed = recode::pdb::universal::PdbReader::parse(pdb_path);
+    if (!parsed)
+        return std::nullopt;
+    const auto procedure = std::find_if(parsed->symbols.begin(), parsed->symbols.end(), [&](const auto& symbol) {
+        return symbol.function && symbol.name == name;
+    });
+    if (procedure == parsed->symbols.end() || procedure->section == 0U ||
+        procedure->section > context.image().sections().size())
+        return std::nullopt;
+    const auto& section = context.image().sections()[procedure->section - 1U];
+    const auto rva = static_cast<std::uint64_t>(section.virtual_address) + procedure->offset;
+    const auto address = context.image().rva_to_va(static_cast<pe::Rva>(rva));
+    return address ? std::optional<Address>{*address} : std::nullopt;
+}
+
 /// Finds the function at a fixture export without assuming compiler addresses
 /// or assuming that an earlier flow pass preserved the export's display name.
 [[nodiscard]] const Function* function_at_export(const AnalysisContext& context, std::string_view name) {
@@ -350,15 +382,13 @@ TEST(AnalyzerGlobalIntegrationTest, ImportsGuardControlFlowDispatchTargetFromLoa
         target |= static_cast<std::uint64_t>((*pointer_bytes)[byte_index]) << (byte_index * 8U);
     }
 
-    constexpr Address expected_target = 0x14000B400U;
-    ASSERT_EQ(target, expected_target);
-    const auto* function = context.function_at(expected_target);
+    const auto* function = context.function_at(target);
     ASSERT_NE(function, nullptr)
         << "Ghidra marks Guard CF dispatch targets as functions during PE import, before analyzers run";
     EXPECT_EQ(function->name, "_guard_dispatch_icall");
     EXPECT_EQ(function->name_source, SymbolSource::imported);
     EXPECT_TRUE(std::ranges::any_of(context.symbols(), [](const SymbolRecord& symbol) {
-        return symbol.address == expected_target && symbol.demangled_name == "_guard_dispatch_icall" &&
+        return symbol.demangled_name == "_guard_dispatch_icall" &&
                symbol.kind == "function" && symbol.primary && symbol.source == SymbolSource::imported;
     }));
 }
@@ -368,8 +398,12 @@ TEST(AnalyzerGlobalIntegrationTest, ImportsGuardControlFlowDispatchTargetFromLoa
 /// `CreateThunkFunctionCmd.getFlowingAddress()` follows its unique DATA reference to the target.
 TEST(AnalyzerGlobalIntegrationTest, ResolvesThunkThroughLoaderMarkedLocalPointer) {
     auto context = load_report_fixture();
-    constexpr Address wrapper_entry = 0x14000B3E0U;
-    constexpr Address expected_target = 0x14000B400U;
+    const auto* target_function = function_for_symbol(context, "_guard_dispatch_icall");
+    ASSERT_NE(target_function, nullptr);
+    const Address expected_target = target_function->entry;
+    const auto wrapper_symbol = pdb_function_address(context, "_guard_dispatch_icall");
+    ASSERT_TRUE(wrapper_symbol.has_value());
+    const Address wrapper_entry = *wrapper_symbol;
 
     ASSERT_EQ(context.disassemble_flow(wrapper_entry), 1U);
     ASSERT_TRUE(context.create_function(wrapper_entry, "guard_dispatch_wrapper"));
@@ -588,14 +622,15 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
         [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
     EXPECT_TRUE(result.errors.empty());
 
-    constexpr std::array<std::tuple<Address, std::string_view, std::size_t>, 3> import_stubs{{
-        {0x140003C8CULL, "__acrt_FlsGetValue", 1U},
-        {0x140003CA0ULL, "__acrt_FlsSetValue", 2U},
-        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx", 3U},
+    constexpr std::array<std::pair<std::string_view, std::size_t>, 3> import_stubs{{
+        {"__acrt_FlsGetValue", 1U},
+        {"__acrt_FlsSetValue", 2U},
+        {"__acrt_InitializeCriticalSectionEx", 3U},
     }};
-    for (const auto& [entry, expected_name, parameter_count] : import_stubs) {
-        const auto* function = context.function_at(entry);
+    for (const auto& [expected_name, parameter_count] : import_stubs) {
+        const auto* function = function_for_symbol(context, expected_name);
         ASSERT_NE(function, nullptr) << expected_name;
+        const Address entry = function->entry;
         EXPECT_EQ(function->name, expected_name);
         EXPECT_FALSE(function->thunk) << expected_name;
         EXPECT_EQ(function->instruction_starts.size(), 1U) << expected_name;
@@ -608,7 +643,7 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
 
     // LF_MFUNCTION stores the receiver outside LF_ARGLIST; the imported signature must restore it before explicit
     // parameters so downstream x64 rendering and decompilation model the same positional ABI as Ghidra.
-    const auto* add = context.function_at(0x140001070ULL);
+    const auto* add = function_for_symbol(context, "demangle_fixture::Calculator::add");
     ASSERT_NE(add, nullptr);
     EXPECT_EQ(add->return_type, "int");
     EXPECT_EQ(add->calling_convention, "__thiscall");
@@ -622,7 +657,7 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
 
     // CodeView stores a constructor's raw return as void, but its constructor flag requires Ghidra's receiver-pointer
     // result type to preserve the callable constructor contract in the native function signature.
-    const auto* asset_constructor = context.function_at(0x140001E90ULL);
+    const auto* asset_constructor = function_for_symbol(context, "engine::Asset::Asset");
     ASSERT_NE(asset_constructor, nullptr);
     EXPECT_EQ(asset_constructor->return_type, "engine::Asset *");
     EXPECT_EQ(asset_constructor->calling_convention, "__thiscall");
@@ -631,7 +666,7 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
     EXPECT_EQ(asset_constructor->parameters[0].type, "engine::Asset *");
     EXPECT_EQ(asset_constructor->parameters[1].type, "unsigned int");
 
-    const auto* entity_kind = context.function_at(0x140002090ULL);
+    const auto* entity_kind = function_for_symbol(context, "engine::Entity::kind");
     ASSERT_NE(entity_kind, nullptr);
     EXPECT_EQ(entity_kind->return_type, "char *");
     EXPECT_EQ(entity_kind->calling_convention, "__thiscall");
@@ -639,14 +674,19 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
     EXPECT_EQ(entity_kind->parameters[0].name, "this");
     EXPECT_EQ(entity_kind->parameters[0].type, "engine::Entity *");
 
-    constexpr Address getptd_entry = 0x1400070E8ULL;
-    ASSERT_NE(context.function_at(getptd_entry), nullptr);
-    const auto& getptd = *context.function_at(getptd_entry);
+    const auto* getptd_function = function_for_symbol(context, "__vcrt_getptd_noexit");
+    ASSERT_NE(getptd_function, nullptr);
+    const auto& getptd = *getptd_function;
 
     // The CRT implementation returns on the non-null result of __vcrt_getptd_noexit and calls abort only on the
     // alternate null branch. Its callers also reach no-return terminate calls before padding traps; those traps must
     // not be attributed to the earlier getptd call.
-    const auto return_instruction = context.instructions().find(0x1400070FAULL);
+    const auto return_instruction = std::find_if(context.instructions().begin(), context.instructions().end(),
+                                                  [&](const auto& item) {
+                                                      return getptd.instruction_starts.contains(item.first) &&
+                                                             item.second.instruction.flow.kind ==
+                                                                 sleigh_runtime::FlowKind::return_op;
+                                                  });
     ASSERT_NE(return_instruction, context.instructions().end());
     EXPECT_EQ(return_instruction->second.instruction.flow.kind, sleigh_runtime::FlowKind::return_op);
     // The isolated predicate receives the same explicit inputs as the analyzer phase; this returning function must
@@ -659,12 +699,48 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
 
     // The paired PDB marks these six runtime functions as non-returning in their CodeView procedure records; their
     // imported flags must survive the later PDB phase without changing the separate returning __vcrt_getptd path.
-    constexpr std::array<Address, 6> pdb_no_return_entries{
-        0x140001890ULL, 0x14000299CULL, 0x14000327CULL, 0x140006138ULL, 0x140008CA8ULL, 0x140008D50ULL};
-    for (const Address entry : pdb_no_return_entries) {
-        const auto* function = context.function_at(entry);
-        ASSERT_NE(function, nullptr) << std::format("0x{:X}", entry);
-        EXPECT_TRUE(function->no_return) << std::format("0x{:X} {}", entry, function->name);
+    std::size_t pdb_no_return_functions = 0U;
+    for (const auto& symbol : context.pdb_symbols()) {
+        if (!symbol.function || !symbol.no_return)
+            continue;
+        const auto* function = function_for_symbol(context, symbol.name);
+        ASSERT_NE(function, nullptr) << symbol.name;
+        EXPECT_TRUE(function->no_return) << symbol.name;
+        ++pdb_no_return_functions;
+    }
+    EXPECT_GE(pdb_no_return_functions, 6U);
+
+}
+
+/// Verifies separately compiled exception handlers retain both PDB symbols and PE unwind rows without perturbing
+/// the broad integration fixture's established address map.
+TEST(AnalyzerGlobalIntegrationTest, PdbMetadataFindsBothExceptionFixtureFunctions) {
+    const auto fixture_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image) << image.error().message;
+    AnalysisContext context(std::move(*image), "x86-64.sla");
+    auto pdb_path = fixture_path;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    context.options().pdb_path = pdb_path;
+    context.options().pdb_universal = true;
+
+    PdbUniversalAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* throwing_fixture = function_for_symbol(context, "exception_throwing_fixture");
+    ASSERT_NE(throwing_fixture, nullptr);
+    const auto* handling_fixture = function_at_export(context, "exception_handling_fixture");
+    ASSERT_NE(handling_fixture, nullptr);
+    EXPECT_NE(handling_fixture->entry, throwing_fixture->entry);
+    EXPECT_TRUE(context.image().is_executable(throwing_fixture->entry));
+    EXPECT_TRUE(context.image().is_executable(handling_fixture->entry));
+    for (const auto* function : {throwing_fixture, handling_fixture}) {
+        EXPECT_TRUE(std::ranges::any_of(context.image().exception_functions(), [&](const pe::RuntimeFunction& row) {
+            return row.begin_va == function->entry && row.unwind_info_va != 0U;
+        })) << function->name << " must have a .pdata row with unwind metadata";
     }
 }
 

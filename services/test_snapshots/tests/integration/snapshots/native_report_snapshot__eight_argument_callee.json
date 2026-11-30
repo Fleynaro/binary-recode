@@ -1,0 +1,112 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "FUN_140001BD0",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "bb789bb8a82f0c4e",
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows-x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "unchecked_shared"
+  },
+  "arguments": [
+    {
+      "id": "target.arg.0",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "01000000"
+      }
+    },
+    {
+      "id": "target.arg.1",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "02000000"
+      }
+    },
+    {
+      "id": "target.arg.2",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    },
+    {
+      "id": "target.arg.3",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "04000000"
+      }
+    },
+    {
+      "id": "target.arg.4",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "05000000"
+      }
+    },
+    {
+      "id": "target.arg.5",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "06000000"
+      }
+    },
+    {
+      "id": "target.arg.6",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "07000000"
+      }
+    },
+    {
+      "id": "target.arg.7",
+      "typeId": "type.uint4",
+      "value": {
+        "kind": "bytes",
+        "hex": "08000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "target.result",
+        "typeId": "type.uint4",
+        "value": {
+          "kind": "bytes",
+          "hex": "24000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return",
+  "schemaPath": "schemas/native_report_snapshot__eight_argument_callee.schema.json"
+}

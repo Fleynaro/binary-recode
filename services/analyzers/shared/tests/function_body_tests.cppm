@@ -758,15 +758,21 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
                               "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(fixture_path);
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
-    const auto chained = std::find_if(image->exception_functions().begin(), image->exception_functions().end(),
-                                      [](const pe::RuntimeFunction& runtime) {
-                                          return runtime.begin_rva == 0x2292U;
-                                      });
-    ASSERT_NE(chained, image->exception_functions().end());
-    ASSERT_TRUE(chained->chained_function.has_value());
-    EXPECT_EQ(chained->chained_function->begin_rva, 0x2200U);
-
     AnalysisContext context{std::move(*image), "x86-64.sla"};
+    const auto qsort_entry = find_pdb_function_address(context, "qsort");
+    ASSERT_TRUE(qsort_entry.has_value());
+    const auto image_base = context.image().optional_header().image_base;
+    const auto qsort_rva = static_cast<std::uint32_t>(*qsort_entry - image_base);
+    const auto chained_rva = qsort_rva + 0x92U;
+    const auto chained = std::find_if(context.image().exception_functions().begin(),
+                                      context.image().exception_functions().end(),
+                                      [chained_rva](const pe::RuntimeFunction& runtime) {
+                                          return runtime.begin_rva == chained_rva;
+                                      });
+    ASSERT_NE(chained, context.image().exception_functions().end());
+    ASSERT_TRUE(chained->chained_function.has_value());
+    EXPECT_EQ(chained->chained_function->begin_rva, qsort_rva);
+
     auto pdb_path = fixture_path;
     pdb_path.replace_extension(".pdb");
     ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
@@ -814,7 +820,8 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     options.filler_minimum_length = 1U;
     options.maximum_disassembly_instructions = 200000U;
     options.maximum_events = 300000U;
-    const auto short_jump = context.decode(0x14000244AULL);
+    const auto at_qsort_offset = [qsort_entry](Address address) { return *qsort_entry + (address - 0x140002200ULL); };
+    const auto short_jump = context.decode(at_qsort_offset(0x14000244AULL));
     ASSERT_TRUE(short_jump.has_value()) << short_jump.error().message;
     EXPECT_EQ(short_jump->length, 2U);
 
@@ -823,22 +830,24 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
     EXPECT_TRUE(result.errors.empty());
-    ASSERT_TRUE(context.functions().contains(0x140002200ULL));
-    EXPECT_FALSE(context.functions().contains(0x140002292ULL));
-    EXPECT_FALSE(context.functions().contains(0x140002578ULL));
-    const auto& qsort = context.functions().at(0x140002200ULL);
+    ASSERT_TRUE(context.functions().contains(*qsort_entry));
+    EXPECT_FALSE(context.functions().contains(at_qsort_offset(0x140002292ULL)));
+    EXPECT_FALSE(context.functions().contains(at_qsort_offset(0x140002578ULL)));
+    const auto& qsort = context.functions().at(*qsort_entry);
     ASSERT_TRUE(qsort.provider_end.has_value());
-    EXPECT_EQ(*qsort.provider_end, 0x140002597ULL);
+    EXPECT_EQ(*qsort.provider_end, at_qsort_offset(0x140002597ULL));
     EXPECT_EQ(qsort.body_ranges,
-              (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
-    EXPECT_FALSE(qsort.body.contains(0x14000244CULL));
+              (std::vector<AddressRange>{{*qsort_entry, at_qsort_offset(0x14000244BULL)},
+                                         {at_qsort_offset(0x140002450ULL), at_qsort_offset(0x140002597ULL)}}));
+    EXPECT_FALSE(qsort.body.contains(at_qsort_offset(0x14000244CULL)));
 
     // The project adapter rebuilds placeholder provider bodies after manager execution; this must not reclaim
     // alignment padding that the branch-driven analysis correctly left outside the function body.
-    static_cast<void>(context.rebuild_function_body(0x140002200ULL));
-    EXPECT_EQ(context.functions().at(0x140002200ULL).body_ranges,
-              (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
-    EXPECT_FALSE(context.functions().at(0x140002200ULL).body.contains(0x14000244CULL));
+    static_cast<void>(context.rebuild_function_body(*qsort_entry));
+    EXPECT_EQ(context.functions().at(*qsort_entry).body_ranges,
+              (std::vector<AddressRange>{{*qsort_entry, at_qsort_offset(0x14000244BULL)},
+                                         {at_qsort_offset(0x140002450ULL), at_qsort_offset(0x140002597ULL)}}));
+    EXPECT_FALSE(context.functions().at(*qsort_entry).body.contains(at_qsort_offset(0x14000244CULL)));
 }
 
 /// Uses the PE export label as the primary function name when a caller creates that local entry.
@@ -2069,12 +2078,12 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
-    constexpr std::array<std::pair<Address, std::string_view>, 3> import_stubs{{
-        {0x140003C8CULL, "__acrt_FlsGetValue"},
-        {0x140003CA0ULL, "__acrt_FlsSetValue"},
-        {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx"},
-    }};
-    for (const auto& [entry, name] : import_stubs) {
+    constexpr std::array<std::string_view, 3> import_stubs{
+        "__acrt_FlsGetValue", "__acrt_FlsSetValue", "__acrt_InitializeCriticalSectionEx"};
+    for (const auto name : import_stubs) {
+        const auto entry_value = find_pdb_function_address(context, name);
+        ASSERT_TRUE(entry_value.has_value()) << name;
+        const Address entry = *entry_value;
         // The PE import table resolves each slot to an external API, so Ghidra treats the local jump as a thunk while
         // keeping the external slot out of local function creation.
         ASSERT_TRUE(std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
@@ -2163,7 +2172,31 @@ TEST(AnalysisContextFunctionCreationTest, PublishesThunkNameChangeBetweenSymbolA
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
-    constexpr Address entry = 0x140003C8CULL;
+    const auto imported = std::ranges::find(context.external_symbols(), std::string_view{"FlsGetValue"},
+                                            &ExternalSymbol::name);
+    ASSERT_NE(imported, context.external_symbols().end());
+    std::optional<Address> thunk_entry;
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.executable)
+            continue;
+        const auto bytes = context.image().read_memory(region.start, region.size);
+        if (!bytes)
+            continue;
+        for (std::size_t offset = 0; offset < bytes->size(); ++offset) {
+            if ((*bytes)[offset] != 0xFFU)
+                continue;
+            const auto decoded = context.decode(region.start + offset);
+            if (decoded && decoded->flow.kind == sleigh_runtime::FlowKind::indirect_branch &&
+                decoded->flow.target && decoded->flow.target->offset == imported->iat_address) {
+                thunk_entry = region.start + offset;
+                break;
+            }
+        }
+        if (thunk_entry)
+            break;
+    }
+    ASSERT_TRUE(thunk_entry.has_value());
+    const Address entry = *thunk_entry;
     const auto* incoming = context.reference_indices_to(entry);
     ASSERT_TRUE(incoming == nullptr || incoming->empty());
     ASSERT_EQ(std::ranges::find(context.symbols(), entry, &SymbolRecord::address), context.symbols().end());
@@ -2196,7 +2229,9 @@ TEST(AnalysisContextFunctionCreationTest, PublishesThunkRenameEventForUnchangedE
     ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
     AnalysisContext context{std::move(*image), "x86-64.sla"};
 
-    constexpr Address entry = 0x1400015C0ULL;
+    const auto entry_value = find_pdb_function_address(context, "snapshot_kernel_api_tail");
+    ASSERT_TRUE(entry_value.has_value());
+    const Address entry = *entry_value;
     const std::size_t named_functions_before = context.artifact_statistics().named_functions;
     std::vector<std::pair<EventKind, bool>> function_symbol_events;
     context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
@@ -2284,8 +2319,14 @@ TEST(AnalysisContextFunctionCreationTest, RenamesDefaultThunkToImportedFunctionN
 
     // In the Ghidra 12.3 integration trace, EntryPointAnalyzer repairs this loader placeholder and resolves its IAT
     // jump to the imported `_guard_dispatch_icall` function. FunctionSymbol.doGetName() then exposes that target name.
-    constexpr Address wrapper_entry = 0x14000B3E0ULL;
-    constexpr Address imported_function_entry = 0x14000B400ULL;
+    const auto wrapper_address = find_pdb_function_address(context, "_guard_dispatch_icall");
+    ASSERT_TRUE(wrapper_address.has_value());
+    const Address wrapper_entry = *wrapper_address;
+    const auto imported_function = std::ranges::find_if(context.functions(), [](const auto& item) {
+        return item.second.name == "_guard_dispatch_icall";
+    });
+    ASSERT_NE(imported_function, context.functions().end());
+    const Address imported_function_entry = imported_function->first;
     const Function* imported = context.function_at(imported_function_entry);
     ASSERT_NE(imported, nullptr);
     EXPECT_EQ(imported->name, "_guard_dispatch_icall");
@@ -2314,20 +2355,27 @@ TEST(AnalysisContextDisassemblyTest, DoesNotExposeRepStringLoopsAsConditionalFlo
     AnalysisContext context{std::move(*image), "x86-64.sla"};
     context.options().seed_provider_functions = false;
 
-    constexpr std::array<Address, 4U> repeat_string_addresses{
-        0x140005C69ULL, // F3 AA: REP STOSB
-        0x1400047D8ULL, // 66 F3 AB: REP STOSW
-        0x140004133ULL, // 66 F3 AB: REP STOSW
-        0x140006A5BULL, // F3 A4: REP MOVSB
-    };
-    for (const Address address : repeat_string_addresses) {
-        static_cast<void>(context.disassemble_flow(address));
-        const auto instruction = context.instructions().find(address);
-        ASSERT_NE(instruction, context.instructions().end()) << std::format("{:#x}", address);
-        const auto& flow = instruction->second.instruction.flow;
-        EXPECT_EQ(flow.kind, sleigh_runtime::FlowKind::none) << std::format("{:#x}", address);
-        EXPECT_FALSE(flow.target.has_value()) << std::format("{:#x}", address);
+    for (const auto name : {"memset_repstos", "memcpy_repmovs"}) {
+        const auto entry = find_pdb_function_address(context, name);
+        ASSERT_TRUE(entry.has_value()) << name;
+        static_cast<void>(context.disassemble_flow(*entry));
     }
+    std::size_t repeat_instructions = 0U;
+    for (const auto& [address, decoded] : context.instructions()) {
+        const auto& instruction = decoded.instruction;
+        const auto& bytes = instruction.bytes;
+        if (bytes.empty() || (bytes.front() != 0xF3U && !(bytes.size() > 1U && bytes[0] == 0x66U && bytes[1] == 0xF3U)))
+            continue;
+        if (std::ranges::find(bytes, std::uint8_t{0xA4U}) == bytes.end() &&
+            std::ranges::find(bytes, std::uint8_t{0xA5U}) == bytes.end() &&
+            std::ranges::find(bytes, std::uint8_t{0xAAU}) == bytes.end() &&
+            std::ranges::find(bytes, std::uint8_t{0xABU}) == bytes.end())
+            continue;
+        ++repeat_instructions;
+        EXPECT_EQ(instruction.flow.kind, sleigh_runtime::FlowKind::none) << std::format("{:#x}", address);
+        EXPECT_FALSE(instruction.flow.target.has_value()) << std::format("{:#x}", address);
+    }
+    EXPECT_GE(repeat_instructions, 2U);
 }
 
 TEST(AnalysisContextDisassemblyTest, KeepsImportOperandReferencesWithoutDecodingImportSlots) {

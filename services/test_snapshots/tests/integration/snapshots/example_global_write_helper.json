@@ -102,5 +102,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-548881b68bc4a508.schema.json"
+  "schemaPath": "schemas/example_global_write_helper.schema.json"
 }

@@ -389,18 +389,19 @@ TEST(FunctionStartSearchAnalyzerTest, AppliesPatternLabelToExistingFunction) {
     auto image = pe::PeLoader::load_file(fixture_path);
     ASSERT_TRUE(image) << image.error().message;
     AnalysisContext context(std::move(*image), "x86-64.sla");
-    constexpr Address entry = 0x14000B440U;
+    const auto entry = find_pdb_function_address(context, "__security_check_cookie");
+    ASSERT_TRUE(entry.has_value());
     FunctionStartProperties properties;
     properties.valid_code.existing_function = true;
     properties.label = "__security_check_cookie";
-    ASSERT_TRUE(context.mark_potential_function_start(entry, 22U, std::move(properties)));
+    ASSERT_TRUE(context.mark_potential_function_start(*entry, 22U, std::move(properties)));
 
     CancellationToken cancellation;
     FunctionStartAnalyzer memory_search;
     memory_search.analyze(context, {}, cancellation);
-    ASSERT_TRUE(context.potential_function_properties().at(entry).pending_existing_function_match)
+    ASSERT_TRUE(context.potential_function_properties().at(*entry).pending_existing_function_match)
         << "The missing exact function entry should leave Ghidra's pre-function-match breadcrumb";
-    ASSERT_TRUE(context.create_function(entry));
+    ASSERT_TRUE(context.create_function(*entry));
 
     const std::size_t symbols_before = context.symbols().size();
     std::vector<AnalysisMutation> emitted_mutations;
@@ -417,7 +418,7 @@ TEST(FunctionStartSearchAnalyzerTest, AppliesPatternLabelToExistingFunction) {
     FunctionStartFunctionAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
 
-    const auto* function = context.function_at(entry);
+    const auto* function = context.function_at(*entry);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "__security_check_cookie");
     EXPECT_EQ(context.symbols().size(), symbols_before)
