@@ -253,7 +253,7 @@ TEST(GzfDynamicDataTypeTest, MaterializesPerInstanceLayoutsAsOrdinaryTypes) {
     ASSERT_EQ(materialized->root.fields.size(), 2U);
     EXPECT_EQ(materialized->root.fields[0].name, "Header");
     EXPECT_EQ(materialized->root.fields[1].name, "Codes");
-    ASSERT_EQ(materialized->supporting_types.size(), 3U);
+    ASSERT_EQ(materialized->supporting_types.size(), 2U);
     const auto nested = std::ranges::find(materialized->supporting_types, core::DataTypeKind::structure,
                                           &core::DataTypeDescriptor::kind);
     ASSERT_NE(nested, materialized->supporting_types.end());
@@ -265,10 +265,258 @@ TEST(GzfDynamicDataTypeTest, MaterializesPerInstanceLayoutsAsOrdinaryTypes) {
     ASSERT_NE(array, materialized->supporting_types.end());
     EXPECT_EQ(array->element_count, 2U);
     EXPECT_EQ(array->size, 4U);
+    EXPECT_EQ(array->element_type, nested->id);
 
     auto truncated = layout;
     truncated.components_truncated = true;
     EXPECT_FALSE(gzf::materialize_dynamic_data_type_layout(truncated, "ghidra.dynamic.truncated", "Truncated"));
+}
+
+/// Verifies common fixed prefixes and equal nested layouts are shared without baking in a provider-specific type.
+TEST(GzfDynamicDataTypeTest, InternsRepeatedLayoutsAndFactorsArrayPrefixesGenerically) {
+    const auto bitfield = [](std::string id, std::string name, std::uint32_t offset,
+                             std::uint32_t bit_offset, std::uint32_t bit_size) {
+        return core::DynamicDataTypeComponent{
+            .id = std::move(id), .name = std::move(name), .type_id = "type.uint1", .type_name = "byte",
+            .offset = offset, .length = 1U, .bit_offset = bit_offset, .bit_size = bit_size,
+        };
+    };
+    const std::vector<core::DynamicDataTypeComponent> header_fields{
+        bitfield("version", "Version", 0U, 0U, 3U),
+        bitfield("flags", "Flags", 0U, 3U, 5U),
+        {.id = "prolog", .name = "SizeOfProlog", .type_id = "type.uint1", .type_name = "byte",
+         .offset = 1U, .length = 1U},
+        {.id = "count", .name = "CountOfUnwindCodes", .type_id = "type.uint1", .type_name = "byte",
+         .offset = 2U, .length = 1U},
+        bitfield("register", "FrameRegister", 3U, 0U, 4U),
+        bitfield("frame", "FrameOffset", 3U, 4U, 4U),
+    };
+    const std::vector<core::DynamicDataTypeComponent> code_fields{
+        {.id = "code-offset", .name = "OffsetInProlog", .type_id = "type.uint1", .type_name = "byte",
+         .offset = 0U, .length = 1U},
+        bitfield("opcode", "UnwindOpCode", 1U, 0U, 4U),
+        bitfield("opinfo", "UnwindOpInfo", 1U, 4U, 4U),
+    };
+    const core::DynamicDataTypeComponent first_code{
+        .id = "code-0", .name = "[0]", .type_id = "ghidra.runtime.code", .type_name = "Code",
+        .offset = 0U, .length = 2U, .children = code_fields};
+    const core::DynamicDataTypeComponent second_code{
+        .id = "code-1", .name = "[1]", .type_id = "ghidra.runtime.code", .type_name = "Code",
+        .offset = 2U, .length = 2U, .children = code_fields};
+    const core::DynamicDataTypeComponent codes{
+        .id = "codes", .name = "UnwindCodes", .type_id = "ghidra.runtime.code[]", .type_name = "Code[]",
+        .offset = 4U, .length = 4U, .children = {first_code, second_code}};
+    const core::DynamicDataTypeLayout layout{
+        .display_name = "SamplePacket", .byte_length = 8U, .alignment = 1U,
+        .components = [&] {
+            auto components = header_fields;
+            components.push_back(codes);
+            return components;
+        }(),
+    };
+
+    const auto first = gzf::materialize_dynamic_data_type_layout(
+        layout, "ghidra.dynamic.instance.1.1000", "SamplePacket_1000", {}, "sample.dynamic", "SamplePacket");
+    const auto second = gzf::materialize_dynamic_data_type_layout(
+        layout, "ghidra.dynamic.instance.1.2000", "SamplePacket_2000", {}, "sample.dynamic", "SamplePacket");
+    ASSERT_TRUE(first) << first.error();
+    ASSERT_TRUE(second) << second.error();
+    ASSERT_EQ(first->root.fields.size(), 2U);
+    EXPECT_EQ(first->root.fields[0].name, "Header");
+    EXPECT_EQ(first->root.fields[0].offset, 0U);
+    EXPECT_EQ(first->root.fields[0].length, 4U);
+    EXPECT_EQ(first->root.fields[1].name, "UnwindCodes");
+    EXPECT_EQ(first->root.fields[1].offset, 4U);
+    ASSERT_EQ(first->supporting_types.size(), 3U);
+    ASSERT_EQ(second->supporting_types.size(), first->supporting_types.size());
+
+    const auto header = std::ranges::find(first->supporting_types, first->root.fields[0].type_id,
+                                          &core::DataTypeDescriptor::id);
+    ASSERT_NE(header, first->supporting_types.end());
+    ASSERT_EQ(header->fields.size(), 6U);
+    EXPECT_EQ(header->fields[0].name, "Version");
+    EXPECT_EQ(header->fields[1].bit_offset, 3U);
+    EXPECT_EQ(header->fields[1].bit_size, 5U);
+    EXPECT_EQ(header->fields[4].bit_size, 4U);
+    EXPECT_EQ(header->fields[5].bit_offset, 4U);
+
+    const auto array = std::ranges::find(first->supporting_types, core::DataTypeKind::array,
+                                         &core::DataTypeDescriptor::kind);
+    ASSERT_NE(array, first->supporting_types.end());
+    const auto element = std::ranges::find(first->supporting_types, array->element_type,
+                                           &core::DataTypeDescriptor::id);
+    ASSERT_NE(element, first->supporting_types.end());
+    EXPECT_EQ(element->size, 2U);
+    EXPECT_EQ(element->name, "SamplePacket_UnwindCodes_element");
+
+    std::vector<std::string> first_supporting_ids;
+    std::vector<std::string> second_supporting_ids;
+    for (const auto& type : first->supporting_types)
+        first_supporting_ids.push_back(type.id);
+    for (const auto& type : second->supporting_types)
+        second_supporting_ids.push_back(type.id);
+    std::ranges::sort(first_supporting_ids);
+    std::ranges::sort(second_supporting_ids);
+    EXPECT_EQ(first_supporting_ids, second_supporting_ids);
+    EXPECT_NE(first->root.id, second->root.id);
+}
+
+/// Verifies equal parent layouts share identity when equivalent nested structures have different source IDs and roles.
+TEST(GzfDynamicDataTypeTest, DeduplicatesEquivalentNestedStructuresAcrossComponentRoles) {
+    const auto make_layout = [](std::string product_role, std::string source_type_id) {
+        core::DynamicDataTypeComponent signature{
+            .id = source_type_id + ".signature",
+            .name = "signature",
+            .type_id = "type.uint4",
+            .type_name = "dword",
+            .offset = 0U,
+            .length = 4U,
+        };
+        core::DynamicDataTypeComponent product_info{
+            .id = source_type_id + ".product-info",
+            .name = "productInfo",
+            .type_id = source_type_id + ".product-info-type",
+            .type_name = source_type_id + "_ProductInfo",
+            .offset = 0U,
+            .length = 4U,
+            .children = {std::move(signature)},
+        };
+        core::DynamicDataTypeComponent object_count{
+            .id = source_type_id + ".object-count",
+            .name = "objectCount",
+            .type_id = "type.uint1",
+            .type_name = "byte",
+            .offset = 4U,
+            .length = 4U,
+        };
+        core::DynamicDataTypeComponent element{
+            .id = source_type_id + ".element",
+            .name = "[0]",
+            .type_id = source_type_id,
+            .type_name = "Product",
+            .offset = 0U,
+            .length = 8U,
+            .children = {std::move(product_info), std::move(object_count)},
+        };
+        core::DynamicDataTypeComponent products{
+            .id = source_type_id + ".array",
+            .name = std::move(product_role),
+            .type_id = source_type_id + "[]",
+            .type_name = "Product[]",
+            .offset = 0U,
+            .length = 8U,
+            .children = {std::move(element)},
+        };
+        return core::DynamicDataTypeLayout{
+            .display_name = "IMAGE_RICH_HEADER",
+            .byte_length = 8U,
+            .alignment = 1U,
+            .components = {std::move(products)},
+        };
+    };
+
+    const auto first = gzf::materialize_dynamic_data_type_layout(
+        make_layout("product_11", "ghidra.rich.product.11"), "ghidra.dynamic.instance.rich.1000",
+        "IMAGE_RICH_HEADER_1000", {}, "ghidra.rich.family", "IMAGE_RICH_HEADER");
+    const auto second = gzf::materialize_dynamic_data_type_layout(
+        make_layout("product_12", "ghidra.rich.product.12"), "ghidra.dynamic.instance.rich.2000",
+        "IMAGE_RICH_HEADER_2000", {}, "ghidra.rich.family", "IMAGE_RICH_HEADER");
+    ASSERT_TRUE(first) << first.error();
+    ASSERT_TRUE(second) << second.error();
+    ASSERT_EQ(first->supporting_types.size(), 4U);
+    ASSERT_EQ(second->supporting_types.size(), first->supporting_types.size());
+
+    const auto first_element = std::ranges::find_if(first->supporting_types, [](const auto& type) {
+        return type.kind == core::DataTypeKind::structure && type.size == 8U;
+    });
+    const auto second_element = std::ranges::find_if(second->supporting_types, [](const auto& type) {
+        return type.kind == core::DataTypeKind::structure && type.size == 8U;
+    });
+    ASSERT_NE(first_element, first->supporting_types.end());
+    ASSERT_NE(second_element, second->supporting_types.end());
+    EXPECT_EQ(first_element->id, second_element->id);
+    EXPECT_EQ(first_element->name, "IMAGE_RICH_HEADER_product_11_element");
+    ASSERT_EQ(first_element->fields.size(), 2U);
+    ASSERT_EQ(second_element->fields.size(), 2U);
+    EXPECT_EQ(first_element->fields[0].type_id, second_element->fields[0].type_id);
+    EXPECT_EQ(first_element->fields[1].type_id, second_element->fields[1].type_id);
+    EXPECT_EQ(first->root.fields[0].type_id, second->root.fields[0].type_id);
+    EXPECT_NE(first->root.id, second->root.id);
+}
+
+/// Verifies readable names stay unsuffixed unless distinct descriptors really compete for one C++ identifier.
+TEST(GzfDynamicDataTypeTest, AddsReadableLayoutOrdinalOnlyOnNameCollision) {
+    gzf::GzfDynamicTypeNameAllocator names;
+    EXPECT_EQ(names.allocate("IMAGE_RICH_HEADER_product"), "IMAGE_RICH_HEADER_product");
+    EXPECT_EQ(names.allocate("IMAGE_RICH_HEADER_product"), "IMAGE_RICH_HEADER_product_layout2");
+    EXPECT_EQ(names.allocate("IMAGE_RICH_HEADER_product"), "IMAGE_RICH_HEADER_product_layout3");
+    EXPECT_EQ(names.allocate("IMAGE_RICH_HEADER_product_layout2"), "IMAGE_RICH_HEADER_product_layout2_type");
+}
+
+/// Verifies per-instance role collisions are not assigned an ordinal before the file-scoped allocator sees them.
+TEST(GzfDynamicDataTypeTest, DefersInternedLayoutNamesUntilFileScopeAllocation) {
+    const auto make_array = [](std::string id, std::uint32_t offset, std::uint32_t length) {
+        core::DynamicDataTypeComponent payload{
+            .id = id + ".payload",
+            .name = "payload",
+            .type_id = "type.uint1",
+            .type_name = "byte",
+            .offset = 0U,
+            .length = length,
+        };
+        core::DynamicDataTypeComponent element{
+            .id = id + ".element",
+            .name = "[0]",
+            .type_id = id + ".element-type",
+            .type_name = "Element",
+            .offset = 0U,
+            .length = length,
+            .children = {std::move(payload)},
+        };
+        return core::DynamicDataTypeComponent{
+            .id = id,
+            .name = "RepeatedRole",
+            .type_id = id + "[]",
+            .type_name = "Element[]",
+            .offset = offset,
+            .length = length,
+            .children = {std::move(element)},
+        };
+    };
+    const core::DynamicDataTypeLayout layout{
+        .display_name = "Fixture",
+        .byte_length = 5U,
+        .alignment = 1U,
+        .components = {make_array("first", 0U, 2U), make_array("second", 2U, 3U)},
+    };
+
+    const auto materialized = gzf::materialize_dynamic_data_type_layout(
+        layout, "ghidra.dynamic.instance.fixture.1000", "Fixture_1000", {}, "fixture.family", "Fixture", true);
+    ASSERT_TRUE(materialized) << materialized.error();
+    const auto repeated_types = std::ranges::count_if(materialized->supporting_types, [](const auto& type) {
+        return type.name.find("Fixture_RepeatedRole") == 0U;
+    });
+    EXPECT_EQ(repeated_types, 4U);
+
+    gzf::GzfDynamicTypeNameAllocator file_names;
+    std::vector<std::string> emitted_names;
+    for (const auto& type : materialized->supporting_types)
+        emitted_names.push_back(file_names.allocate(type.name));
+    EXPECT_EQ(std::ranges::count(emitted_names, "Fixture_RepeatedRole_element"), 1U);
+    EXPECT_EQ(std::ranges::count(emitted_names, "Fixture_RepeatedRole_element_layout2"), 1U);
+    EXPECT_EQ(std::ranges::count(emitted_names, "Fixture_RepeatedRole_array"), 1U);
+    EXPECT_EQ(std::ranges::count(emitted_names, "Fixture_RepeatedRole_array_layout2"), 1U);
+}
+
+/// Verifies cross-instance descriptor interning reserves one bounded provider layout before reaching its cap.
+TEST(GzfDynamicDataTypeTest, BoundsCrossInstanceLayoutInterningIndex) {
+    constexpr auto reserve_per_instance = gzf::maximum_gzf_dynamic_supporting_layouts_per_instance;
+    constexpr auto maximum = gzf::maximum_gzf_dynamic_supporting_layouts;
+    EXPECT_EQ(reserve_per_instance, core::maximum_dynamic_data_type_component_nodes * 2U + 1U);
+    EXPECT_TRUE(gzf::gzf_dynamic_interning_budget_available(0U));
+    EXPECT_TRUE(gzf::gzf_dynamic_interning_budget_available(maximum - reserve_per_instance));
+    EXPECT_FALSE(gzf::gzf_dynamic_interning_budget_available(maximum - reserve_per_instance + 1U));
+    EXPECT_FALSE(gzf::gzf_dynamic_interning_budget_available(maximum));
 }
 
 /// Verifies the migration's source switch defaults to ordinary per-instance materialization.

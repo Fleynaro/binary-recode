@@ -1308,12 +1308,19 @@ public:
             std::string relative_path;
             /// Canonical entity roles owned by this generic physical file.
             std::vector<core::GeneratedSourceFileMember> members;
-        /// Type-owned uses of function-definition types, in field and source discovery order.
+            /// Supporting GZF layouts are structurally interned; roots remain unique per saved address.
+            std::unordered_set<std::string> materialized_type_ids;
+            /// Human-readable supporting type names are unique within this generated header.
+            GzfDynamicTypeNameAllocator dynamic_type_names;
+            /// Type-owned uses of function-definition types, in field and source discovery order.
             std::vector<core::GeneratedTypeFunctionOwner> function_signature_owners;
         };
         std::vector<ImportedGeneratedSourceFile> imported_generated_source_files;
         std::unordered_map<std::string, std::size_t> imported_source_file_group_index;
         std::unordered_map<std::string, std::size_t> dynamic_source_file_group_index;
+        /// Shared layout IDs are an import-wide dedup index; once its fixed cap is reached, later roots remain address-scoped.
+        std::size_t shared_dynamic_supporting_type_count{};
+        bool shared_dynamic_type_interning_enabled{true};
         std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
         std::set<std::string> occupied_type_source_paths;
         static constexpr std::size_t maximum_function_signature_owner_relations{1'000'000U};
@@ -2438,11 +2445,23 @@ public:
                                     instance_name = "dynamic_type";
                                 if (instance_name.front() >= '0' && instance_name.front() <= '9')
                                     instance_name.insert(instance_name.begin(), '_');
+                                const auto family_name = instance_name;
                                 instance_name += "_" + address_suffix;
                                 const auto instance_id = "ghidra.dynamic.instance." +
                                                          std::to_string(*source_type_id) + "." + address_suffix;
+                                const bool intern_supporting_types =
+                                    shared_dynamic_type_interning_enabled &&
+                                    gzf_dynamic_interning_budget_available(shared_dynamic_supporting_type_count);
+                                if (!intern_supporting_types)
+                                    shared_dynamic_type_interning_enabled = false;
+                                const auto supporting_family_id = intern_supporting_types
+                                                                      ? resolved->second.dynamic_type_id + "\n" +
+                                                                            source_name
+                                                                      : instance_id;
+                                const auto& supporting_family_name = intern_supporting_types ? family_name : instance_name;
                                 auto materialized = materialize_dynamic_data_type_layout(
-                                    *layout, instance_id, instance_name);
+                                    *layout, instance_id, instance_name, {}, supporting_family_id,
+                                    supporting_family_name, intern_supporting_types);
                                 if (!materialized)
                                     return std::unexpected(record_error(
                                         "Unable to lower a GZF dynamic datatype instance: " + materialized.error(),
@@ -2458,8 +2477,17 @@ public:
                                     group = dynamic_source_file_group_index.emplace(std::move(new_key), index).first;
                                 }
                                 auto& generated_file = imported_generated_source_files[group->second];
-                                const auto emit_materialized_type = [&](const core::DataTypeDescriptor& type)
+                                const auto emit_materialized_type = [&](core::DataTypeDescriptor& type,
+                                                                        bool supporting_type)
                                     -> core::Result<void> {
+                                    if (supporting_type) {
+                                        if (intern_supporting_types) {
+                                            if (!generated_file.materialized_type_ids.emplace(type.id).second)
+                                                return {};
+                                            ++shared_dynamic_supporting_type_count;
+                                            type.name = generated_file.dynamic_type_names.allocate(std::move(type.name));
+                                        }
+                                    }
                                     generated_file.members.push_back({core::GeneratedSourceEntityKind::data_type,
                                                                       type.id,
                                                                       core::GeneratedSourceEntityRole::declaration});
@@ -2473,12 +2501,12 @@ public:
                                         return std::unexpected(emitted_type.error());
                                     return {};
                                 };
-                                for (const auto& supporting_type : materialized->supporting_types) {
-                                    const auto emitted_type = emit_materialized_type(supporting_type);
+                                for (auto& supporting_type : materialized->supporting_types) {
+                                    const auto emitted_type = emit_materialized_type(supporting_type, true);
                                     if (!emitted_type)
                                         return emitted_type;
                                 }
-                                const auto emitted_root = emit_materialized_type(materialized->root);
+                                const auto emitted_root = emit_materialized_type(materialized->root, false);
                                 if (!emitted_root)
                                     return emitted_root;
                                 record_payload["data_type_id"] = materialized->root.id;

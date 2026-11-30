@@ -1734,7 +1734,89 @@ export struct GzfMaterializedDynamicDataType final {
     core::DataTypeDescriptor root;
 };
 
+/// Assigns readable C++ type names and adds an ordinal only when its output scope has a real name collision.
+export class GzfDynamicTypeNameAllocator final {
+public:
+    /// Returns one unique readable C++ name for a newly emitted supporting descriptor in this scope.
+    /// @param base_name Readable family-and-role name without a generated hash suffix.
+    /// @return The base name, or a readable layout ordinal when another layout already owns that name.
+    [[nodiscard]] std::string allocate(std::string base_name) {
+        if (base_name.empty())
+            base_name = "dynamic_type_layout";
+        // Keep generated collision names disjoint from a Ghidra role that already ends with the same pattern.
+        const auto layout_marker = base_name.rfind("_layout");
+        if (layout_marker != std::string::npos && layout_marker + 7U < base_name.size() &&
+            std::ranges::all_of(std::string_view{base_name}.substr(layout_marker + 7U), [](const char character) {
+                return character >= '0' && character <= '9';
+            }))
+            base_name += "_type";
+
+        const auto [suffix, inserted] = next_layout_suffix_by_name_.try_emplace(base_name, 2U);
+        if (inserted)
+            return base_name;
+        return base_name + "_layout" + std::to_string(suffix->second++);
+    }
+
+private:
+    /// Next ordinal for a base role; only one bounded string key is retained per distinct supporting name.
+    std::unordered_map<std::string, std::size_t> next_layout_suffix_by_name_;
+};
+
+/// Maximum number of distinct supporting layouts retained for interning across all dynamic source files in one GZF import.
+export inline constexpr std::size_t maximum_gzf_dynamic_supporting_layouts{65'536U};
+
+/// Reserves one primary layout per bounded component, one storage layout for each empty nested structure, and a
+/// synthetic fixed-prefix header before admitting another interned instance.
+export inline constexpr std::size_t maximum_gzf_dynamic_supporting_layouts_per_instance{
+    core::maximum_dynamic_data_type_component_nodes * 2U + 1U};
+
+/// Reports whether one more address-backed instance can use the import's bounded cross-instance layout index.
+/// @param current_layout_count Number of distinct supporting descriptors already retained for deduplication.
+/// @return True when one maximum-sized instance still fits under the fixed import-wide memory bound.
+export [[nodiscard]] inline bool gzf_dynamic_interning_budget_available(std::size_t current_layout_count) noexcept {
+    return current_layout_count <= maximum_gzf_dynamic_supporting_layouts -
+                                      maximum_gzf_dynamic_supporting_layouts_per_instance;
+}
+
 namespace {
+
+/// Stable two-lane fingerprint used for reusable layouts; input is length-delimited to avoid ambiguous encodings.
+class DynamicLayoutFingerprint final {
+public:
+    /// Adds one integer in a platform-independent little-endian byte order.
+    /// @param value Unsigned value to append to the fingerprint stream.
+    void add(std::uint64_t value) noexcept {
+        for (std::size_t index{}; index < sizeof(value); ++index) {
+            const auto byte = static_cast<std::uint8_t>(value >> (index * 8U));
+            first_ = (first_ ^ byte) * 1099511628211ULL;
+            second_ ^= static_cast<std::uint64_t>(byte) + 0x9e3779b97f4a7c15ULL + (second_ << 6U) + (second_ >> 2U);
+            second_ *= 0xbf58476d1ce4e5b9ULL;
+        }
+    }
+
+    /// Adds a length-prefixed byte string so adjacent values cannot alias by concatenation.
+    /// @param value UTF-8 or opaque bytes whose exact contents are part of the layout identity.
+    void add(std::string_view value) noexcept {
+        add(static_cast<std::uint64_t>(value.size()));
+        for (const unsigned char byte : value) {
+            first_ = (first_ ^ byte) * 1099511628211ULL;
+            second_ ^= static_cast<std::uint64_t>(byte) + 0x9e3779b97f4a7c15ULL + (second_ << 6U) + (second_ >> 2U);
+            second_ *= 0xbf58476d1ce4e5b9ULL;
+        }
+    }
+
+    /// Returns both deterministic 64-bit lanes as a fixed-width hexadecimal suffix.
+    /// @return Thirty-two lowercase hexadecimal digits stable across processes and machines.
+    [[nodiscard]] std::string text() const {
+        return std::format("{:016x}{:016x}", first_, second_);
+    }
+
+private:
+    /// FNV-1a lane for inexpensive deterministic byte mixing.
+    std::uint64_t first_{14695981039346656037ULL};
+    /// Independent avalanche lane that lowers the probability of accidental layout-name collisions.
+    std::uint64_t second_{0x6a09e667f3bcc909ULL};
+};
 
 /// Converts an untrusted display name into a stable C++ identifier fragment.
 [[nodiscard]] std::string dynamic_cpp_identifier(std::string_view text) {
@@ -1786,9 +1868,28 @@ namespace {
 /// Builds the ordinary datatype graph from a provider's bounded per-instance component tree.
 class GzfDynamicDataTypeLowerer final {
 public:
-    GzfDynamicDataTypeLowerer(std::string root_id, std::string root_name, std::string namespace_name)
+    /// Initializes a per-instance lowering pass with a stable family identity for reusable child types.
+    /// @param root_id Unique identity for this address-specific root.
+    /// @param root_name C++ spelling for the address-specific root.
+    /// @param namespace_name Imported namespace for all emitted descriptors.
+    /// @param family_id Stable identity shared by all addresses in one generated dynamic-type file.
+    /// @param family_name Readable provider type name used for reusable supporting-type declarations.
+    GzfDynamicDataTypeLowerer(std::string root_id, std::string root_name, std::string namespace_name,
+                              std::string family_id, std::string family_name,
+                              bool defer_supporting_type_name_allocation)
         : root_id_(std::move(root_id)), root_name_(std::move(root_name)),
-          namespace_name_(std::move(namespace_name)) {}
+          namespace_name_(std::move(namespace_name)), family_id_(std::move(family_id)),
+          family_name_(std::move(family_name)),
+          defer_supporting_type_name_allocation_(defer_supporting_type_name_allocation) {
+        if (family_id_.empty())
+            family_id_ = root_id_;
+        if (family_name_.empty())
+            family_name_ = root_name_;
+        DynamicLayoutFingerprint family_fingerprint;
+        family_fingerprint.add(family_id_);
+        family_fingerprint.add(family_name_);
+        family_identity_ = family_fingerprint.text();
+    }
 
     [[nodiscard]] std::expected<GzfMaterializedDynamicDataType, std::string> lower(
         const core::DynamicDataTypeLayout& layout) {
@@ -1802,13 +1903,16 @@ public:
         };
         if (layout.components.empty() && layout.byte_length != 0U) {
             auto storage = make_byte_array(root_id_ + ".storage", root_name_ + "_storage", layout.byte_length);
-            result.supporting_types.push_back(storage);
+            const auto storage_id = add_supporting_type(result.supporting_types, std::move(storage), "storage");
             result.root.fields.push_back(core::DataTypeField{
-                .id = root_id_ + ".field.storage", .name = "storage", .type_id = storage.id,
+                .id = root_id_ + ".field.storage", .name = "storage", .type_id = storage_id,
                 .offset = 0U, .length = layout.byte_length, .ordinal = 0U,
             });
         } else {
-            const auto fields = append_fields(result.root.fields, result.supporting_types, layout.components,
+            // A fixed prefix before a provider-described array is invariant in shape for that family and can be
+            // represented once, while an already explicit aggregate is left intact to avoid another wrapper.
+            const auto components = factor_fixed_prefix(layout.components);
+            const auto fields = append_fields(result.root.fields, result.supporting_types, components,
                                               root_id_, root_name_, layout.byte_length);
             if (!fields)
                 return std::unexpected(fields.error());
@@ -1838,6 +1942,89 @@ private:
         return root_id_ + "." + std::string{role} + "." + std::to_string(next_type_++);
     }
 
+    /// Hashes every layout-relevant property while excluding component roles and generated C++ names.
+    /// @param type Supporting descriptor whose C++ layout will be materialized.
+    /// @return Full deterministic fingerprint of the concrete structure or array layout.
+    [[nodiscard]] static std::string layout_fingerprint(const core::DataTypeDescriptor& type) {
+        DynamicLayoutFingerprint fingerprint;
+        fingerprint.add(static_cast<std::uint64_t>(type.kind));
+        fingerprint.add(type.size);
+        fingerprint.add(type.alignment);
+        fingerprint.add(type.signed_value ? 1U : 0U);
+        fingerprint.add(type.element_type);
+        fingerprint.add(type.element_count);
+        fingerprint.add(static_cast<std::uint64_t>(type.fields.size()));
+        for (const auto& field : type.fields) {
+            fingerprint.add(field.name);
+            fingerprint.add(field.type_id);
+            fingerprint.add(field.offset);
+            fingerprint.add(field.length);
+            fingerprint.add(field.bit_offset);
+            fingerprint.add(field.bit_size);
+            fingerprint.add(field.ordinal);
+            fingerprint.add(field.comment);
+        }
+        return fingerprint.text();
+    }
+
+    /// Assigns a family-scoped stable identity and appends one supporting layout once per lowering pass.
+    /// @param supporting_types Per-instance descriptors emitted before the root type.
+    /// @param type Candidate array or nested structure to intern.
+    /// @param role Component path used only to create a readable base C++ name.
+    /// @return Canonical type identity safe to reference from the containing descriptor.
+    [[nodiscard]] std::string add_supporting_type(
+        std::vector<core::DataTypeDescriptor>& supporting_types, core::DataTypeDescriptor type,
+        std::string_view role) {
+        const auto shape = layout_fingerprint(type);
+        type.id = "ghidra.dynamic.shared." + family_identity_ + "." + shape;
+        const auto readable_name = dynamic_cpp_identifier(family_name_) + "_" + dynamic_cpp_identifier(role);
+        for (std::size_t index{}; index < type.fields.size(); ++index)
+            type.fields[index].id = type.id + ".field." + std::to_string(index);
+        const auto id = type.id;
+        if (supporting_type_ids_.emplace(id).second) {
+            type.name = defer_supporting_type_name_allocation_
+                            ? readable_name
+                            : supporting_type_names_.allocate(readable_name);
+            supporting_types.push_back(std::move(type));
+        }
+        return id;
+    }
+
+    /// Wraps fixed fields before the first provider array as a composable header descriptor when they are not grouped.
+    /// @param components Ordered top-level components from one bounded dynamic layout.
+    /// @return Original components or a bounded copy with one synthetic fixed-prefix component at the front.
+    [[nodiscard]] std::vector<core::DynamicDataTypeComponent> factor_fixed_prefix(
+        std::span<const core::DynamicDataTypeComponent> components) const {
+        std::vector<core::DynamicDataTypeComponent> transformed;
+        const auto array = std::ranges::find_if(components, dynamic_component_is_array);
+        if (array == components.end() || array == components.begin() || array->offset == 0U)
+            return std::vector<core::DynamicDataTypeComponent>{components.begin(), components.end()};
+
+        const auto prefix_count = static_cast<std::size_t>(std::distance(components.begin(), array));
+        const auto prefix = components.first(prefix_count);
+        const bool already_aggregated = prefix.size() == 1U && prefix.front().offset == 0U &&
+                                        prefix.front().length == array->offset && !prefix.front().children.empty();
+        if (already_aggregated)
+            return std::vector<core::DynamicDataTypeComponent>{components.begin(), components.end()};
+        for (const auto& component : prefix)
+            if (component.offset > array->offset || component.length > array->offset - component.offset)
+                return std::vector<core::DynamicDataTypeComponent>{components.begin(), components.end()};
+
+        core::DynamicDataTypeComponent header{
+            .id = "dynamic.fixed_prefix",
+            .name = "Header",
+            .type_id = "ghidra.dynamic.fixed_prefix",
+            .type_name = "Header",
+            .offset = 0U,
+            .length = array->offset,
+        };
+        header.children.assign(prefix.begin(), prefix.end());
+        transformed.reserve(components.size() - prefix_count + 1U);
+        transformed.push_back(std::move(header));
+        transformed.insert(transformed.end(), array, components.end());
+        return transformed;
+    }
+
     [[nodiscard]] std::string nested_type_name(std::string_view owner, std::string_view component_name) const {
         return dynamic_cpp_identifier(owner) + "_" + dynamic_cpp_identifier(component_name);
     }
@@ -1862,15 +2049,14 @@ private:
                 const auto element_count = static_cast<std::uint32_t>(component.children.size());
                 if (element_count == 0U || component.length % element_count != 0U)
                     return std::unexpected("A dynamic datatype array has an invalid element extent");
-                const auto array_id = next_type_id("array");
                 const auto element_length = component.length / element_count;
                 const auto element_descriptor = std::ranges::find(
                     supporting_types, element_id.value, &core::DataTypeDescriptor::id);
                 const auto element_alignment = element_descriptor == supporting_types.end()
                                                   ? std::max<std::uint32_t>(1U, element_length)
                                                   : std::max<std::uint32_t>(1U, element_descriptor->alignment);
-                supporting_types.push_back(core::DataTypeDescriptor{
-                    .id = array_id,
+                auto array = core::DataTypeDescriptor{
+                    .id = next_type_id("array"),
                     .name = nested_type_name(owner_name, component.name + "_array"),
                     .kind = core::DataTypeKind::array,
                     .size = component.length,
@@ -1878,8 +2064,8 @@ private:
                     .element_type = element_id.value,
                     .element_count = element_count,
                     .source_archive = std::string{"ghidra.gzf"},
-                });
-                type_id = array_id;
+                };
+                type_id = add_supporting_type(supporting_types, std::move(array), component.name + "_array");
             } else if (!component.children.empty()) {
                 auto nested_id = materialize_component_type(component, supporting_types, owner_name, component.name);
                 if (!nested_id)
@@ -1892,9 +2078,8 @@ private:
                 } else if (primitive && component.length == primitive_width(*primitive)) {
                     type_id = *primitive;
                 } else if (component.type_name == "Unicode" && component.length % 2U == 0U) {
-                    const auto array_id = next_type_id("unicode");
-                    supporting_types.push_back(core::DataTypeDescriptor{
-                        .id = array_id,
+                    auto array = core::DataTypeDescriptor{
+                        .id = next_type_id("unicode"),
                         .name = nested_type_name(owner_name, component.name),
                         .kind = core::DataTypeKind::array,
                         .size = component.length,
@@ -1902,15 +2087,14 @@ private:
                         .element_type = "type.uint2",
                         .element_count = component.length / 2U,
                         .source_archive = std::string{"ghidra.gzf"},
-                    });
-                    type_id = array_id;
+                    };
+                    type_id = add_supporting_type(supporting_types, std::move(array), component.name);
                 } else {
                     const auto byte_width = primitive ? primitive_width(*primitive) : 1U;
                     if (component.length % byte_width != 0U)
                         return std::unexpected("A dynamic datatype scalar has an incompatible byte extent");
-                    const auto array_id = next_type_id("bytes");
-                    supporting_types.push_back(core::DataTypeDescriptor{
-                        .id = array_id,
+                    auto array = core::DataTypeDescriptor{
+                        .id = next_type_id("bytes"),
                         .name = nested_type_name(owner_name, component.name),
                         .kind = core::DataTypeKind::array,
                         .size = component.length,
@@ -1918,8 +2102,8 @@ private:
                         .element_type = primitive.value_or("type.uint1"),
                         .element_count = component.length / byte_width,
                         .source_archive = std::string{"ghidra.gzf"},
-                    });
-                    type_id = array_id;
+                    };
+                    type_id = add_supporting_type(supporting_types, std::move(array), component.name);
                 }
             }
             fields.push_back(core::DataTypeField{
@@ -1962,15 +2146,14 @@ private:
             return {{}, fields.error()};
         if (nested.fields.empty()) {
             auto storage = make_byte_array(nested.id + ".storage", nested.name + "_storage", nested.size);
-            supporting_types.push_back(storage);
+            const auto storage_id = add_supporting_type(supporting_types, std::move(storage), "storage");
             nested.fields.push_back(core::DataTypeField{
-                .id = nested.id + ".field.storage", .name = "storage", .type_id = storage.id,
+                .id = nested.id + ".field.storage", .name = "storage", .type_id = storage_id,
                 .offset = 0U, .length = nested.size, .ordinal = 0U,
             });
         }
         core::resolve_data_type_field_names(nested);
-        const auto id = nested.id;
-        supporting_types.push_back(std::move(nested));
+        const auto id = add_supporting_type(supporting_types, std::move(nested), role);
         return {id, {}};
     }
 
@@ -1989,7 +2172,19 @@ private:
     std::string root_id_;
     std::string root_name_;
     std::string namespace_name_;
+    /// Stable source-type family key; address-specific roots intentionally do not participate in this identity.
+    std::string family_id_;
+    /// Human-readable dynamic source type name shared by every address-backed instance.
+    std::string family_name_;
+    /// Full family digest used in identities to prevent same-name provider groups from colliding.
+    std::string family_identity_;
+    /// Interned names are assigned once at file scope, avoiding re-suffixing per-instance ordinals.
+    bool defer_supporting_type_name_allocation_{};
     std::uint32_t next_type_{};
+    /// Per-instance guard; the migration stage separately prevents re-emitting a shared descriptor across addresses.
+    std::unordered_set<std::string> supporting_type_ids_;
+    /// Bounds local name collision state by the maximum layouts emitted from one provider instance.
+    GzfDynamicTypeNameAllocator supporting_type_names_;
 };
 
 } // namespace
@@ -2000,14 +2195,18 @@ private:
 /// @param instance_id Stable ReCode identity unique to the address-backed instance.
 /// @param instance_name Generated type name, normally the source datatype name followed by its address.
 /// @param namespace_name Original imported namespace, if any.
+/// @param family_id Stable identity shared by address-specific instances of one imported dynamic datatype.
+/// @param family_name Readable source datatype name used to name reusable supporting layouts.
 /// @return Supporting nested types and the fixed-layout root, or a diagnostic for incomplete/unrepresentable layouts.
 export [[nodiscard]] std::expected<GzfMaterializedDynamicDataType, std::string> materialize_dynamic_data_type_layout(
     const core::DynamicDataTypeLayout& layout, std::string instance_id, std::string instance_name,
-    std::string namespace_name = {}) {
+    std::string namespace_name = {}, std::string family_id = {}, std::string family_name = {},
+    bool defer_supporting_type_name_allocation = false) {
     if (layout.byte_length == 0U || !std::has_single_bit(layout.alignment))
         return std::unexpected("A dynamic datatype instance has an invalid size or alignment");
-    return GzfDynamicDataTypeLowerer{std::move(instance_id), std::move(instance_name), std::move(namespace_name)}
-        .lower(layout);
+    return GzfDynamicDataTypeLowerer{std::move(instance_id), std::move(instance_name), std::move(namespace_name),
+                                     std::move(family_id), std::move(family_name),
+                                     defer_supporting_type_name_allocation}.lower(layout);
 }
 
 } // namespace recode::services::migrators::ghidra::gzf
