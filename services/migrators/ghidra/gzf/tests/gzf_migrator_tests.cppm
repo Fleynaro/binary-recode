@@ -12,9 +12,11 @@ import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
 import recode.services.migrators.ghidra.gzf.bitfield_type_id;
 import recode.services.migrators.ghidra.gzf.entity_extractor;
+import recode.services.migrators.ghidra.gzf.dynamic_data_types;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
 import recode.services.migrators.ghidra.gzf.project_migrator;
 import recode.services.migrators.ghidra.gzf.source_file_grouping;
+import recode.core.dynamic_data_type;
 import recode.core.contracts.migration;
 import recode.observability.telemetry;
 import std;
@@ -23,6 +25,136 @@ namespace recode::services::migrators::ghidra::gzf::tests {
 
 namespace gzf = recode::services::migrators::ghidra::gzf;
 namespace telemetry = recode::observability::telemetry;
+namespace core = recode::core;
+
+/// Verifies the native provider registry resolves GZF dynamic datatypes through the shared domain contract.
+TEST(GzfDynamicDataTypeTest, RegistryResolvesUnwindDialogMenuAndRichInstances) {
+    const auto registry = gzf::dynamic_data_type_registry();
+    ASSERT_NE(registry, nullptr);
+    const core::DynamicDataTypeContext context{
+        .data_type_id = "ghidra.type.fixture", .address_offset = 0x1000U, .architecture = "x86:LE:64",
+        .big_endian = false, .maximum_component_nodes = 128U};
+
+    const std::array unwind_bytes{std::uint8_t{0x01U}, std::uint8_t{0x04U}, std::uint8_t{0x01U},
+                                  std::uint8_t{0x00U}, std::uint8_t{0x04U}, std::uint8_t{0x42U}};
+    const auto unwind = registry->get_all_components(
+        "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType", context, unwind_bytes);
+    ASSERT_TRUE(unwind) << unwind.error();
+    EXPECT_EQ(unwind->display_name, "UNWIND_INFO");
+    EXPECT_EQ(unwind->byte_length, 6U);
+    const auto unwind_array = std::ranges::find(unwind->components, "UnwindCodes", &core::DynamicDataTypeComponent::name);
+    ASSERT_NE(unwind_array, unwind->components.end());
+    ASSERT_EQ(unwind_array->children.size(), 1U);
+    EXPECT_EQ(unwind_array->children[0].children.size(), 3U);
+    EXPECT_EQ(unwind_array->children[0].children[1].display_value, "UWOP_ALLOC_SMALL");
+    EXPECT_EQ(unwind_array->children[0].children[2].display_value, "4");
+
+    std::array<std::uint8_t, 24U> dialog_bytes{};
+    const auto dialog = registry->get_all_components(
+        "ghidra.program.model.data.DialogResourceDataType", context, dialog_bytes);
+    ASSERT_TRUE(dialog) << dialog.error();
+    EXPECT_EQ(dialog->display_name, "DialogResource");
+    EXPECT_EQ(dialog->byte_length, dialog_bytes.size());
+    ASSERT_EQ(dialog->components.size(), 4U);
+    EXPECT_EQ(dialog->components.front().name, "Dialog Template Structure");
+    EXPECT_EQ(dialog->components.front().children.size(), 7U);
+
+    std::array<std::uint8_t, 32U> extended_dialog_bytes{};
+    extended_dialog_bytes[0U] = 1U;
+    extended_dialog_bytes[2U] = 0xffU;
+    extended_dialog_bytes[3U] = 0xffU;
+    const auto extended_dialog = registry->get_all_components(
+        "ghidra.program.model.data.DialogResourceDataType", context, extended_dialog_bytes);
+    ASSERT_TRUE(extended_dialog) << extended_dialog.error();
+    EXPECT_EQ(extended_dialog->byte_length, extended_dialog_bytes.size());
+    EXPECT_EQ(extended_dialog->components.front().name, "Dialog Template Structure (Extended)");
+    EXPECT_EQ(extended_dialog->components.front().children.size(), 10U);
+
+    const std::array menu_bytes{std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U},
+                                std::uint8_t{0x80U}, std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U},
+                                std::uint8_t{0U}, std::uint8_t{0U}};
+    const auto menu = registry->get_all_components(
+        "ghidra.program.model.data.MenuResourceDataType", context, menu_bytes);
+    ASSERT_TRUE(menu) << menu.error();
+    EXPECT_EQ(menu->display_name, "MenuResource");
+    EXPECT_EQ(menu->byte_length, menu_bytes.size());
+    ASSERT_EQ(menu->components.size(), 2U);
+    EXPECT_EQ(menu->components[1].length, 6U);
+    EXPECT_EQ(menu->components[1].children.size(), 2U);
+
+    constexpr std::uint32_t mask{0xdeadbeefU};
+    std::array<std::uint8_t, 32U> rich_bytes{};
+    const auto write_u32 = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t index{}; index < 4U; ++index)
+            rich_bytes[offset + index] = static_cast<std::uint8_t>(value >> (index * 8U));
+    };
+    write_u32(0U, 0x536e6144U ^ mask);
+    write_u32(4U, mask);
+    write_u32(8U, mask);
+    write_u32(12U, mask);
+    write_u32(16U, 0x12340056U);
+    write_u32(20U, 7U);
+    write_u32(24U, 0x68636952U);
+    write_u32(28U, mask);
+    const auto rich = registry->get_all_components(
+        "ghidra.app.util.bin.format.pe.rich.PERichTableDataType", context, rich_bytes);
+    ASSERT_TRUE(rich) << rich.error();
+    EXPECT_EQ(rich->display_name, "RICH_HEADER");
+    EXPECT_EQ(rich->byte_length, rich_bytes.size());
+    const auto record = std::ranges::find(rich->components, "product_0", &core::DynamicDataTypeComponent::name);
+    ASSERT_NE(record, rich->components.end());
+    ASSERT_EQ(record->children.size(), 2U);
+    EXPECT_EQ(record->children[0].children.size(), 2U);
+}
+
+/// Verifies native resource providers reject malformed samples before returning a partial component tree.
+TEST(GzfDynamicDataTypeTest, ResourceProvidersRejectIncompleteAndInvalidHeaders) {
+    const auto registry = gzf::dynamic_data_type_registry();
+    const core::DynamicDataTypeContext context{
+        .data_type_id = "ghidra.type.fixture", .address_offset = 0U, .architecture = "x86:LE:64",
+        .big_endian = false, .maximum_component_nodes = 32U};
+    const std::array short_dialog{std::uint8_t{0U}, std::uint8_t{0U}};
+    EXPECT_FALSE(registry->get_all_components(
+        "ghidra.program.model.data.DialogResourceDataType", context, short_dialog));
+    const std::array invalid_menu{std::uint8_t{1U}, std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U}};
+    EXPECT_FALSE(registry->get_all_components(
+        "ghidra.program.model.data.MenuResourceDataType", context, invalid_menu));
+    const std::array invalid_rich{std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U}};
+    EXPECT_FALSE(registry->get_all_components(
+        "ghidra.app.util.bin.format.pe.rich.PERichTableDataType", context, invalid_rich));
+}
+
+/// Verifies UNWIND_INFO chooses the handler and chained-function tails from per-instance flags.
+TEST(GzfDynamicDataTypeTest, UnwindProviderResolvesOptionalHandlerAndChainedTails) {
+    const auto registry = gzf::dynamic_data_type_registry();
+    const core::DynamicDataTypeContext context{
+        .data_type_id = "ghidra.type.fixture", .address_offset = 0x2000U, .architecture = "x86:LE:64",
+        .big_endian = false, .maximum_component_nodes = 32U};
+    const std::array handler_bytes{std::uint8_t{0x11U}, std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U},
+                                   std::uint8_t{0x78U}, std::uint8_t{0x56U}, std::uint8_t{0x34U}, std::uint8_t{0x12U}};
+    const auto handler = registry->get_all_components(
+        "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType", context, handler_bytes);
+    ASSERT_TRUE(handler) << handler.error();
+    EXPECT_EQ(handler->byte_length, 8U);
+    EXPECT_EQ(handler->components[6U].name, "ExceptionHandler");
+    EXPECT_EQ(handler->components[6U].display_value, "0x12345678");
+    EXPECT_EQ(handler->components[7U].name, "ExceptionData");
+    EXPECT_EQ(handler->components[7U].length, 0U);
+
+    const std::array chain_bytes{std::uint8_t{0x21U}, std::uint8_t{0U}, std::uint8_t{0U}, std::uint8_t{0U},
+                                 std::uint8_t{0x00U}, std::uint8_t{0x10U}, std::uint8_t{0x40U}, std::uint8_t{0x01U},
+                                 std::uint8_t{0x20U}, std::uint8_t{0x10U}, std::uint8_t{0x40U}, std::uint8_t{0x01U},
+                                 std::uint8_t{0x30U}, std::uint8_t{0x10U}, std::uint8_t{0x40U}, std::uint8_t{0x01U}};
+    const auto chained = registry->get_all_components(
+        "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType", context, chain_bytes);
+    ASSERT_TRUE(chained) << chained.error();
+    EXPECT_EQ(chained->byte_length, 16U);
+    EXPECT_EQ(chained->components[6U].name, "FunctionStartAddress");
+    EXPECT_EQ(chained->components[8U].name, "FunctionUnwindInfoAddress");
+    EXPECT_FALSE(registry->get_all_components(
+        "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType", context,
+        std::span<const std::uint8_t>{handler_bytes}.first(7U)));
+}
 
 /// Verifies Ghidra's encoded bitfield IDs retain ranges and resolve their original base-type table identity.
 TEST(GzfBitfieldTypeIdTest, DecodesBitRangesAndBaseTypeTables) {
@@ -842,9 +974,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                std::get_if<std::int64_t>(&total->value) != nullptr &&
                *std::get_if<std::int64_t>(&total->value) == source_record_count("Function Data");
     }));
-    // The bounded immutable datatype lookup is built once so Data rows reuse exact IDs/names without per-row joins.
+    // The bounded immutable datatype lookup maps source identities and registered dynamic providers once.
     EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
-        if (log.message != "GZF defined-data datatype lookup completed")
+        if (log.message != "GZF datatype identity lookup completed")
             return false;
         const auto entries = std::ranges::find(
             log.fields, "recode.migration.data_type_lookup_entries", &telemetry::Field::key);
@@ -852,32 +984,17 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             log.fields, "recode.migration.data_type_lookup_inferred_array_sizes", &telemetry::Field::key);
         const auto unresolved_arrays = std::ranges::find(
             log.fields, "recode.migration.data_type_lookup_unresolved_array_sizes", &telemetry::Field::key);
-        const auto dynamic_instances_seen = std::ranges::find(
-            log.fields, "recode.migration.data_type_lookup_dynamic_instances_seen", &telemetry::Field::key);
-        const auto dynamic_instances_resolved = std::ranges::find(
-            log.fields, "recode.migration.data_type_lookup_dynamic_instances_resolved", &telemetry::Field::key);
-        const auto dynamic_instances_unresolved = std::ranges::find(
-            log.fields, "recode.migration.data_type_lookup_dynamic_instances_unresolved", &telemetry::Field::key);
-        const auto dynamic_layout_conflicts = std::ranges::find(
-            log.fields, "recode.migration.data_type_lookup_dynamic_layout_conflicts", &telemetry::Field::key);
+        const auto dynamic_types_registered = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_dynamic_types_registered", &telemetry::Field::key);
         return entries != log.fields.end() && std::get_if<std::int64_t>(&entries->value) != nullptr &&
                *std::get_if<std::int64_t>(&entries->value) > 0 &&
                inferred_arrays != log.fields.end() && std::get_if<std::int64_t>(&inferred_arrays->value) != nullptr &&
                *std::get_if<std::int64_t>(&inferred_arrays->value) > 0 &&
                unresolved_arrays != log.fields.end() &&
                std::get_if<std::int64_t>(&unresolved_arrays->value) != nullptr &&
-               dynamic_instances_seen != log.fields.end() &&
-               std::get_if<std::int64_t>(&dynamic_instances_seen->value) != nullptr &&
-               *std::get_if<std::int64_t>(&dynamic_instances_seen->value) == 1 &&
-               dynamic_instances_resolved != log.fields.end() &&
-               std::get_if<std::int64_t>(&dynamic_instances_resolved->value) != nullptr &&
-               *std::get_if<std::int64_t>(&dynamic_instances_resolved->value) == 1 &&
-               dynamic_instances_unresolved != log.fields.end() &&
-               std::get_if<std::int64_t>(&dynamic_instances_unresolved->value) != nullptr &&
-               *std::get_if<std::int64_t>(&dynamic_instances_unresolved->value) == 0 &&
-               dynamic_layout_conflicts != log.fields.end() &&
-               std::get_if<std::int64_t>(&dynamic_layout_conflicts->value) != nullptr &&
-               *std::get_if<std::int64_t>(&dynamic_layout_conflicts->value) == 0;
+               dynamic_types_registered != log.fields.end() &&
+               std::get_if<std::int64_t>(&dynamic_types_registered->value) != nullptr &&
+               *std::get_if<std::int64_t>(&dynamic_types_registered->value) > 0;
     }));
     const auto data_type_transform_log = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
         return log.message == "GZF datatype row transforms completed";
@@ -1129,7 +1246,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::set<std::string> generated_source_file_ids;
     std::set<std::string> generated_source_paths;
     std::size_t pointer_type_count{};
-    bool unwind_dynamic_layout_provider_found{};
+    std::set<std::string> registered_dynamic_type_ids;
+    bool unwind_dynamic_type_id_found{};
     bool unwind_info_static_type_found{};
     bool named_global_symbol_found{};
     std::string named_global_payload;
@@ -1163,7 +1281,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::size_t decoded_string_count{};
     std::size_t typed_defined_data_count{};
     std::size_t sized_defined_data_count{};
-    bool rich_header_data_extent_found{};
+    bool rich_header_extent_deferred_to_listing{};
     bool image_header_bytes_found{};
     bool source_file_header_bytes_found{};
     std::string program_payload;
@@ -1312,11 +1430,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
-            if (model.value("dynamic_layout_provider", std::string{}) ==
-                "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType") {
+            const auto dynamic_type_id = model.value("dynamic_type_id", std::string{});
+            if (!dynamic_type_id.empty()) {
+                registered_dynamic_type_ids.emplace(dynamic_type_id);
                 EXPECT_EQ(model.value("kind", std::string{}), "unknown") << model.dump();
                 EXPECT_EQ(model.value("size", 0U), 0U) << model.dump();
-                unwind_dynamic_layout_provider_found = true;
+                unwind_dynamic_type_id_found |=
+                    dynamic_type_id == "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType";
             }
             unwind_info_static_type_found |= model.value("namespace_name", std::string{}) == "UNWIND" &&
                                              model.value("name", std::string{}) == "INFO" &&
@@ -1349,8 +1469,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ++typed_defined_data_count;
             if (payload.value("byte_length", 0U) > 0U)
                 ++sized_defined_data_count;
-            rich_header_data_extent_found |= payload.value("address", std::string{}) == "0x140000080" &&
-                                             payload.value("byte_length", 0U) == 128U;
+            rich_header_extent_deferred_to_listing |= payload.value("address", std::string{}) == "0x140000080" &&
+                                                      payload.value("byte_length", 0U) == 0U;
         } else if (entity.kind == "generated_source_file") {
             const auto payload =
                 parse_json_with_context(entity.payload_json, entity.kind + " entity " + entity.source_id);
@@ -1524,55 +1644,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     });
     ASSERT_NE(rich_header_model, data_type_models_by_id.end());
     const auto& rich_header = rich_header_model->second;
-    EXPECT_EQ(rich_header.value("kind", std::string{}), "structure") << rich_header.dump();
-    EXPECT_EQ(rich_header.value("size", 0U), 128U) << rich_header.dump();
-    EXPECT_EQ(rich_header.value("alignment", 0U), 4U) << rich_header.dump();
-    ASSERT_EQ(rich_header.at("fields").size(), 19U) << rich_header.dump();
-    const auto* rich_field0 = find_field(rich_header, "field0");
-    const auto* rich_pad2 = find_field(rich_header, "__pad2");
-    const auto* rich_product0 = find_field(rich_header, "product_00");
-    const auto* rich_product12 = find_field(rich_header, "product_12");
-    const auto* rich_signature = find_field(rich_header, "signature");
-    const auto* rich_mask = find_field(rich_header, "mask");
-    ASSERT_NE(rich_field0, nullptr) << rich_header.dump();
-    ASSERT_NE(rich_pad2, nullptr) << rich_header.dump();
-    ASSERT_NE(rich_product0, nullptr) << rich_header.dump();
-    ASSERT_NE(rich_product12, nullptr) << rich_header.dump();
-    ASSERT_NE(rich_signature, nullptr) << rich_header.dump();
-    ASSERT_NE(rich_mask, nullptr) << rich_header.dump();
-    EXPECT_EQ(rich_field0->value("offset", 0U), 0U);
-    EXPECT_EQ(rich_pad2->value("offset", 0U), 12U);
-    EXPECT_EQ(rich_product0->value("offset", 0U), 16U);
-    EXPECT_EQ(rich_product0->value("length", 0U), 8U);
-    const auto rich_record_type_id = std::string{"ghidra.dynamic.PERichTableDataType.MSRichRecord"};
-    EXPECT_EQ(rich_product0->value("type_id", std::string{}), rich_record_type_id);
-    ASSERT_TRUE(data_type_models_by_id.contains(rich_record_type_id)) << rich_header.dump();
-    const auto& rich_record_type = data_type_models_by_id.at(rich_record_type_id);
-    EXPECT_EQ(rich_record_type.value("name", std::string{}), "MSRichRecord") << rich_record_type.dump();
-    EXPECT_EQ(rich_record_type.value("namespace_name", std::string{}), "PE") << rich_record_type.dump();
-    EXPECT_EQ(rich_record_type.value("size", 0U), 8U) << rich_record_type.dump();
-    ASSERT_EQ(rich_record_type.at("fields").size(), 2U) << rich_record_type.dump();
-    const auto product_info_type_id =
-        std::string{"ghidra.dynamic.PERichTableDataType.ProductInfo"};
-    EXPECT_EQ(rich_record_type.at("fields")[0].value("name", std::string{}), "productInfo");
-    EXPECT_EQ(rich_record_type.at("fields")[0].value("type_id", std::string{}), product_info_type_id);
-    EXPECT_EQ(rich_record_type.at("fields")[1].value("name", std::string{}), "objectCount");
-    EXPECT_EQ(rich_record_type.at("fields")[1].value("type_id", std::string{}),
-              "ghidra.dynamic.PERichTableDataType.RichObjectCount");
-    ASSERT_TRUE(data_type_models_by_id.contains(product_info_type_id)) << rich_record_type.dump();
-    const auto& product_info_type = data_type_models_by_id.at(product_info_type_id);
-    ASSERT_EQ(product_info_type.at("fields").size(), 2U) << product_info_type.dump();
-    EXPECT_EQ(product_info_type.at("fields")[0].value("name", std::string{}), "product");
-    EXPECT_EQ(product_info_type.at("fields")[0].value("type_id", std::string{}),
-              "ghidra.dynamic.PERichTableDataType.MSProductID");
-    EXPECT_EQ(product_info_type.at("fields")[1].value("name", std::string{}), "buildNumber");
-    EXPECT_EQ(product_info_type.at("fields")[1].value("type_id", std::string{}),
-              "ghidra.dynamic.PERichTableDataType.MSProductBuildNumber");
-    EXPECT_EQ(rich_product12->value("offset", 0U), 112U);
-    EXPECT_EQ(rich_signature->value("offset", 0U), 120U);
-    EXPECT_EQ(rich_mask->value("offset", 0U), 124U);
-    EXPECT_TRUE(rich_header_data_extent_found)
-        << "The dynamic Data instance must inherit the recovered Rich header extent";
+    EXPECT_EQ(rich_header.value("kind", std::string{}), "unknown") << rich_header.dump();
+    EXPECT_EQ(rich_header.value("size", 0U), 0U) << rich_header.dump();
+    EXPECT_TRUE(rich_header.at("fields").empty()) << rich_header.dump();
+    EXPECT_EQ(rich_header.value("dynamic_type_id", std::string{}),
+              "ghidra.app.util.bin.format.pe.rich.PERichTableDataType") << rich_header.dump();
+    EXPECT_TRUE(rich_header_extent_deferred_to_listing)
+        << "Dynamic instance extent must be derived at its address, not collapsed into the shared type descriptor";
 
     const auto image_base_offset = std::ranges::find_if(data_type_models_by_id, [](const auto& entry) {
         return entry.second.value("name", std::string{}) == "ImageBaseOffset32";
@@ -1697,8 +1775,11 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << "An imported GZF FunctionSnapshot must use the corresponding __imp_WriteFile IAT slot";
     EXPECT_TRUE(imported_write_file_global_found)
         << "The __imp_WriteFile IAT slot must be promoted as a searchable global symbol";
-    EXPECT_TRUE(unwind_dynamic_layout_provider_found)
-        << "PEx64_UnwindInfo must retain its registered per-instance Listing layout provider";
+    EXPECT_TRUE(unwind_dynamic_type_id_found)
+        << "PEx64_UnwindInfo must retain its registered DynamicDataType identity";
+    EXPECT_TRUE(registered_dynamic_type_ids.contains("ghidra.program.model.data.DialogResourceDataType"));
+    EXPECT_TRUE(registered_dynamic_type_ids.contains("ghidra.program.model.data.MenuResourceDataType"));
+    EXPECT_TRUE(registered_dynamic_type_ids.contains("ghidra.app.util.bin.format.pe.rich.PERichTableDataType"));
     EXPECT_TRUE(unwind_info_static_type_found)
         << "The static UNWIND::INFO header type must remain available alongside the dynamic data type";
     EXPECT_TRUE(one_byte_ret_body_range_found)

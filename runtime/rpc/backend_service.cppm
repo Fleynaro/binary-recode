@@ -20,6 +20,7 @@ import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.listing;
+import recode.runtime.rpc.service.dynamic_data_type_listing;
 import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.analysis;
 import recode.runtime.rpc.service.backend_state;
@@ -79,6 +80,8 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingUnknownSpan;
 using recode::runtime::rpc::service::ListingRpcContext;
 using recode::runtime::rpc::service::ListingRpcService;
+using recode::runtime::rpc::service::DynamicDataTypeListing;
+using recode::runtime::rpc::service::DynamicDataTypeListingService;
 using recode::runtime::rpc::service::ListingReferenceDestination;
 using recode::runtime::rpc::service::ProjectRpcContext;
 using recode::runtime::rpc::service::ProjectRpcService;
@@ -453,14 +456,18 @@ public:
     /// Starts one process-wide runtime core and selects debugger and SQLite policies.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
+    /// @param function_working_set_page_size Maximum function page retained by the legacy analysis adapter.
+    /// @param dynamic_data_types Immutable datatype-provider catalog supplied by the application composition root.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
         storage::SqliteRuntimeConfiguration sqlite_configuration = {},
-        std::size_t function_working_set_page_size = 512U)
+        std::size_t function_working_set_page_size = 512U,
+        std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_types = {})
         : runtime_(std::make_shared<project::RuntimeCore>(
               project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
           function_working_set_page_size_(std::clamp(function_working_set_page_size, std::size_t{1U},
                                                      core::contracts::maximum_project_model_enumeration_page_size)),
+          dynamic_data_types_(std::move(dynamic_data_types)),
           debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
           source_rpc_(service::BackendSourceRpcContext{
@@ -5077,209 +5084,6 @@ private:
         return fields;
     }
 
-    /// Describes the per-instance extent of Ghidra's PE x64 UNWIND_INFO dynamic datatype.
-    struct UnwindInfoListingLayout final {
-        /// Number of two-byte unwind code entries after the four-byte header.
-        std::size_t code_count{};
-        /// Total bytes occupied by this instance, including handler or chained-function data.
-        std::size_t byte_length{};
-        /// Five-bit UNWIND_INFO flags value from the first header byte.
-        std::uint8_t flags{};
-        /// Whether the instance contains an exception or unwind handler RVA.
-        bool has_handler{};
-        /// Whether the handler flags identify an unwind handler with trailing exception data.
-        bool has_unwind_handler{};
-        /// Whether the instance contains a chained runtime-function tuple.
-        bool has_chain{};
-    };
-
-    /// Resolves only registered GZF dynamic layouts whose storage length depends on one saved memory instance.
-    /// @param type Canonical descriptor retaining the originating Ghidra dynamic implementation class.
-    /// @param bytes Bounded bytes read from this exact Listing address.
-    /// @return Parsed layout only when the complete instance fits in the supplied bytes.
-    [[nodiscard]] static std::optional<UnwindInfoListingLayout> resolve_dynamic_listing_layout(
-        const core::DataTypeDescriptor& type, std::span<const std::uint8_t> bytes) {
-        constexpr std::string_view unwind_provider{"ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType"};
-        if (type.dynamic_layout_provider != unwind_provider || bytes.size() < 4U)
-            return std::nullopt;
-        UnwindInfoListingLayout layout;
-        layout.flags = static_cast<std::uint8_t>((bytes[0] >> 3U) & 0x1fU);
-        layout.code_count = bytes[2];
-        constexpr std::size_t header_size = 4U;
-        constexpr std::size_t code_size = 2U;
-        if (layout.code_count > (std::numeric_limits<std::size_t>::max() - header_size) / code_size)
-            return std::nullopt;
-        layout.byte_length = header_size + layout.code_count * code_size;
-        layout.has_handler = (layout.flags & 0x03U) != 0U;
-        layout.has_unwind_handler = (layout.flags & 0x02U) != 0U;
-        if (layout.has_handler) {
-            if (layout.byte_length > std::numeric_limits<std::size_t>::max() - 4U)
-                return std::nullopt;
-            layout.byte_length += 4U;
-        } else if ((layout.flags & 0x04U) != 0U) {
-            layout.has_chain = true;
-            if (layout.byte_length > std::numeric_limits<std::size_t>::max() - 12U)
-                return std::nullopt;
-            layout.byte_length += 12U;
-        }
-        if (layout.byte_length > bytes.size())
-            return std::nullopt;
-        return layout;
-    }
-
-    /// Builds a bounded Listing field node for a dynamic type, clipping large byte previews to the row limit.
-    [[nodiscard]] static JsonValue dynamic_listing_field(std::string id, std::string name, std::string type_id,
-                                                         std::string type_name, std::size_t offset,
-                                                         std::span<const std::uint8_t> bytes, std::string value,
-                                                         JsonValue::Array children = {}, bool children_truncated = false) {
-        constexpr std::size_t maximum_field_preview = 16U;
-        const auto preview_size = std::min(bytes.size(), maximum_field_preview);
-        return object({{"id", std::move(id)},
-                       {"name", std::move(name)},
-                       {"typeId", std::move(type_id)},
-                       {"typeName", std::move(type_name)},
-                       {"offset", static_cast<std::int64_t>(offset)},
-                       {"bytes", bytes_string(bytes.first(preview_size)) +
-                                      (preview_size < bytes.size() ? " ..." : "")},
-                       {"value", std::move(value)},
-                       {"childrenTruncated", children_truncated},
-                       {"children", JsonValue{std::move(children)}}});
-    }
-
-    /// Formats the opcode names defined by Ghidra's PEx64UnwindInfo.UNWIND_CODE_OPCODE enum.
-    [[nodiscard]] static std::string unwind_opcode_value(std::uint8_t opcode) {
-        static constexpr std::array<std::string_view, 11U> names{
-            "UWOP_PUSH_NONVOL", "UWOP_ALLOC_LARGE", "UWOP_ALLOC_SMALL", "UWOP_SET_FPREG",
-            "UWOP_SAVE_NONVOL", "UWOP_SAVE_NONVOL_FAR", "UWOP_SAVE_XMM", "UWOP_SAVE_XMM_FAR",
-            "UWOP_SAVE_XMM128", "UWOP_SAVE_XMM128_FAR", "UWOP_PUSH_MACHFRAME"};
-        return opcode < names.size() ? std::string{names[opcode]} : std::format("0x{:X}", opcode);
-    }
-
-    /// Builds the standard UNWIND_INFO header, per-instance code array, and optional trailing fields.
-    /// @param type_id Stable identity of the imported dynamic descriptor, used to derive stable field IDs.
-    /// @param bytes Exact instance bytes, already validated against the parsed layout.
-    /// @param layout Per-instance byte extent and flags.
-    /// @param remaining_nodes Shared response budget across the visible Listing page.
-    /// @param children_truncated Receives whether the shared node limit omitted any dynamic fields.
-    /// @return Ordered direct children matching Ghidra's dynamic UNWIND_INFO components.
-    [[nodiscard]] static JsonValue::Array dynamic_unwind_info_fields(std::string_view type_id,
-                                                                     std::span<const std::uint8_t> bytes,
-                                                                     const UnwindInfoListingLayout& layout,
-                                                                     std::size_t& remaining_nodes,
-                                                                     bool& children_truncated) {
-        JsonValue::Array fields;
-        const auto field_id = [type_id](std::string_view suffix) {
-            return std::string{type_id} + ".listing.unwind." + std::string{suffix};
-        };
-        const auto append = [&](JsonValue::Array& target, std::string id, std::string name, std::string type_id_value,
-                                std::string type_name, std::size_t offset, std::span<const std::uint8_t> value_bytes,
-                                std::string value, JsonValue::Array nested = {}, bool nested_truncated = false) {
-            if (remaining_nodes == 0U) {
-                children_truncated = true;
-                return false;
-            }
-            --remaining_nodes;
-            target.push_back(dynamic_listing_field(std::move(id), std::move(name), std::move(type_id_value),
-                                                   std::move(type_name), offset, value_bytes, std::move(value),
-                                                   std::move(nested), nested_truncated));
-            return true;
-        };
-        const auto byte = [&](std::size_t offset) { return bytes.subspan(offset, 1U); };
-        const auto version = static_cast<std::uint8_t>(bytes[0] & 0x07U);
-        const auto frame_register = static_cast<std::uint8_t>(bytes[3] & 0x0fU);
-        const auto frame_offset = static_cast<std::uint8_t>((bytes[3] >> 4U) & 0x0fU);
-        append(fields, field_id("version"), "Version", "type.uint1", "byte:3", 0U, byte(0U),
-               std::to_string(version));
-        std::string flags_value = std::to_string(layout.flags);
-        if (layout.flags == 0U)
-            flags_value = "UNW_FLAG_NHANDLER";
-        else if (layout.flags == 1U)
-            flags_value = "UNW_FLAG_EHANDLER";
-        else if (layout.flags == 2U)
-            flags_value = "UNW_FLAG_UHANDLER";
-        else if (layout.flags == 4U)
-            flags_value = "UNW_FLAG_CHAININFO";
-        append(fields, field_id("flags"), "Flags", "type.uint1", "UNW_FLAGS:5", 0U, byte(0U),
-               std::move(flags_value));
-        append(fields, field_id("size-of-prolog"), "SizeOfProlog", "type.uint1", "byte", 1U, byte(1U),
-               std::to_string(bytes[1]));
-        append(fields, field_id("count-of-unwind-codes"), "CountOfUnwindCodes", "type.uint1", "byte", 2U,
-               byte(2U), std::to_string(layout.code_count));
-        append(fields, field_id("frame-register"), "FrameRegister", "type.uint1", "byte:4", 3U, byte(3U),
-               std::to_string(frame_register));
-        append(fields, field_id("frame-offset"), "FrameOffset", "type.uint1", "byte:4", 3U, byte(3U),
-               std::to_string(frame_offset));
-
-        const auto codes_offset = 4U;
-        const auto codes_size = layout.code_count * 2U;
-        if (layout.code_count != 0U && remaining_nodes == 0U) {
-            children_truncated = true;
-        } else if (layout.code_count != 0U) {
-            --remaining_nodes; // Reserve the array field before its individually bounded elements.
-            JsonValue::Array code_elements;
-            bool code_elements_truncated{};
-            for (std::size_t index{}; index < layout.code_count; ++index) {
-                if (remaining_nodes == 0U) {
-                    code_elements_truncated = true;
-                    break;
-                }
-                --remaining_nodes; // Reserve the element before its individually bounded fields.
-                const auto entry_offset = codes_offset + index * 2U;
-                const auto entry_bytes = bytes.subspan(entry_offset, 2U);
-                JsonValue::Array code_fields;
-                bool code_fields_truncated{};
-                const auto opcode = static_cast<std::uint8_t>(entry_bytes[1] & 0x0fU);
-                const auto op_info = static_cast<std::uint8_t>((entry_bytes[1] >> 4U) & 0x0fU);
-                code_fields_truncated = !append(
-                    code_fields, field_id(std::format("code-{}-offset-in-prolog", index)), "OffsetInProlog",
-                    "type.uint1", "byte", 0U, entry_bytes.first(1U), std::to_string(entry_bytes[0]));
-                code_fields_truncated =
-                    !append(code_fields, field_id(std::format("code-{}-unwind-opcode", index)), "UnwindOpCode",
-                            "type.uint1", "UNWIND_CODE_OPCODE:4", 1U, entry_bytes.subspan(1U, 1U),
-                            unwind_opcode_value(opcode)) ||
-                    code_fields_truncated;
-                code_fields_truncated =
-                    !append(code_fields, field_id(std::format("code-{}-unwind-op-info", index)), "UnwindOpInfo",
-                            "type.uint1", "byte:4", 1U, entry_bytes.subspan(1U, 1U), std::to_string(op_info)) ||
-                    code_fields_truncated;
-                if (code_fields_truncated && index + 1U < layout.code_count)
-                    code_elements_truncated = true;
-                code_elements.push_back(dynamic_listing_field(
-                    field_id(std::format("code-{}", index)), "[" + std::to_string(index) + "]",
-                    "ghidra.dynamic.pe.unwind_code", "UNWIND_CODE", index * 2U, entry_bytes, {},
-                    std::move(code_fields), code_fields_truncated));
-                if (code_elements_truncated)
-                    break;
-            }
-            code_elements_truncated = code_elements_truncated || code_elements.size() < layout.code_count;
-            fields.push_back(dynamic_listing_field(
-                field_id("unwind-codes"), "UnwindCodes", "ghidra.dynamic.pe.unwind_code_array",
-                std::format("UNWIND_CODE[{}]", layout.code_count), codes_offset, bytes.subspan(codes_offset, codes_size),
-                {}, std::move(code_elements), code_elements_truncated));
-            children_truncated = children_truncated || code_elements_truncated;
-        }
-
-        auto trailing_offset = codes_offset + codes_size;
-        if (layout.has_handler) {
-            const auto handler_bytes = bytes.subspan(trailing_offset, 4U);
-            append(fields, field_id("exception-handler"), "ExceptionHandler", "type.uint4", "IBO32",
-                   trailing_offset, handler_bytes, bytes_string(handler_bytes));
-            trailing_offset += 4U;
-            if (layout.has_unwind_handler)
-                append(fields, field_id("exception-data"), "ExceptionData", "ghidra.dynamic.pe.exception_data",
-                       "uint8_t[0]", trailing_offset, {}, "");
-        } else if (layout.has_chain) {
-            static constexpr std::array<std::string_view, 3U> chain_fields{
-                "FunctionStartAddress", "FunctionEndAddress", "FunctionUnwindInfoAddress"};
-            for (std::size_t index{}; index < chain_fields.size(); ++index) {
-                const auto chain_bytes = bytes.subspan(trailing_offset + index * 4U, 4U);
-                append(fields, field_id(std::format("chain-{}", index)), std::string{chain_fields[index]},
-                       "type.uint4", "IBO32", trailing_offset + index * 4U, chain_bytes, bytes_string(chain_bytes));
-            }
-        }
-        return fields;
-    }
-
     /// Determines whether the current row's direct children exceed depth, array, or shared node limits.
     /// @param type_id Canonical type identity whose children were materialized.
     /// @param rendered_count Number of direct child rows retained in the response.
@@ -5633,7 +5437,7 @@ private:
                 const bool aggregate_container =
                     data_type_kind != nullptr && data_type_kind->is_string() &&
                     (data_type_kind->string() == "struct" || data_type_kind->string() == "union" ||
-                     data_type_kind->string() == "array");
+                     data_type_kind->string() == "array" || data_type_kind->string() == "dynamic");
                 auto* existing_target = entry.find("dataReferenceTarget");
                 auto* children = entry.find("children");
                 if (aggregate_container && existing_target != nullptr && existing_target->is_object() &&
@@ -5938,7 +5742,7 @@ private:
         std::size_t remaining_field_nodes = 512U;
         constexpr std::size_t maximum_single_data_read = 64U * 1024U;
         constexpr std::size_t maximum_displayed_bytes = 16U;
-        constexpr std::size_t maximum_dynamic_unwind_data_read = 4U + 255U * 2U + 12U;
+        DynamicDataTypeListingService dynamic_type_listing{dynamic_data_types_};
         // One bounded request-local cache is shared by root rows and their visible child rows.
         std::unordered_map<std::string, std::string> displayed_type_names;
         for (auto& entry : entries) {
@@ -6139,6 +5943,10 @@ private:
             // Keep unresolved string rows renderable and let selected DataObjects use the common bounded decoder.
             if (!type && data_object == nullptr && !string_type_hint)
                 continue;
+            const bool dynamic_type = type && !type->dynamic_type_id.empty();
+            const auto dynamic_read_limit = dynamic_type
+                                                ? dynamic_type_listing.maximum_read_size(type->dynamic_type_id)
+                                                : std::optional<std::size_t>{};
 
             const auto inclusive_data_object_size = [](const core::DataObject& object)
                 -> std::optional<std::size_t> {
@@ -6177,7 +5985,7 @@ private:
                 }
                 // Dynamic string descriptors such as TerminatedCString have no fixed type size; the selected
                 // DataObject's persisted range still provides the exact listing extent.
-                if (effective_data_size == 0U && data_object != nullptr)
+                if (effective_data_size == 0U && data_object != nullptr && !dynamic_type)
                     if (const auto object_size = inclusive_data_object_size(*data_object))
                         effective_data_size = *object_size;
                 // A string symbol without a selected DataObject can still carry its bounded Listing row extent.
@@ -6191,6 +5999,8 @@ private:
                 data_type_kind = data_object != nullptr && data_object->string_value
                                      ? "string"
                                      : listing_data_type_kind(type->kind);
+                if (dynamic_type)
+                    data_type_kind = "dynamic";
             } else {
                 if (data_object != nullptr) {
                     // Address-backed objects without a usable type remain semantic rows instead of `??` rows.
@@ -6271,7 +6081,7 @@ private:
                 fields["childrenTruncated"] = JsonValue{false};
             if (fields.find("expandable") == fields.end())
                 fields["expandable"] = JsonValue{false};
-            if (effective_data_size == 0U) {
+            if (effective_data_size == 0U && !dynamic_read_limit) {
                 // Imported pointers and arrays can keep size zero when the archive omits a fixed storage extent.
                 // Preserve their semantic label even though no bounded memory object can be decoded.
                 continue;
@@ -6286,20 +6096,16 @@ private:
                 continue;
 
             const auto bytes_after_address = region->range.end.offset - address.offset;
-            if (!string_data && effective_data_size - 1U > bytes_after_address)
+            if (!string_data && effective_data_size > 0U && effective_data_size - 1U > bytes_after_address)
                 continue;
             const auto available_region_bytes =
                 bytes_after_address >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
                     ? std::numeric_limits<std::size_t>::max()
                     : static_cast<std::size_t>(bytes_after_address + 1U);
-            // Imported TerminatedCString layouts can have a one-byte type extent; read a short lookahead without
-            // changing byteLength or the addresses considered covered by this row.
-            const bool has_instance_dynamic_layout =
-                type && type->dynamic_layout_provider == "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType";
-            const auto requested_read_size = string_data
-                                                 ? std::max(effective_data_size, maximum_displayed_bytes)
-                                                 : has_instance_dynamic_layout ? maximum_dynamic_unwind_data_read
-                                                                               : effective_data_size;
+            // DynamicDataType providers declare their own bounded maximum sample; fixed-width values use their
+            // ordinary extent, and strings retain their existing bounded terminator lookahead.
+            const auto requested_read_size = dynamic_read_limit.value_or(
+                string_data ? std::max(effective_data_size, maximum_displayed_bytes) : effective_data_size);
             const auto read_size = std::min<std::size_t>({requested_read_size, maximum_single_data_read,
                                                           remaining_image_read_bytes, available_region_bytes});
             core::Bytes image_bytes;
@@ -6310,17 +6116,28 @@ private:
                     image_bytes = *raw;
             }
             const auto bytes = std::span<const std::uint8_t>{image_bytes.values()};
-            const auto dynamic_layout = type ? resolve_dynamic_listing_layout(*type, bytes)
-                                             : std::optional<UnwindInfoListingLayout>{};
-            if (dynamic_layout) {
-                effective_data_size = dynamic_layout->byte_length;
-                data_type_name = "UNWIND_INFO";
-                data_type_kind = "struct";
-                fields["dataTypeName"] = data_type_name;
-                fields["dataTypeKind"] = data_type_kind;
-                fields["byteLength"] = static_cast<std::int64_t>(effective_data_size);
-                // The Ghidra dynamic datatype has no scalar representation; its header fields are the value.
-                fields["value"] = "";
+            const auto dynamic_component_budget =
+                std::max<std::size_t>(1U, std::min<std::size_t>(remaining_field_nodes, 128U));
+            std::optional<DynamicDataTypeListing> dynamic_layout;
+            if (dynamic_read_limit && !bytes.empty()) {
+                const core::DynamicDataTypeContext context{
+                    .data_type_id = type->id,
+                    .address_offset = address.offset,
+                    .architecture = project_state_.descriptor.architecture,
+                    .big_endian = project_state_.descriptor.architecture.find(":BE:") != std::string::npos,
+                    .maximum_component_nodes = dynamic_component_budget,
+                };
+                auto resolved = dynamic_type_listing.resolve(type->dynamic_type_id, context, bytes);
+                if (resolved) {
+                    dynamic_layout = std::move(*resolved);
+                    effective_data_size = dynamic_layout->layout.byte_length;
+                    data_type_name = dynamic_layout->layout.display_name;
+                    data_type_kind = "dynamic";
+                    fields["dataTypeName"] = data_type_name;
+                    fields["dataTypeKind"] = data_type_kind;
+                    fields["byteLength"] = static_cast<std::int64_t>(effective_data_size);
+                    fields["value"] = "";
+                }
             }
             const auto data_bytes = dynamic_layout ? bytes.first(effective_data_size) : bytes;
             auto displayed_size = std::min<std::size_t>(data_bytes.size(), maximum_displayed_bytes);
@@ -6355,12 +6172,12 @@ private:
             // Preserve the base Listing preview when this bounded read yielded no replacement bytes.
             if (!data_bytes.empty())
                 fields["bytes"] = bytes_string(data_bytes.first(displayed_size)) + (preview_truncated ? " ..." : "");
-            auto rendered_value = dynamic_layout
+            auto rendered_value = dynamic_type
                                       ? std::string{}
                                       : listing_data_value(type_id, {}, data_bytes, string_data, type_query,
                                                            unicode_string);
             const bool preserve_untyped_display = data_object != nullptr && !type && !string_data;
-            if (!dynamic_layout && (rendered_value.empty() || preserve_untyped_display) && data_object != nullptr) {
+            if (!dynamic_type && (rendered_value.empty() || preserve_untyped_display) && data_object != nullptr) {
                 // Preserve analyzer display hints on opaque objects and fall back to stored values when bytes are
                 // unavailable. Cap text returned by one Listing page in either case.
                 const auto stored_value = data_object->display.empty()
@@ -6386,12 +6203,22 @@ private:
                 fields["value"] = std::move(rendered_value);
             JsonValue::Array children;
             bool children_truncated{};
-            if (dynamic_layout) {
-                const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
-                std::size_t field_budget = initial_field_budget;
-                children = dynamic_unwind_info_fields(type_id, data_bytes, *dynamic_layout, field_budget,
-                                                      children_truncated);
-                remaining_field_nodes -= initial_field_budget - field_budget;
+            if (dynamic_type) {
+                if (dynamic_layout) {
+                    const auto component_count = core::dynamic_data_type_component_count(
+                        dynamic_layout->layout.components, dynamic_component_budget);
+                    children_truncated = dynamic_layout->layout.components_truncated || !component_count;
+                    if (remaining_field_nodes != 0U) {
+                        children = std::move(dynamic_layout->children);
+                        const auto emitted_count = component_count.value_or(0U);
+                        remaining_field_nodes -= std::min(remaining_field_nodes, emitted_count);
+                    } else {
+                        children_truncated = true;
+                    }
+                } else {
+                    // Keep the dynamic identity visible when its bounded sample is unavailable or malformed.
+                    children_truncated = true;
+                }
             } else if (type) {
                 const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
                 std::size_t field_budget = initial_field_budget;
@@ -6403,8 +6230,9 @@ private:
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
             fields["children"] = JsonValue{std::move(children)};
-            data_object_ranges.push_back(
-                DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
+            if (effective_data_size > 0U)
+                data_object_ranges.push_back(
+                    DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
         }
 
         decorate_listing_reference_fields(entries, type_query);
@@ -7113,6 +6941,8 @@ private:
     std::shared_ptr<project::RuntimeCore> runtime_;
     /// Maximum resident function page; defaults to 512 and is reducible for small-scale integration coverage.
     std::size_t function_working_set_page_size_{512U};
+    /// Immutable dynamic datatype catalog supplied by the executable or test composition root.
+    std::shared_ptr<const core::DynamicDataTypeRegistry> dynamic_data_types_;
     /// Debugger session registry owned by this backend service.
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.

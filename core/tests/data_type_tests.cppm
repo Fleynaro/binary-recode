@@ -12,6 +12,130 @@ import std;
 namespace recode::core::tests {
 namespace {
 
+/// Minimal provider used to verify the generic dynamic datatype contract independently from GZF and RPC.
+class TestDynamicDataType final : public DynamicDataType {
+public:
+    /// Creates a test provider with a chosen identity and optional deliberately invalid extent.
+    /// @param provider_id Stable registry identity used by the test.
+    /// @param malformed When true, reports a layout extending beyond the supplied sample.
+    explicit TestDynamicDataType(std::string provider_id, bool malformed = false)
+        : provider_id_(std::move(provider_id)), malformed_(malformed) {}
+
+    /// Returns the test provider identity for registry lookup.
+    /// @return A view into the provider-owned identity string.
+    [[nodiscard]] std::string_view provider_id() const noexcept override { return provider_id_; }
+    /// Returns the bounded header sample expected by this fixture.
+    /// @return Four bytes.
+    [[nodiscard]] std::size_t maximum_read_size() const noexcept override { return 4U; }
+    /// Emits one fixed header node so registry layout validation can be tested independently from GZF.
+    /// @param context Instance identity used to make the component ID stable and scoped.
+    /// @param bytes Sample that must contain the complete four-byte header.
+    /// @return One valid header layout or a truncated-sample diagnostic.
+    [[nodiscard]] std::expected<DynamicDataTypeLayout, std::string> get_all_components(
+        const DynamicDataTypeContext& context, std::span<const std::uint8_t> bytes) const override {
+        if (bytes.size() < 4U)
+            return std::unexpected("The sample is shorter than the header");
+        DynamicDataTypeLayout result;
+        result.display_name = "TestDynamic";
+        result.byte_length = malformed_ ? 5U : 4U;
+        result.components.push_back(DynamicDataTypeComponent{
+            .id = std::string{context.data_type_id} + ".header",
+            .name = "Header",
+            .type_id = "type.uint4",
+            .type_name = "dword",
+            .offset = 0U,
+            .length = 4U,
+        });
+        return result;
+    }
+
+private:
+    /// Identity retained for the lifetime of this test provider.
+    std::string provider_id_;
+    /// Test switch that exercises rejection of a provider overclaiming its instance extent.
+    bool malformed_{};
+};
+
+/// Verifies a dynamic provider resolves one address-specific component tree through the shared registry.
+TEST(CoreDynamicDataTypeTest, RegistryResolvesAndValidatesProviderLayouts) {
+    DynamicDataTypeRegistry registry;
+    const auto registered = registry.register_type(std::make_shared<TestDynamicDataType>("test.dynamic"));
+    ASSERT_TRUE(registered.has_value());
+
+    const std::array bytes{std::uint8_t{1U}, std::uint8_t{2U}, std::uint8_t{3U}, std::uint8_t{4U}};
+    const DynamicDataTypeContext context{
+        .data_type_id = "type.record", .address_offset = 0x1000U, .architecture = "x86:LE:64",
+        .big_endian = false, .maximum_component_nodes = 8U};
+    const auto layout = registry.get_all_components("test.dynamic", context, bytes);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    EXPECT_EQ(layout->display_name, "TestDynamic");
+    EXPECT_EQ(layout->byte_length, 4U);
+    ASSERT_EQ(layout->components.size(), 1U);
+    EXPECT_EQ(layout->components.front().id, "type.record.header");
+    EXPECT_EQ(layout->components.front().length, 4U);
+}
+
+/// Verifies registration and resolution reject duplicate IDs, excessive samples, and invalid provider extents.
+TEST(CoreDynamicDataTypeTest, RegistryRejectsDuplicateProvidersAndInvalidLayouts) {
+    DynamicDataTypeRegistry registry;
+    ASSERT_TRUE(registry.register_type(std::make_shared<TestDynamicDataType>("test.dynamic")));
+    EXPECT_FALSE(registry.register_type(std::make_shared<TestDynamicDataType>("test.dynamic")));
+
+    const std::array bytes{std::uint8_t{1U}, std::uint8_t{2U}, std::uint8_t{3U}, std::uint8_t{4U}};
+    const DynamicDataTypeContext context{
+        .data_type_id = "type.record", .address_offset = 0U, .architecture = "x86:LE:64",
+        .big_endian = false, .maximum_component_nodes = 8U};
+    EXPECT_FALSE(registry.get_all_components("missing.dynamic", context, bytes));
+    const std::array oversized_sample{std::uint8_t{1U}, std::uint8_t{2U}, std::uint8_t{3U}, std::uint8_t{4U},
+                                      std::uint8_t{5U}};
+    EXPECT_FALSE(registry.get_all_components("test.dynamic", context, oversized_sample));
+
+    DynamicDataTypeRegistry invalid_registry;
+    ASSERT_TRUE(invalid_registry.register_type(std::make_shared<TestDynamicDataType>("test.invalid", true)));
+    EXPECT_FALSE(invalid_registry.get_all_components("test.invalid", context, bytes));
+}
+
+/// Verifies component offsets are parent-relative, zero-length tail components are valid, and invalid bit ranges fail.
+TEST(CoreDynamicDataTypeTest, LayoutValidationChecksNestedAndBitFieldBounds) {
+    DynamicDataTypeLayout layout{
+        .display_name = "Nested",
+        .byte_length = 4U,
+        .alignment = 4U,
+        .components = {DynamicDataTypeComponent{
+            .id = "root.inner", .name = "Inner", .type_id = "type.inner", .type_name = "Inner",
+            .offset = 0U, .length = 4U,
+            .children = {DynamicDataTypeComponent{
+                .id = "root.inner.tail", .name = "Tail", .type_id = "type.uint1", .type_name = "byte",
+                .offset = 4U, .length = 0U,
+            }},
+        }},
+    };
+    EXPECT_FALSE(validate_dynamic_data_type_layout(layout, 4U, 8U));
+
+    layout.components.front().children.front().offset = 5U;
+    EXPECT_TRUE(validate_dynamic_data_type_layout(layout, 4U, 8U).has_value());
+    EXPECT_FALSE(dynamic_data_type_component_count(layout.components, 1U).has_value());
+
+    layout.components.front().children.clear();
+    layout.components.front().bit_offset = 31U;
+    layout.components.front().bit_size = 2U;
+    EXPECT_TRUE(validate_dynamic_data_type_layout(layout, 4U, 8U).has_value());
+}
+
+/// Verifies stable dynamic provider identity survives the canonical type event codec.
+TEST(CoreDynamicDataTypeTest, TypeEventPreservesDynamicProviderIdentity) {
+    DataTypeDescriptor type;
+    type.id = "ghidra.type.dynamic-unwind";
+    type.name = "PEx64_UnwindInfo";
+    type.kind = DataTypeKind::unknown;
+    type.dynamic_type_id = "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType";
+
+    const auto fields = events::decode_fields(events::encode_data_type(ProjectId{"test-project"}, type));
+    EXPECT_EQ(fields.at("dynamic_type_id"), type.dynamic_type_id);
+    EXPECT_TRUE(events::has_supported_type_event_schema(events::type_event_schema_version, fields));
+    EXPECT_FALSE(events::has_supported_type_event_schema(6U, fields));
+}
+
 /// Verifies that a complete structure graph survives the deterministic event field codec.
 /// Stable child IDs and layout metadata are asserted because replay must not reconstruct them from display text.
 TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {

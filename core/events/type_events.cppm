@@ -112,8 +112,8 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
         expected.emplace("source_name");
     if (require_namespace_id)
         expected.emplace("namespace_id");
-    if (fields.contains("dynamic_layout_provider"))
-        expected.emplace("dynamic_layout_provider");
+    if (fields.contains("dynamic_type_id"))
+        expected.emplace("dynamic_type_id");
     for (std::uint64_t index = 0; index < *field_count; ++index) {
         const auto prefix = "field." + std::to_string(index) + ".";
         for (const auto field : {"id", "name", "type_id", "offset", "length", "bit_offset", "bit_size",
@@ -150,15 +150,15 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
            std::ranges::all_of(fields, [&](const auto& field) { return expected.contains(field.first); });
 }
 
-/// Validates the current type snapshot schema with stable namespace identity and no file ownership duplicate.
-[[nodiscard]] inline bool has_supported_type_event_fields_v6(const std::map<std::string, std::string>& fields) {
+/// Validates the current type snapshot schema with stable namespace identity and explicit dynamic type identity.
+[[nodiscard]] inline bool has_supported_type_event_fields_v7(const std::map<std::string, std::string>& fields) {
     return has_supported_type_event_fields_impl(fields, true, true);
 }
 
 /// Validates the active event version and its exact payload field set.
 [[nodiscard]] inline bool has_supported_type_event_schema(std::uint32_t version,
                                                           const std::map<std::string, std::string>& fields) {
-    return version == type_event_schema_version && has_supported_type_event_fields_v6(fields);
+    return version == type_event_schema_version && has_supported_type_event_fields_v7(fields);
 }
 
 /// Converts a canonical kind to the stable event spelling used by RPC/source adapters.
@@ -218,8 +218,8 @@ inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::
     add("element_type", type.element_type);
     add("element_count", std::to_string(type.element_count));
     add("source_archive", type.source_archive.value_or(""));
-    if (!type.dynamic_layout_provider.empty())
-        add("dynamic_layout_provider", type.dynamic_layout_provider);
+    if (!type.dynamic_type_id.empty())
+        add("dynamic_type_id", type.dynamic_type_id);
     add("declaration", type.declaration);
     add("comment", type.comment);
     add("source_priority", std::to_string(type.source_priority));

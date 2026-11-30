@@ -32,6 +32,7 @@ set(RECODE_CORE_MODULES
     domain/symbol.cppm
     domain/reference.cppm
     domain/data_type.cppm
+    domain/dynamic_data_type.cppm
     domain/generated_global_symbol.cppm
     domain/generated_source.cppm
     domain/source_materialization.cppm

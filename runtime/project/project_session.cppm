@@ -434,7 +434,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     type.comment = model.value("comment", std::string{});
     if (model.contains("source_archive") && model["source_archive"].is_string())
         type.source_archive = model["source_archive"].get<std::string>();
-    type.dynamic_layout_provider = model.value("dynamic_layout_provider", std::string{});
+    type.dynamic_type_id = model.value("dynamic_type_id", std::string{});
     if (model.contains("fields")) {
         if (!model["fields"].is_array())
             return std::unexpected(migration_entity_error("A normalized datatype field collection is invalid"));
@@ -2580,7 +2580,7 @@ type_refresh_keys(const recode::core::DataTypeDescriptor* previous,
                                    previous->element_type != replacement->element_type ||
                                    previous->element_count != replacement->element_count ||
                                    previous->source_archive != replacement->source_archive ||
-                                   previous->dynamic_layout_provider != replacement->dynamic_layout_provider ||
+                                   previous->dynamic_type_id != replacement->dynamic_type_id ||
                                    previous->declaration != replacement->declaration ||
                                    previous->comment != replacement->comment ||
                                    previous->source_priority != replacement->source_priority ||

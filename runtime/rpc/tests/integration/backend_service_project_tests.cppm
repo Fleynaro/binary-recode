@@ -24,6 +24,7 @@ import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.tree;
 import recode.services.source_materialization.source_text_rewriter;
+import recode.services.migrators.ghidra.gzf.dynamic_data_types;
 import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
@@ -40,6 +41,7 @@ namespace recode::runtime::rpc::tests {
 namespace telemetry = recode::observability::telemetry;
 namespace source = recode::runtime::rpc::service::source;
 namespace storage = recode::runtime::storage;
+namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
 
 TEST(RuntimeRpcSourceCallResolution, ExtractsOnlyExactExternalCallTargets) {
     const core::Address callsite{core::AddressSpaceId{"ram"}, 0x14000147BU};
@@ -488,7 +490,9 @@ TEST_F(BackendServiceIntegrationTest, GzfListingExpandsDynamicUnwindInfoPerInsta
                               ("recode-runtime-rpc-gzf-listing-unwind-" +
                                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService migration_service;
+    BackendService migration_service{DebuggerSessionHosting::managed_workers,
+                                     runtime_rpc_test_sqlite_configuration(), 512U,
+                                     ghidra_gzf::dynamic_data_type_registry()};
     const auto imported = migration_service.handle(
         "project/migrate", object({{"formatId", "ghidra.gzf"},
                                    {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
@@ -511,7 +515,7 @@ TEST_F(BackendServiceIntegrationTest, GzfListingExpandsDynamicUnwindInfoPerInsta
     });
     ASSERT_NE(unwind_info, unwind_entries.end()) << unwind_page.stringify();
     EXPECT_EQ(unwind_info->at("dataTypeName").string(), "UNWIND_INFO") << unwind_page.stringify();
-    EXPECT_EQ(unwind_info->at("dataTypeKind").string(), "struct") << unwind_page.stringify();
+    EXPECT_EQ(unwind_info->at("dataTypeKind").string(), "dynamic") << unwind_page.stringify();
     EXPECT_EQ(unwind_info->at("byteLength").integer(), 6) << unwind_page.stringify();
     EXPECT_EQ(unwind_info->at("bytes").string(), "01 04 01 00 04 42") << unwind_page.stringify();
     EXPECT_TRUE(unwind_info->at("value").string().empty()) << unwind_page.stringify();
@@ -544,7 +548,7 @@ TEST_F(BackendServiceIntegrationTest, GzfListingExpandsDynamicUnwindInfoPerInsta
     });
     ASSERT_NE(second_unwind_info, unwind_entries.end()) << unwind_page.stringify();
     EXPECT_EQ(second_unwind_info->at("dataTypeName").string(), "UNWIND_INFO") << unwind_page.stringify();
-    EXPECT_EQ(second_unwind_info->at("dataTypeKind").string(), "struct") << unwind_page.stringify();
+    EXPECT_EQ(second_unwind_info->at("dataTypeKind").string(), "dynamic") << unwind_page.stringify();
     EXPECT_EQ(second_unwind_info->at("byteLength").integer(), 24) << unwind_page.stringify();
     const auto second_unwind_codes = find_child(*second_unwind_info, "UnwindCodes");
     ASSERT_NE(second_unwind_codes, second_unwind_info->at("children").array().end()) << unwind_page.stringify();

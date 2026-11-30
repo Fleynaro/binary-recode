@@ -523,7 +523,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
         !field(output, "data_type.element_type", type.element_type) ||
         !number_field(output, "data_type.element_count", type.element_count) ||
         !field(output, "data_type.source_archive.present", type.source_archive ? "1" : "0") ||
-        !field(output, "data_type.dynamic_layout_provider", type.dynamic_layout_provider))
+        !field(output, "data_type.dynamic_type_id", type.dynamic_type_id))
         return false;
     if (type.source_archive && !field(output, "data_type.source_archive", *type.source_archive))
         return false;

@@ -6676,8 +6676,8 @@ public:
             }
             if (fields.contains("source_archive") && !fields.at("source_archive").empty())
                 type.source_archive = fields.at("source_archive");
-            if (fields.contains("dynamic_layout_provider"))
-                type.dynamic_layout_provider = fields.at("dynamic_layout_provider");
+            if (fields.contains("dynamic_type_id"))
+                type.dynamic_type_id = fields.at("dynamic_type_id");
             type.declaration = fields.contains("declaration") ? fields.at("declaration") : "";
             type.comment = fields.contains("comment") ? fields.at("comment") : "";
             if (fields.contains("source_priority")) {
