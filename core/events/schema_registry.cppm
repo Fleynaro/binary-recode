@@ -44,7 +44,7 @@ inline constexpr std::uint32_t symbol_state_changed{5U};
 /// Active schema for symbol removal tombstones.
 inline constexpr std::uint32_t symbol_removed{1U};
 /// Active schema for canonical data type snapshots.
-inline constexpr std::uint32_t type_state_changed{5U};
+inline constexpr std::uint32_t type_state_changed{6U};
 /// Active schema for data type removal tombstones.
 inline constexpr std::uint32_t type_removed{1U};
 /// Active schema for creating a namespace with a project-owned stable identity.

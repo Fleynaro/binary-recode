@@ -482,6 +482,93 @@ TEST_F(BackendServiceIntegrationTest, MigratedControlTransfersPreserveCallbacksA
     }
 }
 
+/// Verifies per-instance PE x64 unwind structures expand into bounded Listing fields.
+TEST_F(BackendServiceIntegrationTest, GzfListingExpandsDynamicUnwindInfoPerInstance) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-listing-unwind-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service;
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "GZF Listing unwind integration"}}));
+    ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+
+    const auto workspace = migration_service.handle("workspace/load", object({{"functionLimit", std::int64_t{0}}}));
+    const auto image = workspace.at("image").at("imageId").string();
+    const auto preferred_base = std::stoull(workspace.at("image").at("preferredImageBase").string(), nullptr, 0);
+    const auto unwind_start_address = std::format("0x{:X}", preferred_base + 0x17858U);
+    const auto unwind_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", unwind_start_address}}));
+    const auto unwind_page = migration_service.handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", unwind_position.at("position").integer()},
+                                 {"count", std::int64_t{41}}}));
+    const auto& unwind_entries = unwind_page.at("entries").array();
+    const auto unwind_info = std::ranges::find_if(unwind_entries, [&](const auto& entry) {
+        return entry.at("address").string() == unwind_start_address;
+    });
+    ASSERT_NE(unwind_info, unwind_entries.end()) << unwind_page.stringify();
+    EXPECT_EQ(unwind_info->at("dataTypeName").string(), "UNWIND_INFO") << unwind_page.stringify();
+    EXPECT_EQ(unwind_info->at("dataTypeKind").string(), "struct") << unwind_page.stringify();
+    EXPECT_EQ(unwind_info->at("byteLength").integer(), 6) << unwind_page.stringify();
+    EXPECT_EQ(unwind_info->at("bytes").string(), "01 04 01 00 04 42") << unwind_page.stringify();
+    EXPECT_TRUE(unwind_info->at("value").string().empty()) << unwind_page.stringify();
+    ASSERT_EQ(unwind_info->at("children").array().size(), 7U) << unwind_page.stringify();
+    const auto find_child = [](const auto& parent, std::string_view name) {
+        return std::ranges::find_if(parent.at("children").array(), [name](const auto& child) {
+            return child.at("name").string() == name;
+        });
+    };
+    const auto unwind_count = find_child(*unwind_info, "CountOfUnwindCodes");
+    ASSERT_NE(unwind_count, unwind_info->at("children").array().end()) << unwind_page.stringify();
+    EXPECT_EQ(unwind_count->at("value").string(), "1") << unwind_page.stringify();
+    const auto unwind_codes = find_child(*unwind_info, "UnwindCodes");
+    ASSERT_NE(unwind_codes, unwind_info->at("children").array().end()) << unwind_page.stringify();
+    ASSERT_EQ(unwind_codes->at("children").array().size(), 1U) << unwind_page.stringify();
+    const auto& first_unwind_code = unwind_codes->at("children").array().front();
+    EXPECT_EQ(first_unwind_code.at("name").string(), "[0]") << unwind_page.stringify();
+    EXPECT_EQ(first_unwind_code.at("bytes").string(), "04 42") << unwind_page.stringify();
+    ASSERT_EQ(first_unwind_code.at("children").array().size(), 3U) << unwind_page.stringify();
+    EXPECT_EQ(first_unwind_code.at("children").array()[0].at("name").string(), "OffsetInProlog");
+    EXPECT_EQ(first_unwind_code.at("children").array()[0].at("value").string(), "4");
+    EXPECT_EQ(first_unwind_code.at("children").array()[1].at("name").string(), "UnwindOpCode");
+    EXPECT_EQ(first_unwind_code.at("children").array()[1].at("value").string(), "UWOP_ALLOC_SMALL");
+    EXPECT_EQ(first_unwind_code.at("children").array()[2].at("name").string(), "UnwindOpInfo");
+    EXPECT_EQ(first_unwind_code.at("children").array()[2].at("value").string(), "4");
+
+    const auto second_unwind_address = std::format("0x{:X}", preferred_base + 0x17860U);
+    const auto second_unwind_info = std::ranges::find_if(unwind_entries, [&](const auto& entry) {
+        return entry.at("address").string() == second_unwind_address;
+    });
+    ASSERT_NE(second_unwind_info, unwind_entries.end()) << unwind_page.stringify();
+    EXPECT_EQ(second_unwind_info->at("dataTypeName").string(), "UNWIND_INFO") << unwind_page.stringify();
+    EXPECT_EQ(second_unwind_info->at("dataTypeKind").string(), "struct") << unwind_page.stringify();
+    EXPECT_EQ(second_unwind_info->at("byteLength").integer(), 24) << unwind_page.stringify();
+    const auto second_unwind_codes = find_child(*second_unwind_info, "UnwindCodes");
+    ASSERT_NE(second_unwind_codes, second_unwind_info->at("children").array().end()) << unwind_page.stringify();
+    ASSERT_EQ(second_unwind_codes->at("children").array().size(), 10U) << unwind_page.stringify();
+    EXPECT_EQ(second_unwind_codes->at("children").array().back().at("name").string(), "[9]")
+        << unwind_page.stringify();
+    for (std::uint64_t offset = 1U; offset <= 5U; ++offset) {
+        const auto covered_address = std::format("0x{:X}", preferred_base + 0x17858U + offset);
+        const auto covered = std::ranges::find_if(unwind_entries, [&](const auto& entry) {
+            return entry.at("address").string() == covered_address;
+        });
+        ASSERT_NE(covered, unwind_entries.end()) << unwind_page.stringify();
+        EXPECT_EQ(covered->at("coveredByDataType").boolean(), true) << covered_address;
+    }
+    for (std::uint64_t offset = 1U; offset < 24U; ++offset) {
+        const auto covered_address = std::format("0x{:X}", preferred_base + 0x17860U + offset);
+        const auto covered = std::ranges::find_if(unwind_entries, [&](const auto& entry) {
+            return entry.at("address").string() == covered_address;
+        });
+        ASSERT_NE(covered, unwind_entries.end()) << unwind_page.stringify();
+        EXPECT_EQ(covered->at("coveredByDataType").boolean(), true) << covered_address;
+    }
+}
+
 /// Verifies a migrated vtable pointer keeps its visual width after generic data decoration.
 TEST_F(BackendServiceIntegrationTest, GzfListingPointerTypeSurvivesDataDecoration) {
     const auto project_root = std::filesystem::temp_directory_path() /

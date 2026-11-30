@@ -1129,6 +1129,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::set<std::string> generated_source_file_ids;
     std::set<std::string> generated_source_paths;
     std::size_t pointer_type_count{};
+    bool unwind_dynamic_layout_provider_found{};
+    bool unwind_info_static_type_found{};
     bool named_global_symbol_found{};
     std::string named_global_payload;
     bool normalized_void_type_found{};
@@ -1310,6 +1312,15 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
+            if (model.value("dynamic_layout_provider", std::string{}) ==
+                "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType") {
+                EXPECT_EQ(model.value("kind", std::string{}), "unknown") << model.dump();
+                EXPECT_EQ(model.value("size", 0U), 0U) << model.dump();
+                unwind_dynamic_layout_provider_found = true;
+            }
+            unwind_info_static_type_found |= model.value("namespace_name", std::string{}) == "UNWIND" &&
+                                             model.value("name", std::string{}) == "INFO" &&
+                                             model.value("kind", std::string{}) == "structure";
             if (model.value("name", std::string{}) == "ulong") {
                 EXPECT_TRUE(model.value("id", std::string{}).starts_with("ghidra.type.")) << model.dump();
                 EXPECT_EQ(model.value("kind", std::string{}), "unsigned_integer") << model.dump();
@@ -1686,6 +1697,10 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         << "An imported GZF FunctionSnapshot must use the corresponding __imp_WriteFile IAT slot";
     EXPECT_TRUE(imported_write_file_global_found)
         << "The __imp_WriteFile IAT slot must be promoted as a searchable global symbol";
+    EXPECT_TRUE(unwind_dynamic_layout_provider_found)
+        << "PEx64_UnwindInfo must retain its registered per-instance Listing layout provider";
+    EXPECT_TRUE(unwind_info_static_type_found)
+        << "The static UNWIND::INFO header type must remain available alongside the dynamic data type";
     EXPECT_TRUE(one_byte_ret_body_range_found)
         << "Ghidra's one-byte RET function must retain its authoritative body range in the normalized snapshot";
     EXPECT_GT(default_return_sentinel_count, 0U)

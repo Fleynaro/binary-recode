@@ -4,6 +4,8 @@ This C++23 module imports saved Ghidra Program archives without starting Java or
 
 Saved rows from Ghidra's `Data` table are imported as ordinary address-backed `DataObject` facts with their canonical datatype and bounded fixed extent. Decoded strings continue through the separate string family so one source row does not create duplicate Listing roots.
 
+`PEx64_UnwindInfoDataType` is a Ghidra dynamic datatype whose size and fields depend on each record's header. GZF import retains its provider identity on the zero-sized dynamic descriptor; Listing reads a maximum of 526 bytes for a visible instance, derives its code count and optional trailing fields, and displays the resulting bounded field tree. This keeps the existing generated `UNWIND::INFO` declaration available while showing the full per-address record in Listing. See [GHIDRA_PORT.md](GHIDRA_PORT.md) for transferred behavior and limits.
+
 ## Module map
 
 - [`gzf_archive_reader.cppm`](gzf_archive_reader.cppm) validates the ObjectStream, modified UTF-8 metadata, Program content type, ZIP entry, and declared bounds.

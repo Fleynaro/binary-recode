@@ -7686,6 +7686,8 @@ private:
         std::string_view source_class_name;
         /// Resolves one bounded instance into a provider-neutral structure layout.
         GzfDynamicTypeResolver resolve{};
+        /// True when Listing must resolve a separate layout for each address-backed instance.
+        bool instance_layout_provider{};
     };
 
     /// Resolves a little- or big-endian 32-bit value from a bounded dynamic-type sample.
@@ -7856,7 +7858,9 @@ private:
         std::string_view source_class_name) noexcept {
         static constexpr std::array providers{
             GzfDynamicTypeProvider{
-                "ghidra.app.util.bin.format.pe.rich.PERichTableDataType", &resolve_rich_table_dynamic_layout},
+                "ghidra.app.util.bin.format.pe.rich.PERichTableDataType", &resolve_rich_table_dynamic_layout, false},
+            GzfDynamicTypeProvider{
+                "ghidra.app.util.bin.format.pe.PEx64UnwindInfoDataType", nullptr, true},
         };
         const auto found = std::ranges::find(providers, source_class_name, &GzfDynamicTypeProvider::source_class_name);
         return found == providers.end() ? nullptr : &*found;
@@ -8113,7 +8117,8 @@ private:
         }
 
         const bool has_dynamic_providers = std::ranges::any_of(lookup.entries, [](const auto& entry) {
-            return dynamic_type_provider(entry.second.source_class_name) != nullptr;
+            const auto* provider = dynamic_type_provider(entry.second.source_class_name);
+            return provider != nullptr && provider->resolve != nullptr;
         });
         if (!has_dynamic_providers)
             return lookup;
@@ -8131,7 +8136,7 @@ private:
                 if (resolved == lookup.entries.end())
                     return {};
                 const auto* provider = dynamic_type_provider(resolved->second.source_class_name);
-                if (provider == nullptr)
+                if (provider == nullptr || provider->resolve == nullptr)
                     return {};
                 ++lookup.dynamic_data_instances_seen;
                 const auto signed_key = parse_signed_key(row.key);
@@ -8866,6 +8871,11 @@ private:
             if (!parameters)
                 return std::unexpected(parameters.error());
             model["function_signature"] = std::move(signature);
+        }
+        if (resolved_source_type != nullptr) {
+            if (const auto* provider = dynamic_type_provider(resolved_source_type->source_class_name);
+                provider != nullptr && provider->instance_layout_provider)
+                model["dynamic_layout_provider"] = provider->source_class_name;
         }
         if (resolved_source_type != nullptr && resolved_source_type->dynamic_layout) {
             model["kind"] = "structure";
