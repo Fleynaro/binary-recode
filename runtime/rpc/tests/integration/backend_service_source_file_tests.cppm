@@ -260,12 +260,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
         "project/migrate", object({{"formatId", "ghidra.gzf"}, {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
                                    {"destinationPath", project_root.string()}, {"projectName", "GZF MASM switch"}}));
     ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+    static_cast<void>(migration_service.handle("workspace/load", object({})));
 
     // The native PE analysis fixture has no computed edges for these switches; the archive preserves the XREFs
     // required to verify both ordinary dispatch and orphaned case recovery through the real publication path. The
     // target set mixes functions with jump-table/global entities, so MASM function snapshot loading must filter
     // non-function identities instead of treating them as missing function definitions.
-    const std::string function_id{"FUN_140005C80"};
+    const auto workspace = migration_service.handle("workspace/load", object({}));
+    const auto switch_function = std::ranges::find_if(workspace.at("functions").array(), [](const auto& function) {
+        return function.at("name").string() == "switch_mode" && function.at("namespace").string().empty();
+    });
+    ASSERT_NE(switch_function, workspace.at("functions").array().end()) << workspace.stringify();
+    const auto function_id = switch_function->at("id").string();
     const auto refresh = migration_service.handle("source/refreshEntity", object({{"entityId", function_id}}));
     ASSERT_FALSE(refresh.at("invalidatedFiles").array().empty()) << refresh.stringify();
     const auto mixed_path = refresh.at("invalidatedFiles").array().front().string();
@@ -328,11 +334,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
     ASSERT_NE(dispatch_table, std::string::npos) << masm_text;
     EXPECT_LT(function_end, data_segment) << masm_text;
     EXPECT_LT(data_segment, dispatch_table) << masm_text;
-    for (const auto table : {"_recode_jt_ram_14001b000", "_recode_jt_ram_14001b040",
-                             "_recode_jt_ram_14001b064", "_recode_jt_ram_14001b088"}) {
-        EXPECT_NE(masm_text.find(std::string{"IMAGEREL "} + table), std::string::npos);
-        EXPECT_NE(masm_text.find(std::string{table} + " LABEL DWORD\nDD IMAGEREL L_ram_"), std::string::npos);
-    }
+    const auto table_definition = masm_text.find(" LABEL DWORD\nDD IMAGEREL L_ram_", data_segment);
+    ASSERT_NE(table_definition, std::string::npos) << masm_text;
+    const auto table_line_start = masm_text.rfind('\n', table_definition);
+    ASSERT_NE(table_line_start, std::string::npos) << masm_text;
+    auto table_name = std::string_view{masm_text}.substr(table_line_start + 1U,
+                                                         table_definition - table_line_start - 1U);
+    const auto table_name_start = table_name.find_first_not_of(" \t");
+    ASSERT_NE(table_name_start, std::string_view::npos) << masm_text;
+    table_name.remove_prefix(table_name_start);
+    const auto table_name_end = table_name.find_last_not_of(" \t");
+    ASSERT_NE(table_name_end, std::string_view::npos) << masm_text;
+    table_name = table_name.substr(0U, table_name_end + 1U);
+    EXPECT_NE(masm_text.find(std::string{"IMAGEREL "} + std::string{table_name}), std::string::npos) << masm_text;
     EXPECT_EQ(masm_text.find("Unresolved copied address field"), std::string::npos) << masm_text;
 
     const auto disabled = migration_service.handle(

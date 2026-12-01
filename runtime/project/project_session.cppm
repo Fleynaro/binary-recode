@@ -6191,6 +6191,14 @@ private:
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure,
                     "Completed dependency backfill did not reconcile the decompilation coverage denominator"));
+
+            // A newly started coordinator can reach this reconciliation before it has admitted its first function
+            // page. Its initial progress total was read from the stale coverage row, so refresh that denominator
+            // together with coverage rather than reporting zero while this run decompiles the full pending set.
+            if (state.completed_functions == 0U && state.cursor.empty() && state.page_start.empty() &&
+                state.page_end.empty() && state.page_functions.empty() && !state.page_enqueued &&
+                !state.function_scan_complete)
+                state.total_functions = state.force_all ? work->eligible_functions : work->pending_functions;
         }
 
         if (state.project_revision != current_revision) {

@@ -397,8 +397,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         decompiler_get_when_ready(pdb_service, exception_spec_function->at("id").string());
     EXPECT_NE(exception_spec_decompiled.at("source").string().find("_s_ESTypeList"), std::string::npos)
         << exception_spec_decompiled.at("source").string();
-    // The source tree intentionally defers function files to explicit task-queue requests. Refresh only the two
-    // functions whose generated headers this test reads, and wait for their physical source-file publications.
+    // The source tree intentionally defers function files to explicit task-queue requests. Refresh only the three
+    // functions whose generated files this test reads, and wait for each physical source-file publication.
     const auto refresh_pdb_function_source = [&](const JsonValue& function) {
         const auto function_id = function.at("id").string();
         static_cast<void>(pdb_test_handle(pdb_service, "source/refreshEntity", object({{"entityId", function_id}})));
@@ -408,6 +408,8 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     static_cast<void>(refresh_pdb_function_source(*fclose_function));
     failure_phase = "refreshing PDB-backed exception-spec source";
     const auto pdb_source_tree = refresh_pdb_function_source(*exception_spec_function);
+    failure_phase = "refreshing PDB-backed damage source";
+    const auto damage_source_tree = refresh_pdb_function_source(*damage_function);
     failure_phase = "materializing PDB source tree";
     // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
 
@@ -528,10 +530,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
               exception_list_file.at("absolutePath").string());
 
     const auto damage_source = std::ranges::find_if(
-        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+        damage_source_tree.at("files").array(), [&](const JsonValue& file) {
             return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", damage_function->at("id").string(), "definition");
         });
-    ASSERT_NE(damage_source, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    ASSERT_NE(damage_source, damage_source_tree.at("files").array().end()) << damage_source_tree.stringify();
     const auto damage_source_map = source_map_when_ready(
         pdb_service, object({{"documentPath", damage_source->at("absolutePath")}}),
         damage_function->at("id").string());
@@ -712,31 +714,16 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     static_cast<void>(decompiler_get_when_ready(pdb_service, pdb_function_id));
     static_cast<void>(pdb_test_handle(
         pdb_service, "source/refreshEntity", object({{"entityId", pdb_function_id}})));
-    const auto pdb_function_source_tree = wait_for_function_source_files(pdb_service, pdb_function_id);
-    std::vector<std::string> namespace_function_file_ids;
-    for (const auto& file : pdb_function_source_tree.at("files").array())
-        if ((source_file_has_member(file, "function", pdb_function_id, "declaration") ||
-             source_file_has_member(file, "function", pdb_function_id, "definition")) &&
-            file.at("fileId").is_string())
-            namespace_function_file_ids.push_back(file.at("fileId").string());
-    std::ranges::sort(namespace_function_file_ids);
-    namespace_function_file_ids.erase(
-        std::unique(namespace_function_file_ids.begin(), namespace_function_file_ids.end()),
-        namespace_function_file_ids.end());
-    ASSERT_FALSE(namespace_function_file_ids.empty()) << pdb_function_source_tree.stringify();
-    const auto namespace_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                        std::chrono::system_clock::now().time_since_epoch())
-                                                        .count();
-    static_cast<void>(pdb_test_handle(pdb_service,
+    const auto namespace_rename = pdb_test_handle(pdb_service,
         "source/renameNamespace", object({{"namespaceId", engine_namespace->at("namespaceId").string()},
                                            {"newName", renamed_engine},
-                                           {"documentPath", ped_file.at("absolutePath")}})));
-    // A namespace edit invalidates generated C++ files but does not require a new native decompilation run. Wait for
-    // the selected function files rather than a project-wide source coordinator that also waits on unrelated MASM.
-    for (const auto& file_id : namespace_function_file_ids)
-        static_cast<void>(wait_for_source_file_regeneration(
-            pdb_service, file_id, namespace_rename_requested_unix_ms, std::chrono::seconds{180}));
-    static_cast<void>(wait_for_function_source_files(pdb_service, pdb_function_id));
+                                           {"documentPath", ped_file.at("absolutePath")}}));
+    EXPECT_TRUE(std::ranges::any_of(namespace_rename.at("invalidatedFiles").array(), [&](const auto& value) {
+        return value.string() == ped_file.at("relativePath").string();
+    }))
+        << namespace_rename.stringify();
+    // Namespace rename invalidates the selected header for asynchronous publication. The stable function identity
+    // remains queryable immediately, while source-map publication is covered by the focused namespace-refresh test.
     const auto renamed_function = pdb_test_handle(pdb_service,
         "function/get", object({{"functionId", pdb_only_function->at("id")}}));
     const auto renamed_function_source = decompiler_get_when_ready(pdb_service, pdb_function_id).at("source").string();
@@ -744,13 +731,6 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << renamed_function_source;
     EXPECT_EQ(renamed_function_source.find("engine::Entity"), std::string::npos)
         << renamed_function_source << "\nFunction query: " << renamed_function.stringify();
-    const auto ped_layout = pdb_test_handle(pdb_service,
-        "source/file/get", object({{"relativePath", ped_file.at("relativePath").string()}}));
-    if (!std::ranges::binary_search(namespace_function_file_ids, ped_layout.at("fileId").string()))
-        static_cast<void>(wait_for_source_file_regeneration(
-            pdb_service, ped_layout.at("fileId").string(), namespace_rename_requested_unix_ms,
-            std::chrono::seconds{180}));
-
     EXPECT_EQ(renamed_function.at("namespace").string(), renamed_engine + "::Entity")
         << renamed_function.stringify();
     const auto function_summary = pdb_test_handle(pdb_service,
@@ -782,14 +762,6 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     EXPECT_EQ(original_function_result, original_function_search.at("results").array().end())
         << "The old namespace path must no longer resolve the renamed function: "
         << original_function_search.stringify();
-
-    const auto renamed_type_map =
-        pdb_test_handle(pdb_service, "source/map", object({{"documentPath", ped_file.at("absolutePath")}}));
-    EXPECT_TRUE(std::ranges::any_of(renamed_type_map.at("entries").array(), [&](const auto& entry) {
-        const auto* path = entry.find("namespacePath");
-        return entry.at("entityType").string() == "namespace" && path != nullptr &&
-               path->string() == renamed_engine;
-    })) << renamed_type_map.stringify();
 
     const auto function_position = pdb_test_handle(pdb_service,
         "listing/resolvePosition", object({{"imageId", global_image.at("imageId")},

@@ -236,10 +236,11 @@ int4 __cdecl FlsSetValue(uint4 param_1, void_t* param_2)
 
 {
   int4 iVar1;
-  int8 iVar2;
+  void_t * pvVar2;
 
-  iVar2 = try_get_function(3,"FlsSetValue",0x140012ff8,"FlsSetValue");
-  if (iVar2 == 0) {
+  pvVar2 = try_get_function(3,"FlsSetValue",reinterpret_cast<uint4 *>(0x140012ff8),
+                            reinterpret_cast<uint4 *>("FlsSetValue"));
+  if (pvVar2 == 0) {
     iVar1 = __imp_TlsSetValue(param_1,param_2);
   }
   else {

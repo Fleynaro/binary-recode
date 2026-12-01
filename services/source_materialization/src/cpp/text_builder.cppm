@@ -1428,7 +1428,13 @@ public:
                             if (natural_size && *natural_size > field->length && !mismatch_uses_gap)
                                 layout_assertions_valid = false;
                         } else {
-                            result += std::string{indent} + declaration + field_annotation + "\n";
+                            // Unavailable fields carry their own leading newline so preprocessor diagnostics remain
+                            // at column zero. Do not write the member indentation before that newline; it would leave
+                            // trailing spaces on the otherwise blank line in generated headers.
+                            if (declaration.starts_with('\n'))
+                                result += declaration + field_annotation + "\n";
+                            else
+                                result += std::string{indent} + declaration + field_annotation + "\n";
                         }
                     };
                     const auto emit_bitfield_storage = [&](std::span<const core::DataTypeField* const> bit_fields,

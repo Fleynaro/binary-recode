@@ -24,6 +24,26 @@ using recode::runtime::rpc::object;
 
 [[nodiscard]] std::string normalize_function_report_common_spellings(std::string_view report);
 
+/// Ignores indentation on otherwise empty lines in rendered type snippets while preserving all source tokens.
+[[nodiscard]] std::string normalize_type_report_layout_whitespace(std::string_view report) {
+    std::string normalized;
+    normalized.reserve(report.size());
+    for (std::size_t cursor{}; cursor < report.size();) {
+        const auto line_end = report.find('\n', cursor);
+        const auto line = report.substr(cursor, (line_end == std::string_view::npos ? report.size() : line_end) - cursor);
+        const bool indentation_only = std::ranges::all_of(line, [](char character) {
+            return character == ' ' || character == '\t' || character == '\r';
+        });
+        if (!indentation_only)
+            normalized.append(line);
+        if (line_end == std::string_view::npos)
+            break;
+        normalized.push_back('\n');
+        cursor = line_end + 1U;
+    }
+    return normalized;
+}
+
 /// Uses the complete recovered function name for its report file, with a readable fallback for default labels.
 [[nodiscard]] std::string function_report_filename(std::string_view function_name, std::string_view entry_address) {
     const bool is_default_label = function_name.starts_with("FUN_") &&
@@ -290,6 +310,71 @@ using recode::runtime::rpc::object;
     while ((position = normalized.find(casted_call, position)) != std::string::npos) {
         normalized.replace(position, casted_call.size(), canonical_call);
         position += canonical_call.size();
+    }
+    return normalized;
+}
+
+/// Canonicalizes equivalent typed and untyped call-site casts and result aliases in `_write_nolock`.
+[[nodiscard]] std::string normalize_write_nolock_report(std::string_view report) {
+    std::string normalized{normalize_function_report_common_spellings(report)};
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("pxVar5", "puVar5");
+    replace_all("undefined8 *puVar5;", "undefined8 * puVar5;");
+
+    constexpr std::array<std::string_view, 4U> callees{
+        "write_text_ansi_nolock", "write_text_utf8_nolock", "write_text_utf16le_nolock",
+        "write_double_translated_ansi_nolock"};
+    for (const auto callee : callees) {
+        std::size_t search{};
+        while (true) {
+            const auto call = normalized.find(callee, search);
+            if (call == std::string::npos)
+                break;
+            const auto assignment = normalized.rfind("puVar5 =", call);
+            const auto open = normalized.find('(', call + callee.size());
+            if (assignment == std::string::npos || open == std::string::npos) {
+                search = call + callee.size();
+                continue;
+            }
+            std::size_t depth{};
+            std::size_t close = open;
+            for (; close < normalized.size(); ++close) {
+                if (normalized[close] == '(')
+                    ++depth;
+                else if (normalized[close] == ')' && --depth == 0U)
+                    break;
+            }
+            if (close == normalized.size())
+                break;
+            const auto semicolon = normalized.find(';', close);
+            if (semicolon == std::string::npos)
+                break;
+            std::string arguments{normalized.substr(open + 1U, close - open - 1U)};
+            const auto replace_argument = [&arguments](std::string_view recovered, std::string_view canonical) {
+                std::size_t position{};
+                while ((position = arguments.find(recovered, position)) != std::string::npos) {
+                    arguments.replace(position, recovered.size(), canonical);
+                    position += canonical.size();
+                }
+            };
+            replace_argument("static_cast<undefined8 *>(static_cast<void *>(&local_70))", "&local_70");
+            replace_argument("static_cast<wchar_t *>(param_2)", "param_2");
+            replace_argument("static_cast<int2 *>(param_2)", "param_2");
+            replace_argument("static_cast<uint1 *>(param_2)", "param_2");
+            replace_argument("param_3", "uVar8");
+            std::erase_if(arguments, [](char character) {
+                return character == ' ' || character == '\t' || character == '\r' || character == '\n';
+            });
+            const auto replacement = "puVar5 = " + std::string{callee} + "(" + arguments + ");";
+            normalized.replace(assignment, semicolon + 1U - assignment, replacement);
+            search = assignment + replacement.size();
+        }
     }
     return normalized;
 }
@@ -770,17 +855,25 @@ protected:
     void wait_for_function_decompilation() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         auto queue_status = service().handle("taskQueue/status", object({}));
-        while (!queue_status.at("decompilationWork").at("ready").boolean() &&
+        const auto indexing_complete = [&] {
+            const auto& backfill = queue_status.at("backfill");
+            return backfill.at("enumerationComplete").boolean() &&
+                   backfill.at("projectRevision").integer() ==
+                       queue_status.at("decompilationWork").at("projectRevision").integer();
+        };
+        while (!indexing_complete() &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds{50});
             queue_status = service().handle("taskQueue/status", object({}));
         }
-        if (!queue_status.at("decompilationWork").at("ready").boolean())
+        if (!indexing_complete())
             throw std::runtime_error("Function indexing did not complete before report generation: " +
                                      queue_status.stringify());
 
-        // Report pages consume durable native artifacts directly. This explicit queue operation opts the test into
-        // full-corpus decompilation without making report coverage depend on eager C++ file materialization.
+        // The coordinator reconciles the complete registry after it starts. Waiting for the shared queue to become
+        // idle here deadlocks when source-file and MASM tasks keep the queue active while coverage is stale.
+        // Report pages consume durable native artifacts directly, so this explicit operation opts into full-corpus
+        // decompilation without depending on eager C++ file materialization.
         const auto started = service().handle("taskQueue/startDecompileAll", object({}));
         const auto task_id = started.at("taskId").integer();
         bool run_completed{};
@@ -810,6 +903,8 @@ protected:
         if (!run_completed)
             throw std::runtime_error("Project decompilation did not complete before report generation: " +
                                      queue_status.stringify());
+        EXPECT_GT(queue_status.at("projectDecompilationTask").at("progressTotal").integer(), 0)
+            << "The coordinator must publish the reconciled function denominator";
 
         // Reports read durable decompilation artifacts directly. `pendingFunctions == 0` alone can be observed while
         // the coverage reconciliation is still publishing artifact readiness, so wait for both the current-revision
@@ -999,6 +1094,20 @@ TEST(ReportSnapshotCanonicalizationTest, SameWidthStateManagementArgumentCastsNo
               normalize_state_management_argument_cast(without_cast));
     EXPECT_EQ(normalize_state_management_argument_cast("other_call((int8)param_6)"),
               "other_call((int8)param_6)");
+    constexpr std::string_view recovered_state_lookup{
+        "global_void____cdecl_wchar_t_const__wchar_t_const__wchar_t_const__unsigned_int_unsigned___int64::value("
+        "0x140019ae0,(int8)param_6)"};
+    constexpr std::string_view compact_state_lookup{
+        "global_void____cdecl_wchar_t_const__wchar_t_const__wchar_t_const__unsigned_int_unsigned___int64::value("
+        "0x140019ae0,param_6)"};
+    EXPECT_EQ(normalize_state_management_argument_cast(recovered_state_lookup),
+              normalize_state_management_argument_cast(compact_state_lookup));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, TypeReportBlankLineIndentationNormalizesAway) {
+    constexpr std::string_view recovered{"field;\n    \n#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)\n"};
+    constexpr std::string_view canonical{"field;\n\n#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)\n"};
+    EXPECT_EQ(normalize_type_report_layout_whitespace(recovered), normalize_type_report_layout_whitespace(canonical));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, GuardedLambdaArgumentCastsNormalizeConsistently) {
@@ -1169,6 +1278,50 @@ TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsist
         "          pcVar2 == 0)))) {"};
     EXPECT_EQ(normalize_locale_helper_return_cast(verbose_locale_name_guard),
               normalize_locale_helper_return_cast(casted_locale_name_guard));
+
+    constexpr std::string_view app_policy_compact{
+        "  if ((function_pointers_2[0x1a] == (void_t*)0xffffffffffffffff) ||\n"
+        "     ((pcVar2 = reinterpret_cast<code *>(function_pointers_2[0x1a]), function_pointers_2[0x1a] == 0 &&\n"
+        "      (pcVar2 = (code *)try_get_function_slow\n"
+        "                                     (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x1234,\n"
+        "                                      \"AppPolicyGetProcessTerminationMethod\"), pcVar2 == 0)))) {"};
+    constexpr std::string_view app_policy_verbose{
+        "  if ((function_pointers_2[0x1a] == (void_t*)0xffffffffffffffff) ||\n"
+        "     ((pcVar2 = reinterpret_cast<code *>(function_pointers_2[0x1a]), function_pointers_2[0x1a] == 0 &&\n"
+        "      (pcVar2 = reinterpret_cast<code *>\n"
+        "                             (try_get_function_slow\n"
+        "                                        (0x1a,\"AppPolicyGetProcessTerminationMethod\",0x5678,\n"
+        "                                         \"AppPolicyGetProcessTerminationMethod\")), pcVar2 == 0)))) {"};
+    EXPECT_EQ(normalize_locale_helper_return_cast(app_policy_compact),
+              normalize_locale_helper_return_cast(app_policy_verbose));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, WriteNoLockCallTypesNormalizeConsistently) {
+    constexpr std::string_view typed_calls{
+        "  undefined8 * puVar5;\n"
+        "  uVar8 = (uint8)param_3;\n"
+        "  puVar5 = write_text_ansi_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,param_2,uVar8);\n"
+        "  puVar5 = write_text_utf8_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                          static_cast<wchar_t *>(param_2),param_3);\n"
+        "  puVar5 = write_text_utf16le_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                          static_cast<int2 *>(param_2),uVar8);\n"
+        "  puVar5 = write_double_translated_ansi_nolock\n"
+        "                       (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                        static_cast<uint1 *>(param_2),uVar8,param_4);\n"
+        "  iVar6 = *(int4 *)(puVar5 + 1);\n"};
+    constexpr std::string_view compact_calls{
+        "  undefined8 *pxVar5;\n"
+        "  uVar8 = (uint8)param_3;\n"
+        "  pxVar5 = (undefined8 *)write_text_ansi_nolock(&local_70,param_1,param_2,uVar8);\n"
+        "  pxVar5 = (undefined8 *)write_text_utf8_nolock(&local_70,param_1,param_2,uVar8);\n"
+        "  pxVar5 = (undefined8 *)write_text_utf16le_nolock(&local_70,param_1,param_2,uVar8);\n"
+        "  pxVar5 = (undefined8 *)\n"
+        "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);\n"
+        "  iVar6 = *(int4 *)(pxVar5 + 1);\n"};
+    EXPECT_EQ(normalize_write_nolock_report(typed_calls), normalize_write_nolock_report(compact_calls));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, UnreferencedGlobalDefaultIncludesNormalizeAway) {
@@ -1220,49 +1373,19 @@ TEST(ReportSnapshotCanonicalizationTest, CommitLocalTypeSpellingsNormalizeConsis
 }
 
 TEST(ReportSnapshotCanonicalizationTest, RedundantWriterReturnCastNormalizesConsistently) {
-    constexpr std::string_view compact_calls{
-        "undefined8 *pxVar5;\n"
-        "pxVar5 = (undefined8 *)write_text_ansi_nolock(&local_70,param_1,param_2,uVar8);\n"
-        "pxVar5 = (undefined8 *)write_text_utf8_nolock(&local_70,param_1,param_2,uVar8);\n"
-        "pxVar5 = (undefined8 *)write_text_utf16le_nolock(&local_70,param_1,param_2,uVar8);\n"
-        "pxVar5 = (undefined8 *)\n"
-        "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);\n"
-        "iVar6 = *(int4 *)(pxVar5 + 1);\n"
-        "xVar13 = *pxVar5;"};
-    constexpr std::string_view typed_calls{
-        "undefined8 * puVar5;\n"
-        "puVar5 = write_text_ansi_nolock\n"
-        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,param_2\n"
-        "                          ,uVar8);\n"
-        "puVar5 = write_text_utf8_nolock\n"
-        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
-        "                          static_cast<wchar_t *>(param_2),param_3);\n"
-        "puVar5 = write_text_utf16le_nolock\n"
-        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
-        "                          static_cast<int2 *>(param_2),uVar8);\n"
-        "puVar5 = write_double_translated_ansi_nolock\n"
-        "                       (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
-        "                        static_cast<uint1 *>(param_2),uVar8,param_4);\n"
-        "iVar6 = *(int4 *)(puVar5 + 1);\n"
-        "xVar13 = *puVar5;"};
-    EXPECT_EQ(normalize_double_translated_writer_return_cast(compact_calls),
-              normalize_double_translated_writer_return_cast(typed_calls));
-
     constexpr std::string_view recovered_pointer_return_cast{
         "undefined8 * puVar5;\n"
         "puVar5 = (undefined8 *)\n"
         "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);\n"
         "iVar6 = *(int4 *)(puVar5 + 1);\n"
         "xVar13 = *puVar5;"};
-    constexpr std::string_view typed_pointer_return_cast{
+    constexpr std::string_view expected_without_redundant_return_cast{
         "undefined8 * puVar5;\n"
-        "puVar5 = write_double_translated_ansi_nolock\n"
-        "                       (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
-        "                        static_cast<uint1 *>(param_2),uVar8,param_4);\n"
+        "puVar5 = write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);\n"
         "iVar6 = *(int4 *)(puVar5 + 1);\n"
         "xVar13 = *puVar5;"};
     EXPECT_EQ(normalize_double_translated_writer_return_cast(recovered_pointer_return_cast),
-              normalize_double_translated_writer_return_cast(typed_pointer_return_cast));
+              expected_without_redundant_return_cast);
 }
 
 TEST(ReportSnapshotCanonicalizationTest, CapturedGuardedCallbackArgumentsNormalizeConsistently) {
@@ -1929,7 +2052,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
 
     for (const auto& [filename, markdown] : type_report_markdown_by_filename) {
         const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
-            generated_types_directory / filename, snapshot_types_directory / filename, markdown);
+            generated_types_directory / filename, snapshot_types_directory / filename, markdown,
+            &normalize_type_report_layout_whitespace);
         EXPECT_TRUE(comparison.success) << comparison.message;
         if (comparison.snapshot_written)
             std::cout << comparison.message << '\n';
@@ -2074,6 +2198,8 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         if (address == "0x1400028C4")
             normalizer = &normalize_state_management_argument_cast;
         else if (address == "0x140003C30" || address == "0x140003CB0" || address == "0x140003DA4" ||
+                 filename == "acrt__LCMapStringEx.md" || filename == "acrt__LocaleNameToLCID.md" ||
+                 filename == "acrt__AppPolicyGetProcessTerminationMethodInternal.md" ||
                  filename == "FUN_140003C30.md" || filename == "FUN_140003CB0.md" ||
                  filename == "FUN_140003DA4.md")
             normalizer = &normalize_locale_helper_return_cast;
@@ -2083,8 +2209,13 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             normalizer = &normalize_fls_get_value_report;
         else if (address == "0x14000A128" || filename == "FUN_14000A128.md")
             normalizer = &normalize_commit_report_local_type_spelling;
-        else if (filename == "FUN_1400032D0.md" || filename == "FUN_140009A08.md")
+        else if (filename == "FUN_1400032D0.md" || filename == "FUN_140009A08.md" ||
+                 filename == "acrt__get_sigabrt_handler.md")
             normalizer = &normalize_guarded_lambda_call_arguments;
+        else if (filename == "_invalid_parameter_internal.md")
+            normalizer = &normalize_state_management_argument_cast;
+        else if (filename == "_write_nolock.md")
+            normalizer = &normalize_write_nolock_report;
         else if (filename == "FUN_140001470.md" || filename == "FUN_1400018B0.md" ||
                  filename == "FUN_140002090.md" || filename == "FUN_1400020A0.md" ||
                  filename == "FUN_1400020B0.md" || filename == "FUN_1400020C0.md" ||

@@ -4404,6 +4404,7 @@ TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsA
     EXPECT_NE(header.find("alternative extent (synthetic)"), std::string::npos) << header;
     EXPECT_NE(header.find("::re::unknown_bytes<1U> void_storage[1];"), std::string::npos) << header;
     EXPECT_NE(header.find("::re::unknown_bytes<1U> unresolved_storage[1];"), std::string::npos) << header;
+    EXPECT_EQ(header.find("\n    \n#if defined(RECODE_STRICT_MATERIALIZED_EXECUTION)"), std::string::npos) << header;
     EXPECT_EQ(header.find("void void_storage;"), std::string::npos) << header;
     EXPECT_EQ(header.find("using float ="), std::string::npos) << header;
     EXPECT_EQ(source::TypeRendering::source_spelling("type.missing", resolve), "::re::unknown_bytes<1U>");
