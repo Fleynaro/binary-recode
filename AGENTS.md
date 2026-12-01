@@ -28,6 +28,8 @@
 
 ## Performance and Resource Budgets
 
+- For every performance optimization task, read and follow the required investigation, measurement, implementation, and validation workflow in [docs/RECODE_PERFORMANCE_OPTIMIZATION_GUIDE.md](docs/RECODE_PERFORMANCE_OPTIMIZATION_GUIDE.md). Apply it to both investigation-only and implementation work; do not treat the guide as optional reference material.
+
 - Backend optimization must balance execution speed with RAM consumption. Do not trade an unbounded or unmeasured amount of RAM for speed by loading whole datasets, indexes, or intermediate results into memory.
 - Evaluate scalability against a large-binary planning baseline of approximately 200,000 functions, 10 million instructions, and 500,000 references, as well as any other relevant project data. These figures are practical scale checks, not hard limits; estimate how data volume, peak memory, and runtime grow, and extrapolate the design to this scale before choosing an approach.
 - Keep persistent and queryable analysis data in the SQLite projection. Design SQL for the actual access patterns: select only required columns and rows, avoid repeated per-item queries and unnecessary full scans, and add or adjust indexes that support measured query and ordering patterns without creating excessive write or disk overhead. Inspect query plans or benchmark representative workloads when query efficiency is uncertain.
