@@ -206,11 +206,15 @@ enum class TaskClaimStart : std::uint8_t { started, skipped };
 /// Returns the work-unit budget for one worker slot and task kind.
 /// Decompilation estimates one work unit per line of the latest completed native source, with a minimum of one.
 /// Source-file regeneration estimates one work unit per 64 KiB of previous output, also with a minimum of one.
+/// Keep source batches smaller: dispatchers execute claimed members serially, so a large reservation hides pending
+/// work as running and holds a worker slot behind a long batch tail.
 [[nodiscard]] inline constexpr std::uint32_t task_work_unit_budget(std::string_view task_kind) noexcept {
     if (task_kind == "decompile_function")
         return 100U;
     if (task_kind == "regenerate_source_file")
-        return 50U;
+        return 10U;
+    if (task_kind == "regenerate_masm_companion")
+        return 4U;
     return 1U;
 }
 
@@ -716,10 +720,15 @@ public:
                 // execution state, not an input change; only a changed project fingerprint/revision
                 // may advance its run. Ordinary tasks with no explicit input fingerprint use their
                 // payload as the input snapshot.
+                const bool matching_function_content = request.task_kind == "decompile_function" &&
+                                                        !request.input_fingerprint.empty() &&
+                                                        request.input_fingerprint == row[4];
                 const bool changed_inputs = !stale_request &&
                                             (request.input_fingerprint != row[4] ||
-                                             request.requested_revision != *old_revision ||
-                                             (!request.persistent && request.payload_json != row[3]));
+                                             (request.requested_revision != *old_revision &&
+                                              !matching_function_content) ||
+                                             (!request.persistent && request.task_kind != "regenerate_masm_companion" &&
+                                              request.payload_json != row[3]));
                 // Shared function page replay retries failed terminal work but treats completed output as satisfied.
                 // Other task kinds keep the generic explicit-restart behavior used by coordinator controls.
                 const bool failed_terminal = row[6] == "failed" || row[6] == "cancelled" || row[6] == "superseded";
@@ -735,7 +744,9 @@ public:
                 std::string next_run_status{"pending"};
                 if (needs_new_run) {
                     next_run_status = is_paused && !force_restart ? "paused" : "pending";
-                    if (is_active && old_run > 0) {
+                    const bool old_run_is_nonterminal = row[6] == "pending" || row[6] == "retry_wait" ||
+                                                        row[6] == "paused" || row[6] == "running";
+                    if (old_run_is_nonterminal && old_run > 0) {
                         if (const auto superseded = update_run_locked(old_run, "superseded", "superseded"); !superseded)
                             return std::unexpected(superseded.error());
                     }
@@ -760,7 +771,8 @@ public:
                     "payload_json=CASE WHEN requested_revision<=CAST(? AS INTEGER) THEN ? ELSE payload_json END, "
                     "restart_payload_json=CASE WHEN ?<>'' THEN ? ELSE restart_payload_json END, "
                     "input_fingerprint=CASE WHEN requested_revision<=CAST(? AS INTEGER) THEN ? ELSE input_fingerprint END, "
-                    "requested_revision=MAX(requested_revision,CAST(? AS INTEGER)),priority=MIN(priority,CAST(? AS INTEGER)), "
+                    "requested_revision=MAX(requested_revision,CAST(? AS INTEGER)),priority=CASE WHEN ?<>'' "
+                    "THEN CAST(? AS INTEGER) ELSE MIN(priority,CAST(? AS INTEGER)) END, "
                     "gate_batch_id=CASE WHEN ?<>'' AND requested_revision<=CAST(? AS INTEGER) THEN ? ELSE gate_batch_id END, "
                     "current_run_id=?,paused=?,task_name=?,parent_task_id=CASE WHEN task_kind='decompile_function' THEN NULL "
                     "ELSE COALESCE(NULLIF(?,''),CASE WHEN "
@@ -770,10 +782,12 @@ public:
                     "persistent=MAX(persistent,?), "
                     "operation_id=CASE WHEN ?<>'' THEN ? ELSE operation_id END, "
                     "traceparent=CASE WHEN ?<>'' THEN ? ELSE traceparent END,updated_at_ms=?,status=? WHERE task_id=?;",
-                    std::array<std::string, 25>{
+                    std::array<std::string, 27>{
                         identity_hash, canonical_parameters, requested_revision, next_payload,
                         request.restart_payload_json, request.restart_payload_json,
-                        requested_revision, next_fingerprint, next_revision, std::to_string(request.priority),
+                        requested_revision, next_fingerprint, next_revision,
+                        created_run ? std::string{"1"} : std::string{}, std::to_string(request.priority),
+                        std::to_string(request.priority),
                         gate_text, requested_revision, gate_text,
                         created_run ? std::to_string(created_run->run_id) : std::to_string(*current_run),
                         next_paused, task_name,

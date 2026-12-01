@@ -685,57 +685,327 @@ public:
     }
 
     /// Finds the closest preceding symbol that has a current generated C++ global definition.
-    /// The composite symbol address index seeks each target independently; membership and file indexes
-    /// restrict the selected owner to a real emitted global without loading the symbol catalog into RAM.
+    /// One indexed pass over the requested address envelope replaces one correlated predecessor search per
+    /// target. The returned candidate page and selected owner set are bounded; symbols outside that envelope
+    /// are not read.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
     nearest_generated_global_symbols_at_or_before(std::span<const core::Address> targets) const {
-        // Two bind values per requested address plus three project filters remain below SQLite's minimum
-        // supported 999-variable limit. Larger indexed batches amortize compiler-owned MASM global resolution.
-        constexpr std::size_t maximum_targets{384U};
+        constexpr std::size_t maximum_targets{16'384U};
+        constexpr std::size_t maximum_candidate_page_size{8'192U};
+        constexpr std::size_t maximum_owner_identity_page_size{8'192U};
+        telemetry::Span span{"storage.sqlite_entity_query.nearest_generated_global_symbols_at_or_before",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.target_count",
+                       static_cast<std::int64_t>(targets.size()));
         if (!connection_ || !event_store_ || targets.size() > maximum_targets ||
-            std::ranges::any_of(targets, [](const core::Address& target) { return target.space.empty(); }))
-            return std::unexpected(core::Error::make(
+            std::ranges::any_of(targets, [](const core::Address& target) { return target.space.empty(); })) {
+            const auto error = core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "Nearest generated-global query exceeds its 128-address bound or contains an invalid address"));
-        if (targets.empty())
-            return std::vector<core::events::EventEnvelope>{};
-
-        std::string sql{"WITH requested(ordinal,space,target_address) AS MATERIALIZED (VALUES "};
-        std::vector<std::string> parameters;
-        parameters.reserve(targets.size() * 2U + 3U);
-        for (std::size_t index{}; index < targets.size(); ++index) {
-            if (index != 0U)
-                sql.push_back(',');
-            sql += '(' + std::to_string(index) + ",?,?)";
-            parameters.push_back(targets[index].space.name());
-            parameters.push_back(std::to_string(targets[index].offset));
+                "Nearest generated-global query exceeds its 16384-address bound or contains an invalid address");
+            span.fail(error, "validate_request");
+            return std::unexpected(error);
         }
-        sql += ") SELECT current.event_id,s.entity_id FROM requested "
-               "JOIN symbols AS s INDEXED BY symbols_by_kind_address ON s.space=requested.space "
-               "AND s.kind='data' AND s.address=(SELECT MAX(candidate.address) "
-               "FROM symbols AS candidate INDEXED BY symbols_by_kind_address "
-               "WHERE candidate.space=requested.space AND candidate.kind='data' "
-               "AND candidate.address<=requested.target_address AND EXISTS ("
-               "SELECT 1 FROM current_generated_source_members AS member "
-               "JOIN generated_source_files AS file ON file.project_id=member.project_id "
-               "AND file.file_id=member.file_id WHERE member.project_id=? "
-               "AND member.entity_kind='global' AND member.entity_id=candidate.entity_id "
-               "AND member.role='definition' AND file.kind='implementation')) "
-               "JOIN current_generated_source_members AS owner ON owner.project_id=? "
-               "AND owner.entity_kind='global' AND owner.entity_id=s.entity_id "
-               "AND owner.role='definition' JOIN generated_source_files AS file "
-               "ON file.project_id=owner.project_id AND file.file_id=owner.file_id "
-               "AND file.kind='implementation' "
-               "JOIN current_entity_events AS current ON current.project_id=? "
-               "AND current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
-               "GROUP BY current.event_id,s.entity_id ORDER BY MIN(requested.ordinal),s.entity_id;";
-        parameters.insert(parameters.end(), {project_.value(), project_.value(), project_.value()});
-        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
-        if (!rows)
-            return std::unexpected(rows.error());
-        auto events = read_verified_events(*rows, "symbol", "SymbolStateChanged");
-        if (!events)
+        if (targets.empty()) {
+            span.result("empty");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+
+        std::vector<core::Address> unique_targets{targets.begin(), targets.end()};
+        std::ranges::sort(unique_targets, [](const core::Address& left, const core::Address& right) {
+            if (left.space.name() != right.space.name())
+                return left.space.name() < right.space.name();
+            return left.offset < right.offset;
+        });
+        unique_targets.erase(std::unique(unique_targets.begin(), unique_targets.end()), unique_targets.end());
+        span.attribute("recode.storage.sqlite.nearest_generated_global.unique_target_count",
+                       static_cast<std::int64_t>(unique_targets.size()));
+
+        std::vector<std::string> selected_entity_ids;
+        selected_entity_ids.reserve(std::min(unique_targets.size(), maximum_targets));
+        std::unordered_set<std::string> seen_entity_ids;
+        seen_entity_ids.reserve(std::min(unique_targets.size(), maximum_targets));
+        const auto select_owner_group = [&](const std::vector<std::string>& owner_ids) {
+            for (const auto& id : owner_ids) {
+                if (!seen_entity_ids.emplace(id).second)
+                    continue;
+                if (selected_entity_ids.size() == maximum_targets)
+                    return false;
+                selected_entity_ids.push_back(id);
+            }
+            return true;
+        };
+
+        std::size_t address_space_count{};
+        std::size_t base_query_count{};
+        std::size_t candidate_query_count{};
+        std::size_t generated_owner_candidate_rows{};
+        std::size_t selected_target_intervals{};
+        const auto query_started_at = std::chrono::steady_clock::now();
+        for (std::size_t space_begin{}; space_begin < unique_targets.size();) {
+            std::size_t space_end = space_begin + 1U;
+            const auto space_name = unique_targets[space_begin].space.name();
+            while (space_end < unique_targets.size() && unique_targets[space_end].space.name() == space_name)
+                ++space_end;
+            ++address_space_count;
+
+            const auto first_target = unique_targets[space_begin].offset;
+            const auto last_target = unique_targets[space_end - 1U].offset;
+            std::vector<std::string> active_owner_ids;
+            {
+                const std::string sql{
+                    "SELECT s.entity_id FROM symbols AS s INDEXED BY symbols_by_kind_address "
+                    "JOIN current_generated_source_members AS owner INDEXED BY "
+                    "current_generated_source_members_by_entity ON owner.project_id=? "
+                    "AND owner.entity_kind='global' AND owner.entity_id=s.entity_id AND owner.role='definition' "
+                    "JOIN generated_source_files AS file ON file.project_id=owner.project_id "
+                    "AND file.file_id=owner.file_id AND file.kind='implementation' "
+                    "WHERE s.space=? AND s.kind='data' AND s.address=(SELECT MAX(candidate.address) "
+                    "FROM symbols AS candidate INDEXED BY symbols_by_kind_address "
+                    "WHERE candidate.space=s.space AND candidate.kind='data' AND candidate.address<=? "
+                    "AND EXISTS (SELECT 1 FROM current_generated_source_members AS member INDEXED BY "
+                    "current_generated_source_members_by_entity JOIN generated_source_files AS candidate_file "
+                    "ON candidate_file.project_id=member.project_id AND candidate_file.file_id=member.file_id "
+                    "WHERE member.project_id=? AND member.entity_kind='global' "
+                    "AND member.entity_id=candidate.entity_id AND member.role='definition' "
+                    "AND candidate_file.kind='implementation'))"
+                    " LIMIT ?;"
+                };
+                const std::array parameters{project_.value(), std::string{space_name},
+                                            std::to_string(first_target), project_.value(),
+                                            std::to_string(maximum_targets + 1U)};
+                const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+                if (!rows) {
+                    span.fail(rows.error(), "select_nearest_generated_global_base");
+                    return std::unexpected(rows.error());
+                }
+                ++base_query_count;
+                if (rows->size() > maximum_targets) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Nearest generated-global lookup exceeds its 16,384-owner result bound");
+                    span.fail(error, "validate_nearest_generated_global_base_bound");
+                    return std::unexpected(error);
+                }
+                active_owner_ids.reserve(rows->size());
+                for (const auto& row : *rows) {
+                    if (row.size() != 1U || row.front().empty()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::projection_failure,
+                            "Nearest generated-global base query returned a malformed symbol identity");
+                        span.fail(error, "validate_nearest_generated_global_base");
+                        return std::unexpected(error);
+                    }
+                    active_owner_ids.push_back(row.front());
+                }
+                std::ranges::sort(active_owner_ids);
+                active_owner_ids.erase(std::unique(active_owner_ids.begin(), active_owner_ids.end()),
+                                       active_owner_ids.end());
+            }
+
+            std::size_t target_cursor = space_begin;
+            const auto select_targets_before = [&](std::uint64_t exclusive_address) {
+                const auto first_selected = target_cursor;
+                while (target_cursor < space_end && unique_targets[target_cursor].offset < exclusive_address)
+                    ++target_cursor;
+                if (target_cursor == first_selected)
+                    return true;
+                ++selected_target_intervals;
+                return select_owner_group(active_owner_ids);
+            };
+            std::uint64_t pending_address{};
+            std::vector<std::string> pending_owner_ids;
+            std::string last_entity_id;
+            std::uint64_t last_candidate_address{};
+            bool has_pending_owner_group{};
+            bool has_cursor{};
+            while (true) {
+                std::string sql{
+                    "SELECT s.address,s.entity_id FROM symbols AS s INDEXED BY symbols_by_kind_address "
+                    "WHERE s.space=? AND s.kind='data' AND s.address>? AND s.address<=? AND EXISTS ("
+                    "SELECT 1 FROM current_generated_source_members AS member INDEXED BY "
+                    "current_generated_source_members_by_entity JOIN generated_source_files AS file "
+                    "ON file.project_id=member.project_id AND file.file_id=member.file_id "
+                    "WHERE member.project_id=? AND member.entity_kind='global' "
+                    "AND member.entity_id=s.entity_id AND member.role='definition' "
+                    "AND file.kind='implementation')"
+                };
+                std::vector<std::string> parameters{std::string{space_name}, std::to_string(first_target),
+                                                    std::to_string(last_target), project_.value()};
+                if (has_cursor) {
+                    sql += " AND (s.address>? OR (s.address=? AND s.entity_id>?))";
+                    parameters.push_back(std::to_string(last_candidate_address));
+                    parameters.push_back(std::to_string(last_candidate_address));
+                    parameters.push_back(last_entity_id);
+                }
+                sql += " ORDER BY s.address,s.entity_id LIMIT ?;";
+                parameters.push_back(std::to_string(maximum_candidate_page_size));
+                const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+                if (!rows) {
+                    span.fail(rows.error(), "select_nearest_generated_global_candidates");
+                    return std::unexpected(rows.error());
+                }
+                ++candidate_query_count;
+                generated_owner_candidate_rows += rows->size();
+                for (const auto& row : *rows) {
+                    if (row.size() != 2U || row[1].empty()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::projection_failure,
+                            "Nearest generated-global candidate query returned a malformed row");
+                        span.fail(error, "validate_nearest_generated_global_candidate");
+                        return std::unexpected(error);
+                    }
+                    std::uint64_t candidate_address{};
+                    const auto [address_end, address_error] =
+                        std::from_chars(row[0].data(), row[0].data() + row[0].size(), candidate_address);
+                    if (address_error != std::errc{} || address_end != row[0].data() + row[0].size()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::projection_failure,
+                            "Nearest generated-global candidate query returned an invalid address");
+                        span.fail(error, "parse_nearest_generated_global_candidate");
+                        return std::unexpected(error);
+                    }
+                    if (!has_pending_owner_group || candidate_address != pending_address) {
+                        if (has_pending_owner_group) {
+                            if (!select_targets_before(pending_address)) {
+                                const auto error = core::Error::make(
+                                    core::DiagnosticCode::resource_unavailable,
+                                    "Nearest generated-global lookup exceeds its 16,384-owner result bound");
+                                span.fail(error, "validate_nearest_generated_global_result_bound");
+                                return std::unexpected(error);
+                            }
+                            active_owner_ids = std::move(pending_owner_ids);
+                        }
+                        pending_address = candidate_address;
+                        pending_owner_ids.clear();
+                        has_pending_owner_group = true;
+                    }
+                    if (pending_owner_ids.size() == maximum_targets) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "A nearest generated-global address group exceeds its 16,384-owner bound");
+                        span.fail(error, "validate_nearest_generated_global_group_bound");
+                        return std::unexpected(error);
+                    }
+                    pending_owner_ids.push_back(row[1]);
+                    last_candidate_address = candidate_address;
+                    last_entity_id = row[1];
+                }
+                if (rows->size() < maximum_candidate_page_size)
+                    break;
+                has_cursor = true;
+            }
+            if (has_pending_owner_group) {
+                if (!select_targets_before(pending_address)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Nearest generated-global lookup exceeds its 16,384-owner result bound");
+                    span.fail(error, "validate_nearest_generated_global_result_bound");
+                    return std::unexpected(error);
+                }
+                active_owner_ids = std::move(pending_owner_ids);
+            }
+            if (target_cursor < space_end) {
+                target_cursor = space_end;
+                ++selected_target_intervals;
+                if (!select_owner_group(active_owner_ids)) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Nearest generated-global lookup exceeds its 16,384-owner result bound");
+                    span.fail(error, "validate_nearest_generated_global_result_bound");
+                    return std::unexpected(error);
+                }
+            }
+            space_begin = space_end;
+        }
+        span.attribute("recode.storage.sqlite.nearest_generated_global.address_space_count",
+                       static_cast<std::int64_t>(address_space_count));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.base_query_count",
+                       static_cast<std::int64_t>(base_query_count));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.candidate_page_query_count",
+                       static_cast<std::int64_t>(candidate_query_count));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.generated_owner_candidate_rows",
+                       static_cast<std::int64_t>(generated_owner_candidate_rows));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.selected_target_intervals",
+                       static_cast<std::int64_t>(selected_target_intervals));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.selected_owner_count",
+                       static_cast<std::int64_t>(selected_entity_ids.size()));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.query_count",
+                       static_cast<std::int64_t>(base_query_count + candidate_query_count));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.query_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                            query_started_at)
+                           .count());
+
+        std::vector<std::vector<std::string>> selected_rows;
+        selected_rows.reserve(selected_entity_ids.size());
+        const auto variable_limit = connection_->variable_limit();
+        const auto identity_batch_size =
+            std::min(maximum_owner_identity_page_size, variable_limit > 1U ? variable_limit - 1U : 0U);
+        if (!selected_entity_ids.empty() && identity_batch_size == 0U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "SQLite variable limit is too small to hydrate nearest generated-global owners");
+            span.fail(error, "validate_sqlite_identity_batch");
+            return std::unexpected(error);
+        }
+        std::size_t identity_query_count{};
+        for (std::size_t offset{}; offset < selected_entity_ids.size(); offset += identity_batch_size) {
+            const auto count = std::min(identity_batch_size, selected_entity_ids.size() - offset);
+            std::string sql{"WITH requested(entity_id) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?)";
+                parameters.push_back(selected_entity_ids[offset + index]);
+            }
+            sql += ") SELECT current.event_id,requested.entity_id FROM requested "
+                   "JOIN current_entity_events AS current INDEXED BY current_entity_events_identity "
+                   "ON current.project_id=? AND current.aggregate_kind='symbol' "
+                   "AND current.entity_id=requested.entity_id ORDER BY requested.entity_id;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows) {
+                span.fail(rows.error(), "select_nearest_generated_global_events");
+                return std::unexpected(rows.error());
+            }
+            ++identity_query_count;
+            if (rows->size() != count) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A current generated-global owner is missing its symbol event identity");
+                span.fail(error, "validate_nearest_generated_global_event_count");
+                return std::unexpected(error);
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Nearest generated-global event query returned a malformed identity row");
+                    span.fail(error, "validate_nearest_generated_global_event");
+                    return std::unexpected(error);
+                }
+                selected_rows.push_back(row);
+            }
+        }
+        span.attribute("recode.storage.sqlite.nearest_generated_global.identity_query_count",
+                       static_cast<std::int64_t>(identity_query_count));
+        span.attribute("recode.storage.sqlite.nearest_generated_global.returned_rows",
+                       static_cast<std::int64_t>(selected_rows.size()));
+        const auto hydrate_started_at = std::chrono::steady_clock::now();
+        auto events = read_verified_events(selected_rows, "symbol", "SymbolStateChanged");
+        span.attribute("recode.storage.sqlite.nearest_generated_global.hydrate_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                            hydrate_started_at)
+                           .count());
+        if (!events) {
+            span.fail(events.error(), "hydrate_nearest_generated_global_symbols");
             return std::unexpected(events.error());
+        }
+        span.result(events->empty() ? "no_address_owners" : "indexed_address_owners_loaded");
         return events;
     }
 

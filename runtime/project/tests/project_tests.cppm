@@ -1921,7 +1921,7 @@ TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAd
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies data-like sections use a separate durable queue with one active publisher at a time.
+/// Verifies data-like sections use a separate durable queue with bounded pool-derived concurrency.
 TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
@@ -1943,7 +1943,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     std::filesystem::remove_all(config.directory, filesystem_error);
     ASSERT_FALSE(filesystem_error) << filesystem_error.message();
     auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
-        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+        recode::runtime::workers::WorkerPoolConfig{8U, 64U});
     auto opened = recode::runtime::project::ProjectSession::open(
         config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
     ASSERT_TRUE(opened.has_value()) << (opened ? "" : opened.error().message);
@@ -1971,7 +1971,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
                });
     };
     const auto expected_sections = static_cast<std::size_t>(std::ranges::count_if(regions, is_data_like));
-    ASSERT_GT(expected_sections, 0U) << "The PE fixture should contain initialized non-code sections";
+    ASSERT_GE(expected_sections, 2U) << "The PE fixture should contain multiple initialized non-code sections";
 
     std::atomic_uint32_t active_publishers{};
     std::atomic_uint32_t maximum_active_publishers{};
@@ -1990,7 +1990,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
             auto maximum = maximum_active_publishers.load(std::memory_order_relaxed);
             while (active > maximum &&
                    !maximum_active_publishers.compare_exchange_weak(maximum, active, std::memory_order_relaxed)) {}
-            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
             active_publishers.fetch_sub(1U, std::memory_order_acq_rel);
             completed_publishers.fetch_add(1U, std::memory_order_release);
             return core::Result<void>{};
@@ -2002,6 +2002,9 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     const auto lane = session->runtime_task_queue()->configuration("masm_generation");
     ASSERT_TRUE(lane.has_value()) << (lane ? "" : lane.error().message);
     EXPECT_EQ(lane->concurrency_limit, 1U);
+    const auto companion_lane = session->runtime_task_queue()->configuration("masm_companion_generation");
+    ASSERT_TRUE(companion_lane.has_value()) << (companion_lane ? "" : companion_lane.error().message);
+    EXPECT_EQ(companion_lane->concurrency_limit, 8U);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     std::vector<recode::runtime::task_queue::TaskPageRecord> tasks;
@@ -2019,7 +2022,7 @@ TEST(ProjectRuntimeTest, QueuesDataLikeSectionsOnTheBoundedMasmLane) {
     ASSERT_EQ(tasks.size(), expected_sections);
     EXPECT_TRUE(std::ranges::all_of(tasks, [](const auto& task) { return task.status == "completed"; }));
     EXPECT_EQ(completed_publishers.load(std::memory_order_acquire), expected_sections);
-    EXPECT_EQ(maximum_active_publishers.load(std::memory_order_acquire), 1U);
+    EXPECT_EQ(maximum_active_publishers.load(std::memory_order_acquire), lane->concurrency_limit);
 
     const auto selected_region = std::ranges::find_if(regions, is_data_like);
     ASSERT_NE(selected_region, regions.end());
@@ -2091,6 +2094,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     std::atomic_uint32_t cpp_source_publication_count{};
     std::atomic_uint32_t masm_companion_publication_count{};
     std::atomic_bool masm_started_before_all_cpp_sources{};
+    std::atomic_bool all_function_companions_deferred_dependency_refresh{};
     std::atomic_bool unexpected_masm_source_identity{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
@@ -2127,9 +2131,12 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         return core::Result<void>{};
     });
     session->set_generated_masm_companion_task_publisher(
-        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, bool, std::stop_token) {
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view,
+            bool source_dependencies_refresh_requested, std::stop_token) {
             if (!identity.id.starts_with("test-function-implementation:"))
                 unexpected_masm_source_identity.store(true, std::memory_order_release);
+            if (source_dependencies_refresh_requested)
+                all_function_companions_deferred_dependency_refresh.store(true, std::memory_order_release);
             if (cpp_source_publication_count.load(std::memory_order_acquire) < local_function_count)
                 masm_started_before_all_cpp_sources.store(true, std::memory_order_release);
             masm_companion_publication_count.fetch_add(1U, std::memory_order_release);
@@ -2256,8 +2263,16 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         << "A MASM companion should start while a later C++ file publication is still blocked; cpp="
         << cpp_source_publication_count.load(std::memory_order_acquire) << "/" << local_function_count
         << ", masm=" << masm_companion_publication_count.load(std::memory_order_acquire);
+    EXPECT_TRUE(all_function_companions_deferred_dependency_refresh.load(std::memory_order_acquire))
+        << "Full-pass MASM tasks should delegate missing-linkage refreshes to the all-functions coordinator";
     EXPECT_FALSE(unexpected_masm_source_identity.load(std::memory_order_acquire));
     EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire), local_function_count);
+    const auto companion_tasks = session->runtime_task_queue()->list("masm_companion_generation", 0, 500U);
+    ASSERT_TRUE(companion_tasks.has_value()) << (companion_tasks ? "" : companion_tasks.error().message);
+    ASSERT_EQ(companion_tasks->size(), local_function_count);
+    EXPECT_TRUE(std::ranges::all_of(*companion_tasks, [](const auto& task) {
+        return task.task_kind == "regenerate_masm_companion" && task.status == "completed";
+    }));
 
     session->close();
     session.reset();

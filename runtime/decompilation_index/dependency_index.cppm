@@ -2451,13 +2451,16 @@ public:
     stage_source_refresh_files(std::uint64_t task_id, std::uint64_t run_id,
                                std::span<const core::SourceFileIdentity> source_files) {
         constexpr auto maximum_sqlite_integer = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        constexpr std::size_t maximum_staged_source_files{1'000U};
+        // Four bind parameters per row stay below SQLite builds with the historical 999-variable cap.
+        constexpr std::size_t maximum_files_per_insert{200U};
         if (task_id == 0U || run_id == 0U || task_id > maximum_sqlite_integer || run_id > maximum_sqlite_integer ||
-            source_files.size() > 500U ||
+            source_files.size() > maximum_staged_source_files ||
             std::ranges::any_of(source_files, [](const auto& identity) {
                 return identity.id.empty() || identity.id.size() > 4096U;
             }))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Source-refresh file staging requires a valid run and at most 500 identities"));
+                                                     "Source-refresh file staging requires a valid run and at most 1,000 identities"));
         if (source_files.empty())
             return {};
 
@@ -2465,23 +2468,25 @@ public:
         auto transaction = begin_transaction();
         if (!transaction)
             return std::unexpected(transaction.error());
-        std::string sql{"INSERT OR IGNORE INTO source_refresh_worklist(project_id,task_id,run_id,item_kind,function_identity,"
-                        "source_id) VALUES"};
-        std::vector<std::string> values;
-        values.reserve(source_files.size() * 4U);
-        for (std::size_t index{}; index < source_files.size(); ++index) {
-            if (index != 0U)
-                sql += ",";
-            sql += "(?,?,?,'source_file','',?)";
-            values.push_back(project_id_);
-            values.push_back(std::to_string(task_id));
-            values.push_back(std::to_string(run_id));
-            values.push_back(source_files[index].id);
+        for (std::size_t begin{}; begin < source_files.size(); begin += maximum_files_per_insert) {
+            const auto count = std::min(maximum_files_per_insert, source_files.size() - begin);
+            std::string sql{"INSERT OR IGNORE INTO source_refresh_worklist(project_id,task_id,run_id,item_kind,function_identity,"
+                            "source_id) VALUES"};
+            std::vector<std::string> values;
+            values.reserve(count * 4U);
+            for (std::size_t offset{}; offset < count; ++offset) {
+                if (offset != 0U)
+                    sql += ",";
+                sql += "(?,?,?,'source_file','',?)";
+                values.push_back(project_id_);
+                values.push_back(std::to_string(task_id));
+                values.push_back(std::to_string(run_id));
+                values.push_back(source_files[begin + offset].id);
+            }
+            sql += ";";
+            if (const auto inserted = connection_->execute_cached(sql, values); !inserted)
+                return std::unexpected(inserted.error());
         }
-        sql += ";";
-        const auto inserted = connection_->execute_cached(sql, values);
-        if (!inserted)
-            return std::unexpected(inserted.error());
         return transaction->commit();
     }
 

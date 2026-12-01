@@ -2003,6 +2003,19 @@ TEST(RuntimeDependencyIndex, SourceRefreshWorklistDeduplicatesPhysicalFilesAndPa
     EXPECT_EQ(distinct.size(), 2U);
     EXPECT_TRUE(distinct.contains({"shared"}));
     EXPECT_TRUE(distinct.contains({"globals"}));
+
+    std::vector<core::SourceFileIdentity> maximum_staging_page;
+    maximum_staging_page.reserve(1'000U);
+    for (std::size_t index{}; index < 1'000U; ++index)
+        maximum_staging_page.emplace_back("file-" + std::to_string(index));
+    ASSERT_TRUE((*opened)->stage_source_refresh_files(18U, 5U, maximum_staging_page));
+    const auto maximum_staged_page = (*opened)->query_source_refresh_files(18U, 5U, {}, 1'000U);
+    ASSERT_TRUE(maximum_staged_page) << (maximum_staged_page ? "" : maximum_staged_page.error().message);
+    EXPECT_EQ(maximum_staged_page->source_files.size(), 1'000U);
+    EXPECT_FALSE(maximum_staged_page->next_cursor.has_value());
+    maximum_staging_page.emplace_back("file-over-limit");
+    EXPECT_FALSE((*opened)->stage_source_refresh_files(18U, 6U, maximum_staging_page));
+
     const auto expanded_page = (*opened)->query_source_refresh_files(17U, 3U, {}, 1'000U);
     ASSERT_TRUE(expanded_page) << (expanded_page ? "" : expanded_page.error().message);
     EXPECT_EQ(expanded_page->source_files.size(), 2U);

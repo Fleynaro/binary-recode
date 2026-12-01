@@ -124,19 +124,19 @@ TEST(RuntimeTaskQueue, EmptyClaimDoesNotAcquireWriterLock) {
     EXPECT_FALSE(empty->has_value());
 }
 
-/// Verifies regeneration uses fifty work units per atomic worker claim and a smaller final claim when needed.
-TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
-    ScopedTaskQueueDirectory directory{"fifty-regeneration-claim"};
+/// Verifies serial source-file workers reserve ten work units, then claim the bounded tail separately.
+TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToTenTasksPerWorker) {
+    ScopedTaskQueueDirectory directory{"ten-regeneration-claim"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
     ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
-    ASSERT_TRUE((*store)->register_session("session-fifty-regeneration-claim"));
+    ASSERT_TRUE((*store)->register_session("session-ten-regeneration-claim"));
     EXPECT_EQ(task_queue::task_work_unit_budget("decompile_function"), 100U);
-    EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_source_file"), 50U);
+    EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_source_file"), 10U);
 
     std::vector<task_queue::TaskRequest> requests;
-    requests.reserve(57U);
-    for (std::size_t index = 0U; index < 57U; ++index) {
+    requests.reserve(17U);
+    for (std::size_t index = 0U; index < 17U; ++index) {
         const auto identity = "source-file:" + std::to_string(index);
         requests.push_back(task_queue::TaskRequest{
             .queue_name = "decompilation",
@@ -153,15 +153,15 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
     ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
     ASSERT_EQ(inserted->size(), requests.size());
 
-    const auto first = (*store)->claim_next_batch("decompilation", "session-fifty-regeneration-claim",
-                                                  "owner-fifty-regeneration-claim", 0U,
+    const auto first = (*store)->claim_next_batch("decompilation", "session-ten-regeneration-claim",
+                                                  "owner-ten-regeneration-claim", 0U,
                                                   std::chrono::seconds{30});
     ASSERT_TRUE(first) << (first ? "" : first.error().message);
     ASSERT_TRUE(first->has_value());
-    EXPECT_EQ(first->value().tasks.size(), 50U);
-    EXPECT_EQ(first->value().candidate_count, 50U);
-    EXPECT_EQ(first->value().work_unit_budget, 50U);
-    EXPECT_EQ(first->value().work_units, 50U);
+    EXPECT_EQ(first->value().tasks.size(), 10U);
+    EXPECT_EQ(first->value().candidate_count, 17U);
+    EXPECT_EQ(first->value().work_unit_budget, 10U);
+    EXPECT_EQ(first->value().work_units, 10U);
     EXPECT_GE(first->value().claim_elapsed_us, 0);
     EXPECT_GE(first->value().mutex_wait_us, 0);
     EXPECT_GE(first->value().readiness_query_us, 0);
@@ -171,35 +171,74 @@ TEST(RuntimeTaskQueue, RegenerationClaimReservesUpToFiftyTasksPerWorker) {
     std::vector<task_queue::TaskCompletion> completions;
     completions.reserve(first->value().tasks.size());
     const auto started = (*store)->start_claimed_batch_tasks(
-        first->value().batch_id, first->value().tasks, "owner-fifty-regeneration-claim");
+        first->value().batch_id, first->value().tasks, "owner-ten-regeneration-claim");
     ASSERT_TRUE(started) << (started ? "" : started.error().message);
-    ASSERT_EQ(started->size(), 50U);
+    ASSERT_EQ(started->size(), 10U);
     EXPECT_TRUE(std::ranges::all_of(*started, [](const auto result) {
         return result == task_queue::TaskClaimStart::started;
     }));
     for (const auto& task : first->value().tasks)
         completions.push_back({task.task_id, task.active_run_id, "test:regenerated"});
-    ASSERT_TRUE((*store)->complete_batch(completions, "owner-fifty-regeneration-claim"));
+    ASSERT_TRUE((*store)->complete_batch(completions, "owner-ten-regeneration-claim"));
     const auto completed = (*store)->read_task(first->value().tasks.front().task_id);
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(completed->status, "completed");
     EXPECT_EQ(completed->result_key, "test:regenerated");
-    ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-fifty-regeneration-claim"));
+    ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-ten-regeneration-claim"));
     const auto completed_counts = (*store)->counts("decompilation");
     ASSERT_TRUE(completed_counts) << (completed_counts ? "" : completed_counts.error().message);
-    EXPECT_EQ(completed_counts->completed, 50U);
+    EXPECT_EQ(completed_counts->completed, 10U);
     EXPECT_EQ(completed_counts->pending, 7U);
 
-    const auto final = (*store)->claim_next_batch("decompilation", "session-fifty-regeneration-claim",
-                                                  "owner-fifty-regeneration-claim", 0U,
+    const auto final = (*store)->claim_next_batch("decompilation", "session-ten-regeneration-claim",
+                                                  "owner-ten-regeneration-claim", 0U,
                                                   std::chrono::seconds{30});
     ASSERT_TRUE(final) << (final ? "" : final.error().message);
     ASSERT_TRUE(final->has_value());
     EXPECT_EQ(final->value().tasks.size(), 7U);
     EXPECT_EQ(final->value().candidate_count, 7U);
-    EXPECT_EQ(final->value().work_unit_budget, 50U);
+    EXPECT_EQ(final->value().work_unit_budget, 10U);
     EXPECT_EQ(final->value().work_units, 7U);
-    ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-fifty-regeneration-claim"));
+    ASSERT_TRUE((*store)->release_claim_batch(final->value().batch_id, "owner-ten-regeneration-claim"));
+}
+
+/// Verifies MASM companions are claimed in small batches to reduce serialized queue claim contention.
+TEST(RuntimeTaskQueue, MasmCompanionClaimReservesUpToFourTasksPerWorker) {
+    ScopedTaskQueueDirectory directory{"four-masm-companion-claim"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*store)->register_session("session-four-masm-companion-claim"));
+    EXPECT_EQ(task_queue::task_work_unit_budget("regenerate_masm_companion"), 4U);
+
+    std::vector<task_queue::TaskRequest> requests;
+    requests.reserve(9U);
+    for (std::size_t index = 0U; index < 9U; ++index) {
+        const auto identity = "masm-companion:" + std::to_string(index);
+        requests.push_back(task_queue::TaskRequest{
+            .queue_name = "decompilation",
+            .task_kind = "regenerate_masm_companion",
+            .deduplication_key = identity,
+            .function_identity = identity,
+            .payload_json = "{}",
+            .input_fingerprint = "fingerprint:" + std::to_string(index),
+            .requested_revision = 1U,
+            .priority = 10,
+        });
+    }
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), requests.size());
+
+    const auto first = (*store)->claim_next_batch("decompilation", "session-four-masm-companion-claim",
+                                                  "owner-four-masm-companion-claim", 0U,
+                                                  std::chrono::seconds{30});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(first->has_value());
+    EXPECT_EQ(first->value().tasks.size(), 4U);
+    EXPECT_EQ(first->value().work_unit_budget, 4U);
+    EXPECT_EQ(first->value().work_units, 4U);
+    ASSERT_TRUE((*store)->release_claim_batch(first->value().batch_id, "owner-four-masm-companion-claim"));
 }
 
 /// Verifies a single-member decompilation claim starts atomically without a second queue transaction.
@@ -744,6 +783,90 @@ TEST(RuntimeTaskQueue, GlobalFunctionRequestsJoinOneRunAndRetryOnlyFailedResults
         << "A new coordinator pass must be able to retry the same failed function generation";
 }
 
+/// Verifies a final materialization sweep reuses a completed companion for identical C++ input but advances it when
+/// the source fingerprint changes.
+TEST(RuntimeTaskQueue, CompletedMasmCompanionIsReusedUntilItsSourceChanges) {
+    ScopedTaskQueueDirectory directory{"masm-companion-same-input-reuse"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("masm_companion_generation", 2U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "masm_companion_generation",
+        .task_kind = "regenerate_masm_companion",
+        .deduplication_key = "generated-source:functions/f.cpp",
+        .function_identity = "generated-source:functions/f.cpp",
+        .payload_json = R"({"fileId":"generated-source:functions/f.cpp","sourceDependenciesRefreshRequested":false})",
+        .input_fingerprint = "cpp-input-v1",
+        .requested_revision = 7U,
+        .priority = 100,
+        .parameters_json = R"({"fileId":"generated-source:functions/f.cpp"})"};
+    const auto inserted = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    auto claimed = (*store)->claim_next("masm_companion_generation", "masm-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    ASSERT_TRUE((*store)->yield_task(claimed->value().task_id, claimed->value().active_run_id, "masm-worker",
+                                     R"({"fileId":"generated-source:functions/f.cpp","sourceDependenciesRefreshRequested":true})",
+                                     0U, 0U, std::chrono::milliseconds::zero()));
+    claimed = (*store)->claim_next("masm_companion_generation", "masm-worker", std::chrono::seconds(30));
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id, "masm-worker",
+                                   "masm:generated-source:functions/f.cpp"));
+
+    const auto unchanged = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(unchanged) << (unchanged ? "" : unchanged.error().message);
+    EXPECT_TRUE(unchanged->front().coalesced);
+    EXPECT_FALSE(unchanged->front().new_run)
+        << "Execution-only dependency-refresh state must not rerender a companion already produced from this exact C++ input";
+
+    request.input_fingerprint = "cpp-input-v2";
+    const auto changed = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(changed) << (changed ? "" : changed.error().message);
+    EXPECT_TRUE(changed->front().new_run)
+        << "A changed source fingerprint must still schedule a fresh MASM companion";
+}
+
+/// A changed project revision must not rerun function work when its content fingerprint is unchanged.
+TEST(RuntimeTaskQueue, CompletedFunctionInputIsReusedAcrossUnrelatedProjectRevisions) {
+    ScopedTaskQueueDirectory directory{"function-same-input-new-revision-reuse"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    task_queue::TaskRequest request{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "function-stable-input",
+        .function_identity = "function-stable-input",
+        .payload_json = R"({"schemaVersion":1})",
+        .input_fingerprint = "function-input-v1",
+        .requested_revision = 7U,
+        .priority = 100,
+        .parameters_json = R"({"functionIdentity":"function-stable-input"})"};
+    const auto inserted = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    auto claimed = (*store)->claim_next("decompilation", "function-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    ASSERT_TRUE((*store)->complete(claimed->value().task_id, claimed->value().active_run_id, "function-worker",
+                                   "artifact:function-stable-input"));
+
+    request.requested_revision = 8U;
+    const auto unchanged = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(unchanged) << (unchanged ? "" : unchanged.error().message);
+    EXPECT_TRUE(unchanged->front().coalesced);
+    EXPECT_FALSE(unchanged->front().new_run)
+        << "A project revision change outside this function must reuse its completed content-identical artifact";
+
+    request.input_fingerprint = "function-input-v2";
+    const auto changed = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(changed) << (changed ? "" : changed.error().message);
+    EXPECT_TRUE(changed->front().new_run)
+        << "Changed function content must still schedule a new decompilation run";
+}
+
 /// Verifies legacy parent links cannot gate or cancel a globally shared function task when a coordinator pauses/stops.
 TEST(RuntimeTaskQueue, LegacyFunctionParentLinkDoesNotControlGlobalWork) {
     ScopedTaskQueueDirectory directory{"global-function-parent-isolation"};
@@ -1087,6 +1210,93 @@ TEST(RuntimeTaskQueue, RestartCompletedTaskCreatesRunWithoutCreatingTaskRow) {
     const auto tasks = (*store)->list("decompilation", 0, 10U);
     ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
     EXPECT_EQ(tasks->size(), 1U);
+}
+
+/// A changed input replaces an unclaimed run and closes its history instead of leaving an orphan pending run.
+TEST(RuntimeTaskQueue, ChangedPendingInputSupersedesUnclaimedRun) {
+    ScopedTaskQueueDirectory directory{"changed-pending-input"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest request{.queue_name = "decompilation",
+                                    .task_kind = "regenerate_source_file",
+                                    .deduplication_key = "source-pending-input",
+                                    .function_identity = "source-pending-input",
+                                    .payload_json = "{}",
+                                    .input_fingerprint = "input-v1",
+                                    .requested_revision = 1U,
+                                    .priority = 20,
+                                    .parameters_json = R"({"fileId":"source-pending-input"})"};
+    const auto first = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_EQ(first->size(), 1U);
+
+    request.input_fingerprint = "input-v2";
+    const auto changed = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(changed) << (changed ? "" : changed.error().message);
+    ASSERT_EQ(changed->size(), 1U);
+    EXPECT_EQ(changed->front().task_id, first->front().task_id);
+    EXPECT_TRUE(changed->front().new_run);
+
+    const auto history = (*store)->runs(first->front().task_id);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->size(), 2U);
+    EXPECT_EQ(history->front().status, "pending");
+    EXPECT_EQ(history->back().status, "superseded");
+}
+
+/// A restarted persistent coordinator adopts its requested priority instead of retaining a stale escalation.
+TEST(RuntimeTaskQueue, RestartedCoordinatorAdoptsRequestedPriorityAheadOfItsChildren) {
+    ScopedTaskQueueDirectory directory{"restart-coordinator-priority"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest coordinator_request{
+        .queue_name = "decompilation",
+        .task_kind = "source_refresh",
+        .deduplication_key = "coordinator-priority",
+        .payload_json = R"({"scope":"impact"})",
+        .input_fingerprint = "same-input",
+        .requested_revision = 1U,
+        .priority = 10,
+        .persistent = true,
+        .restart_if_terminal = true};
+    const auto coordinator = (*store)->enqueue_page(std::span{&coordinator_request, 1U});
+    ASSERT_TRUE(coordinator) << (coordinator ? "" : coordinator.error().message);
+    ASSERT_EQ(coordinator->size(), 1U);
+    const auto coordinator_claim = (*store)->claim_next("decompilation", "priority-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(coordinator_claim) << (coordinator_claim ? "" : coordinator_claim.error().message);
+    ASSERT_TRUE(coordinator_claim->has_value());
+    ASSERT_TRUE((*store)->complete(coordinator_claim->value().task_id, coordinator_claim->value().active_run_id,
+                                   "priority-worker", "coordinator:first"));
+
+    const task_queue::TaskRequest child_request{
+        .queue_name = "decompilation",
+        .task_kind = "regenerate_source_file",
+        .deduplication_key = "source-child-priority",
+        .function_identity = "source-child-priority",
+        .payload_json = "{}",
+        .input_fingerprint = "same-input",
+        .requested_revision = 1U,
+        .priority = 20};
+    const auto child = (*store)->enqueue_page(std::span{&child_request, 1U});
+    ASSERT_TRUE(child) << (child ? "" : child.error().message);
+    ASSERT_EQ(child->size(), 1U);
+
+    coordinator_request.priority = 20;
+    const auto restarted = (*store)->enqueue_page(std::span{&coordinator_request, 1U});
+    ASSERT_TRUE(restarted) << (restarted ? "" : restarted.error().message);
+    ASSERT_EQ(restarted->size(), 1U);
+    EXPECT_EQ(restarted->front().task_id, coordinator->front().task_id);
+    EXPECT_TRUE(restarted->front().new_run);
+
+    const auto next = (*store)->claim_next("decompilation", "priority-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(next) << (next ? "" : next.error().message);
+    ASSERT_TRUE(next->has_value());
+    EXPECT_EQ(next->value().task_id, child->front().task_id)
+        << "A restarted coordinator must not retain an obsolete higher priority and starve its source children";
 }
 
 /// Verifies a persistent dependency fan-out coordinator durably advances pages without creating successor runs.

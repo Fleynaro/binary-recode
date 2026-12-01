@@ -296,7 +296,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
                 return false;
             }
             const auto tasks = migration_service.handle(
-                "taskQueue/list", object({{"taskKind", "regenerate_masm_companion"}, {"status", "all"},
+                "taskQueue/list", object({{"queue", "masm_companion_generation"},
+                                          {"taskKind", "regenerate_masm_companion"}, {"status", "all"},
                                           {"query", file_id}, {"limit", std::int64_t{20}}}));
             const auto task_name = "Regenerate MASM companion: " + file_id;
             const auto task = std::ranges::find_if(tasks.at("tasks").array(), [&](const auto& candidate) {

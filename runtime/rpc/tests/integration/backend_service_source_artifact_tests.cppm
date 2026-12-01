@@ -445,7 +445,8 @@ TEST_F(BackendServiceIntegrationTest, MasmCallUsesPublishedConstructorDefinition
         std::string last_status;
         while (std::chrono::steady_clock::now() < deadline) {
             const auto tasks = service().handle(
-                "taskQueue/list", object({{"taskKind", "regenerate_masm_companion"}, {"status", "all"},
+                "taskQueue/list", object({{"queue", "masm_companion_generation"},
+                                          {"taskKind", "regenerate_masm_companion"}, {"status", "all"},
                                           {"query", file_id}, {"limit", std::int64_t{20}}}));
             const auto task_name = "Regenerate MASM companion: " + file_id;
             const auto task = std::ranges::find_if(tasks.at("tasks").array(), [&](const auto& candidate) {
@@ -565,7 +566,7 @@ TEST_F(BackendServiceIntegrationTest, MasmCallRefreshesCalledFunctionCompanions)
         std::string last_task;
         while (std::chrono::steady_clock::now() < deadline) {
             const auto tasks =
-                isolated_service.handle("taskQueue/list", object({{"queue", "masm_generation"},
+                isolated_service.handle("taskQueue/list", object({{"queue", "masm_companion_generation"},
                                                                   {"taskKind", "regenerate_masm_companion"},
                                                                   {"status", "all"},
                                                                   {"query", file_id},

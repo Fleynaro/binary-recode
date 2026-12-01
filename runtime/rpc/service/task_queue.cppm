@@ -274,21 +274,24 @@ public:
     }
 
     /// Admits one bounded path-index page of generated source files for background republication.
-    /// @param params Optional exclusive `afterPath` cursor and `limit` from 1 through 100.
+    /// @param params Optional exclusive `afterPath` cursor and `limit` from 1 through 1000.
     /// @return Number of source files queued, stable path cursor, and whether another page remains.
     /// @throws RpcError for malformed cursors, unavailable project state, or durable queue failures.
     [[nodiscard]] JsonValue enqueue_source_file_page(const JsonValue& params) const {
         const auto facade = require_facade();
         core::contracts::GeneratedSourceFilePageRequest request;
-        request.limit = 100U;
+        constexpr std::size_t maximum_source_file_page_size{1000U};
+        constexpr std::size_t sqlite_query_page_size{100U};
+        request.limit = maximum_source_file_page_size;
         if (const auto* after_path = params.find("afterPath"); after_path != nullptr) {
             if (!after_path->is_string() || after_path->string().size() > 4096U)
                 throw RpcError{-32602, "afterPath must be a string no longer than 4096 bytes"};
             request.after_path = after_path->string();
         }
         if (const auto* limit = params.find("limit"); limit != nullptr) {
-            if (!limit->is_integer() || limit->integer() < 1 || limit->integer() > 100)
-                throw RpcError{-32602, "limit must be an integer from 1 through 100"};
+            if (!limit->is_integer() || limit->integer() < 1 ||
+                limit->integer() > static_cast<std::int64_t>(maximum_source_file_page_size))
+                throw RpcError{-32602, "limit must be an integer from 1 through 1000"};
             request.limit = static_cast<std::size_t>(limit->integer());
         }
 
@@ -296,14 +299,26 @@ public:
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32000, "Unable to query generated source files for regeneration"};
-        const auto page = query->generated_source_file_page(request);
-        if (!page)
-            throw RpcError{-32000, "Unable to page generated source files: " + page.error().message};
-
         std::vector<core::SourceFileIdentity> source_files;
-        source_files.reserve(page->files.size());
-        for (const auto& file : page->files)
-            source_files.emplace_back(file.id);
+        source_files.reserve(request.limit);
+        auto after_path = request.after_path;
+        bool has_more{};
+        while (source_files.size() < request.limit) {
+            core::contracts::GeneratedSourceFilePageRequest query_request;
+            query_request.after_path = after_path;
+            query_request.limit = std::min(sqlite_query_page_size, request.limit - source_files.size());
+            const auto page = query->generated_source_file_page(query_request);
+            if (!page)
+                throw RpcError{-32000, "Unable to page generated source files: " + page.error().message};
+            for (const auto& file : page->files)
+                source_files.emplace_back(file.id);
+            has_more = page->has_more;
+            if (!has_more)
+                break;
+            if (page->files.empty() || !page->next_after_path || page->next_after_path == after_path)
+                throw RpcError{-32000, "Generated source file paging returned an invalid continuation cursor"};
+            after_path = page->next_after_path;
+        }
         if (!source_files.empty()) {
             const auto queued = facade->enqueue_decompilation_refresh(
                 {}, {}, false, 20, {}, true, 0U, {}, source_files);
@@ -314,8 +329,8 @@ public:
         return object({{"queue", "decompilation"},
                        {"acceptedCount", static_cast<std::int64_t>(source_files.size())},
                        {"projectRevision", bounded_count(query->current_revision().value)},
-                       {"hasMore", page->has_more},
-                       {"nextAfterPath", page->next_after_path ? JsonValue{*page->next_after_path} : JsonValue{}}});
+                       {"hasMore", has_more},
+                       {"nextAfterPath", has_more && after_path ? JsonValue{*after_path} : JsonValue{}}});
     }
 
     /// Returns a bounded keyset page of queue metadata for the queue view.
@@ -329,9 +344,11 @@ public:
                                                 ? "decompilation"
                                         : requested_queue == "analysis" ? "analysis"
                                         : requested_queue == "masm_generation" ? "masm_generation"
+                                        : requested_queue == "masm_companion_generation" ? "masm_companion_generation"
                                         : std::string_view{};
         if (queue_name.empty())
-            throw RpcError{-32602, "queue must be decompilation, analysis, or masm_generation"};
+            throw RpcError{-32602,
+                            "queue must be decompilation, analysis, masm_generation, or masm_companion_generation"};
         const auto cursor = optional_nonnegative_integer(params, "afterTaskId", 0);
         const auto limit = bounded_limit(params, 100U);
         const auto state_text = optional_string(params, "status");
