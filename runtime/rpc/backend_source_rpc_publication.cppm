@@ -1,5 +1,6 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
+import recode.runtime.source_materialization.providers;
 import std;
 
 namespace recode::runtime::rpc::service {
@@ -60,7 +61,7 @@ BackendSourceRpcService::publish_queued_function_source(const core::FunctionSnap
         span.fail(error, "query_unavailable");
         return std::unexpected(error);
     }
-    const auto project_revision_at_start = project_query->current_revision().value;
+    const auto project_revision_at_start = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{project_query}.current_revision().value;
     const auto source_overlay_revision_at_start = context_.source_state.source_revision;
     const auto automatic_layout_revision_at_start =
         context_.source_state.generated_function_layout_revision.load(std::memory_order_acquire);
@@ -258,7 +259,7 @@ BackendSourceRpcService::publish_queued_function_source(const core::FunctionSnap
         const auto current_project_query =
             context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
         const auto current_project_revision =
-            current_project_query ? current_project_query->current_revision().value : std::uint64_t{};
+            current_project_query ? recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{current_project_query}.current_revision().value : std::uint64_t{};
         const auto automatic_layout_revision_now =
             context_.source_state.generated_function_layout_revision.load(std::memory_order_acquire);
         const bool revision_regressed = current_project_revision < project_revision_at_start ||
@@ -445,6 +446,8 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
         return std::unexpected(
             core::Error::make(core::DiagnosticCode::resource_unavailable,
                               "A project must be open before preparing function source layouts"));
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
     std::unique_lock publication_lock{context_.source_publication_mutex, std::defer_lock};
     lock_wait_started_at = std::chrono::steady_clock::now();
     publication_lock.lock();
@@ -456,14 +459,16 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
     if (!live_query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Unable to query function source ownership"));
-    if (live_query->current_revision().value != expected_revision.value)
+    if (recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{live_query}.current_revision().value != expected_revision.value)
         return std::unexpected(
             core::Error::make(core::DiagnosticCode::conflict,
                               "The project changed before its bounded function source layouts could be prepared"));
     const auto query = live_query->pinned_snapshot();
-    if (!query || query->current_revision().value != expected_revision.value)
+    if (!query || recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{query}.current_revision().value != expected_revision.value)
         return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                  "The project changed while function source layouts were pinned"));
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, facade};
 
     std::vector<core::GeneratedSourceFileMember> members;
     members.reserve(functions.size() * 2U);
@@ -474,7 +479,7 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
         members.push_back({core::GeneratedSourceEntityKind::function, function.key.entity.value(),
                            core::GeneratedSourceEntityRole::declaration});
     }
-    const auto owners = query->generated_source_member_owners(members);
+    const auto owners = project_provider.generated_source_member_owners(members);
     if (!owners)
         return std::unexpected(owners.error());
     std::set<core::GeneratedSourceFileMember> owned_members;
@@ -531,7 +536,7 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
         paths.push_back(pending.path);
     std::ranges::sort(paths);
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-    const auto summaries = query->generated_source_file_summaries_by_path(paths);
+    const auto summaries = project_provider.generated_source_file_summaries_by_path(paths);
     if (!summaries)
         return std::unexpected(summaries.error());
     std::map<std::string, core::contracts::GeneratedSourceFileSummary, std::less<>> summaries_by_path;
@@ -543,7 +548,7 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
     }
     std::map<std::string, core::GeneratedSourceFile, std::less<>> files_by_id;
     if (!file_ids.empty()) {
-        const auto existing_files = query->generated_source_files_by_identity(file_ids);
+        const auto existing_files = project_provider.generated_source_files_by_identity(file_ids);
         if (!existing_files)
             return std::unexpected(existing_files.error());
         for (const auto& file : *existing_files)
@@ -580,17 +585,13 @@ BackendSourceRpcService::prepare_queued_function_layouts(std::span<const core::F
             if (pending_update != files_to_upsert.end()) {
                 target = pending_update->second;
             } else {
-                const auto unmanaged_target = std::filesystem::path{context_.project_state.descriptor.rootPath} /
-                                              "recode" / std::filesystem::path{pending.path};
-                std::error_code status_error;
-                if (std::filesystem::exists(unmanaged_target, status_error))
+                const auto unmanaged_target = artifact_provider.regular_file_exists(pending.path);
+                if (!unmanaged_target)
+                    return std::unexpected(unmanaged_target.error());
+                if (*unmanaged_target)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::invalid_argument,
                         "A default generated function path already contains an unmanaged file: " + pending.path));
-                if (status_error)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::io_failure,
-                        "Unable to inspect a default generated function path: " + status_error.message()));
                 target.id = pending_id;
                 target.relative_path = pending.path;
                 target.kind = pending.kind;
@@ -670,8 +671,9 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     if (!facade || identity.id.empty())
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Source-file regeneration has no active project owner"));
-    const auto dependency_index = facade->dependency_index();
-    if (!dependency_index)
+    const recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider
+        source_index_provider{facade->source_materialization_file_index_provider()};
+    if (!source_index_provider.available())
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Source-file regeneration has no dependency index"));
     std::shared_lock publication_lock{context_.source_publication_mutex};
@@ -680,11 +682,13 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     if (!query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Source-file regeneration cannot pin the current project view"));
-    if (query->current_revision().value < requested_revision)
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, facade};
+    if (recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{query}.current_revision().value < requested_revision)
         return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                  "Source-file task revision is not visible yet"));
     try {
-        const auto selected = query->generated_source_file(identity.id);
+        const auto selected = project_provider.generated_source_file(identity.id);
         if (!selected)
             return std::unexpected(selected.error());
         if (!selected->has_value())
@@ -699,7 +703,7 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
             // plan; a file-local dependency closure cannot see every edge in a multi-header include cycle.
             telemetry::Span metadata_span{"source.file.task_type_catalog", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "source"};
-            type_metadata = source_project_metadata(query, false, false, {}, {}, false, true);
+            type_metadata = source_project_metadata(query, false, {}, {}, false, true);
             if (!type_metadata || !type_metadata->all_data_types_loaded)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
@@ -728,14 +732,16 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
         const auto published_query_owner = facade->query();
         const auto published_query = published_query_owner ? published_query_owner->pinned_snapshot() : nullptr;
         if (published_query) {
-            const auto current_layout = published_query->generated_source_file(identity.id);
-            const auto current_record = dependency_index->source_file_record(identity);
+            const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider
+                published_provider{published_query, facade};
+            const auto current_layout = published_provider.generated_source_file(identity.id);
+            const auto current_record = source_index_provider.source_file_record(identity);
             if (!current_layout || !current_record)
                 return std::unexpected(!current_layout ? current_layout.error() : current_record.error());
             if (current_layout->has_value() && current_record->has_value() &&
                 !current_record->value().pending &&
                 current_record->value().relative_path == current_layout->value().relative_path &&
-                current_record->value().project_revision == published_query->current_revision().value)
+                current_record->value().project_revision == recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{published_query}.current_revision().value)
                 mark_function_file_members_materialized(current_layout->value());
         }
         span.result("generated_layout_published");
@@ -769,14 +775,15 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     }
 }
 
-[[nodiscard]] core::Result<void> BackendSourceRpcService::regenerate_masm_companion(
+[[nodiscard]] core::Result<bool> BackendSourceRpcService::regenerate_masm_companion(
     const core::SourceFileIdentity& identity, std::uint64_t requested_revision,
-    std::string_view input_fingerprint, std::stop_token stop) {
+    std::string_view input_fingerprint, bool source_dependencies_refresh_requested, std::stop_token stop) {
     telemetry::Span span{"source.file.task_regenerate_masm", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
     span.attribute("recode.source.file.input_fingerprint_bytes", static_cast<std::int64_t>(input_fingerprint.size()));
-    constexpr std::uintmax_t maximum_source_file_bytes{128U * 1024U * 1024U};
+    span.attribute("recode.source.masm.source_dependencies_refresh_requested",
+                   source_dependencies_refresh_requested);
     if (stop.stop_requested())
         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                  "MASM companion regeneration was cancelled before input capture"));
@@ -791,22 +798,24 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     if (!query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "MASM companion regeneration cannot pin the current project view"));
-    if (query->current_revision().value < requested_revision)
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider initial_provider{
+        query, facade};
+    if (recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{query}.current_revision().value < requested_revision)
         return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                  "MASM companion task revision is not visible yet"));
-    const auto initial = query->generated_source_file(identity.id);
+    const auto initial = initial_provider.generated_source_file(identity.id);
     if (!initial)
         return std::unexpected(initial.error());
     if (!initial->has_value()) {
         span.result("obsolete_layout");
-        return {};
+        return true;
     }
     const auto& initial_layout = initial->value();
     const std::filesystem::path initial_relative{initial_layout.relative_path};
     if (initial_layout.kind != core::GeneratedSourceFileKind::implementation ||
         initial_relative.extension() != ".cpp") {
         span.result("not_an_implementation");
-        return {};
+        return true;
     }
     if (initial_relative.empty() || initial_relative.is_absolute() || initial_relative.has_root_name() ||
         initial_relative.has_root_directory() ||
@@ -822,15 +831,17 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     if (!latest_query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "MASM companion regeneration lost its current project view"));
-    if (latest_query->current_revision().value < requested_revision)
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider latest_provider{
+        latest_query, facade};
+    if (recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{latest_query}.current_revision().value < requested_revision)
         return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                  "MASM companion task revision is no longer visible"));
-    const auto selected = latest_query->generated_source_file(identity.id);
+    const auto selected = latest_provider.generated_source_file(identity.id);
     if (!selected)
         return std::unexpected(selected.error());
     if (!selected->has_value()) {
         span.result("obsolete_layout");
-        return {};
+        return true;
     }
     if (selected->value().relative_path != initial_layout.relative_path ||
         selected->value().kind != core::GeneratedSourceFileKind::implementation) {
@@ -839,48 +850,34 @@ void BackendSourceRpcService::invalidate_queued_function_sources(std::span<const
     }
     if (stop.stop_requested())
         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
-                                                 "MASM companion regeneration was cancelled before source read"));
+                                                 "MASM companion regeneration was cancelled before metadata lookup"));
 
     core::SourceMaterializedFile source_file;
     source_file.file_id = selected->value().id;
     source_file.source_identity = identity;
     source_file.relative_path = selected->value().relative_path;
     source_file.file_kind = selected->value().kind;
-    source_file.project_revision = latest_query->current_revision().value;
+    source_file.project_revision = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{latest_query}.current_revision().value;
     if (core::generated_source_file_generates_masm(selected->value())) {
-        const auto source_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                                 initial_relative;
-        std::error_code file_size_error;
-        const auto file_size = std::filesystem::file_size(source_path, file_size_error);
-        if (file_size_error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to inspect the current generated `.cpp` for MASM",
-                                                     file_size_error.message()));
-        if (file_size > maximum_source_file_bytes ||
-            file_size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
-            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                     "Generated `.cpp` exceeds the 128 MiB MASM input bound"));
-        std::ifstream source{source_path, std::ios::binary};
-        if (!source)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to open the current generated `.cpp` for MASM"));
-        source_file.content.resize(static_cast<std::size_t>(file_size));
-        if (!source_file.content.empty()) {
-            source.read(source_file.content.data(), static_cast<std::streamsize>(source_file.content.size()));
-            if (source.gcount() != static_cast<std::streamsize>(source_file.content.size()) || !source)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to read the current generated `.cpp` for MASM"));
-        }
+        // Linkage metadata is committed with the generated file generation. MASM does not reopen or parse C++.
+        span.attribute("recode.source.file.cpp_reparse", false);
     }
     if (stop.stop_requested())
         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                  "MASM companion regeneration was cancelled before materialization"));
     try {
-        publish_masm_companion(source_file);
+        // Admit one source-only refresh for missing callee link identities. Later attempts only observe that
+        // coordinator's output; re-enqueueing with restart semantics would continually restart it.
+        publish_masm_companion(source_file, !source_dependencies_refresh_requested);
         span.attribute("recode.source.file.content_bytes", static_cast<std::int64_t>(source_file.content.size()));
         span.result("companion_published");
-        return {};
+        return true;
     } catch (const RpcError& error) {
+        if (error.code() == masm_dependency_pending_error_code) {
+            span.attribute("recode.source.masm.dependencies_pending", true);
+            span.result("referenced_source_materialization_pending");
+            return false;
+        }
         const auto diagnostic = core::Error::make(core::DiagnosticCode::io_failure,
                                                    "Unable to regenerate the current MASM companion", error.what());
         span.fail(diagnostic, "masm_companion_regeneration");
@@ -913,10 +910,13 @@ BackendSourceRpcService::source_file_publication_lock_for(std::string_view relat
     const core::SourceFileIdentity& identity, const core::GeneratedSourceFile& file,
     std::uint64_t requested_revision) const {
     const auto facade = context_.project_state.facade;
-    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
-    if (!dependency_index)
+    if (!facade)
         throw RpcError{-32001, "The source dependency index is unavailable while checking a queued file."};
-    const auto record = dependency_index->source_file_record(identity);
+    const recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider
+        source_index_provider{facade->source_materialization_file_index_provider()};
+    if (!source_index_provider.available())
+        throw RpcError{-32001, "The source dependency index is unavailable while checking a queued file."};
+    const auto record = source_index_provider.source_file_record(identity);
     if (!record)
         throw RpcError{-32001, "Unable to inspect the current source-file publication: " + record.error().message};
     if (!record->has_value() || record->value().pending || record->value().relative_path != file.relative_path ||
@@ -925,30 +925,24 @@ BackendSourceRpcService::source_file_publication_lock_for(std::string_view relat
 
     // An index row can survive a missing generated file (for example, after a user deletes one output). Do not
     // treat indexed coverage as durable publication until the selected bytes are still present on disk.
-    const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                        std::filesystem::path{file.relative_path};
-    std::error_code status_error;
-    const bool target_is_regular_file = std::filesystem::is_regular_file(target, status_error);
-    if (status_error == std::errc::no_such_file_or_directory)
-        return false;
-    if (status_error)
-        throw RpcError{-32001, "Unable to inspect the selected generated source file: " + status_error.message()};
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
+    const auto target_is_regular_file = artifact_provider.regular_file_exists(file.relative_path);
     if (!target_is_regular_file)
+        throw RpcError{-32001, "Unable to inspect the selected generated source file: " +
+                                   target_is_regular_file.error().message};
+    if (!*target_is_regular_file)
         return false;
     if (file.kind == core::GeneratedSourceFileKind::implementation &&
         core::generated_source_file_generates_masm(file)) {
         auto companion_relative_path = std::filesystem::path{file.relative_path};
         companion_relative_path.replace_extension(".asm");
-        const auto companion = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                               companion_relative_path;
-        status_error.clear();
-        const bool companion_is_regular_file = std::filesystem::is_regular_file(companion, status_error);
-        if (status_error == std::errc::no_such_file_or_directory)
-            return false;
-        if (status_error)
+        const auto companion_is_regular_file =
+            artifact_provider.regular_file_exists(companion_relative_path.generic_string());
+        if (!companion_is_regular_file)
             throw RpcError{-32001, "Unable to inspect the selected generated MASM companion: " +
-                                       status_error.message()};
-        return companion_is_regular_file;
+                                       companion_is_regular_file.error().message};
+        return *companion_is_regular_file;
     }
     return true;
 }
@@ -967,9 +961,11 @@ BackendSourceRpcService::load_data_types_for_source_file(std::span<const std::st
     std::unordered_map<std::string, core::DataTypeDescriptor> descriptors_by_id;
     descriptors_by_id.reserve(unique_ids.size());
     constexpr std::size_t batch_size{core::contracts::maximum_project_model_type_descriptor_lookup_count};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query};
     for (std::size_t offset{}; offset < unique_ids.size(); offset += batch_size) {
         const auto count = std::min(batch_size, unique_ids.size() - offset);
-        const auto result = query->data_types_by_identity_checked(
+        const auto result = project_provider.load_type_descriptor_batch(
             std::span<const std::string>{unique_ids}.subspan(offset, count));
         if (!result)
             throw RpcError{-32001, "Unable to load the selected source file's type members: " +
@@ -985,120 +981,6 @@ BackendSourceRpcService::load_data_types_for_source_file(std::span<const std::st
     return descriptors;
 }
 
-void BackendSourceRpcService::populate_function_dependency_snapshots(core::SourceMaterializationInput& input, const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
-    // A generated header contains declarations only. Body references and local-variable types belong to its
-    // implementation file and querying them here only adds index contention without affecting the header.
-    if (input.file.kind != core::GeneratedSourceFileKind::implementation || input.functions.empty()) {
-        input.function_dependencies.clear();
-        return;
-    }
-    if (!query)
-        throw RpcError{-32001, "Function source dependencies require a pinned project query."};
-    const auto facade = context_.project_state.facade;
-    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
-    if (!dependency_index)
-        throw RpcError{-32001, "Function source dependencies are unavailable for this generated file."};
-    std::vector<std::string> function_ids;
-    function_ids.reserve(input.functions.size());
-    for (const auto& function : input.functions)
-        function_ids.push_back(function.key.entity.value());
-    constexpr std::size_t batch_size{500U};
-    input.function_dependencies.clear();
-    input.function_dependencies.reserve(function_ids.size());
-    for (std::size_t offset{}; offset < function_ids.size(); offset += batch_size) {
-        const auto count = std::min(batch_size, function_ids.size() - offset);
-        const auto snapshots = dependency_index->query_source_function_dependencies(
-            std::span<const std::string>{function_ids}.subspan(offset, count));
-        if (!snapshots)
-            throw RpcError{-32001, "Unable to read native dependencies for generated-file functions: " +
-                                       snapshots.error().message};
-        input.function_dependencies.insert(input.function_dependencies.end(), snapshots->begin(),
-                                           snapshots->end());
-    }
-
-    // Some decompiler outputs retain a data address as a memory-region dependency rather than a typed global-symbol
-    // dependency (for example, the migration-profile Ped vptr store). Resolve those exact, bounded addresses through
-    // the indexed symbol table so the materializer can emit the current global name and record the source edge. This
-    // works for string globals as well and does not scan the global catalog.
-    struct FunctionAddressUse final {
-        std::size_t function_index{};
-        core::Address address;
-    };
-    constexpr std::size_t maximum_address_resolutions{16384U};
-    std::vector<FunctionAddressUse> uses;
-    std::map<std::pair<std::string, std::uint64_t>, core::Address> unique_addresses;
-    bool address_budget_exceeded{};
-    for (std::size_t function_index{}; function_index < input.function_dependencies.size(); ++function_index) {
-        auto& snapshot = input.function_dependencies[function_index];
-        for (const auto& dependency : snapshot.dependencies) {
-            if (dependency.entity_kind != core::SourceDependencyEntityKind::memory_region)
-                continue;
-            const auto separator = dependency.entity_id.find(':');
-            if (separator == std::string::npos || separator == 0U || separator + 1U >= dependency.entity_id.size())
-                continue;
-            const auto space = std::string_view{dependency.entity_id}.substr(0U, separator);
-            auto number = std::string_view{dependency.entity_id}.substr(separator + 1U);
-            if (number.starts_with("0x") || number.starts_with("0X"))
-                number.remove_prefix(2U);
-            if (number.empty())
-                continue;
-            std::uint64_t offset{};
-            const auto [parsed_end, parse_error] = std::from_chars(number.data(), number.data() + number.size(), offset, 16);
-            if (parse_error != std::errc{} || parsed_end != number.data() + number.size())
-                continue;
-            const auto key = std::pair{std::string{space}, offset};
-            auto found = unique_addresses.find(key);
-            if (found == unique_addresses.end()) {
-                if (unique_addresses.size() >= maximum_address_resolutions) {
-                    address_budget_exceeded = true;
-                    snapshot.coverage = core::SourceDependencyCoverage::partial;
-                    break;
-                }
-                found = unique_addresses.emplace(
-                    key, core::Address{core::AddressSpaceId{std::string{space}}, offset}).first;
-            }
-            uses.push_back({function_index, found->second});
-        }
-        if (address_budget_exceeded)
-            break;
-    }
-    if (uses.empty())
-        return;
-
-    std::vector<core::AddressRange> ranges;
-    ranges.reserve(unique_addresses.size());
-    for (const auto& [key, address] : unique_addresses) {
-        static_cast<void>(key);
-        ranges.emplace_back(address, address);
-    }
-    std::map<std::pair<std::string, std::uint64_t>, std::set<std::string, std::less<>>> symbol_ids_by_address;
-    for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
-        const auto symbols = query->symbols_of_kind_in_address_ranges(kind, ranges);
-        if (!symbols)
-            throw RpcError{-32001, "Unable to resolve address-backed function globals: " + symbols.error().message};
-        for (const auto& symbol : *symbols)
-            if (symbol.address && !symbol.id.value().empty())
-                symbol_ids_by_address[{symbol.address->space.name(), symbol.address->offset}].emplace(
-                    symbol.id.value());
-    }
-    for (const auto& use : uses) {
-        const auto found = symbol_ids_by_address.find({use.address.space.name(), use.address.offset});
-        if (found == symbol_ids_by_address.end())
-            continue;
-        auto& dependencies = input.function_dependencies[use.function_index].dependencies;
-        // An address can carry multiple imported aliases. Preserve every stable identity as an include/dependency
-        // candidate; the native source's actual identifier selects the right one during token-aware rewriting, so
-        // no alias is chosen just because it sorts first.
-        for (const auto& symbol_id : found->second)
-            if (std::ranges::none_of(dependencies, [&](const core::SourceEntityDependency& dependency) {
-                    return dependency.entity_kind == core::SourceDependencyEntityKind::global_symbol &&
-                           dependency.entity_id == symbol_id;
-                }))
-                dependencies.push_back({.entity_kind = core::SourceDependencyEntityKind::global_symbol,
-                                        .entity_id = symbol_id});
-    }
-}
-
 void BackendSourceRpcService::publish_materialized_source_file(const core::SourceMaterializedFile& file) const {
     telemetry::Span publication_span{"source.file.publish", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
@@ -1108,92 +990,34 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
                                static_cast<std::int64_t>(file.dependencies.size()));
     publication_span.attribute("recode.source.file.include_count",
                                static_cast<std::int64_t>(file.included_source_files.size()));
+    publication_span.attribute("recode.source.file.function_linkage_count",
+                               static_cast<std::int64_t>(file.function_linkages.size()));
+    publication_span.attribute("recode.source.file.global_linkage_count",
+                               static_cast<std::int64_t>(file.global_linkages.size()));
+    publication_span.attribute("recode.source.file.identity", file.source_identity.id);
+    publication_span.attribute("recode.source.file.relative_path", file.relative_path);
+    publication_span.attribute("recode.source.file.source_map_entry_count",
+                                static_cast<std::int64_t>(file.source_map.size()));
+    publication_span.attribute("recode.source.file.source_map_field_entry_count",
+                                static_cast<std::int64_t>(std::ranges::count_if(file.source_map, [](const auto& entry) {
+                                    return entry.entity_kind == core::SourceMaterializationEntityKind::field;
+                                })));
     const auto facade = context_.project_state.facade;
-    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
-    if (!dependency_index)
+    if (!facade)
         throw RpcError{-32001, "The source dependency index is unavailable for file publication."};
-    if (file.source_identity.id.empty() || file.relative_path.empty() || file.content_digest.empty())
-        throw RpcError{-32001, "Materialized source-file output is missing its index identity or digest."};
+    const auto publication = facade->publish_materialized_source_file(
+        file, std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode");
+    if (!publication)
+        throw RpcError{-32001, "Unable to publish materialized source through runtime: " +
+                                   publication.error().message};
+    if (publication->superseded) {
+        publication_span.result("superseded_by_published_generation");
+        return;
+    }
     const std::filesystem::path relative_path{file.relative_path};
-    if (relative_path.is_absolute() || relative_path.has_root_name() || relative_path.has_root_directory() ||
-        std::ranges::any_of(relative_path, [](const auto& component) {
-            return component == "." || component == "..";
-        }) || (relative_path.extension() != ".h" && relative_path.extension() != ".cpp"))
-        throw RpcError{-32001, "Materialized source-file output has an unsafe or unsupported relative path."};
-    const auto path_lock_started_at = std::chrono::steady_clock::now();
-    std::unique_lock<std::recursive_mutex> path_publication_lock{
-        source_file_publication_lock_for(file.relative_path), std::defer_lock};
-    path_publication_lock.lock();
-    publication_span.attribute(
-        "recode.source.file.path_lock_wait_us",
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                               path_lock_started_at)
-            .count());
-
-    const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / relative_path;
-    const auto superseded_by_published_file = [&] {
-        const auto latest = dependency_index->source_file_record(file.source_identity);
-        if (!latest)
-            throw RpcError{-32001, "Unable to inspect generated source-file publication state: " +
-                                       latest.error().message};
-        if (!latest->has_value() || latest->value().pending ||
-            latest->value().relative_path != file.relative_path ||
-            latest->value().project_revision < file.project_revision ||
-            latest->value().generation < file.generation ||
-            (latest->value().project_revision == file.project_revision &&
-             latest->value().generation == file.generation))
-            return false;
-        std::error_code status_error;
-        const bool target_is_regular_file = std::filesystem::is_regular_file(target, status_error);
-        if (status_error == std::errc::no_such_file_or_directory)
-            status_error.clear();
-        if (status_error)
-            throw RpcError{-32001, "Unable to inspect the selected generated source file: " +
-                                       status_error.message()};
-        return target_is_regular_file;
-    };
-    if (superseded_by_published_file()) {
-        publication_span.result("superseded_by_published_generation");
-        return;
-    }
-
-    telemetry::Span prepare_span{"source.file.index_prepare", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "source"};
-    const auto preparation = dependency_index->prepare_source_file_publication(
-        file.source_identity, file.relative_path, file.generation, file.project_revision);
-    if (!preparation && preparation.error().code == core::DiagnosticCode::conflict &&
-        superseded_by_published_file()) {
-        prepare_span.result("superseded_by_published_generation");
-        prepare_span.end();
-        publication_span.result("superseded_by_published_generation");
-        return;
-    }
-    if (!preparation)
-        throw RpcError{-32001, "Unable to prepare generated source-file publication: " +
-                                   preparation.error().message};
-    const auto previous_relative_path = preparation->previous_relative_path;
-    const auto generation = preparation->generation;
-    prepare_span.result("publication_pending");
-    prepare_span.end();
-
-    std::error_code error;
-    telemetry::Span write_span{"source.file.disk_write", telemetry::current_operation_id(),
-                               telemetry::SpanKind::internal, "source"};
-    source::GeneratedSourceRepository::write_generated(target, file.content, error, &write_span);
-    if (error)
-        throw RpcError{-32001, "Unable to publish generated source bytes: " + error.message()};
-    write_span.result("written");
-    write_span.end();
-
-    auto committed_file = file;
-    committed_file.generation = generation;
-    telemetry::Span commit_span{"source.file.dependency_commit", telemetry::current_operation_id(),
-                                telemetry::SpanKind::internal, "source"};
-    const auto committed = dependency_index->publish_source_file_snapshot(committed_file);
-    if (!committed)
-        throw RpcError{-32001, "Unable to commit generated source dependencies: " + committed.error().message};
-    commit_span.result("committed");
-    commit_span.end();
+    publication_span.attribute("recode.source.file.generation",
+                                static_cast<std::int64_t>(publication->generation));
+    publication_span.attribute("recode.source.file.write.changed", publication->bytes_changed);
 
     if (file.file_kind == core::GeneratedSourceFileKind::implementation && relative_path.extension() == ".cpp" &&
         !defer_masm_companion_for_source_publication_) {
@@ -1220,57 +1044,25 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
         }
     }
 
-    telemetry::Span follow_up_span{"source.file.publish_follow_up", telemetry::current_operation_id(),
-                                   telemetry::SpanKind::internal, "source"};
-    if (previous_relative_path && *previous_relative_path != file.relative_path) {
-        const std::filesystem::path old_relative_path{*previous_relative_path};
-        if (old_relative_path.is_absolute() || old_relative_path.has_root_name() ||
-            old_relative_path.has_root_directory() ||
-            std::ranges::any_of(old_relative_path, [](const auto& component) {
-                return component == "." || component == "..";
-            }))
-            throw RpcError{-32001, "The previous generated source-file path is unsafe to remove."};
-        const auto current_query = facade->query();
-        if (!current_query)
-            throw RpcError{-32001, "Unable to check current owners of a moved generated source file."};
-        const auto current_layout = current_query->generated_source_file_by_path(*previous_relative_path);
-        if (!current_layout)
-            throw RpcError{-32001, "Unable to check the previous generated source-file layout: " +
-                                       current_layout.error().message};
-        if (!current_layout->has_value()) {
-            const auto old_target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                                    old_relative_path;
-            std::error_code remove_error;
-            static_cast<void>(std::filesystem::remove(old_target, remove_error));
-            if (remove_error)
-                throw RpcError{-32001, "Unable to remove the previous generated source file: " +
-                                           remove_error.message()};
-            if (old_relative_path.extension() == ".cpp") {
-                auto old_masm_relative_path = old_relative_path;
-                old_masm_relative_path.replace_extension(".asm");
-                static_cast<void>(source::GeneratedSourceRepository::remove_generated_file(
-                    std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                    old_masm_relative_path));
-            }
-        }
-        const std::vector<core::SourceFileIdentity> moved_file_seed{file.source_identity};
-        const auto queued = facade->enqueue_decompilation_refresh({}, {}, false, 20, {}, false, 0U,
-                                                                    moved_file_seed);
-        if (!queued)
-            throw RpcError{-32001, "Unable to refresh files including the moved source: " + queued.error().message};
-    }
-
-    follow_up_span.result("complete");
+    const auto follow_up = facade->complete_materialized_source_file_publication(
+        file, *publication, std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode");
+    if (!follow_up)
+        throw RpcError{-32001, "Unable to complete moved generated-source publication: " +
+                                   follow_up.error().message};
     publication_span.result("published");
 }
 
 [[nodiscard]] core::Result<void> BackendSourceRpcService::remove_obsolete_source_file(const core::SourceFileIdentity& identity, telemetry::Span& span) const {
     const auto facade = context_.project_state.facade;
-    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
-    if (!dependency_index)
+    if (!facade)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "The source dependency index is unavailable"));
-    const auto previous = dependency_index->source_file_record(identity);
+    const recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider
+        source_index_provider{facade->source_materialization_file_index_provider()};
+    if (!source_index_provider.available())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The source dependency index is unavailable"));
+    const auto previous = source_index_provider.source_file_record(identity);
     if (!previous)
         return std::unexpected(previous.error());
     if (previous->has_value()) {
@@ -1282,7 +1074,9 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Stale source-file index contains an unsafe output path"));
         const auto query = facade->query();
-        const auto layout = query ? query->generated_source_file_by_path(previous->value().relative_path)
+        const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+            query, facade};
+        const auto layout = query ? project_provider.generated_source_file_by_path(previous->value().relative_path)
                                   : core::Result<std::optional<core::GeneratedSourceFile>>{
                                         std::unexpected(core::Error::make(
                                             core::DiagnosticCode::resource_unavailable,
@@ -1290,17 +1084,14 @@ void BackendSourceRpcService::publish_materialized_source_file(const core::Sourc
         if (!layout)
             return std::unexpected(layout.error());
         if (!layout->has_value()) {
-            std::error_code error;
-            const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                                relative_path;
-            static_cast<void>(std::filesystem::remove(target, error));
-            if (error)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to remove an obsolete generated source file",
-                                                         error.message()));
+            const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+                context_.project_state.descriptor.rootPath};
+            const auto removed = artifact_provider.remove(relative_path.generic_string());
+            if (!removed)
+                return std::unexpected(removed.error());
         }
     }
-    if (const auto removed = dependency_index->remove_source_file(identity); !removed)
+    if (const auto removed = source_index_provider.remove_file(identity); !removed)
         return std::unexpected(removed.error());
     span.result("obsolete_file_removed");
     return {};
@@ -1315,7 +1106,9 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
     file.relative_path = layout.relative_path;
     file.file_kind = layout.kind;
     file.generation = std::max<std::uint64_t>(1U, source_version());
-    file.project_revision = query->current_revision().value;
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, context_.project_state.facade};
+    file.project_revision = project_provider.current_revision().value;
     file.content = std::string{content};
     file.content_digest = "sha256:" + core::sha256_digest_hex(content);
     file.dependency_coverage = core::SourceDependencyCoverage::complete;
@@ -1429,15 +1222,19 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
     function_ids.erase(std::unique(function_ids.begin(), function_ids.end()), function_ids.end());
     if (!function_ids.empty()) {
         const auto facade = context_.project_state.facade;
-        const auto dependency_index = facade ? facade->dependency_index() : nullptr;
-        if (!dependency_index)
+        if (!facade)
             file.dependency_coverage = core::SourceDependencyCoverage::unknown;
         else {
+            const recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider
+                source_index_provider{facade->source_materialization_file_index_provider()};
+            if (!source_index_provider.available()) {
+                file.dependency_coverage = core::SourceDependencyCoverage::unknown;
+            } else {
             constexpr std::size_t batch_size{500U};
             std::size_t loaded_count{};
             for (std::size_t offset{}; offset < function_ids.size(); offset += batch_size) {
                 const auto count = std::min(batch_size, function_ids.size() - offset);
-                const auto snapshots = dependency_index->query_source_function_dependencies(
+                const auto snapshots = source_index_provider.query_source_function_dependencies(
                     std::span<const std::string>{function_ids}.subspan(offset, count));
                 if (!snapshots)
                     throw RpcError{-32001, "Unable to read dependencies for a rendered function file: " +
@@ -1458,29 +1255,37 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
             if (loaded_count != function_ids.size() &&
                 file.dependency_coverage == core::SourceDependencyCoverage::complete)
                 file.dependency_coverage = core::SourceDependencyCoverage::partial;
+            }
         }
     }
     file.dependencies.assign(semantic_dependencies.begin(), semantic_dependencies.end());
 
     std::set<std::string, std::less<>> include_paths;
-    std::istringstream lines{file.content};
-    std::string line;
-    while (std::getline(lines, line)) {
+    std::string_view remaining_lines{file.content};
+    while (true) {
+        const auto line_end = remaining_lines.find('\n');
+        auto line = remaining_lines.substr(0U, line_end);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1U);
         const auto first = line.find_first_not_of(" \t");
-        if (first == std::string::npos || !std::string_view{line}.substr(first).starts_with("#include"))
-            continue;
-        const auto include = std::string_view{line}.substr(first);
-        const auto quote_start = include.find('"');
-        const auto quote_end = quote_start == std::string_view::npos ? std::string_view::npos
-                                                                      : include.find('"', quote_start + 1U);
-        if (quote_start == std::string_view::npos || quote_end == std::string_view::npos)
-            continue;
-        const std::filesystem::path path{
-            include.substr(quote_start + 1U, quote_end - quote_start - 1U)};
-        if (path.is_absolute() || path.has_root_name() || path.has_root_directory() ||
-            std::ranges::any_of(path, [](const auto& component) { return component == "." || component == ".."; }))
-            continue;
-        include_paths.emplace(path.lexically_normal().generic_string());
+        if (first != std::string_view::npos && std::string_view{line}.substr(first).starts_with("#include")) {
+            const auto include = line.substr(first);
+            const auto quote_start = include.find('"');
+            const auto quote_end = quote_start == std::string_view::npos ? std::string_view::npos
+                                                                          : include.find('"', quote_start + 1U);
+            if (quote_start != std::string_view::npos && quote_end != std::string_view::npos) {
+                const std::filesystem::path path{
+                    include.substr(quote_start + 1U, quote_end - quote_start - 1U)};
+                if (!path.is_absolute() && !path.has_root_name() && !path.has_root_directory() &&
+                    !std::ranges::any_of(path, [](const auto& component) {
+                        return component == "." || component == "..";
+                    }))
+                    include_paths.emplace(path.lexically_normal().generic_string());
+            }
+        }
+        if (line_end == std::string_view::npos)
+            break;
+        remaining_lines.remove_prefix(line_end + 1U);
     }
     std::unordered_map<std::string, core::SourceFileIdentity> owners_by_path;
     if (!include_paths.empty() && query) {
@@ -1488,7 +1293,7 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
         constexpr std::size_t path_batch_size{core::contracts::maximum_generated_source_file_path_lookup_count};
         for (std::size_t offset{}; offset < paths.size(); offset += path_batch_size) {
             const auto count = std::min(path_batch_size, paths.size() - offset);
-            const auto summaries = query->generated_source_file_summaries_by_path(
+            const auto summaries = project_provider.generated_source_file_summaries_by_path(
                 std::span<const std::string>{paths}.subspan(offset, count));
             if (!summaries)
                 throw RpcError{-32001, "Unable to resolve generated include owners: " + summaries.error().message};
@@ -1514,7 +1319,7 @@ BackendSourceRpcService::raw_source_file_snapshot(const core::GeneratedSourceFil
         for (const auto& type_id : std::span<const std::string>{referenced_type_ids}.subspan(offset, count))
             members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
                                core::GeneratedSourceEntityRole::declaration});
-        const auto memberships = query->generated_source_member_owners(members);
+        const auto memberships = project_provider.generated_source_member_owners(members);
         if (!memberships)
             throw RpcError{-32001, "Unable to resolve included type source owners: " + memberships.error().message};
         for (const auto& membership : *memberships)
@@ -1576,6 +1381,8 @@ BackendSourceRpcService::existing_function_file_layouts(const core::FunctionSnap
     header_relative = default_header;
     if (!query)
         return std::nullopt;
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, context_.project_state.facade};
     const std::array members{
         core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::function,
                                         function.key.entity.value(),
@@ -1583,7 +1390,7 @@ BackendSourceRpcService::existing_function_file_layouts(const core::FunctionSnap
         core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::function,
                                         function.key.entity.value(),
                                         core::GeneratedSourceEntityRole::declaration}};
-    const auto owners = query->generated_source_member_owners(members);
+    const auto owners = project_provider.generated_source_member_owners(members);
     if (!owners)
         throw RpcError{-32001, "Unable to resolve prepared function file ownership: " + owners.error().message};
 
@@ -1604,7 +1411,7 @@ BackendSourceRpcService::existing_function_file_layouts(const core::FunctionSnap
         if (std::ranges::find(file_ids, owner->file_id) == file_ids.end())
             file_ids.push_back(owner->file_id);
     }
-    const auto selected_files = query->generated_source_files_by_identity(file_ids);
+    const auto selected_files = project_provider.generated_source_files_by_identity(file_ids);
     if (!selected_files)
         throw RpcError{-32001, "Unable to load prepared function file layouts: " + selected_files.error().message};
     if (selected_files->size() != file_ids.size())
@@ -1656,7 +1463,7 @@ void BackendSourceRpcService::invoke_refresh_function_snapshot(std::string_view 
         if (!context_.project_state.facade)
             return pinned_query;
         const auto live_query = context_.project_state.facade->query();
-        if (!live_query || live_query->current_revision() != pinned_query->current_revision())
+        if (!live_query || recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{live_query}.current_revision() != recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{pinned_query}.current_revision())
             return live_query;
         return pinned_query;
     }
@@ -1673,6 +1480,8 @@ BackendSourceRpcService::namespace_path_mapping_index(std::shared_ptr<const core
 void BackendSourceRpcService::apply_current_namespace_paths(core::SourceMaterializationInput& input, const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
     if (!query)
         return;
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, context_.project_state.facade};
     std::vector<std::string> unresolved_namespace_paths;
     unresolved_namespace_paths.reserve(input.types.size() + input.functions.size() + input.globals.size());
     const auto collect_namespace_paths = [&unresolved_namespace_paths](const auto& rows) {
@@ -1691,7 +1500,7 @@ void BackendSourceRpcService::apply_current_namespace_paths(core::SourceMaterial
     constexpr std::size_t batch_size{400U};
     for (std::size_t offset{}; offset < unresolved_namespace_paths.size(); offset += batch_size) {
         const auto count = std::min(batch_size, unresolved_namespace_paths.size() - offset);
-        const auto mappings = query->namespace_ids_by_current_paths_checked(
+        const auto mappings = project_provider.namespace_ids_by_current_paths_checked(
             std::span<const std::string>{unresolved_namespace_paths}.subspan(offset, count));
         if (!mappings)
             throw RpcError{-32001, "Unable to resolve generated source namespace paths: " + mappings.error().message};
@@ -1711,7 +1520,7 @@ void BackendSourceRpcService::apply_current_namespace_paths(core::SourceMaterial
 
     std::vector<core::NamespaceId> namespace_ids;
     namespace_ids.reserve(input.types.size() + input.functions.size() + input.globals.size());
-    std::unordered_set<core::NamespaceId> seen;
+    std::unordered_set<core::NamespaceId, core::NamespaceIdentityHash> seen;
     seen.reserve(namespace_ids.capacity());
     const auto collect = [&namespace_ids, &seen](const auto& rows) {
         for (const auto& row : rows)
@@ -1721,11 +1530,11 @@ void BackendSourceRpcService::apply_current_namespace_paths(core::SourceMaterial
     collect(input.types);
     collect(input.functions);
     collect(input.globals);
-    std::unordered_map<core::NamespaceId, std::string> current_paths;
+    std::unordered_map<core::NamespaceId, std::string, core::NamespaceIdentityHash> current_paths;
     current_paths.reserve(namespace_ids.size());
     for (std::size_t offset{}; offset < namespace_ids.size(); offset += batch_size) {
         const auto count = std::min(batch_size, namespace_ids.size() - offset);
-        const auto mappings = query->namespace_paths_by_identity_checked(
+        const auto mappings = project_provider.namespace_paths_by_identity_checked(
             std::span<const core::NamespaceId>{namespace_ids}.subspan(offset, count));
         if (!mappings)
             throw RpcError{-32001, "Unable to resolve source namespace identities: " + mappings.error().message};
@@ -1758,20 +1567,24 @@ void BackendSourceRpcService::include_materialized_type_declarations(const std::
         std::ranges::any_of(declarations, [](const auto& entry) { return !entry.second; });
     if (!needs_type_scan && !layout_order_requested)
         return;
-    std::error_code error;
-    const auto size = std::filesystem::file_size(header_path, error);
-    if (error)
+    const auto project_root = std::filesystem::path{context_.project_state.descriptor.rootPath};
+    const auto generated_root = project_root / "recode";
+    const auto relative_path = header_path.lexically_relative(generated_root).generic_string();
+    if (relative_path.empty())
         return;
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{project_root};
+    const auto scan_byte_limit = layout_order_requested ? maximum_layout_order_scan_bytes : maximum_header_bytes;
+    const auto inspected = artifact_provider.inspect(relative_path, std::numeric_limits<std::uintmax_t>::max());
+    if (!inspected || !inspected->has_value())
+        return;
+    const auto size = inspected->value().size;
+    const auto modified = inspected->value().modified;
     if (layout_order_requested && size > maximum_layout_order_scan_bytes)
         throw RpcError{-32001, "Generated source file exceeds the 64 MiB layout ordering limit"};
     if (!layout_order_requested && size > maximum_header_bytes)
         return;
-    const auto modified = std::filesystem::last_write_time(header_path, error);
-    if (error)
-        return;
-    const auto normalized_path = std::filesystem::absolute(header_path, error).lexically_normal().generic_string();
-    if (error)
-        return;
+    const auto normalized_path = (generated_root / std::filesystem::path{relative_path})
+                                    .lexically_normal().generic_string();
     bool declarations_cached{};
     {
         std::scoped_lock lock{materialized_type_declaration_cache_mutex_};
@@ -1788,9 +1601,12 @@ void BackendSourceRpcService::include_materialized_type_declarations(const std::
     if (!needs_type_scan_after_cache && !layout_order_requested)
         return;
 
-    std::ifstream input{header_path, std::ios::binary};
-    if (!input)
+    const auto existing = artifact_provider.read_bounded(relative_path, scan_byte_limit);
+    if (!existing)
+        throw RpcError{-32001, "Unable to read generated source for declaration scanning: " + existing.error().message};
+    if (!existing->has_value())
         return;
+    std::istringstream input{std::move(existing->value())};
     std::vector<std::string> unresolved_type_ids;
     if (needs_type_scan_after_cache) {
         unresolved_type_ids.reserve(declarations.size());
@@ -1798,7 +1614,6 @@ void BackendSourceRpcService::include_materialized_type_declarations(const std::
             if (!has_declaration)
                 unresolved_type_ids.push_back(type_id);
     }
-    const auto scan_byte_limit = layout_order_requested ? maximum_layout_order_scan_bytes : maximum_header_bytes;
     const auto scan = GeneratedSourceLayoutScanner::scan_header(
         input, unresolved_type_ids, layout_order_requested ? layout : nullptr, scan_byte_limit,
         static_cast<std::size_t>(scan_byte_limit), maximum_cached_declarations, maximum_layout_order_members);

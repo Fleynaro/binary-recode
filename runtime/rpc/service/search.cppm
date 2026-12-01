@@ -1227,26 +1227,45 @@ public:
                 if (!visited_function_ids.emplace(function_id).second)
                     return;
                 ++caller_function_count;
+                const bool is_target_function = function_id == symbol_id;
                 // Reference browsing is observational. Inspect files already published by the queue; do not enqueue
-                // missing artifacts or make Go to References block on decompilation.
-                if (!context_.function_source_materialized || !context_.function_source_materialized(function_id) ||
+                // missing caller artifacts or make Go to References block on decompilation. The selected function's
+                // declaration is different: its indexed header may be durably published just before the process-local
+                // materialized-ID cache is updated, so resolve that one header from its durable artifact/signature.
+                if ((!is_target_function &&
+                     (!context_.function_source_materialized || !context_.function_source_materialized(function_id))) ||
                     !context_.generated_function_artifact)
                     return;
                 const auto artifact = context_.generated_function_artifact(function);
-                if (!artifact)
+                if (!artifact && !is_target_function)
                     return;
-                ++function_artifact_count;
-                const auto source_path =
-                    (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::definition))
-                        .generic_string();
-                append_function_references(source_path, "function-source", artifact->entries);
+                if (artifact) {
+                    ++function_artifact_count;
+                    const auto source_path =
+                        (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::definition))
+                            .generic_string();
+                    append_function_references(source_path, "function-source", artifact->entries);
+                }
 
-                if (function_id != symbol_id || !context_.generated_function_source_map)
+                if (!is_target_function || !context_.generated_function_source_map)
                     return;
                 const auto header_path =
                     (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::declaration))
                         .generic_string();
-                const auto header_map = context_.generated_function_source_map(function, header_path, artifact);
+                std::error_code header_status_error;
+                if (!std::filesystem::is_regular_file(header_path, header_status_error) || header_status_error)
+                    return;
+                auto declaration_artifact = artifact;
+                if (!declaration_artifact) {
+                    if (!function.signature)
+                        return;
+                    auto signature_artifact = std::make_shared<source::GeneratedFunctionArtifact>();
+                    signature_artifact->signature = function.signature;
+                    declaration_artifact = std::move(signature_artifact);
+                    function_documents_span.attribute("recode.rpc.symbol_references.header_signature_fallback", true);
+                }
+                const auto header_map =
+                    context_.generated_function_source_map(function, header_path, declaration_artifact);
                 ++function_header_map_count;
                 append_function_references(header_path, "function-header", header_map.at("entries").array());
             };

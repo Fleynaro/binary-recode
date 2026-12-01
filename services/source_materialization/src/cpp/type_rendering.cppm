@@ -154,21 +154,29 @@ public:
             std::pair{std::string_view{"unsigned char"}, std::string_view{"type.uint1"}},
             std::pair{std::string_view{"unsigned __int8"}, std::string_view{"type.uint1"}},
             std::pair{std::string_view{"int1"}, std::string_view{"type.int1"}},
+            std::pair{std::string_view{"int1_"}, std::string_view{"type.int1"}},
             std::pair{std::string_view{"__int16"}, std::string_view{"type.int2"}},
             std::pair{std::string_view{"unsigned __int16"}, std::string_view{"type.uint2"}},
             std::pair{std::string_view{"int2"}, std::string_view{"type.int2"}},
+            std::pair{std::string_view{"int2_"}, std::string_view{"type.int2"}},
             std::pair{std::string_view{"__int32"}, std::string_view{"type.int4"}},
             std::pair{std::string_view{"unsigned __int32"}, std::string_view{"type.uint4"}},
             std::pair{std::string_view{"int4"}, std::string_view{"type.int4"}},
+            std::pair{std::string_view{"int4_"}, std::string_view{"type.int4"}},
             std::pair{std::string_view{"__int64"}, std::string_view{"type.int8"}},
             std::pair{std::string_view{"unsigned __int64"}, std::string_view{"type.uint8"}},
             std::pair{std::string_view{"int8"}, std::string_view{"type.int8"}},
+            std::pair{std::string_view{"int8_"}, std::string_view{"type.int8"}},
             std::pair{std::string_view{"float4"}, std::string_view{"type.float4"}},
             std::pair{std::string_view{"float8"}, std::string_view{"type.float8"}},
             std::pair{std::string_view{"uint1"}, std::string_view{"type.uint1"}},
+            std::pair{std::string_view{"uint1_"}, std::string_view{"type.uint1"}},
             std::pair{std::string_view{"uint2"}, std::string_view{"type.uint2"}},
+            std::pair{std::string_view{"uint2_"}, std::string_view{"type.uint2"}},
             std::pair{std::string_view{"uint4"}, std::string_view{"type.uint4"}},
+            std::pair{std::string_view{"uint4_"}, std::string_view{"type.uint4"}},
             std::pair{std::string_view{"uint8"}, std::string_view{"type.uint8"}},
+            std::pair{std::string_view{"uint8_"}, std::string_view{"type.uint8"}},
             std::pair{std::string_view{"uint32_t"}, std::string_view{"type.uint32"}},
             std::pair{std::string_view{"uint64_t"}, std::string_view{"type.uint64"}},
             std::pair{std::string_view{"undefined"}, std::string_view{"type.undefined"}},
@@ -512,6 +520,11 @@ public:
     /// @return The valid source identifier derived from the imported or user-selected global name.
     [[nodiscard]] static std::string source_global_identifier(std::string_view name, std::string_view stable_id) {
         static_cast<void>(stable_id);
+        // MSVC treats this exact identifier as a compiler-known /GS runtime symbol and emits an undecorated
+        // reference even when source declares a recovered image global with the same name. Give the recovered
+        // object a distinct C++ spelling so MASM can keep referring to its ordinary decorated data symbol.
+        if (name == "__security_cookie")
+            return "recode_global___security_cookie";
         return source_identifier(name);
     }
 

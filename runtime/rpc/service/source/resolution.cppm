@@ -19,6 +19,17 @@ namespace core = recode::core;
 struct SourceResolutionContext final {
     /// Read-only project query used to inspect the current model.
     std::shared_ptr<const core::contracts::IProjectQuery> query;
+    /// Runtime-provider lookup for indexed functions containing one address.
+    std::function<core::Result<std::vector<core::FunctionSnapshot>>(core::Address)> function_candidates_containing;
+    /// Runtime-provider lookup for a function's indexed generated-source owner.
+    std::function<core::Result<std::optional<core::GeneratedSourceFile>>(
+        core::GeneratedSourceEntityKind, std::string_view, core::GeneratedSourceEntityRole)>
+        generated_source_file_for_member;
+    /// Runtime-provider lookup for one typed descriptor used to enrich a selected cursor result.
+    std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> data_type_by_identity;
+    /// Runtime-provider lookup for the selected function whose source document is being resolved.
+    std::function<core::Result<std::optional<core::FunctionSnapshot>>(std::string_view)>
+        function_by_identity;
     /// Lookup into the already-retained type metadata snapshot; null means use the selected query as a fallback.
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
     /// Projected function records owned or indexed by this value.
@@ -65,7 +76,9 @@ public:
             const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::function,
                                                          function.key.entity.value(),
                                                          core::GeneratedSourceEntityRole::definition};
-            const auto owner = context_.query->generated_source_file_for_member(
+            if (!context_.generated_source_file_for_member)
+                throw RpcError{-32001, "Generated source ownership provider is unavailable"};
+            const auto owner = context_.generated_source_file_for_member(
                 member.entity_kind, member.entity_id, member.role);
             if (!owner)
                 throw RpcError{-32001, "Unable to resolve the function's generated source file: " +
@@ -112,7 +125,11 @@ public:
                            {"line", range.at("startLine")}});
         };
 
-        const auto candidates = context_.query->function_candidates_containing(address);
+        const auto candidates = context_.function_candidates_containing
+                                    ? context_.function_candidates_containing(address)
+                                    : core::Result<std::vector<core::FunctionSnapshot>>{std::unexpected(
+                                          core::Error::make(core::DiagnosticCode::unsupported,
+                                                            "Indexed function containment provider is unavailable"))};
         if (candidates) {
             // Overlapping recovered body ranges can contain bytes owned by a different function. The exact
             // instruction-start index is stronger ownership evidence than range containment, so prefer those
@@ -274,7 +291,9 @@ public:
                         std::optional<core::DataTypeDescriptor> owner_fallback;
                         const auto* owner = context_.find_type(owner_id->string());
                         if (owner == nullptr) {
-                            const auto lookup = context_.query->data_type(owner_id->string());
+                            const auto lookup = context_.data_type_by_identity
+                                                    ? context_.data_type_by_identity(owner_id->string())
+                                                    : std::optional<core::DataTypeDescriptor>{};
                             if (lookup) {
                                 owner_fallback = *lookup;
                                 owner = std::addressof(*owner_fallback);
@@ -325,7 +344,9 @@ public:
         if (!selected_function_id.empty()) {
             if (!context_.query)
                 throw RpcError{-32001, "Open the matching ReCode project before resolving a function source symbol"};
-            const auto function_result = context_.query->function_by_identity(selected_function_id);
+            if (!context_.function_by_identity)
+                throw RpcError{-32001, "Selected function provider is unavailable"};
+            const auto function_result = context_.function_by_identity(selected_function_id);
             if (!function_result)
                 throw RpcError{-32001, "Unable to resolve the selected function identity: " +
                                            function_result.error().message};
@@ -339,7 +360,9 @@ public:
                                                   : core::GeneratedSourceEntityRole::definition;
             const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::function,
                                                          selected_function_id, role};
-            const auto owner = context_.query->generated_source_file_for_member(
+            if (!context_.generated_source_file_for_member)
+                throw RpcError{-32001, "Generated source ownership provider is unavailable"};
+            const auto owner = context_.generated_source_file_for_member(
                 member.entity_kind, member.entity_id, member.role);
             if (!owner)
                 throw RpcError{-32001, "Unable to resolve the selected function's generated-file owner: " +

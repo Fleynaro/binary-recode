@@ -1007,6 +1007,18 @@ TEST(SourceMaterializationTextRewrite, PreservesDeclaredRawOffsetMemberNames) {
     EXPECT_NE(text.find("(*((::std::uint8_t*)(param_1) + 32U)) = 4"), std::string::npos) << text;
 }
 
+/// Rewrites a stale synthetic offset member to the current source name when a rename preserved its layout offset.
+TEST(SourceMaterializationTextRewrite, ResolvesRenamedRawOffsetMembersBeforeByteFallback) {
+    std::string text = "void f(Ped_* param_1) { param_1->field_0x18 = 3; }";
+
+    EXPECT_TRUE(source::SourceTextRewriter::rewrite_raw_offset_members(
+        text, 4096U, {}, [](std::string_view receiver, std::string_view member, bool pointer) {
+            return receiver == "param_1" && member == "field_0x18" && pointer ? std::string{"index"} : std::string{};
+        }));
+    EXPECT_NE(text.find("param_1->index = 3"), std::string::npos) << text;
+    EXPECT_EQ(text.find("std::uint8_t"), std::string::npos) << text;
+}
+
 /// Makes fixed vector-byte locals assignable while leaving comments, literals, and multidimensional buffers intact.
 TEST(SourceMaterializationTextRewrite, WrapsFixedUndefinedByteArraysForVectorAssignments) {
     std::string text =

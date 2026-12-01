@@ -9,6 +9,7 @@ import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.storage.cache_budget;
 import recode.observability.telemetry;
 import recode.runtime.rpc.protocol.error;
+import recode.services.source_materialization.materialization_service;
 import std;
 
 namespace generated_source_repository_detail {
@@ -359,13 +360,12 @@ public:
     /// @param function Canonical function snapshot whose display name must not affect generated paths.
     /// @return Uppercase hexadecimal basename without an address prefix, such as `FUN_140001000`.
     [[nodiscard]] static std::string function_source_name(const recode::core::FunctionSnapshot& function) {
-        std::ostringstream address;
-        address << std::hex << std::uppercase << function.key.entry.offset;
-        return "FUN_" + address.str();
+        return recode::services::source_materialization::function_source_name(function);
     }
 
     /// Maximum project function count before address-prefix grouping is enabled within each namespace.
-    static constexpr std::size_t default_function_directory_member_limit{1000U};
+    static constexpr std::size_t default_function_directory_member_limit{
+        recode::services::source_materialization::default_function_directory_member_limit};
 
     /// Returns the leaf directory for one function beneath its sanitized namespace path.
     /// @param function Canonical function snapshot whose entry address determines the stable directory.
@@ -396,25 +396,10 @@ public:
     [[nodiscard]] static std::filesystem::path
     function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension,
                                   std::size_t function_count = 0U) {
-        const auto name = function_source_name(function);
-        std::filesystem::path suffix;
-        if (function_count > default_function_directory_member_limit) {
-            const std::string_view address{name.data() + 4U, name.size() - 4U};
-            // Keep the existing address-prefix fan-out policy, now rooted below the function namespace.
-            for (std::size_t length = 2U; length < address.size(); length += 2U)
-                suffix /= "FUN_" + std::string{address.substr(0U, length)};
-        }
-        suffix /= name;
-        // Resolve both source and header paths through the longer suffix so the pair always has one owner folder.
-        suffix /= name + ".cpp";
-        auto namespace_identity = function.namespace_id.empty()
-                                      ? (function.namespace_name.empty() ? std::string{"<global>"}
-                                                                        : function.namespace_name)
-                                      : function.namespace_id.value();
-        const auto namespace_components =
-            recode::core::generated_source_namespace_path(function.namespace_name);
-        auto path = recode::core::generated_source_namespaced_relative_path(
-            "functions", namespace_components, suffix, namespace_identity);
+        const auto paths = recode::services::source_materialization::function_source_paths(function, function_count);
+        if (!paths)
+            return {};
+        auto path = std::filesystem::path{paths->implementation_relative_path};
         if (extension != ".cpp")
             path.replace_extension(extension);
         return path;

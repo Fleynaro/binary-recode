@@ -182,7 +182,20 @@ TEST(ProjectRuntimeTest, RenamedNamespaceKeepsTypeIdentityWhileItsOldPathIsReuse
         session->query()->project_model_family_revision(core::contracts::ProjectModelFamily::types);
     ASSERT_TRUE(type_family_revision_before_rename);
 
-    const auto renamed = session->rename_namespace(original_namespace->id, "engine", "eng");
+    core::SourceMaterializationNamespaceRenameRefreshPlan rename_plan;
+    rename_plan.namespace_id = original_namespace->id;
+    rename_plan.rename = {"engine", "eng", false};
+    rename_plan.project_revision = session->query()->current_revision().value;
+    rename_plan.refresh.coverage = core::SourceDependencyCoverage::complete;
+    for (const auto& affected_namespace_id : *namespace_subtree)
+        rename_plan.refresh.dependency_seeds.push_back(
+            {core::SourceDependencyEntityKind::namespace_id, affected_namespace_id.value(), {}});
+    auto stale_rename_plan = rename_plan;
+    ++stale_rename_plan.project_revision;
+    const auto stale_rename = session->rename_namespace(stale_rename_plan);
+    ASSERT_FALSE(stale_rename);
+    EXPECT_EQ(stale_rename.error().code, core::DiagnosticCode::conflict);
+    const auto renamed = session->rename_namespace(rename_plan);
     ASSERT_TRUE(renamed) << (renamed ? "" : renamed.error().message);
     const auto type_family_revision_after_rename =
         session->query()->project_model_family_revision(core::contracts::ProjectModelFamily::types);

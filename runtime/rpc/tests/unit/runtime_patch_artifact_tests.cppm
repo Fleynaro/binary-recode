@@ -95,6 +95,14 @@ TEST(RuntimePatchArtifact, InitializesReadOnlySourceExecutableBuildAndBatchScrip
     EXPECT_NE(target_text.find("materialized-${category}-headers"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("functions/*.h"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("ReCodeMaterializedHeaders"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("list(REMOVE_ITEM RECODE_MATERIALIZED_FUNCTION_SOURCES"), std::string::npos)
+        << target_text;
+    EXPECT_EQ(target_text.find("list(REMOVE_ITEM RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES"), std::string::npos)
+        << target_text;
+    EXPECT_NE(target_text.find("Global MASM"), std::string::npos) << target_text;
+    EXPECT_NE(target_text.find("selected MASM fallback entry supplies the placeholder main"), std::string::npos)
+        << target_text;
+    EXPECT_NE(target_text.find("IN_LIST RECODE_MATERIALIZED_ASM_SOURCES"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("EXCLUDE_FROM_ALL TRUE"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("MSVC_RUNTIME_LIBRARY"), std::string::npos) << target_text;
     EXPECT_NE(target_text.find("MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"), std::string::npos) << target_text;

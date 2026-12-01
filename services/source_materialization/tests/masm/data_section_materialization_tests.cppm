@@ -58,6 +58,43 @@ TEST(MasmDataSectionMaterialization, AllowsAnchorsForInitializedVirtualDataTails
     EXPECT_FALSE(data_sections::can_emit_section_address_anchor(region));
 }
 
+TEST(MasmDataSectionMaterialization, PreparesBoundedStringObjectAnnotationsFromTypedFacts) {
+    core::DataTypeDescriptor ansi_string;
+    ansi_string.id = "type.ansi_string";
+    ansi_string.name = "CString";
+    core::DataTypeDescriptor unicode_string;
+    unicode_string.id = "type.unicode_string";
+    unicode_string.name = "unknown";
+    unicode_string.source_name = "UnicodeString";
+    const std::array types{ansi_string, unicode_string};
+
+    data_sections::DataObjectRoot ansi_root;
+    ansi_root.data_type_id = ansi_string.id;
+    ansi_root.display_type_name = std::string(250U, 'A');
+    ansi_root.string_text = std::string(511U, 'x') + "\xE2\x82\xAC";
+    data_sections::truncate_comment_text(ansi_root.display_type_name,
+                                         data_sections::maximum_data_object_display_comment_bytes);
+    data_sections::truncate_comment_text(ansi_root.string_text,
+                                         data_sections::maximum_data_object_string_comment_bytes);
+
+    data_sections::DataObjectRoot unicode_root;
+    unicode_root.data_type_id = unicode_string.id;
+    unicode_root.string_value = true;
+    unicode_root.display_type_name = "wide text";
+
+    std::array roots{ansi_root, unicode_root};
+    const auto summary = data_sections::classify_data_object_strings(roots, types);
+
+    EXPECT_EQ(summary.string_count, 2U);
+    EXPECT_EQ(summary.unicode_string_count, 1U);
+    EXPECT_TRUE(roots[0].string_value);
+    EXPECT_FALSE(roots[0].unicode_string);
+    EXPECT_TRUE(roots[0].display_type_name.empty());
+    EXPECT_EQ(roots[0].string_text.size(), 511U);
+    EXPECT_TRUE(roots[1].unicode_string);
+    EXPECT_TRUE(roots[1].display_type_name.empty());
+}
+
 TEST(MasmDataSectionMaterialization, JoinsContiguousFileBackedAndVirtualRegionsInOnePeSection) {
     const core::AddressSpaceId ram{"ram"};
     core::MemoryRegion file_data;

@@ -235,6 +235,76 @@ TEST(GlobalInitializerPlanner, InitializesNonNativePointerWidthAsUnsignedStorage
     EXPECT_EQ(plan.expression, "static_cast<uint4>(1076895760)");
 }
 
+TEST(GlobalInitializerPlanner, InitializesResolvedImageRelativePointersAsIntegralAliases) {
+    core::DataTypeDescriptor target;
+    target.id = "type.target";
+    target.kind = core::DataTypeKind::structure;
+    target.size = 8U;
+
+    core::DataTypeDescriptor image_relative_pointer;
+    image_relative_pointer.id = "type.image_relative_pointer";
+    image_relative_pointer.kind = core::DataTypeKind::pointer;
+    image_relative_pointer.element_type = target.id;
+    image_relative_pointer.size = 4U;
+
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "type.pointer_array";
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.element_type = image_relative_pointer.id;
+    pointer_array.element_count = 2U;
+    pointer_array.size = 8U;
+
+    core::GeneratedGlobalSymbol global;
+    global.id = "global.base_class_array";
+    global.type_id = pointer_array.id;
+    global.space = "ram";
+    global.address = 0x140010000ULL;
+    global.size = 8U;
+
+    core::SourceMaterializationGlobalInitializer snapshot;
+    snapshot.global_id = global.id;
+    snapshot.bytes = {0xf8U, 0x3bU, 0x01U, 0x00U, 0x78U, 0x3bU, 0x01U, 0x00U};
+    snapshot.bytes_complete = true;
+    snapshot.pointer_size = 8U;
+    snapshot.pointer_targets = {
+        {.slot_offset = 0U,
+         .target_id = "global.base_class_descriptor.0",
+         .target_kind = core::GeneratedSourceEntityKind::global,
+         .target_expression = "rtti::BaseClassDescriptor0",
+         .declaration_header_path = "globals/rtti.h",
+         .target_space = "ram",
+         .target_address = 0x140013bf8ULL,
+         .image_relative_base = 0x140000000ULL,
+         .type_compatible = true},
+        {.slot_offset = 4U,
+         .target_id = "global.base_class_descriptor.1",
+         .target_kind = core::GeneratedSourceEntityKind::global,
+         .target_expression = "rtti::BaseClassDescriptor1",
+         .declaration_header_path = "globals/rtti.h",
+         .target_space = "ram",
+         .target_address = 0x140013b78ULL,
+         .image_relative_base = 0x140000000ULL,
+         .type_compatible = true},
+    };
+
+    const std::array types{target, image_relative_pointer, pointer_array};
+    const auto plan = GlobalInitializerPlanner::plan(global, snapshot, types, [](std::string_view id) {
+        if (id == "type.image_relative_pointer")
+            return std::string{"::RTTI::BaseClassDescriptor_32____image_base_relative"};
+        if (id == "type.pointer_array")
+            return std::string{"::RTTI::BaseClassDescriptorArray"};
+        return std::string{"::Target"};
+    });
+
+    ASSERT_TRUE(plan.complete) << "diagnostic count: " << plan.diagnostics.size();
+    EXPECT_EQ(plan.expression,
+              "{static_cast<::RTTI::BaseClassDescriptor_32____image_base_relative>(80888), "
+              "static_cast<::RTTI::BaseClassDescriptor_32____image_base_relative>(80760)}");
+    EXPECT_EQ(plan.declaration_header_paths, (std::vector<std::string>{"globals/rtti.h"}));
+    EXPECT_EQ(plan.dependency_entity_ids,
+              (std::vector<std::string>{"global.base_class_descriptor.0", "global.base_class_descriptor.1"}));
+}
+
 TEST(GlobalInitializerPlanner, PreservesBytesForUnusualNonNativePointerWidth) {
     core::DataTypeDescriptor target;
     target.id = "type.target";

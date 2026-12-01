@@ -1,8 +1,11 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
+import recode.runtime.source_materialization.providers;
 import std;
 
 namespace recode::runtime::rpc::service {
+
+using recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider;
 
 [[nodiscard]] JsonValue BackendSourceRpcService::collect_structure_methods(const JsonValue& params) {
     telemetry::Span grouping_span{"source.structure_methods.collect", telemetry::current_operation_id(),
@@ -179,137 +182,64 @@ namespace recode::runtime::rpc::service {
     auto snapshot = query ? query->pinned_snapshot() : nullptr;
     if (!snapshot)
         throw RpcError{-32001, "Unable to pin the project query for structure-method collection."};
-    const auto selected_type = snapshot->data_type(type_id);
+    const auto selected_type = ProjectSourceMaterializationQueryProvider{snapshot}.data_type(type_id);
     if (!selected_type || selected_type->kind != core::DataTypeKind::structure)
         throw RpcError{-32602, "The selected type is not a structure."};
+    const source_materialization::ProjectGeneratedArtifactProvider generated_artifacts{
+        context_.project_state.descriptor.rootPath};
 
     mark_stage("validate_destination");
-    std::optional<std::filesystem::path> requested_header_relative;
+    std::optional<core::SourceMaterializationStructureMethodFilePaths> explicit_file_paths;
     if (const auto* requested_path = params.find("relativePath"); requested_path != nullptr) {
         if (!requested_path->is_string())
             throw RpcError{-32602, "The structure-method destination must be a generated header path."};
-        auto path_text = requested_path->string();
-        // Reject rooted and parent-relative paths before any index traversal so the write stays under recode/.
-        if (path_text.empty() || path_text.size() > 4096U || path_text.find('\0') != std::string::npos ||
-            path_text.find(':') != std::string::npos)
-            throw RpcError{-32602, "The structure-method destination must be a relative path under recode/."};
-        for (auto& character : path_text)
-            if (character == '\\')
-                character = '/';
-        const std::filesystem::path candidate{path_text};
-        if (candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory() ||
-            candidate.extension() != ".h")
-            throw RpcError{-32602, "The structure-method destination must be a relative `.h` header path."};
-        std::size_t component_count{};
-        for (const auto& component : candidate) {
-            if (++component_count > 128U)
-                throw RpcError{-32602, "The structure-method destination cannot exceed 128 path components."};
-            if (component == "." || component == "..")
-                throw RpcError{-32602, "The structure-method destination cannot traverse outside recode/."};
-        }
-        // Lexical checks alone do not stop an existing symlink below recode/ from redirecting publication
-        // outside the generated tree. Resolve the existing path prefix before any ownership mutation.
-        const auto generated_root_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
-        std::error_code canonical_error;
-        const auto canonical_generated_root = std::filesystem::weakly_canonical(generated_root_path, canonical_error);
-        if (canonical_error)
-            throw RpcError{-32602, "Unable to verify the generated recode/ destination root."};
-        canonical_error.clear();
-        const auto canonical_candidate =
-            std::filesystem::weakly_canonical(generated_root_path / candidate, canonical_error);
-        if (canonical_error)
-            throw RpcError{-32602, "Unable to verify the structure-method destination under recode/."};
-        const auto canonical_relative = canonical_candidate.lexically_relative(canonical_generated_root);
-        if (canonical_relative.empty() || canonical_relative.is_absolute() ||
-            canonical_relative.begin() == canonical_relative.end() || *canonical_relative.begin() == "..")
-            throw RpcError{-32602, "The structure-method destination must remain inside recode/."};
-        requested_header_relative = candidate.lexically_normal();
+        const auto path_plan = context_.materialization_service->structure_method_file_paths(
+            *selected_type, requested_path->string());
+        if (!path_plan)
+            throw RpcError{-32602, "Unable to resolve structure-method source paths: " + path_plan.error().message};
+        explicit_file_paths = *path_plan;
+        const auto destination_exists =
+            generated_artifacts.regular_file_exists(explicit_file_paths->header_relative_path);
+        if (!destination_exists)
+            throw RpcError{-32602, "Unable to verify the structure-method destination under recode/: " +
+                                       destination_exists.error().message};
         grouping_span.attribute("recode.source.structure_methods.destination_path_bytes",
-                                static_cast<std::int64_t>(path_text.size()));
+                                static_cast<std::int64_t>(requested_path->string().size()));
     }
 
-    std::vector<std::string> function_ids;
-    std::optional<std::string> after_function_id;
-    std::optional<decompilation_index::DependencyCoverage> observed_type_use_coverage;
-    const auto coverage_name = [](decompilation_index::DependencyCoverage coverage) -> std::string_view {
+    std::optional<core::SourceDependencyCoverage> observed_type_use_coverage;
+    const auto coverage_name = [](core::SourceDependencyCoverage coverage) -> std::string_view {
         switch (coverage) {
-            case decompilation_index::DependencyCoverage::complete:
+            case core::SourceDependencyCoverage::complete:
                 return "complete";
-            case decompilation_index::DependencyCoverage::partial:
+            case core::SourceDependencyCoverage::partial:
                 return "partial";
-            case decompilation_index::DependencyCoverage::unknown:
+            case core::SourceDependencyCoverage::unknown:
                 return "unknown";
         }
         return "unknown";
     };
-    constexpr std::uint32_t dependency_page_size{500U};
     constexpr std::size_t maximum_type_use_candidate_count{10'000U};
     mark_stage("discover_type_use_candidates");
-    do {
-        const auto page = context_.project_state.facade->dependent_functions(
-            {decompilation_index::DependencyEntityKind::data_type, type_id, {}},
-            after_function_id.value_or(std::string{}), dependency_page_size);
-        if (!page)
-            throw RpcError{-32001, "Unable to search the decompilation type-use index: " + page.error().message};
-        if (page->indexed_revision != snapshot->current_revision().value)
-            throw RpcError{
-                -32001, std::format("Function type-use index is at revision {} but the project is at revision {}. "
-                                    "Retry after the current dependency-index update completes.",
-                                    page->indexed_revision, snapshot->current_revision().value)};
-        if (observed_type_use_coverage && *observed_type_use_coverage != page->coverage)
-            throw RpcError{-32001,
-                           "Function type-use index coverage changed during collection; retry the operation."};
-        observed_type_use_coverage = page->coverage;
-        grouping_span.attribute("recode.source.structure_methods.indexed_revision",
-                                static_cast<std::int64_t>(page->indexed_revision));
-        grouping_span.attribute("recode.source.structure_methods.project_revision",
-                                static_cast<std::int64_t>(snapshot->current_revision().value));
-        grouping_span.attribute("recode.source.structure_methods.index_coverage", coverage_name(page->coverage));
-        if (page->function_identities.size() > maximum_type_use_candidate_count - function_ids.size())
-            throw RpcError{-32001, "Structure-method collection exceeds its 10000 type-use candidate limit; "
-                                   "no ownership changes were made."};
-        function_ids.insert(function_ids.end(), page->function_identities.begin(), page->function_identities.end());
-        after_function_id = page->next_cursor;
-    } while (after_function_id.has_value());
+    auto captured_candidates = ProjectSourceMaterializationQueryProvider{snapshot, context_.project_state.facade}
+                                   .load_structure_method_candidates(type_id, maximum_type_use_candidate_count);
+    if (!captured_candidates)
+        throw RpcError{-32001, "Unable to capture bounded structure-method candidates: " +
+                                   captured_candidates.error().message};
+    observed_type_use_coverage = captured_candidates->coverage;
+    grouping_span.attribute("recode.source.structure_methods.indexed_revision",
+                            static_cast<std::int64_t>(captured_candidates->indexed_revision));
+    grouping_span.attribute("recode.source.structure_methods.project_revision",
+                            static_cast<std::int64_t>(ProjectSourceMaterializationQueryProvider{snapshot}.current_revision().value));
+    grouping_span.attribute("recode.source.structure_methods.index_coverage",
+                            coverage_name(captured_candidates->coverage));
     grouping_span.attribute("recode.source.structure_methods.type_use_candidate_count",
-                            static_cast<std::int64_t>(function_ids.size()));
+                            static_cast<std::int64_t>(captured_candidates->dependency_candidate_count));
 
-    std::unordered_set<std::string> unique_first_parameter_type_ids;
-    unique_first_parameter_type_ids.reserve(function_ids.size());
-    constexpr auto function_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
     mark_stage("load_candidate_signatures");
-    std::vector<core::FunctionSnapshot> candidate_functions;
-    candidate_functions.reserve(function_ids.size());
-    for (std::size_t offset{}; offset < function_ids.size(); offset += function_batch_size) {
-        const auto count = std::min(function_batch_size, function_ids.size() - offset);
-        const auto functions = snapshot->function_snapshots_by_identity(
-            std::span<const std::string>{function_ids}.subspan(offset, count));
-        if (!functions)
-            throw RpcError{-32001, "Unable to inspect indexed functions: " + functions.error().message};
-        candidate_functions.insert(candidate_functions.end(), functions->begin(), functions->end());
-        for (const auto& function : *functions)
-            if (function.signature && !function.signature->parameters.empty()) {
-                const auto& first_parameter_type = function.signature->parameters.front().type.value();
-                if (!first_parameter_type.empty())
-                    unique_first_parameter_type_ids.emplace(first_parameter_type);
-            }
-    }
-    std::vector<std::string> unique_type_id_batch;
-    unique_type_id_batch.reserve(unique_first_parameter_type_ids.size());
-    for (const auto& id : unique_first_parameter_type_ids)
-        unique_type_id_batch.push_back(id);
-    std::vector<core::DataTypeDescriptor> candidate_parameter_types;
-    candidate_parameter_types.reserve(unique_type_id_batch.size());
-    constexpr auto type_descriptor_batch_size = core::contracts::maximum_project_model_type_descriptor_lookup_count;
+    auto candidate_functions = std::move(captured_candidates->functions);
+    auto candidate_parameter_types = std::move(captured_candidates->first_parameter_types);
     mark_stage("resolve_pointer_parameter_types");
-    for (std::size_t offset{}; offset < unique_type_id_batch.size(); offset += type_descriptor_batch_size) {
-        const auto count = std::min(type_descriptor_batch_size, unique_type_id_batch.size() - offset);
-        const auto types = snapshot->data_types_by_identity_checked(
-            std::span<const std::string>{unique_type_id_batch}.subspan(offset, count));
-        if (!types)
-            throw RpcError{-32001, "Unable to inspect indexed first-parameter types: " + types.error().message};
-        candidate_parameter_types.insert(candidate_parameter_types.end(), types->begin(), types->end());
-    }
     const auto matching_candidate_indices = context_.materialization_service->select_structure_method_candidates(
         core::SourceMaterializationStructureMethodSelectionRequest{
             .structure_type_id = type_id,
@@ -357,22 +287,17 @@ namespace recode::runtime::rpc::service {
                             static_cast<std::int64_t>(matching_functions.size()));
     grouping_span.attribute("recode.source.structure_methods.skipped_function_count",
                             static_cast<std::int64_t>(skipped_function_count));
-    std::string explicit_header_path;
-    std::optional<std::string_view> validated_header_path;
-    if (requested_header_relative) {
-        explicit_header_path = requested_header_relative->generic_string();
-        validated_header_path = explicit_header_path;
+    if (!explicit_file_paths) {
+        const auto path_plan = context_.materialization_service->structure_method_file_paths(*selected_type);
+        if (!path_plan)
+            throw RpcError{-32602, "Unable to resolve structure-method source paths: " + path_plan.error().message};
+        explicit_file_paths = *path_plan;
     }
-    const auto selected_file_paths = context_.materialization_service->structure_method_file_paths(
-        *selected_type, validated_header_path);
-    if (!selected_file_paths)
-        throw RpcError{-32602, "Unable to resolve structure-method source paths: " +
-                                   selected_file_paths.error().message};
-    const auto& header_path = selected_file_paths->header_relative_path;
-    const auto& implementation_path = selected_file_paths->implementation_relative_path;
+    const auto& header_path = explicit_file_paths->header_relative_path;
+    const auto& implementation_path = explicit_file_paths->implementation_relative_path;
 
     mark_stage("resolve_destination_layouts");
-    const auto current_type_owner = snapshot->generated_source_file_for_member(
+    const auto current_type_owner = ProjectSourceMaterializationQueryProvider{snapshot}.generated_source_file_for_member(
         core::GeneratedSourceEntityKind::data_type, type_id, core::GeneratedSourceEntityRole::declaration);
     if (!current_type_owner)
         throw RpcError{-32001,
@@ -384,7 +309,7 @@ namespace recode::runtime::rpc::service {
 
     const auto load_or_create_target = [&](std::string_view relative_path, core::GeneratedSourceFileKind kind,
                                            bool* was_present) {
-        const auto existing = snapshot->generated_source_file_by_path(relative_path);
+        const auto existing = ProjectSourceMaterializationQueryProvider{snapshot}.generated_source_file_by_path(relative_path);
         if (!existing)
             throw RpcError{-32001, "Unable to resolve structure-method target file: " + existing.error().message};
         if (existing->has_value()) {
@@ -401,15 +326,10 @@ namespace recode::runtime::rpc::service {
                 throw RpcError{-32602, "A structure-method target contains an incompatible entity role."};
             return file;
         }
-        const auto absolute = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                              std::filesystem::path{relative_path};
-        std::error_code status_error;
-        const bool exists = std::filesystem::is_regular_file(absolute, status_error);
-        if (status_error == std::errc::no_such_file_or_directory)
-            status_error.clear();
-        if (status_error)
-            throw RpcError{-32001, "Unable to inspect structure-method target path: " + status_error.message()};
-        if (exists && !(kind == core::GeneratedSourceFileKind::header && relative_path == current_type_path))
+        const auto exists = generated_artifacts.regular_file_exists(relative_path);
+        if (!exists)
+            throw RpcError{-32001, "Unable to inspect structure-method target path: " + exists.error().message};
+        if (*exists && !(kind == core::GeneratedSourceFileKind::header && relative_path == current_type_path))
             throw RpcError{-32602, "The structure-method target path exists but is not a managed generated file."};
         core::GeneratedSourceFile file;
         file.id = "generated-source:" + std::string{relative_path};
@@ -469,13 +389,13 @@ namespace recode::runtime::rpc::service {
     snapshot = relocated_query ? relocated_query->pinned_snapshot() : nullptr;
     if (!snapshot)
         throw RpcError{-32001, "Unable to reload project records after moving the structure header."};
-    const auto relocated_header = snapshot->generated_source_file_by_path(header_path);
+    const auto relocated_header = ProjectSourceMaterializationQueryProvider{snapshot}.generated_source_file_by_path(header_path);
     if (!relocated_header || !relocated_header->has_value())
         throw RpcError{-32001, "The structure was not assigned to its shared generated header."};
     target_header = relocated_header->value();
     target_header.order_mode = core::GeneratedSourceOrderMode::automatic;
     target_header.group_by_namespace = true;
-    const auto relocated_implementation = snapshot->generated_source_file_by_path(implementation_path);
+    const auto relocated_implementation = ProjectSourceMaterializationQueryProvider{snapshot}.generated_source_file_by_path(implementation_path);
     if (!relocated_implementation)
         throw RpcError{-32001, "Unable to reload the structure-method implementation file."};
     if (relocated_implementation->has_value()) {
@@ -484,47 +404,17 @@ namespace recode::runtime::rpc::service {
         target_implementation.group_by_namespace = true;
     }
 
-    std::vector<core::SourceMaterializationGeneratedSourceMemberOwner> owners_by_member;
-    owners_by_member.reserve(selected_members.size());
-    std::set<std::string, std::less<>> old_file_ids;
-    constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
     mark_stage("resolve_member_owners");
-    for (std::size_t offset{}; offset < selected_members.size(); offset += owner_batch_size) {
-        const auto count = std::min(owner_batch_size, selected_members.size() - offset);
-        const auto owners = snapshot->generated_source_member_owners(
-            std::span<const core::GeneratedSourceFileMember>{selected_members}.subspan(offset, count));
-        if (!owners)
-            throw RpcError{-32001, "Unable to resolve current structure-method owners: " + owners.error().message};
-        for (const auto& owner : *owners) {
-            owners_by_member.push_back({owner.member, owner.file_id, owner.relative_path});
-            if (owner.file_id != target_header.id && owner.file_id != target_implementation.id)
-                old_file_ids.emplace(owner.file_id);
-        }
-    }
-
-    std::vector<std::string> old_file_id_batch;
-    old_file_id_batch.reserve(old_file_ids.size());
-    for (const auto& id : old_file_ids)
-        old_file_id_batch.push_back(id);
+    const auto ownership_capture = ProjectSourceMaterializationQueryProvider{snapshot}
+                                       .capture_structure_method_file_owners(selected_members, target_header.id,
+                                                                            target_implementation.id);
+    if (!ownership_capture)
+        throw RpcError{-32001, "Unable to capture current structure-method file owners: " +
+                                   ownership_capture.error().message};
     std::map<std::string, core::GeneratedSourceFile, std::less<>> old_files_by_id;
+    for (const auto& file : ownership_capture->existing_files)
+        old_files_by_id.emplace(file.id, file);
     mark_stage("load_affected_file_layouts");
-    for (std::size_t offset{}; offset < old_file_id_batch.size();
-         offset += core::contracts::maximum_generated_source_file_identity_batch_size) {
-        const auto count = std::min(core::contracts::maximum_generated_source_file_identity_batch_size,
-                                    old_file_id_batch.size() - offset);
-        const auto files = snapshot->generated_source_files_by_identity(
-            std::span<const std::string>{old_file_id_batch}.subspan(offset, count));
-        if (!files)
-            throw RpcError{-32001, "Unable to load current structure-method files: " + files.error().message};
-        for (const auto& file : *files)
-            old_files_by_id.emplace(file.id, file);
-    }
-    std::vector<core::GeneratedSourceFile> existing_file_layouts;
-    existing_file_layouts.reserve(old_files_by_id.size());
-    for (const auto& [id, file] : old_files_by_id) {
-        static_cast<void>(id);
-        existing_file_layouts.push_back(file);
-    }
     const auto ownership_plan = context_.materialization_service->plan_structure_method_files(
         core::SourceMaterializationStructureMethodFilePlanRequest{
             .structure_type_id = type_id,
@@ -532,8 +422,8 @@ namespace recode::runtime::rpc::service {
             .selected_function_count = matching_functions.size(),
             .target_header = target_header,
             .target_implementation = target_implementation,
-            .member_owners = owners_by_member,
-            .existing_files = existing_file_layouts,
+            .member_owners = ownership_capture->member_owners,
+            .existing_files = ownership_capture->existing_files,
             .current_type_header_path = current_type_path,
             .target_implementation_existed = target_implementation_existed,
         });
@@ -549,17 +439,17 @@ namespace recode::runtime::rpc::service {
     mark_stage("commit_file_ownership");
     publication_lock.lock();
     const auto current_query = context_.project_state.facade->query();
-    if (!current_query || current_query->current_revision().value != snapshot->current_revision().value)
+    if (!current_query || ProjectSourceMaterializationQueryProvider{current_query}.current_revision().value != ProjectSourceMaterializationQueryProvider{snapshot}.current_revision().value)
         throw RpcError{-32001, "The structure-method file layout changed during collection; retry the operation."};
     const auto committed = context_.project_state.facade->mutate_generated_source_files(
-        std::move(files_to_upsert), files_to_remove, snapshot->current_revision());
+        std::move(files_to_upsert), files_to_remove, ProjectSourceMaterializationQueryProvider{snapshot}.current_revision());
     if (!committed)
         throw RpcError{-32001, "Unable to assign the collected structure methods: " + committed.error().message};
 
     const auto updated_query = context_.project_state.facade->query();
     mark_stage("verify_committed_layouts");
-    const auto updated_header = updated_query->generated_source_file(target_header.id);
-    const auto updated_implementation = updated_query->generated_source_file(target_implementation.id);
+    const auto updated_header = ProjectSourceMaterializationQueryProvider{updated_query}.generated_source_file(target_header.id);
+    const auto updated_implementation = ProjectSourceMaterializationQueryProvider{updated_query}.generated_source_file(target_implementation.id);
     if (!updated_header || !updated_header->has_value() || !updated_implementation ||
         updated_implementation->has_value() != publish_implementation)
         throw RpcError{-32001, "The collected structure-method file assignments were not projected."};
@@ -591,10 +481,12 @@ namespace recode::runtime::rpc::service {
         append_unique(changes.changed_files, implementation_path);
         append_unique(changes.invalidated_files, implementation_path);
     } else if (target_implementation_existed) {
-        const auto stale_implementation_path =
-            std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / implementation_path;
         append_unique(changes.invalidated_files, implementation_path);
-        if (source::GeneratedSourceRepository::remove_generated_file(stale_implementation_path))
+        const auto removed = generated_artifacts.remove(implementation_path);
+        if (!removed)
+            throw RpcError{-32001, "Unable to remove the stale structure-method implementation: " +
+                                       removed.error().message};
+        if (*removed)
             append_unique(changes.removed_files, implementation_path);
     }
     for (const auto& [id, file] : old_files_by_id) {
@@ -610,9 +502,11 @@ namespace recode::runtime::rpc::service {
             std::ranges::find_if(old_files_by_id, [&](const auto& entry) { return entry.second.id == id; });
         if (retired == old_files_by_id.end())
             continue;
-        const auto old_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                              std::filesystem::path{retired->second.relative_path};
-        if (source::GeneratedSourceRepository::remove_generated_file(old_path)) {
+        const auto removed = generated_artifacts.remove(retired->second.relative_path);
+        if (!removed)
+            throw RpcError{-32001, "Unable to remove a stale structure-method source file: " +
+                                       removed.error().message};
+        if (*removed) {
             append_unique(changes.removed_files, retired->second.relative_path);
             append_unique(changes.invalidated_files, retired->second.relative_path);
         }

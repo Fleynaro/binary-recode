@@ -523,12 +523,24 @@ public:
                     declaration_headers.emplace(resolved.declaration_header_path);
                 if (!resolved.target_id.empty())
                     dependency_entities.emplace(resolved.target_kind, resolved.target_id);
+                // Narrow image-relative pointer encodings may be rendered as integral aliases (for example, PE
+                // BaseClassDescriptor_32), rather than native C++ pointer declarators. In that case preserve the
+                // encoded RVA as an integer so the generated definition remains valid C++. Keep the existing
+                // byte-storage behavior for actual pointer declarators, whose representation is not a native
+                // pointer on this target.
+                const auto spelling = type_name(type.id);
+                const bool is_pointer_declarator = spelling.find('*') != std::string::npos;
+                if (non_native_pointer_width && !is_pointer_declarator) {
+                    if (pointer_width == 1U || pointer_width == 2U || pointer_width == 4U ||
+                        pointer_width == 8U)
+                        return "static_cast<" + spelling + ">(" + unsigned_literal(*raw_value) + ")";
+                    return byte_storage_initializer(offset, pointer_width);
+                }
                 if (non_native_pointer_width)
                     return byte_storage_initializer(offset, pointer_width);
                 const auto expression = resolved.target_expression.starts_with("::")
                                             ? resolved.target_expression
                                             : "::" + resolved.target_expression;
-                const auto spelling = type_name(type.id);
                 std::string pointer_expression;
                 if (resolved.target_kind == core::GeneratedSourceEntityKind::function) {
                     const auto pointee = types_by_id.find(type.element_type);

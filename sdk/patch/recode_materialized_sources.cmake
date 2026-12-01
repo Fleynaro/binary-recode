@@ -269,11 +269,18 @@ foreach(asm_source IN LISTS RECODE_MATERIALIZED_ASM_CANDIDATES)
         recode_materialized_is_selected("${asm_relative_path}" FALSE asm_selected)
         if(asm_selected)
             list(APPEND RECODE_MATERIALIZED_ASM_SOURCES "${asm_source}")
+            # The Visual Studio MASM task does not create intermediate directories for ObjectFileName paths.
+            # CMake normally mirrors the source tree below $(IntDir), which makes every nested MASM source fail
+            # with A1000 when its output directory has not already been created. Keep assembly objects flat and
+            # deterministic; a full SHA-256 avoids collisions when many functions share the same filename.
+            string(SHA256 asm_object_hash "${asm_relative_path}")
+            set_source_files_properties("${asm_source}" PROPERTIES
+                VS_SETTINGS "ObjectFileName=$(IntDir)materialized-${asm_object_hash}.obj")
             string(REGEX REPLACE "\\.asm$" ".cpp" cpp_relative_path "${asm_relative_path}")
             set(cpp_sibling "${RECODE_MATERIALIZED_ROOT}/${cpp_relative_path}")
-            # The .asm and same-base .cpp are alternate definitions of one physical implementation file.
+            # Generated function MASM companions replace their same-base function implementations. Global MASM
+            # companions do not define storage; their same-base C++ files still own the generated global definitions.
             list(REMOVE_ITEM RECODE_MATERIALIZED_FUNCTION_SOURCES "${cpp_sibling}")
-            list(REMOVE_ITEM RECODE_MATERIALIZED_GLOBAL_DEFINITION_SOURCES "${cpp_sibling}")
         endif()
     endif()
 endforeach()
@@ -383,6 +390,11 @@ set(RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES "${RECODE_MATERIALIZED_ENTRY_SOURCE}
 if(RECODE_MATERIALIZED_ASM_ONLY)
     # The MASM fallback is already present in the manifest-selected ASM source list.
     set(RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES "")
+elseif("${RECODE_MATERIALIZED_ROOT}/asm/recode_materialized_entry.asm" IN_LIST RECODE_MATERIALIZED_ASM_SOURCES)
+    # A mixed C++/MASM manifest may deliberately select every assembly candidate. When it includes the MASM
+    # placeholder, use that fallback entry and do not inject a second C++ placeholder main.
+    set(RECODE_MATERIALIZED_EXTRA_ENTRY_SOURCES "")
+    message(STATUS "The selected MASM fallback entry supplies the placeholder main for the mixed target.")
 endif()
 
 # Header checks are optional and absent in MASM-only mode. Avoid creating an empty object library when the manifest

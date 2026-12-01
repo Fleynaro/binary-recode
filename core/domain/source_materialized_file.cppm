@@ -37,6 +37,10 @@ struct SourceMaterializedFile final {
     std::vector<SourceFileIdentity> included_source_files;
     /// Mappings emitted from the same content generation.
     std::vector<SourceMapEntry> source_map;
+    /// Function linker identities emitted from the same ABI/source generation, used by MASM companions.
+    std::vector<SourceMaterializationFunctionLinkage> function_linkages;
+    /// Global linker identities emitted from the same ABI/source generation, used by MASM companions.
+    std::vector<SourceMaterializationGlobalLinkage> global_linkages;
 };
 
 } // namespace recode::core

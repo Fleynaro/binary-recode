@@ -9,6 +9,8 @@ export module recode.runtime.tests.decompilation_index;
 import recode.core;
 import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.decompilation_index.index;
+import recode.runtime.source_materialization.file_publisher;
+import recode.runtime.source_materialization.providers;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.storage.sqlite_connection;
 import recode.observability.telemetry;
@@ -17,6 +19,7 @@ import std;
 namespace recode::runtime::tests {
 namespace decompilation_index = recode::runtime::decompilation_index;
 namespace queue = recode::runtime::task_queue;
+namespace source_materialization = recode::runtime::source_materialization;
 namespace telemetry = recode::observability::telemetry;
 
 /// Owns a unique temporary directory and removes its sidecar after index handles are closed.
@@ -47,6 +50,238 @@ public:
 
 private:
     /// Temporary path owned by this test helper.
+    std::filesystem::path path_;
+};
+
+template <typename T> [[nodiscard]] core::Result<T> unused_source_runtime_access() {
+    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                             "Unexpected source-materialization runtime access call"));
+}
+
+class GlobalArtifactRuntimeAccess final : public core::contracts::ISourceMaterializationRuntimeAccess {
+public:
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_project_revision() const override {
+        return unused_source_runtime_access<std::uint64_t>();
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map(const core::SourceFileIdentity&) const override {
+        return unused_source_runtime_access<std::optional<core::SourceMaterializationSourceMapSnapshot>>();
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapPage>>
+    source_file_source_map_page(const core::SourceFileIdentity&,
+                                std::span<const core::SourceMaterializationSourceMapEntity>,
+                                std::optional<std::uint64_t>, std::size_t) const override {
+        return unused_source_runtime_access<std::optional<core::SourceMaterializationSourceMapPage>>();
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_candidates(const core::SourceFileIdentity&, std::uint32_t,
+                                      std::uint32_t) const override {
+        return unused_source_runtime_access<std::optional<core::SourceMaterializationSourceMapSnapshot>>();
+    }
+    [[nodiscard]] core::Result<core::SourceMaterializationTypeRefreshContext>
+    source_data_type_refresh_context(std::string_view) const override {
+        return unused_source_runtime_access<core::SourceMaterializationTypeRefreshContext>();
+    }
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_file_function_linkages(const core::SourceFileIdentity&) const override {
+        return unused_source_runtime_access<std::vector<core::SourceMaterializationFunctionLinkage>>();
+    }
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_function_linkages(std::span<const std::string>) const override {
+        return unused_source_runtime_access<std::vector<core::SourceMaterializationFunctionLinkage>>();
+    }
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationGlobalLinkage>>
+    source_global_linkages(std::span<const std::string>) const override {
+        return unused_source_runtime_access<std::vector<core::SourceMaterializationGlobalLinkage>>();
+    }
+    [[nodiscard]] core::Result<core::SourceMaterializationDependentFunctionPage>
+    source_dependent_functions(const core::SourceEntityDependency& dependency, std::string_view after_identity,
+                               std::uint32_t limit) const override {
+        ++dependency_page_reads;
+        EXPECT_EQ(dependency.entity_kind, core::SourceDependencyEntityKind::global_symbol);
+        EXPECT_EQ(dependency.entity_id, requested_global_id);
+        std::size_t offset{};
+        if (!after_identity.empty()) {
+            const auto previous = std::ranges::find(owner_function_ids, after_identity);
+            if (previous == owner_function_ids.end())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Test owner cursor was not found"));
+            offset = static_cast<std::size_t>(std::distance(owner_function_ids.begin(), previous)) + 1U;
+        }
+        const auto count = std::min<std::size_t>(limit, owner_function_ids.size() - offset);
+        std::vector<std::string> selected(owner_function_ids.begin() + static_cast<std::ptrdiff_t>(offset),
+                                          owner_function_ids.begin() + static_cast<std::ptrdiff_t>(offset + count));
+        const auto has_more = offset + count < owner_function_ids.size();
+        return core::SourceMaterializationDependentFunctionPage{
+            std::move(selected), has_more ? std::optional<std::string>{owner_function_ids[offset + count - 1U]}
+                                          : std::nullopt,
+            7U, core::SourceDependencyCoverage::complete};
+    }
+    [[nodiscard]] core::Result<std::optional<std::string>>
+    source_durable_artifact_json(std::string_view function_identity) const override {
+        ++durable_artifact_reads;
+        EXPECT_TRUE(std::ranges::find(owner_function_ids, function_identity) != owner_function_ids.end());
+        return std::optional<std::string>{artifact_json};
+    }
+    [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address, std::size_t) const override {
+        return unused_source_runtime_access<core::Bytes>();
+    }
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode_instruction(const core::contracts::DecodeRequest&) const override {
+        return unused_source_runtime_access<core::DecodedInstruction>();
+    }
+
+    std::string requested_global_id{"global.ram.0x1234"};
+    std::vector<std::string> owner_function_ids{"function.owner"};
+    std::string artifact_json;
+    mutable std::size_t dependency_page_reads{};
+    mutable std::size_t durable_artifact_reads{};
+};
+
+TEST(SourceMaterializationRuntimeProvider, RecoversTypedGlobalsFromDurableArtifacts) {
+    auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
+    runtime->artifact_json =
+        R"({"rpcArtifact":{"globals":[{"id":"global.ram.0x1234","name":"g_state","typeId":"type.u32","space":"ram","address":"4660","size":4,"namespaceName":"game::state"}]}})";
+    source_materialization::ProjectSourceMaterializationQueryProvider provider{
+        std::shared_ptr<const core::contracts::IProjectQuery>{}, runtime};
+    const std::array<std::string, 1U> requested{"global.ram.0x1234"};
+
+    const auto recovered = provider.recover_global_symbols_from_durable_artifacts(requested);
+
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(recovered->size(), 1U);
+    const auto& symbol = recovered->at("global.ram.0x1234");
+    EXPECT_EQ(symbol.name, "g_state");
+    EXPECT_EQ(symbol.type_id, "type.u32");
+    EXPECT_EQ(symbol.address, 4660U);
+    EXPECT_EQ(symbol.size, 4U);
+    EXPECT_EQ(symbol.namespace_name, "game::state");
+    EXPECT_EQ(runtime->dependency_page_reads, 1U);
+    EXPECT_EQ(runtime->durable_artifact_reads, 1U);
+}
+
+TEST(SourceMaterializationRuntimeProvider, StopsDurableGlobalRecoveryAtItsArtifactReadBudget) {
+    auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
+    runtime->owner_function_ids.clear();
+    for (std::size_t index{}; index < 40U; ++index)
+        runtime->owner_function_ids.push_back(std::format("function.{:03}", index));
+    runtime->artifact_json = R"({"rpcArtifact":{"globals":[]}})";
+    source_materialization::ProjectSourceMaterializationQueryProvider provider{
+        std::shared_ptr<const core::contracts::IProjectQuery>{}, runtime};
+    const std::array<std::string, 1U> requested{"global.ram.0x1234"};
+
+    const auto recovered = provider.recover_global_symbols_from_durable_artifacts(requested);
+
+    ASSERT_TRUE(recovered);
+    EXPECT_TRUE(recovered->empty());
+    EXPECT_EQ(runtime->dependency_page_reads, 2U);
+    EXPECT_EQ(runtime->durable_artifact_reads, 32U);
+}
+
+TEST(SourceMaterializationRuntimeProvider, RejectsMalformedDurableArtifactJson) {
+    auto runtime = std::make_shared<GlobalArtifactRuntimeAccess>();
+    runtime->artifact_json = "{not-json";
+    source_materialization::ProjectSourceMaterializationQueryProvider provider{
+        std::shared_ptr<const core::contracts::IProjectQuery>{}, runtime};
+    const std::array<std::string, 1U> requested{"global.ram.0x1234"};
+
+    const auto recovered = provider.recover_global_symbols_from_durable_artifacts(requested);
+
+    EXPECT_FALSE(recovered);
+    EXPECT_EQ(runtime->durable_artifact_reads, 1U);
+}
+
+TEST(RuntimeSourceMaterializationProvider, PublishesBytesAndSourceMapInOneFencedGeneration) {
+    ScopedDependencyIndexDirectory directory{"indexed-source-publication"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:indexed-source-publication");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    source_materialization::ProjectSourceMaterializationFileIndexProvider provider{*opened};
+
+    core::SourceMaterializedFile file;
+    file.file_id = "generated:test-header";
+    file.source_identity = {file.file_id};
+    file.relative_path = "functions/test.h";
+    file.file_kind = core::GeneratedSourceFileKind::header;
+    file.generation = 1U;
+    file.project_revision = 1U;
+    file.content = "struct Test { int value; };\n";
+    file.content_digest = "sha256:" + core::sha256_digest_hex(file.content);
+    file.source_map.push_back(core::SourceMapEntry{
+        .file_id = file.file_id,
+        .relative_path = file.relative_path,
+        .entity_id = "function:test",
+        .entity_kind = core::SourceMaterializationEntityKind::function,
+        .role = core::SourceMaterializationRangeRole::declaration,
+        .name = "Test",
+        .start_line = 0U,
+        .start_column = 7U,
+        .end_line = 0U,
+        .end_column = 11U,
+        .file_generation = file.generation,
+    });
+    const auto output_root = directory.path() / "generated";
+
+    const auto first = provider.publish_materialized_file(file, output_root);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    EXPECT_EQ(first->generation, 1U);
+    EXPECT_TRUE(first->bytes_changed);
+    EXPECT_FALSE(first->superseded);
+    EXPECT_TRUE(std::filesystem::is_regular_file(output_root / file.relative_path));
+
+    file.content = "struct Test { int updated; };\n";
+    file.content_digest = "sha256:" + core::sha256_digest_hex(file.content);
+    file.project_revision = 2U;
+    const auto second = provider.publish_materialized_file(file, output_root);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    EXPECT_EQ(second->generation, 2U)
+        << "The runtime must fence a repeated request generation without copying and rewriting every map entry";
+    ASSERT_TRUE(second->previous_relative_path.has_value());
+    EXPECT_EQ(*second->previous_relative_path, file.relative_path);
+
+    const auto snapshot = (*opened)->source_file_source_map(file.source_identity);
+    ASSERT_TRUE(snapshot) << (snapshot ? "" : snapshot.error().message);
+    ASSERT_TRUE(snapshot->has_value());
+    EXPECT_EQ(snapshot->value().file_generation, 2U);
+    ASSERT_EQ(snapshot->value().entries.size(), 1U);
+    EXPECT_EQ(snapshot->value().entries.front().file_generation, 2U);
+
+    auto stale = file;
+    stale.project_revision = 1U;
+    stale.content = "struct Test { int stale; };\n";
+    stale.content_digest = "sha256:" + core::sha256_digest_hex(stale.content);
+    const auto rejected = provider.publish_materialized_file(stale, output_root);
+    ASSERT_TRUE(rejected) << (rejected ? "" : rejected.error().message);
+    EXPECT_TRUE(rejected->superseded);
+    EXPECT_FALSE(rejected->bytes_changed);
+}
+
+/// Owns a private generated-file fixture and restores read-only files before removing it on Windows.
+class ScopedGeneratedFileDirectory final {
+public:
+    explicit ScopedGeneratedFileDirectory(std::string_view label)
+        : path_(std::filesystem::temp_directory_path() /
+                ("recode-generated-file-" + std::string{label} + "-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(path_);
+    }
+
+    ~ScopedGeneratedFileDirectory() {
+        std::error_code error;
+        if (std::filesystem::exists(path_, error))
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(path_, error)) {
+                if (error)
+                    break;
+                if (entry.is_regular_file(error))
+                    static_cast<void>(source_materialization::GeneratedSourceFilePublisher::set_writable(
+                        entry.path()));
+            }
+        std::filesystem::remove_all(path_, error);
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
     std::filesystem::path path_;
 };
 
@@ -165,6 +400,82 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     const auto invalidated = (*index)->get_artifact("function:consumer", "input:5");
     ASSERT_TRUE(invalidated) << (invalidated ? "" : invalidated.error().message);
     EXPECT_FALSE(invalidated->has_value());
+}
+
+TEST(RuntimeDependencyIndex, FunctionSourceMapPagesUseIndexedRowsAndFenceArtifactGenerations) {
+    ScopedDependencyIndexDirectory directory{"function-source-map-pages"};
+    const auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:function-source-map-pages");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    auto [artifact, dependencies] = make_nested_generation(1U);
+    const auto published = (*index)->publish(std::move(artifact), std::move(dependencies));
+    ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    const std::string first_presentation =
+        R"json({"instructionMappings":[{"map":"instruction-0"},{"map":"instruction-1"}],"instructionCoverageMappings":[{"map":"coverage-0"}],"highPcodeSourceNodes":[{"map":"pcode-0"}]})json";
+    const auto cached = (*index)->cache_presentation_artifact("function:consumer", "input:5", first_presentation);
+    ASSERT_TRUE(cached) << (cached ? "" : cached.error().message);
+
+    const auto first = (*index)->source_function_map_page(
+        "function:consumer", core::SourceMaterializationFunctionMapKind::instruction, std::nullopt, 1U);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(first->has_value());
+    ASSERT_EQ(first->value().entries_json.size(), 1U);
+    EXPECT_EQ(first->value().input_fingerprint, "input:5");
+    EXPECT_EQ(first->value().total_entries, 2U);
+    ASSERT_TRUE(first->value().next_cursor.has_value());
+    EXPECT_EQ(first->value().next_cursor.value(), 0U);
+    EXPECT_NE(first->value().entries_json.front().find("instruction-0"), std::string::npos);
+
+    const auto second = (*index)->source_function_map_page(
+        "function:consumer", core::SourceMaterializationFunctionMapKind::instruction,
+        first->value().next_cursor, 1U);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_TRUE(second->has_value());
+    ASSERT_EQ(second->value().entries_json.size(), 1U);
+    EXPECT_FALSE(second->value().next_cursor.has_value());
+    EXPECT_NE(second->value().entries_json.front().find("instruction-1"), std::string::npos);
+
+    const auto coverage = (*index)->source_function_map_page(
+        "function:consumer", core::SourceMaterializationFunctionMapKind::instruction_coverage, std::nullopt, 1U);
+    ASSERT_TRUE(coverage) << (coverage ? "" : coverage.error().message);
+    ASSERT_TRUE(coverage->has_value());
+    ASSERT_EQ(coverage->value().entries_json.size(), 1U);
+    EXPECT_NE(coverage->value().entries_json.front().find("coverage-0"), std::string::npos);
+    const auto high_pcode = (*index)->source_function_map_page(
+        "function:consumer", core::SourceMaterializationFunctionMapKind::high_pcode, std::nullopt, 1U);
+    ASSERT_TRUE(high_pcode) << (high_pcode ? "" : high_pcode.error().message);
+    ASSERT_TRUE(high_pcode->has_value());
+    ASSERT_EQ(high_pcode->value().entries_json.size(), 1U);
+    EXPECT_NE(high_pcode->value().entries_json.front().find("pcode-0"), std::string::npos);
+
+    auto raw_connection = recode::runtime::storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(raw_connection) << (raw_connection ? "" : raw_connection.error().message);
+    const auto plan = (*raw_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entry_ordinal,payload_json FROM function_artifact_source_map_entries "
+        "WHERE function_identity='function:consumer' AND map_kind=0 AND entry_ordinal>-1 "
+        "ORDER BY entry_ordinal ASC LIMIT 257;");
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().message);
+    ASSERT_FALSE(plan->empty());
+    EXPECT_NE(plan->front().back().find("SEARCH function_artifact_source_map_entries"), std::string::npos);
+    EXPECT_EQ(plan->front().back().find("SCAN function_artifact_source_map_entries"), std::string::npos);
+
+    auto [next_artifact, next_dependencies] = make_nested_generation(2U, "field:next", "input:6", 6U);
+    const auto next_published = (*index)->publish(std::move(next_artifact), std::move(next_dependencies));
+    ASSERT_TRUE(next_published) << (next_published ? "" : next_published.error().message);
+    const std::string next_presentation = R"json({"instructionMappings":[{"map":"instruction-new"}]})json";
+    const auto next_cached = (*index)->cache_presentation_artifact(
+        "function:consumer", "input:6", next_presentation);
+    ASSERT_TRUE(next_cached) << (next_cached ? "" : next_cached.error().message);
+    const auto next_page = (*index)->source_function_map_page(
+        "function:consumer", core::SourceMaterializationFunctionMapKind::instruction, std::nullopt, 1U);
+    ASSERT_TRUE(next_page) << (next_page ? "" : next_page.error().message);
+    ASSERT_TRUE(next_page->has_value());
+    EXPECT_EQ(next_page->value().input_fingerprint, "input:6");
+    ASSERT_EQ(next_page->value().entries_json.size(), 1U);
+    EXPECT_NE(next_page->value().entries_json.front().find("instruction-new"), std::string::npos);
 }
 
 /// Keeps a completed ABI visible to a caller while forcing a new run on the same revision, without allowing
@@ -629,6 +940,8 @@ TEST(RuntimeDependencyIndex, BackfillDenominatorTracksFunctionRowsAfterEnumerati
     const std::array<std::pair<std::string, std::string>, 1> initial_page{{{"function:consumer", "input:5"}}};
     const auto staged = (*index)->stage_backfill_functions("worker:denominator", initial_page);
     ASSERT_TRUE(staged) << (staged ? "" : staged.error().message);
+    auto [initial_artifact, initial_dependencies] = make_nested_generation(1U);
+    ASSERT_TRUE((*index)->publish(std::move(initial_artifact), std::move(initial_dependencies)));
     ASSERT_TRUE((*index)->advance_backfill("worker:denominator", 200U, "function:consumer", true, 1U));
     ASSERT_TRUE((*index)->reconcile_coverage(5U));
 
@@ -638,20 +951,43 @@ TEST(RuntimeDependencyIndex, BackfillDenominatorTracksFunctionRowsAfterEnumerati
     ASSERT_TRUE(after_insert) << (after_insert ? "" : after_insert.error().message);
     ASSERT_TRUE(after_insert->has_value());
     EXPECT_EQ(after_insert->value().total_functions, 2U);
-    ASSERT_TRUE((*index)->reconcile_coverage(5U));
     const auto expanded_coverage = (*index)->coverage();
     ASSERT_TRUE(expanded_coverage) << (expanded_coverage ? "" : expanded_coverage.error().message);
     EXPECT_EQ(expanded_coverage->total_functions, 2U);
+    EXPECT_EQ(expanded_coverage->complete_functions, 1U);
+    EXPECT_EQ(expanded_coverage->artifact_ready_functions, 1U);
+
+    auto [late_artifact, late_dependencies] = make_nested_generation(2U, "field:late", "input:late", 5U);
+    late_artifact.function_identity = "function:late";
+    late_dependencies.function_identity = "function:late";
+    ASSERT_TRUE((*index)->publish(std::move(late_artifact), std::move(late_dependencies)));
+    const auto published_coverage = (*index)->coverage();
+    ASSERT_TRUE(published_coverage) << (published_coverage ? "" : published_coverage.error().message);
+    EXPECT_EQ(published_coverage->total_functions, 2U);
+    EXPECT_EQ(published_coverage->complete_functions, 2U);
+    EXPECT_EQ(published_coverage->artifact_ready_functions, 2U);
 
     ASSERT_TRUE((*index)->mark_function_removed("function:late"));
     const auto after_remove = (*index)->backfill_progress();
     ASSERT_TRUE(after_remove) << (after_remove ? "" : after_remove.error().message);
     ASSERT_TRUE(after_remove->has_value());
     EXPECT_EQ(after_remove->value().total_functions, 1U);
-    ASSERT_TRUE((*index)->reconcile_coverage(5U));
     const auto contracted_coverage = (*index)->coverage();
     ASSERT_TRUE(contracted_coverage) << (contracted_coverage ? "" : contracted_coverage.error().message);
     EXPECT_EQ(contracted_coverage->total_functions, 1U);
+    EXPECT_EQ(contracted_coverage->complete_functions, 1U);
+    EXPECT_EQ(contracted_coverage->artifact_ready_functions, 1U);
+
+    ASSERT_TRUE((*index)->mark_function_removed("function:consumer"));
+    const auto empty_progress = (*index)->backfill_progress();
+    ASSERT_TRUE(empty_progress) << (empty_progress ? "" : empty_progress.error().message);
+    ASSERT_TRUE(empty_progress->has_value());
+    EXPECT_EQ(empty_progress->value().total_functions, 0U);
+    const auto empty_coverage = (*index)->coverage();
+    ASSERT_TRUE(empty_coverage) << (empty_coverage ? "" : empty_coverage.error().message);
+    EXPECT_EQ(empty_coverage->total_functions, 0U);
+    EXPECT_EQ(empty_coverage->complete_functions, 0U);
+    EXPECT_EQ(empty_coverage->artifact_ready_functions, 0U);
 }
 
 TEST(RuntimeDependencyIndex, NonFunctionRevisionKeepsCompleteBackfillCurrent) {
@@ -957,6 +1293,521 @@ TEST(RuntimeDependencyIndex, NamespacePathFindsDependentFunctionsAndPhysicalSour
 
 
 /// Measures indexed lookup and bounded task fan-out with 200,000 synthetic functions and a 1% impact set.
+TEST(RuntimeDependencyIndex, SourceMapLineOwnersUseOneBoundedIndexedRead) {
+    ScopedDependencyIndexDirectory directory{"source-map-line-owners"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-map-line-owners");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+
+    core::SourceMaterializedFile file;
+    file.file_id = "generated-source:functions/owners.cpp";
+    file.source_identity = {file.file_id};
+    file.relative_path = "functions/owners.cpp";
+    file.file_kind = core::GeneratedSourceFileKind::implementation;
+    file.generation = 2U;
+    file.project_revision = 8U;
+    file.content_digest = "sha256:source-map-line-owners";
+    const auto append = [&](std::string id, core::SourceMaterializationRangeRole role, std::uint32_t first,
+                            std::uint32_t end) {
+        core::SourceMapEntry entry;
+        entry.file_id = file.file_id;
+        entry.relative_path = file.relative_path;
+        entry.entity_id = std::move(id);
+        entry.entity_kind = core::SourceMaterializationEntityKind::function;
+        entry.role = role;
+        entry.start_line = first;
+        entry.end_line = end;
+        entry.file_generation = file.generation;
+        file.source_map.push_back(std::move(entry));
+    };
+    append("function:alpha", core::SourceMaterializationRangeRole::declaration, 2U, 3U);
+    append("function:alpha", core::SourceMaterializationRangeRole::definition, 10U, 20U);
+    append("function:beta", core::SourceMaterializationRangeRole::definition, 20U, 30U);
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(file));
+
+    auto query_connection = storage::SqliteConnection::open_readonly(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
+    const auto query_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH requested_lines(line) AS (VALUES (?),(?)),matching_entries(entry_ordinal,payload) AS ("
+        "SELECT DISTINCT o.entry_ordinal,substr(CAST(m.payload AS BLOB),o.payload_offset+1,o.payload_length) "
+        "FROM requested_lines AS r CROSS JOIN source_file_map_entry_offsets AS o "
+        "INDEXED BY source_file_map_line_owner_by_start CROSS JOIN source_file_maps AS m "
+        "WHERE m.project_id=o.project_id AND m.source_id=o.source_id AND m.generation=o.generation "
+        "AND o.project_id=? AND o.source_id=? AND o.generation=? AND o.entity_kind=0 AND o.range_role=1 "
+        "AND o.start_line=(SELECT p.start_line FROM source_file_map_entry_offsets AS p "
+        "INDEXED BY source_file_map_line_owner_by_start WHERE p.project_id=o.project_id "
+        "AND p.source_id=o.source_id AND p.generation=o.generation AND p.entity_kind=0 AND p.range_role=1 "
+        "AND p.start_line<=r.line ORDER BY p.start_line DESC,p.entry_ordinal DESC LIMIT 1) AND o.end_line>r.line) "
+        "SELECT payload FROM matching_entries ORDER BY entry_ordinal LIMIT ?;",
+        std::array<std::string, 6>{"11", "21", "project:source-map-line-owners", file.source_identity.id, "2", "17"});
+    ASSERT_TRUE(query_plan) << (query_plan ? "" : query_plan.error().message);
+    std::string plan_text;
+    for (const auto& row : *query_plan)
+        if (row.size() == 4U)
+            plan_text += row[3] + "\n";
+    EXPECT_NE(plan_text.find("SEARCH o USING INDEX source_file_map_line_owner_by_start"), std::string::npos)
+        << plan_text;
+    EXPECT_NE(plan_text.find("SEARCH p USING COVERING INDEX source_file_map_line_owner_by_start"),
+              std::string::npos)
+        << plan_text;
+    EXPECT_EQ(plan_text.find("SCAN o "), std::string::npos) << plan_text;
+
+    const std::array selected_lines{11U, 21U, 25U};
+    const auto selected = (*opened)->source_file_source_map_entries_for_lines(file.source_identity,
+                                                                               selected_lines, 16U);
+    ASSERT_TRUE(selected) << (selected ? "" : selected.error().message);
+    ASSERT_TRUE(selected->has_value());
+    ASSERT_EQ(selected->value().entries.size(), 2U);
+    EXPECT_EQ(selected->value().entries[0].entity_id, "function:alpha");
+    EXPECT_EQ(selected->value().entries[0].role, core::SourceMaterializationRangeRole::definition);
+    EXPECT_EQ(selected->value().entries[1].entity_id, "function:beta");
+    EXPECT_EQ(selected->value().file_generation, 2U);
+
+    const std::array end_boundary{30U};
+    const auto after_end = (*opened)->source_file_source_map_entries_for_lines(file.source_identity, end_boundary, 16U);
+    ASSERT_TRUE(after_end) << (after_end ? "" : after_end.error().message);
+    ASSERT_TRUE(after_end->has_value());
+    EXPECT_TRUE(after_end->value().entries.empty());
+
+    const std::array unsorted_lines{21U, 11U};
+    const auto rejected = (*opened)->source_file_source_map_entries_for_lines(file.source_identity, unsorted_lines, 16U);
+    EXPECT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(RuntimeDependencyIndex, SourceFunctionLinkagesArePublishedAndQueriedByBoundedIdentityBatch) {
+    ScopedDependencyIndexDirectory directory{"source-function-linkages"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-function-linkages");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+
+    core::SourceMaterializedFile source_file;
+    source_file.file_id = "layout:engine-api";
+    source_file.source_identity = {"layout:engine-api"};
+    source_file.relative_path = "engine/api.cpp";
+    source_file.file_kind = core::GeneratedSourceFileKind::implementation;
+    source_file.generation = 1U;
+    source_file.project_revision = 3U;
+    source_file.content_digest = "sha256:generation-1";
+    source_file.function_linkages = {
+        {"function:engine::first", "engine::first", "?first@engine@@YAHH@Z", false, {}},
+        {"function:engine::c_api", "engine::c_api", "c_api", true, {}},
+    };
+    source_file.global_linkages = {
+        {"global:engine::state", "engine::state", "?state@engine@@3HA", {}},
+    };
+    core::SourceMapEntry source_map_entry;
+    source_map_entry.file_id = source_file.file_id;
+    source_map_entry.relative_path = source_file.relative_path;
+    source_map_entry.entity_id = "type:engine::State";
+    source_map_entry.entity_kind = core::SourceMaterializationEntityKind::data_type;
+    source_map_entry.role = core::SourceMaterializationRangeRole::declaration;
+    source_map_entry.owner_id = "type:engine::State";
+    source_map_entry.referenced_type_id = "type:uint4";
+    source_map_entry.edit_target = "name";
+    source_map_entry.comment_value = std::string(5'000U, 'm');
+    source_map_entry.name = "State";
+    source_map_entry.namespace_path = "engine";
+    source_map_entry.namespace_id = core::NamespaceId{"namespace:engine"};
+    source_map_entry.numeric_value = -9;
+    source_map_entry.start_line = 4U;
+    source_map_entry.start_column = 2U;
+    source_map_entry.end_line = 4U;
+    source_map_entry.end_column = 7U;
+    source_map_entry.address_space = "ram";
+    source_map_entry.address_offset = 0x140001000U;
+    source_file.source_map.push_back(std::move(source_map_entry));
+    // Publication preparation may advance the committed generation beyond the render request. Every indexed
+    // metadata family, including link identities, must still join against the exact committed file state.
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(source_file, 7U));
+
+    const auto persisted_map = (*opened)->source_file_source_map(source_file.source_identity);
+    ASSERT_TRUE(persisted_map) << (persisted_map ? "" : persisted_map.error().message);
+    ASSERT_TRUE(persisted_map->has_value());
+    ASSERT_EQ(persisted_map->value().entries.size(), 1U);
+    EXPECT_EQ(persisted_map->value().relative_path, source_file.relative_path);
+    EXPECT_EQ(persisted_map->value().file_generation, 7U);
+    EXPECT_EQ(persisted_map->value().project_revision, 3U);
+    EXPECT_EQ(persisted_map->value().content_digest, "sha256:generation-1");
+    EXPECT_EQ(persisted_map->value().entries.front().file_id, source_file.file_id);
+    EXPECT_EQ(persisted_map->value().entries.front().relative_path, source_file.relative_path);
+    EXPECT_EQ(persisted_map->value().entries.front().entity_id, "type:engine::State");
+    EXPECT_EQ(persisted_map->value().entries.front().comment_value, std::string(5'000U, 'm'));
+    EXPECT_EQ(persisted_map->value().entries.front().namespace_id.value(), "namespace:engine");
+    EXPECT_EQ(persisted_map->value().entries.front().numeric_value, -9);
+    EXPECT_EQ(persisted_map->value().entries.front().address_offset, 0x140001000U);
+    const auto cursor_candidates = (*opened)->source_file_source_map_candidates(source_file.source_identity, 4U, 3U);
+    ASSERT_TRUE(cursor_candidates) << (cursor_candidates ? "" : cursor_candidates.error().message);
+    ASSERT_TRUE(cursor_candidates->has_value());
+    ASSERT_EQ(cursor_candidates->value().entries.size(), 1U);
+    EXPECT_EQ(cursor_candidates->value().entries.front().entity_id, "type:engine::State");
+    const auto cursor_end = (*opened)->source_file_source_map_candidates(source_file.source_identity, 4U, 7U);
+    ASSERT_TRUE(cursor_end) << (cursor_end ? "" : cursor_end.error().message);
+    ASSERT_TRUE(cursor_end->has_value());
+    EXPECT_TRUE(cursor_end->value().entries.empty());
+
+    const auto by_file = (*opened)->source_file_function_linkages(source_file.source_identity);
+    ASSERT_TRUE(by_file) << (by_file ? "" : by_file.error().message);
+    ASSERT_EQ(by_file->size(), 2U);
+    EXPECT_EQ((*by_file)[0].function_id, "function:engine::c_api");
+    EXPECT_EQ((*by_file)[0].link_name, "c_api");
+    EXPECT_TRUE((*by_file)[0].c_linkage);
+    EXPECT_EQ((*by_file)[1].link_name, "?first@engine@@YAHH@Z");
+    EXPECT_FALSE((*by_file)[1].c_linkage);
+
+    const std::array requested{std::string{"function:engine::c_api"},
+                               std::string{"function:engine::first"},
+                               std::string{"function:missing"}};
+    const auto batch = (*opened)->source_function_linkages(requested);
+    ASSERT_TRUE(batch) << (batch ? "" : batch.error().message);
+    ASSERT_EQ(batch->size(), 2U);
+    EXPECT_EQ((*batch)[0].function_id, requested[0]);
+    EXPECT_EQ((*batch)[1].function_id, requested[1]);
+
+    const std::array unsorted{std::string{"function:z"}, std::string{"function:a"}};
+    const auto rejected = (*opened)->source_function_linkages(unsorted);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::invalid_argument);
+
+    source_file.generation = 2U;
+    source_file.project_revision = 4U;
+    source_file.content_digest = "sha256:generation-2";
+    source_file.source_map.front().file_generation = 2U;
+    source_file.source_map.front().start_line = 8U;
+    source_file.source_map.front().end_line = 8U;
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(source_file, 9U));
+    const auto current_map = (*opened)->source_file_source_map(source_file.source_identity);
+    ASSERT_TRUE(current_map) << (current_map ? "" : current_map.error().message);
+    ASSERT_TRUE(current_map->has_value());
+    EXPECT_EQ(current_map->value().file_generation, 9U);
+    EXPECT_EQ(current_map->value().project_revision, 4U);
+    EXPECT_EQ(current_map->value().content_digest, "sha256:generation-2");
+    EXPECT_EQ(current_map->value().entries.front().start_line, 8U);
+    const auto current_cursor = (*opened)->source_file_source_map_candidates(source_file.source_identity, 8U, 3U);
+    ASSERT_TRUE(current_cursor) << (current_cursor ? "" : current_cursor.error().message);
+    ASSERT_TRUE(current_cursor->has_value());
+    ASSERT_EQ(current_cursor->value().entries.size(), 1U);
+    EXPECT_EQ(current_cursor->value().file_generation, 9U);
+    EXPECT_EQ(current_cursor->value().entries.front().start_line, 8U);
+    const auto current = (*opened)->source_file_function_linkages(source_file.source_identity);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    ASSERT_EQ(current->size(), 2U);
+    EXPECT_EQ((*current)[1].link_name, "?first@engine@@YAHH@Z");
+
+    const auto global_by_file = (*opened)->source_file_global_linkages(source_file.source_identity);
+    ASSERT_TRUE(global_by_file) << (global_by_file ? "" : global_by_file.error().message);
+    ASSERT_EQ(global_by_file->size(), 1U);
+    EXPECT_EQ((*global_by_file)[0].qualified_name, "engine::state");
+    EXPECT_EQ((*global_by_file)[0].link_name, "?state@engine@@3HA");
+    const std::array global_ids{std::string{"global:engine::state"}, std::string{"global:missing"}};
+    const auto global_batch = (*opened)->source_global_linkages(global_ids);
+    ASSERT_TRUE(global_batch) << (global_batch ? "" : global_batch.error().message);
+    ASSERT_EQ(global_batch->size(), 1U);
+    EXPECT_EQ((*global_batch)[0].global_id, global_ids[0]);
+
+    auto query_connection = storage::SqliteConnection::open_readonly(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
+    const std::array<std::string, 4> function_plan_parameters{
+        requested[0], requested[1], requested[2], "project:source-function-linkages"};
+    const auto function_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH requested(function_id) AS (VALUES (?),(?),(?)) "
+        "SELECT l.function_id,l.qualified_name,l.link_name,l.c_linkage,l.diagnostic "
+        "FROM requested AS r JOIN source_file_function_linkages AS l ON l.function_id=r.function_id "
+        "JOIN source_file_state AS s ON s.project_id=l.project_id AND s.source_id=l.source_id "
+        "AND s.generation=l.generation WHERE l.project_id=? AND s.publication_state='current' "
+        "ORDER BY l.function_id,l.source_id LIMIT 501;",
+        function_plan_parameters);
+    ASSERT_TRUE(function_plan) << (function_plan ? "" : function_plan.error().message);
+    std::string function_plan_text;
+    for (const auto& row : *function_plan)
+        for (const auto& cell : row)
+            function_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(function_plan_text.find("source_file_function_linkages_by_function"), std::string::npos);
+    EXPECT_EQ(function_plan_text.find("SCAN source_file_function_linkages"), std::string::npos);
+
+    const std::array<std::string, 5> source_map_plan_parameters{
+        "project:source-function-linkages", source_file.source_identity.id, "2", "8", "8"};
+    const auto source_map_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entry_ordinal FROM source_file_map_entry_offsets "
+        "INDEXED BY source_file_map_cursor_by_start WHERE project_id=? AND source_id=? AND generation=? "
+        "AND start_line<=? AND end_line>=?;",
+        source_map_plan_parameters);
+    ASSERT_TRUE(source_map_plan) << (source_map_plan ? "" : source_map_plan.error().message);
+    std::string source_map_plan_text;
+    for (const auto& row : *source_map_plan)
+        for (const auto& cell : row)
+            source_map_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(source_map_plan_text.find("source_file_map_cursor_by_start"), std::string::npos);
+    EXPECT_EQ(source_map_plan_text.find("SCAN source_file_map_entry_offsets"), std::string::npos);
+
+    const std::array<std::string, 3> global_plan_parameters{
+        global_ids[0], global_ids[1], "project:source-function-linkages"};
+    const auto global_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH requested(global_id) AS (VALUES (?),(?)) "
+        "SELECT l.global_id,l.qualified_name,l.link_name,l.diagnostic "
+        "FROM requested AS r JOIN source_file_global_linkages AS l ON l.global_id=r.global_id "
+        "JOIN source_file_state AS s ON s.project_id=l.project_id AND s.source_id=l.source_id "
+        "AND s.generation=l.generation WHERE l.project_id=? AND s.publication_state='current' "
+        "ORDER BY l.global_id,l.source_id LIMIT 501;",
+        global_plan_parameters);
+    ASSERT_TRUE(global_plan) << (global_plan ? "" : global_plan.error().message);
+    std::string global_plan_text;
+    for (const auto& row : *global_plan)
+        for (const auto& cell : row)
+            global_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(global_plan_text.find("source_file_global_linkages_by_global"), std::string::npos);
+    EXPECT_EQ(global_plan_text.find("SCAN source_file_global_linkages"), std::string::npos);
+
+    core::SourceMaterializedFile duplicate_global_file = source_file;
+    duplicate_global_file.file_id = "layout:engine-api-duplicate";
+    duplicate_global_file.source_identity = {"layout:engine-api-duplicate"};
+    duplicate_global_file.relative_path = "engine/api-duplicate.cpp";
+    duplicate_global_file.content_digest = "sha256:duplicate-global";
+    duplicate_global_file.source_map.clear();
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(duplicate_global_file));
+    const std::array duplicate_global_id{std::string{"global:engine::state"}};
+    const auto duplicate_global = (*opened)->source_global_linkages(duplicate_global_id);
+    ASSERT_FALSE(duplicate_global);
+    EXPECT_EQ(duplicate_global.error().code, core::DiagnosticCode::conflict);
+}
+
+TEST(RuntimeDependencyIndex, SourceMapEntriesAreReadThroughBoundedOrdinalPages) {
+    ScopedDependencyIndexDirectory directory{"source-map-pages"};
+    auto opened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite",
+                                                                    "project:source-map-pages");
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+
+    core::SourceMaterializedFile file;
+    file.file_id = "generated-source:paged";
+    file.source_identity = {file.file_id};
+    file.relative_path = "functions/paged.cpp";
+    file.file_kind = core::GeneratedSourceFileKind::implementation;
+    file.generation = 1U;
+    file.project_revision = 7U;
+    file.content_digest = "sha256:paged";
+    constexpr std::size_t entry_count{300U};
+    file.source_map.reserve(entry_count);
+    for (std::size_t index{}; index < entry_count; ++index) {
+        core::SourceMapEntry entry;
+        entry.file_id = file.file_id;
+        entry.relative_path = file.relative_path;
+        entry.entity_id = "function:paged:" + std::to_string(index);
+        entry.entity_kind = core::SourceMaterializationEntityKind::function;
+        entry.owner_id = index % 2U == 0U ? "function:owner-a" : "function:owner-b";
+        entry.role = core::SourceMaterializationRangeRole::declaration;
+        entry.name = "paged_" + std::to_string(index);
+        entry.start_line = static_cast<std::uint32_t>(index);
+        entry.end_line = static_cast<std::uint32_t>(index);
+        entry.end_column = static_cast<std::uint32_t>(entry.name.size());
+        file.source_map.push_back(std::move(entry));
+    }
+    ASSERT_TRUE((*opened)->publish_source_file_snapshot(file));
+
+    auto query_connection = storage::SqliteConnection::open_readonly(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(query_connection) << (query_connection ? "" : query_connection.error().message);
+    const std::array<std::string, 5> plan_parameters{
+        "project:source-map-pages", file.source_identity.id, "1", "-1", "129"};
+    const auto plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT o.entry_ordinal FROM source_file_map_entry_offsets AS o "
+        "JOIN source_file_maps AS m ON m.project_id=o.project_id AND m.source_id=o.source_id "
+        "AND m.generation=o.generation WHERE o.project_id=? AND o.source_id=? AND o.generation=? "
+        "AND o.entry_ordinal>? ORDER BY o.entry_ordinal ASC LIMIT ?;",
+        plan_parameters);
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().message);
+    std::string plan_text;
+    for (const auto& row : *plan)
+        for (const auto& cell : row)
+            plan_text.append(cell).push_back(' ');
+    EXPECT_NE(plan_text.find("SEARCH o USING"), std::string::npos);
+    EXPECT_EQ(plan_text.find("SCAN o"), std::string::npos);
+    EXPECT_EQ(plan_text.find("USE TEMP B-TREE"), std::string::npos);
+
+    const std::array<std::string, 9> filtered_plan_parameters{
+        "project:source-map-pages", file.source_identity.id, "1", "-1", "0", "function:paged:127",
+        "0", "function:paged:129", "2"};
+    const auto filtered_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT o.entry_ordinal FROM source_file_map_entry_offsets AS o "
+        "INDEXED BY source_file_map_entry_by_identity WHERE o.project_id=? AND o.source_id=? AND o.generation=? "
+        "AND o.entry_ordinal>? AND ((o.entity_kind=? AND o.entity_id=?) OR "
+        "(o.entity_kind=? AND o.entity_id=?)) ORDER BY o.entry_ordinal ASC LIMIT ?;",
+        filtered_plan_parameters);
+    ASSERT_TRUE(filtered_plan) << (filtered_plan ? "" : filtered_plan.error().message);
+    std::string filtered_plan_text;
+    for (const auto& row : *filtered_plan)
+        for (const auto& cell : row)
+            filtered_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(filtered_plan_text.find("source_file_map_entry_by_identity"), std::string::npos);
+    EXPECT_EQ(filtered_plan_text.find("SCAN o"), std::string::npos);
+
+    const std::array<std::string, 7> owner_plan_parameters{
+        "project:source-map-pages", file.source_identity.id, "1", "-1", "function:owner-a", "0", "65"};
+    const auto owner_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT o.entry_ordinal FROM source_file_map_entry_offsets AS o "
+        "INDEXED BY source_file_map_entry_by_owner WHERE o.project_id=? AND o.source_id=? AND o.generation=? "
+        "AND o.owner_id=? AND o.entity_kind=? AND o.entry_ordinal>? ORDER BY o.entry_ordinal ASC LIMIT ?;",
+        owner_plan_parameters);
+    ASSERT_TRUE(owner_plan) << (owner_plan ? "" : owner_plan.error().message);
+    std::string owner_plan_text;
+    for (const auto& row : *owner_plan)
+        for (const auto& cell : row)
+            owner_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(owner_plan_text.find("source_file_map_entry_by_owner"), std::string::npos);
+    EXPECT_EQ(owner_plan_text.find("SCAN o"), std::string::npos);
+
+    const std::array owner_filter{core::SourceMaterializationSourceMapEntity{
+        .entity_kind = core::SourceMaterializationEntityKind::function,
+        .entity_id = {},
+        .owner_id = "function:owner-a",
+    }};
+    const auto owner_page = (*opened)->source_file_source_map_page(file.source_identity, owner_filter, std::nullopt, 64U);
+    ASSERT_TRUE(owner_page) << (owner_page ? "" : owner_page.error().message);
+    ASSERT_TRUE(owner_page->has_value());
+    EXPECT_EQ(owner_page->value().total_entries, entry_count);
+    ASSERT_EQ(owner_page->value().entries.size(), 64U);
+    EXPECT_TRUE(std::ranges::all_of(owner_page->value().entries, [](const auto& entry) {
+        return entry.owner_id == "function:owner-a";
+    }));
+
+    telemetry::SpanCaptureScope page_capture{"dependency_index.source_map.page"};
+    const auto first = (*opened)->source_file_source_map_page(file.source_identity, {}, std::nullopt, 128U);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(first->has_value());
+    ASSERT_EQ(first->value().entries.size(), 128U);
+    ASSERT_TRUE(first->value().next_cursor.has_value());
+    EXPECT_EQ(*first->value().next_cursor, 127U);
+    EXPECT_EQ(first->value().relative_path, file.relative_path);
+    EXPECT_EQ(first->value().file_generation, file.generation);
+    EXPECT_EQ(first->value().content_digest, file.content_digest);
+    EXPECT_EQ(first->value().entries.front().entity_id, "function:paged:0");
+    EXPECT_EQ(first->value().entries.back().entity_id, "function:paged:127");
+    ASSERT_EQ(page_capture.spans().size(), 1U);
+    const auto returned_count = std::ranges::find_if(page_capture.spans().front().attributes, [](const auto& field) {
+        return field.key == "recode.source.map.page.returned_entries";
+    });
+    ASSERT_NE(returned_count, page_capture.spans().front().attributes.end());
+    const auto* returned_count_value = std::get_if<std::int64_t>(&returned_count->value);
+    ASSERT_NE(returned_count_value, nullptr);
+    EXPECT_EQ(*returned_count_value, 128);
+
+    const auto second = (*opened)->source_file_source_map_page(file.source_identity, {}, first->value().next_cursor, 128U);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_TRUE(second->has_value());
+    ASSERT_EQ(second->value().entries.size(), 128U);
+    ASSERT_TRUE(second->value().next_cursor.has_value());
+    EXPECT_EQ(*second->value().next_cursor, 255U);
+    EXPECT_EQ(second->value().entries.front().entity_id, "function:paged:128");
+    EXPECT_EQ(second->value().entries.back().entity_id, "function:paged:255");
+
+    const auto last = (*opened)->source_file_source_map_page(file.source_identity, {}, second->value().next_cursor, 128U);
+    ASSERT_TRUE(last) << (last ? "" : last.error().message);
+    ASSERT_TRUE(last->has_value());
+    ASSERT_EQ(last->value().entries.size(), 44U);
+    EXPECT_FALSE(last->value().next_cursor.has_value());
+    EXPECT_EQ(last->value().entries.front().entity_id, "function:paged:256");
+    EXPECT_EQ(last->value().entries.back().entity_id, "function:paged:299");
+
+    const std::array selected_entities{
+        core::SourceMaterializationSourceMapEntity{core::SourceMaterializationEntityKind::function,
+                                                   "function:paged:127"},
+        core::SourceMaterializationSourceMapEntity{core::SourceMaterializationEntityKind::function,
+                                                   "function:paged:129"}};
+    const auto selected_first = (*opened)->source_file_source_map_page(
+        file.source_identity, selected_entities, std::nullopt, 1U);
+    ASSERT_TRUE(selected_first) << (selected_first ? "" : selected_first.error().message);
+    ASSERT_TRUE(selected_first->has_value());
+    ASSERT_EQ(selected_first->value().entries.size(), 1U);
+    EXPECT_EQ(selected_first->value().entries.front().entity_id, "function:paged:127");
+    ASSERT_TRUE(selected_first->value().next_cursor.has_value());
+    EXPECT_EQ(*selected_first->value().next_cursor, 127U);
+    const auto selected_last = (*opened)->source_file_source_map_page(
+        file.source_identity, selected_entities, selected_first->value().next_cursor, 1U);
+    ASSERT_TRUE(selected_last) << (selected_last ? "" : selected_last.error().message);
+    ASSERT_TRUE(selected_last->has_value());
+    ASSERT_EQ(selected_last->value().entries.size(), 1U);
+    EXPECT_EQ(selected_last->value().entries.front().entity_id, "function:paged:129");
+    EXPECT_FALSE(selected_last->value().next_cursor.has_value());
+
+    const auto oversized_page = (*opened)->source_file_source_map_page(file.source_identity, {}, std::nullopt, 257U);
+    ASSERT_FALSE(oversized_page);
+    EXPECT_EQ(oversized_page.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(RuntimeDependencyIndex, SourceMapCursorLookupUsesBoundedIndexedCandidatesAtScale) {
+    ScopedDependencyIndexDirectory directory{"source-map-cursor-200k"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto queue = queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 4U));
+    auto index = decompilation_index::SqliteDependencyIndex::open(database_path, "project:source-map-cursor-200k");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    core::SourceMaterializedFile file;
+    file.file_id = "generated-source:cursor-scale";
+    file.source_identity = {file.file_id};
+    file.relative_path = "functions/cursor-scale.cpp";
+    file.file_kind = core::GeneratedSourceFileKind::implementation;
+    file.generation = 1U;
+    file.project_revision = 1U;
+    file.content_digest = "sha256:cursor-scale";
+    core::SourceMapEntry entry;
+    entry.file_id = file.file_id;
+    entry.relative_path = file.relative_path;
+    entry.entity_id = "function:cursor-scale";
+    entry.entity_kind = core::SourceMaterializationEntityKind::function;
+    entry.role = core::SourceMaterializationRangeRole::declaration;
+    entry.name = "cursor_scale";
+    entry.edit_target = "name";
+    entry.start_line = 199'999U;
+    entry.start_column = 0U;
+    entry.end_line = 199'999U;
+    entry.end_column = 12U;
+    file.source_map.push_back(std::move(entry));
+    ASSERT_TRUE((*index)->publish_source_file_snapshot(file));
+
+    auto writer = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(writer) << (writer ? "" : writer.error().message);
+    const std::array<std::string, 3> offset_parameters{
+        "project:source-map-cursor-200k", file.source_identity.id, "1"};
+    const auto offset_rows = (*writer)->query_text_rows(
+        "SELECT payload_offset,payload_length FROM source_file_map_entry_offsets "
+        "WHERE project_id=? AND source_id=? AND generation=? AND entry_ordinal=0;",
+        offset_parameters);
+    ASSERT_TRUE(offset_rows) << (offset_rows ? "" : offset_rows.error().message);
+    ASSERT_EQ(offset_rows->size(), 1U);
+    ASSERT_EQ(offset_rows->front().size(), 2U);
+
+    constexpr std::uint32_t indexed_entries{200'000U};
+    const auto seed_started = std::chrono::steady_clock::now();
+    const auto seeded = (*writer)->execute(
+        "WITH RECURSIVE map_entry(value) AS (SELECT 0 UNION ALL "
+        "SELECT value+1 FROM map_entry WHERE value<199998) "
+        "INSERT INTO source_file_map_entry_offsets(project_id,source_id,generation,entry_ordinal,payload_offset,"
+        "payload_length,entity_kind,entity_id,owner_id,start_line,start_column,end_line,end_column,has_edit_target) "
+        "SELECT ?,?,1,value+1,?,?,0,'function:cursor-scale','',value,0,value,1,0 FROM map_entry;",
+        std::array<std::string, 4>{"project:source-map-cursor-200k", file.source_identity.id,
+                                   offset_rows->front()[0], offset_rows->front()[1]});
+    ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+    const auto seed_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - seed_started);
+    EXPECT_EQ(indexed_entries, 200'000U);
+
+    const auto query_started = std::chrono::steady_clock::now();
+    const auto candidates = (*index)->source_file_source_map_candidates(file.source_identity, 199'999U, 6U);
+    const auto query_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - query_started);
+    ASSERT_TRUE(candidates) << (candidates ? "" : candidates.error().message);
+    ASSERT_TRUE(candidates->has_value());
+    ASSERT_EQ(candidates->value().entries.size(), 1U);
+    EXPECT_EQ(candidates->value().entries.front().entity_id, "function:cursor-scale");
+    EXPECT_LT(query_elapsed, std::chrono::seconds{1})
+        << "A cursor lookup over one 200,000-entry map should remain below the 1-second average target";
+    RecordProperty("source_map_cursor_index_entries", static_cast<std::int64_t>(indexed_entries));
+    RecordProperty("source_map_cursor_index_seed_ms", seed_elapsed.count());
+    RecordProperty("source_map_cursor_lookup_ms", query_elapsed.count());
+    RecordProperty("source_map_cursor_returned_candidates",
+                   static_cast<std::int64_t>(candidates->value().entries.size()));
+}
+
 TEST(RuntimeDependencyIndex, TwoHundredThousandFunctionLookupUsesBoundedPages) {
     ScopedDependencyIndexDirectory directory{"scale-200k"};
     const auto database_path = directory.path() / "runtime.sqlite";
@@ -1591,6 +2442,304 @@ TEST(RuntimeDependencyIndex, SourceFileReverseLookupPagesFortyThousandTypesWitho
     const auto lookup_elapsed = std::chrono::steady_clock::now() - lookup_started;
     EXPECT_LT(lookup_elapsed, std::chrono::seconds{1})
         << "Two indexed pages for 1,000 dependent files exceeded the one-second service target";
+}
+
+TEST(RuntimeGeneratedSourceFilePublisher, PublishesReadOnlyAndSkipsIdenticalBytes) {
+    ScopedGeneratedFileDirectory directory{"publish"};
+    const auto path = directory.path() / "recode" / "functions" / "sample.cpp";
+
+    const auto first = source_materialization::GeneratedSourceFilePublisher::publish(
+        path, "int sample() { return 7; }\n");
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    EXPECT_TRUE(*first);
+    EXPECT_TRUE(std::filesystem::is_regular_file(path));
+
+    constexpr auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                              std::filesystem::perms::others_write;
+    EXPECT_EQ(std::filesystem::status(path).permissions() & writable, std::filesystem::perms::none);
+
+    const auto unchanged = source_materialization::GeneratedSourceFilePublisher::publish(
+        path, "int sample() { return 7; }\n");
+    ASSERT_TRUE(unchanged) << (unchanged ? "" : unchanged.error().message);
+    EXPECT_FALSE(*unchanged);
+
+    const auto replacement = source_materialization::GeneratedSourceFilePublisher::publish(
+        path, "int sample() { return 8; }\n");
+    ASSERT_TRUE(replacement) << (replacement ? "" : replacement.error().message);
+    EXPECT_TRUE(*replacement);
+    std::ifstream input(path, std::ios::binary);
+    const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(contents, "int sample() { return 8; }\n");
+    EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+}
+
+TEST(RuntimeGeneratedSourceFileReader, ReadsOnlyRegularFilesWithinTheExplicitBudget) {
+    ScopedDependencyIndexDirectory directory{"source-file-reader"};
+    const auto path = directory.path() / "generated" / "source.cpp";
+    ASSERT_TRUE(source_materialization::GeneratedSourceFilePublisher::publish(path, "int selected();\n"));
+
+    const auto inspected = source_materialization::GeneratedSourceFileReader::inspect_bounded(path, 64U);
+    ASSERT_TRUE(inspected);
+    ASSERT_TRUE(inspected->has_value());
+    EXPECT_EQ(**inspected, std::filesystem::file_size(path));
+
+    const auto read = source_materialization::GeneratedSourceFileReader::read_bounded(path, 64U);
+    ASSERT_TRUE(read);
+    ASSERT_TRUE(read->has_value());
+    EXPECT_EQ(**read, "int selected();\n");
+
+    std::string streamed;
+    const auto scanned = source_materialization::GeneratedSourceFileReader::scan_bounded(
+        path, 64U, [&](std::istream& input) {
+            streamed.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+        });
+    ASSERT_TRUE(scanned);
+    ASSERT_TRUE(*scanned);
+    EXPECT_EQ(streamed, "int selected();\n");
+
+    const auto over_budget_scan = source_materialization::GeneratedSourceFileReader::scan_bounded(
+        path, 4U, [](std::istream&) {});
+    ASSERT_FALSE(over_budget_scan);
+    EXPECT_EQ(over_budget_scan.error().code, core::DiagnosticCode::resource_unavailable);
+
+    const auto over_budget = source_materialization::GeneratedSourceFileReader::read_bounded(path, 4U);
+    ASSERT_FALSE(over_budget);
+    EXPECT_EQ(over_budget.error().code, core::DiagnosticCode::resource_unavailable);
+
+    const auto over_budget_inspection = source_materialization::GeneratedSourceFileReader::inspect_bounded(path, 4U);
+    ASSERT_FALSE(over_budget_inspection);
+    EXPECT_EQ(over_budget_inspection.error().code, core::DiagnosticCode::resource_unavailable);
+
+    const auto directory_inspection =
+        source_materialization::GeneratedSourceFileReader::inspect_bounded(directory.path(), 64U);
+    ASSERT_FALSE(directory_inspection);
+    EXPECT_EQ(directory_inspection.error().code, core::DiagnosticCode::io_failure);
+
+    const auto directory_read =
+        source_materialization::GeneratedSourceFileReader::read_bounded(directory.path(), 64U);
+    ASSERT_FALSE(directory_read);
+    EXPECT_EQ(directory_read.error().code, core::DiagnosticCode::io_failure);
+
+    std::error_code symlink_error;
+    const auto symlink_path = path.parent_path() / "source-link.cpp";
+    std::filesystem::create_symlink(path, symlink_path, symlink_error);
+    if (!symlink_error) {
+        const auto inspected_symlink =
+            source_materialization::GeneratedSourceFileReader::inspect_bounded(symlink_path, 64U);
+        ASSERT_FALSE(inspected_symlink);
+        EXPECT_EQ(inspected_symlink.error().code, core::DiagnosticCode::io_failure);
+
+        const auto symlink = source_materialization::GeneratedSourceFileReader::read_bounded(symlink_path, 64U);
+        ASSERT_FALSE(symlink);
+        EXPECT_EQ(symlink.error().code, core::DiagnosticCode::io_failure);
+    }
+
+    const auto missing = source_materialization::GeneratedSourceFileReader::read_bounded(
+        directory.path() / "missing.cpp", 64U);
+    ASSERT_TRUE(missing);
+    EXPECT_FALSE(missing->has_value());
+
+    const auto missing_inspection = source_materialization::GeneratedSourceFileReader::inspect_bounded(
+        directory.path() / "missing.cpp", 64U);
+    ASSERT_TRUE(missing_inspection);
+    EXPECT_FALSE(missing_inspection->has_value());
+
+    const auto missing_scan = source_materialization::GeneratedSourceFileReader::scan_bounded(
+        directory.path() / "missing.cpp", 64U, [](std::istream&) {});
+    ASSERT_TRUE(missing_scan);
+    EXPECT_FALSE(*missing_scan);
+}
+
+TEST(RuntimeGeneratedSourceFilePublisher, AbortedStreamPreservesCurrentGeneration) {
+    ScopedGeneratedFileDirectory directory{"abort"};
+    const auto path = directory.path() / "recode" / "asm" / "sample.asm";
+    const auto first = source_materialization::GeneratedSourceFilePublisher::publish(path, "old generation\n");
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+
+    const auto aborted = source_materialization::GeneratedSourceFilePublisher::publish_stream(
+        path, [](std::ostream& output) {
+            output << "partial next generation";
+            throw std::runtime_error{"injected renderer failure"};
+        });
+    EXPECT_FALSE(aborted);
+
+    std::ifstream input(path, std::ios::binary);
+    const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(contents, "old generation\n");
+    EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+}
+
+TEST(RuntimeProjectGeneratedArtifactProvider, PublishesStreamsOnlyBelowManagedRecodeRoot) {
+    ScopedGeneratedFileDirectory directory{"project-artifact-provider"};
+    source_materialization::ProjectGeneratedArtifactProvider provider{directory.path()};
+
+    const auto published = provider.publish_stream("asm/data/.rdata.asm", [](std::ostream& output) {
+        output << "PUBLIC _image_data\n_image_data LABEL BYTE\n";
+    });
+    ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    EXPECT_TRUE(*published);
+    const auto target = directory.path() / "recode" / "asm" / "data" / ".rdata.asm";
+    ASSERT_TRUE(std::filesystem::is_regular_file(target));
+    std::ifstream input(target, std::ios::binary);
+    const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(contents, "PUBLIC _image_data\n_image_data LABEL BYTE\n");
+    input.close();
+
+    const auto removed = provider.remove("asm/data/.rdata.asm");
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    EXPECT_TRUE(*removed);
+    const auto removed_again = provider.remove("asm/data/.rdata.asm");
+    ASSERT_TRUE(removed_again) << (removed_again ? "" : removed_again.error().message);
+    EXPECT_FALSE(*removed_again);
+
+    const auto traversal = provider.publish("../outside.asm", "must not escape\n");
+    ASSERT_FALSE(traversal);
+    EXPECT_EQ(traversal.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(directory.path().parent_path() / "outside.asm"));
+}
+
+TEST(RuntimeProjectGeneratedArtifactProvider, InspectsOnlyContainedRegularGeneratedArtifacts) {
+    ScopedGeneratedFileDirectory directory{"project-artifact-inspect"};
+    source_materialization::ProjectGeneratedArtifactProvider provider{directory.path()};
+
+    const auto missing = provider.regular_file_exists("functions/example.h");
+    ASSERT_TRUE(missing) << (missing ? "" : missing.error().message);
+    EXPECT_FALSE(*missing);
+
+    ASSERT_TRUE(provider.publish("functions/example.h", "struct Example {};\n"));
+    const auto present = provider.regular_file_exists("functions/example.h");
+    ASSERT_TRUE(present) << (present ? "" : present.error().message);
+    EXPECT_TRUE(*present);
+
+    const auto inspected = provider.inspect_bounded("functions/example.h", 1024U);
+    ASSERT_TRUE(inspected) << (inspected ? "" : inspected.error().message);
+    ASSERT_TRUE(inspected->has_value());
+    EXPECT_EQ(inspected->value(), std::string_view{"struct Example {};\n"}.size());
+    const auto contents = provider.read_bounded("functions/example.h", 1024U);
+    ASSERT_TRUE(contents) << (contents ? "" : contents.error().message);
+    ASSERT_TRUE(contents->has_value());
+    EXPECT_EQ(contents->value(), "struct Example {};\n");
+
+    const auto traversal = provider.regular_file_exists("../outside.h");
+    ASSERT_FALSE(traversal);
+    EXPECT_EQ(traversal.error().code, core::DiagnosticCode::invalid_argument);
+    const auto traversal_read = provider.read_bounded("../outside.h", 1024U);
+    ASSERT_FALSE(traversal_read);
+    EXPECT_EQ(traversal_read.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(RuntimeProjectGeneratedArtifactProvider, RemovesStaleFilesThroughProjectRelativeDirectory) {
+    ScopedGeneratedFileDirectory directory{"artifact-provider-reconcile"};
+    source_materialization::ProjectGeneratedArtifactProvider provider{directory.path()};
+    ASSERT_TRUE(provider.publish("functions/keep.cpp", "int keep();\n"));
+    ASSERT_TRUE(provider.publish("functions/stale.cpp", "int stale();\n"));
+    ASSERT_TRUE(provider.publish("functions/build/user.cpp", "int user();\n"));
+
+    constexpr std::array<std::string_view, 1U> extensions{".cpp"};
+    constexpr std::array<std::string_view, 1U> excluded_directories{"build"};
+    const std::set<std::string> active_paths{"functions/keep.cpp"};
+    const auto removed = provider.remove_stale_files("functions", extensions, active_paths, true,
+                                                     excluded_directories);
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    ASSERT_EQ(removed->size(), 1U);
+    EXPECT_EQ(removed->front(), "functions/stale.cpp");
+    EXPECT_TRUE(std::filesystem::is_regular_file(directory.path() / "recode/functions/keep.cpp"));
+    EXPECT_FALSE(std::filesystem::exists(directory.path() / "recode/functions/stale.cpp"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(directory.path() / "recode/functions/build/user.cpp"));
+
+    const auto traversal = provider.remove_stale_files("../", extensions, active_paths, true,
+                                                       excluded_directories);
+    ASSERT_FALSE(traversal);
+    EXPECT_EQ(traversal.error().code, core::DiagnosticCode::invalid_argument);
+
+    ASSERT_TRUE(provider.ensure_directory("types/nested"));
+    EXPECT_TRUE(std::filesystem::is_directory(directory.path() / "recode/types/nested"));
+    const auto invalid_directory = provider.ensure_directory("../outside");
+    ASSERT_FALSE(invalid_directory);
+    EXPECT_EQ(invalid_directory.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(RuntimeProjectGeneratedArtifactProvider, AppliesCallerOwnershipFilterDuringStaleCleanup) {
+    ScopedGeneratedFileDirectory directory{"artifact-provider-filter"};
+    source_materialization::ProjectGeneratedArtifactProvider provider{directory.path()};
+    ASSERT_TRUE(provider.publish("globals/default.cpp", "int generated_default;\n"));
+    ASSERT_TRUE(provider.publish("globals/custom.cpp", "int user_owned;\n"));
+
+    constexpr std::array<std::string_view, 1U> extensions{".cpp"};
+    const auto removed = provider.remove_stale_files(
+        "globals", extensions, {}, true, {}, [](std::string_view relative_path) {
+            return relative_path == "globals/default.cpp";
+        });
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    ASSERT_EQ(removed->size(), 1U);
+    EXPECT_EQ(removed->front(), "globals/default.cpp");
+    EXPECT_FALSE(std::filesystem::exists(directory.path() / "recode/globals/default.cpp"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(directory.path() / "recode/globals/custom.cpp"));
+}
+
+TEST(RuntimeProjectGeneratedArtifactProvider, RejectsSymlinkedArtifactDirectoriesAndLeaves) {
+    ScopedGeneratedFileDirectory directory{"project-artifact-symlink"};
+    source_materialization::ProjectGeneratedArtifactProvider provider{directory.path()};
+    const auto managed_root = directory.path() / "recode";
+    const auto outside_root = directory.path() / "outside";
+    std::filesystem::create_directories(managed_root);
+    std::filesystem::create_directories(outside_root);
+
+    std::error_code symlink_error;
+    std::filesystem::create_directory_symlink(outside_root, managed_root / "escaped", symlink_error);
+    if (!symlink_error) {
+        const auto escaped = provider.publish("escaped/outside.asm", "must not escape\n");
+        ASSERT_FALSE(escaped);
+        EXPECT_FALSE(std::filesystem::exists(outside_root / "outside.asm"));
+        constexpr std::array<std::string_view, 1U> extensions{".asm"};
+        const auto stale_cleanup = provider.remove_stale_files("escaped", extensions, {}, true);
+        ASSERT_FALSE(stale_cleanup);
+        EXPECT_EQ(stale_cleanup.error().code, core::DiagnosticCode::invalid_argument);
+    }
+
+    const auto ordinary_directory = managed_root / "asm";
+    std::filesystem::create_directories(ordinary_directory);
+    const auto outside_file = outside_root / "linked.asm";
+    ASSERT_TRUE(source_materialization::GeneratedSourceFilePublisher::publish(outside_file, "user-owned\n"));
+    symlink_error.clear();
+    std::filesystem::create_symlink(outside_file, ordinary_directory / "linked.asm", symlink_error);
+    if (!symlink_error) {
+        const auto inspected_leaf = provider.regular_file_exists("asm/linked.asm");
+        EXPECT_FALSE(inspected_leaf);
+        const auto linked_leaf = provider.publish("asm/linked.asm", "must not overwrite user file\n");
+        ASSERT_FALSE(linked_leaf);
+        std::ifstream input(outside_file, std::ios::binary);
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        EXPECT_EQ(contents, "user-owned\n");
+    }
+}
+
+TEST(RuntimeGeneratedSourceFilePublisher, RemovesOnlyInactiveFilesWithinGeneratedRoot) {
+    ScopedGeneratedFileDirectory directory{"reconcile"};
+    const auto root = directory.path() / "recode";
+    const auto active = root / "functions" / "keep.cpp";
+    const auto stale = root / "functions" / "stale.cpp";
+    const auto user_file = root / "functions" / "build" / "user.cpp";
+    ASSERT_TRUE(source_materialization::GeneratedSourceFilePublisher::publish(active, "int keep();\n"));
+    ASSERT_TRUE(source_materialization::GeneratedSourceFilePublisher::publish(stale, "int stale();\n"));
+    ASSERT_TRUE(source_materialization::GeneratedSourceFilePublisher::publish(user_file, "int user();\n"));
+
+    constexpr std::array<std::string_view, 1U> extensions{".cpp"};
+    constexpr std::array<std::string_view, 1U> excluded_directories{"build"};
+    const std::set<std::string> active_paths{"functions/keep.cpp"};
+    const auto removed = source_materialization::GeneratedSourceFilePublisher::remove_stale_files(
+        root, root / "functions", extensions, active_paths, true, excluded_directories);
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    ASSERT_EQ(removed->size(), 1U);
+    EXPECT_EQ(removed->front(), "functions/stale.cpp");
+    EXPECT_TRUE(std::filesystem::is_regular_file(active));
+    EXPECT_FALSE(std::filesystem::exists(stale));
+    EXPECT_TRUE(std::filesystem::is_regular_file(user_file));
+
+    const auto outside = source_materialization::GeneratedSourceFilePublisher::remove_stale_files(
+        root, directory.path(), extensions, active_paths, true, excluded_directories);
+    ASSERT_FALSE(outside);
+    EXPECT_EQ(outside.error().code, core::DiagnosticCode::invalid_argument);
 }
 
 } // namespace recode::runtime::tests

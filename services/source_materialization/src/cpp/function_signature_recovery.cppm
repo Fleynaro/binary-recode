@@ -1,4 +1,4 @@
-// Module purpose: Recovers bounded function ABI signatures from generated C++ definitions.
+// Module purpose: Recovers bounded function ABI signatures from native decompiler C output.
 // Runtime supplies indexed project-type lookup callbacks and retains the resulting signature cache.
 export module recode.services.source_materialization.function_signature_recovery;
 
@@ -10,7 +10,7 @@ export namespace recode::services::source_materialization {
 
 namespace core = recode::core;
 
-/// Parses one generated function declaration and resolves its source-level types through bounded caller callbacks.
+/// Parses one native decompiler function declaration and resolves source-level types through bounded callbacks.
 class FunctionSignatureRecovery final {
 public:
     /// Recovers a complete signature when one matching definition can be parsed and all types resolve.
@@ -27,7 +27,7 @@ public:
         auto name_offset = find_declaration_name(request.source, request.function_name);
         std::string_view declaration_name = request.function_name;
         if (name_offset == std::string_view::npos) {
-            // Stable analysis identities can differ from emitted C-linkage names. A bounded MASM definition
+            // Stable analysis identities can differ from native source names. A bounded function definition
             // declaration contains only one function body, so accept its unique declarator without guessing among
             // unrelated definitions in a translation unit.
             const auto unique = find_unique_definition_name(request.source);

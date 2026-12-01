@@ -743,7 +743,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForP
     const auto function_directory = test_directory_for_function(function_id).parent_path().parent_path();
     const auto source_path = (function_directory / (source_name + ".cpp")).string();
     const auto initial_source = decompiler_get_when_ready(service(), function_id);
-    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_map = service().handle(
+        "source/map", object({{"documentPath", source_path}, {"functionId", function_id}}));
     const auto local_type = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "local" &&
                entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";

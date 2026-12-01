@@ -12,12 +12,40 @@ The `BackendService` composition root constructs one `ISourceMaterializationServ
 implementation and injects the contract into `BackendSourceRpcService` and
 source-map adaptation. Runtime source RPC modules do not import or instantiate
 the concrete renderer or its private `SourceMapBuilder` implementation.
-`BackendSourceRpcService` captures bounded query results and delegates selected
+The runtime-owned [provider module](../../../source_materialization/README.md)
+implements the service's input-provider port for implementation files. It reads
+native dependency rows in batches of at most 500 function IDs, resolves only
+exact memory-region addresses through indexed data/label range queries, and
+stops after 16,384 unique addresses. The runtime adapter constructs the provider
+for the pinned request and delegates to the service; captured query revision
+must equal the input revision. Provider work observes the task cancellation
+token and reports batch/address counts in spans. Header generation does not
+load body dependencies. `BackendSourceRpcService` captures the bounded file
+layout and delegates selected
 type-declaration rendering, mixed type/global/function header composition, and
-grouped function implementation composition to that service. Function markup mapping, operation-to-instruction range choice, branch-predicate widening, debugger coverage, and batched local/parameter token mapping also run in the service; runtime resolves candidates and serializes typed results to the established JSON shape, then adds global/call symbols. Generated-source ABI parsing and recovery policy, address-based global declaration selection, and deterministic append-only global-shard assignment also live in the service; runtime supplies bounded indexed callbacks and retains recovered signatures and alias indexes in its revision-scoped state. This package owns function-artifact construction, project and task orchestration, persistence,
+grouped function implementation composition to that service. Function/global implementation-file merging also runs there: the service checks shared identity/revision, bounds combined bytes and metadata, merges includes/dependencies/link identities, rebases maps to the final generation, and recomputes the content digest. Runtime still captures each render output and owns repository publication. Function markup mapping, operation-to-instruction range choice, branch-predicate widening, debugger coverage, and batched local/parameter token mapping also run in the service; runtime resolves candidates and serializes typed results to the established JSON shape, then adds global/call symbols. Generated-source ABI parsing and recovery policy, address-based global declaration selection, and deterministic append-only global-shard assignment also live in the service; runtime supplies bounded indexed callbacks and retains recovered signatures and alias indexes in its revision-scoped state. This package owns function-artifact construction, project and task orchestration, persistence,
 and RPC wire adaptation. Function prototype, signature-type, parameter-name,
 and comment ranges are built by the service from a bounded batch of signature
 types; runtime only converts those typed entries to the established JSON shape.
+Function declaration signature types are loaded by
+`source_map_signature_type_closure` in bounded 400-ID SQLite batches, capped at
+4,096 distinct identities and instrumented with a provider span. The function
+artifact builder captures the exact ABI from native decompiler input once;
+durable generated-function presentation schema 29 preserves the full signature,
+including parameter storage and calling-convention facts. Source-map requests use
+that persisted signature and do not reparse the generated C++ document. Missing
+signature metadata leaves optional type-token mappings absent rather than
+inventing a signature from emitted bytes.
+Function/type/global source-map paths also use the runtime query provider for
+indexed file membership, selected function snapshots, namespace mapping, and
+bounded type-descriptor reads. RPC retains query pinning, path and file-byte
+validation, source-map orchestration, and the existing JSON response shape.
+Source resolution also routes address containment, function ownership, selected
+function identity, and cursor type fallback reads through that provider. The
+resolver retains the bounded candidate priority rules and response conversion.
+RPC source partitions obtain file-index and materialization-input providers from
+`ProjectFacade`; they do not call `dependency_index()` or touch the concrete
+SQLite index directly.
 Address-backed globals are declared `extern` in their assigned generated
 header. The owning global-definition companion `.cpp` reads the bounded mapped
 bytes captured by runtime, uses the current type graph to form initializers,
@@ -271,6 +299,8 @@ use the common impact coordinator.
 
 The project-wide dependency backfill indexes internal functions in bounded keyset pages and records current input identity. It never queues decompilation. The VS Code status bar and Command Palette explicitly start the stable `source_refresh(scope=all_functions)` task when the indexed summary finds missing or stale artifacts. That coordinator admits at most 2,000 parentless `decompile_function` tasks per page and waits for their completion before advancing. It retains only one page of identities at a time. After all required function artifacts settle, it stages each current owner file once and regenerates unique `.h`/`.cpp` files in pages of at most 500. Failed or cancelled function work does not block later discovery, but files that require a missing artifact are not published as current. The coordinator reports partial completion, and a retry preserves failed file identities while coalescing completed same-generation file tasks. Pause, resume, stop, and restart apply to the same stable coordinator entity. `source/tree` only publishes and inventories generated files; it does not schedule project-wide function work. Direct function reads still queue artifact work through the same durable lane at interactive priority.
 
+Namespace rename uses `plan_namespace_rename_refresh` to validate emitted identifier spelling and build stable namespace dependency seeds from a revision-pinned runtime provider context. The provider resolves at most 4,096 namespace identities through the current-path index and attaches dependency-coverage evidence; the service adds the selected physical header seed. `ProjectSession` now validates the plan revision and seed vocabulary, then commits the event and those bounded seeds without enumerating the namespace subtree itself. RPC retains selected-header/map membership checks, response adaptation, and optimistic-conflict retry orchestration; on retry it asks the service for a fresh plan after confirming the namespace and file identities. Unchanged renames skip the subtree query. Structure-method grouping also delegates relative header path validation and normalization to `StructureMethodPlanner`; runtime RPC keeps only the canonical filesystem containment check needed to reject symlink escapes before changing ownership.
+
 ## Navigation
 
 - [`type_rendering.cppm`](type_rendering.cppm) re-exports the implementation in
@@ -289,14 +319,18 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   views.
 - [`generated_source_repository.cppm`](generated_source_repository.cppm) owns
   cached artifacts, derived global-symbol snapshots, stable function source
-  paths, the versioned function-completion manifest, generated-file write and
-  permission helpers, and generated-root cleanup. Artifact and global-symbol
+  paths, the versioned function-completion manifest, and remaining generated-tree
+  write and cleanup operations. Primary function-file publication and MASM
+  companion/data-section writes now use the runtime
+  [`GeneratedSourceFilePublisher`](../../../source_materialization/file_publisher.cppm).
+  Artifact and global-symbol
   views carry shared budget leases through immutable handles, so LRU eviction
   and invalidation remove only the repository's reference while active readers
   keep both bytes and accounting alive. The composing RPC service serializes
   repository access under its request/state locks.
 - [`project_metadata.cppm`](project_metadata.cppm) owns the revision-keyed source catalog snapshot, bounded SQLite
-  paging for source types and globals, derived type/global address indexes, approximate heap accounting, and its
+  paging for source types and globals, derived type-name and generated-owner indexes plus selected string-global
+  addresses, approximate heap accounting, and its
   single-entry 256 MiB cache. It never retains a project query or reads the filesystem; `BackendSourceRpcService`
   supplies the pinned query plus current project/session identity and keeps request orchestration.
 - [`text_builder.cppm`](text_builder.cppm) re-exports the implementation in
@@ -328,6 +362,11 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   updates commit through `ProjectFacade`; short-lived callbacks preserve model
   refresh, type-impact response, generated-artifact, and cache-invalidation
   ordering under the backend request lock.
+
+Global rename and global type-overlay edits now request a single service-planned
+refresh containing the requested/canonical symbol dependency seeds and the
+current generated declaration owner. Runtime admits those seeds together to the
+durable coordinator and invalidates only the selected dependent function caches.
 - [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated files
   containing global, type, and function declarations. It receives canonical query spans and narrow
   callbacks for type/function rendering and cached global entries. Type declaration
@@ -341,8 +380,10 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   edits even while Listing retains its earlier pin, while address resolution
   continues to use the request-pinned function view. The backend still owns
   those resources and the request lock.
-- [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
-  reconciliation, async generation status, and editor inventory DTOs.
+- [`tree.cppm`](tree.cppm) owns generated tree reconciliation policy, async
+  generation status, and editor inventory DTOs. Runtime's project-scoped
+  generated-artifact provider owns safe directory creation, file checks,
+  publication, and stale traversal/removal behind relative paths.
   `BackendService` supplies the canonical query and generated-artifact callbacks
   while retaining background scheduling and cache ownership. Missing function
   files are routed through the durable decompilation task publisher, so a returned

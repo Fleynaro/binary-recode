@@ -189,12 +189,23 @@ public:
                                                              std::stop_token stop);
 
     /// Regenerates one `.cpp` file's MASM companion from its current stable managed source bytes.
-    [[nodiscard]] core::Result<void> regenerate_masm_companion(const core::SourceFileIdentity& identity,
-                                                                std::uint64_t requested_revision,
-                                                                std::string_view input_fingerprint,
-                                                                std::stop_token stop);
+    /// @param source_dependencies_refresh_requested Whether the durable task has already queued a source-only refresh.
+    /// @return `true` when complete, `false` while referenced C++ linker identities are being published.
+    [[nodiscard]] core::Result<bool> regenerate_masm_companion(const core::SourceFileIdentity& identity,
+                                                                 std::uint64_t requested_revision,
+                                                                 std::string_view input_fingerprint,
+                                                                 bool source_dependencies_refresh_requested,
+                                                                 std::stop_token stop);
 
 private:
+    /// Internal RPC code used to hand a dependency-wait outcome back from the MASM materializer callback.
+    static constexpr std::int64_t masm_dependency_pending_error_code{-32003};
+
+    /// Applies one source-location update from a fresh project snapshot. The public handler retries only when its
+    /// bounded dependency/layout snapshot became stale before commit.
+    [[nodiscard]] JsonValue generated_source_entity_location_set_once(
+        const JsonValue& params, bool allow_partial_dependency_coverage);
+
     /// Generation attached to the current file-task call chain; source workers have independent thread-local state.
     inline static thread_local std::uint64_t active_source_artifact_cache_generation_id_{};
 
@@ -255,23 +266,15 @@ private:
     load_data_types_for_source_file(std::span<const std::string> type_ids,
                                     const std::shared_ptr<const core::contracts::IProjectQuery>& query);
 
-    /// Adds native function dependency snapshots to one file materialization using at most two queries per batch.
-    /// @param input Mutable materialization input whose function members are already bounded by one file layout.
-    /// @param query Pinned project query retained for the materialization generation.
-    /// @throws RpcError if the durable dependency index is unavailable or cannot read a selected batch.
-    void populate_function_dependency_snapshots(
-        core::SourceMaterializationInput& input,
-        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const;
-
-    /// Persists a source dependency snapshot around the exact bytes written to the generated-source tree.
-    /// The old snapshot remains queryable while the row is pending, and a failed write never publishes new edges.
+    /// Adapts a materialized output to runtime publication, then handles MASM and moved-path follow-up behavior.
     /// @param file Materializer output containing typed owner, exact digest, semantic edges, and direct includes.
-    /// @throws RpcError when the owner, path, disk write, pending transition, or SQLite commit is invalid.
+    /// @throws RpcError when runtime publication or a required follow-up cannot be admitted.
     void publish_materialized_source_file(const core::SourceMaterializedFile& file) const;
 
     /// Regenerates or removes the adjacent MASM fallback for one just-published implementation file.
     /// Query and working-set bounds are scoped to the indexed members of that `.cpp` file.
-    void publish_masm_companion(const core::SourceMaterializedFile& source_file) const;
+    void publish_masm_companion(const core::SourceMaterializedFile& source_file,
+                                bool schedule_missing_dependencies = true) const;
 
     /// Removes one stale file generation without deleting a path that still has a current owner.
     /// @param identity Typed owner whose projection row no longer exists.
@@ -317,13 +320,6 @@ private:
                                    std::filesystem::path& source_relative,
                                    std::filesystem::path& header_relative,
                                    const std::shared_ptr<const core::contracts::IProjectQuery>& query) const;
-
-    /// Reads declarations for selected generated globals or functions through their indexed source-file owners.
-    /// The implementation is shared by function MASM companions and standalone data-section MASM generation.
-    [[nodiscard]] std::map<std::string, std::string, std::less<>>
-    generated_masm_declarations(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                std::string_view project_root, std::span<const std::string> ids,
-                                core::GeneratedSourceEntityKind kind) const;
 
     /// Converts a required JSON string member to a stable invalid-parameter diagnostic.
     /// @param value JSON object from which the required string field is read.
@@ -403,7 +399,7 @@ private:
     /// Loads one revision-scoped source catalog snapshot through bounded indexed query pages.
     [[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
     source_project_metadata(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                            bool build_global_symbol_intervals = true, bool build_source_type_spellings = true,
+                            bool build_source_type_spellings = true,
                             std::string_view project_id_override = {}, std::string_view project_root_override = {},
                             bool load_global_data_symbols = true, bool load_all_data_types = true) const;
     /// Finds directly called project functions using bounded indexed lookups at the caller's flow targets.
@@ -657,7 +653,8 @@ public:
         const SourceProjectMetadata* metadata = nullptr,
         const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies =
             nullptr,
-        std::vector<core::SourceMaterializedFile>* companion_outputs = nullptr) const;
+        std::vector<core::SourceMaterializedFile>* companion_outputs = nullptr,
+        std::shared_ptr<const core::contracts::IProjectQuery> pinned_query = {}) const;
 
     /// Maps namespace prefixes represented by one bounded generated header in a single source pass.
     void append_generated_file_namespace_source_map_entries(
@@ -950,10 +947,10 @@ public:
     /// @return Resolver using the newest canonical type revision with the surrounding request's pinned function view.
     [[nodiscard]] SourceResolutionService source_resolution_service();
 
-    /// Uses a signature preserved before a local type edit, or recovers one from generated C when analysis has not
-    /// projected it yet.
+    /// Uses a signature preserved before a local type edit, or recovers one from native decompiler C when analysis
+    /// has not projected it yet. Generated ReCode C++ must use the typed signature stored with its artifact.
     /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
+    /// @param source Native decompiler C text whose declaration carries ABI information not yet projected in SQLite.
     /// @param project_query Optional caller query reused while resolving type names.
     /// @param metadata Optional revision snapshot containing the precomputed source-spelling index.
     /// @param prefer_source_signature Resolve the emitted declarator even when analyzer metadata has a signature.
@@ -967,41 +964,10 @@ public:
                                   bool has_hidden_return_parameter = false,
                                   std::string* declaration_name = nullptr,
                                   bool* declaration_has_c_linkage = nullptr) const;
-    /// ABI inputs shared by subsection relocations and the companion that defines the actual function.
-    struct MasmFunctionSignature final {
-        /// Source-facing ABI including any reconstructed hidden parameters.
-        core::FunctionSignature signature;
-        /// Identifier recovered from the managed declarator, for existing C-linkage definitions.
-        std::string declaration_name;
-        /// True only when the source already specifies C linkage; no new bridge is emitted.
-        bool c_linkage{};
-    };
-    /// Resolves the common MASM ABI before the caller loads the bounded canonical type closure.
-    /// @param function Archive or native function metadata that owns the address.
-    /// @param declaration Current managed C++ declarator, which may be unavailable for a function reference.
-    /// @param query Pinned project snapshot used for type recovery.
-    /// @return The source-facing ABI, or no value when it cannot be recovered.
-    [[nodiscard]] std::optional<MasmFunctionSignature>
-    recover_masm_function_signature(const core::FunctionSnapshot& function, std::string_view declaration,
-                                    const std::shared_ptr<const core::contracts::IProjectQuery>& query) const;
-    /// Names the same implementation for code definitions, calls and section relocations.
-    /// @param entry Stable address used for the existing assembly-only fallback spelling.
-    /// @param qualified_name C++ identity after project namespace and rename overlays.
-    /// @param recovered Optional recovered ABI and original linkage of the managed declarator.
-    /// @param types Indexed type closure for the recovered signature.
-    /// @return COFF spelling selected before MASM identifier length normalization.
-    [[nodiscard]] static std::string masm_function_link_name(
-        const core::Address& entry, std::string_view qualified_name, const MasmFunctionSignature* recovered,
-        std::span<const core::DataTypeDescriptor> types);
     /// Names recovered global storage consistently across section definitions and assembly consumers.
     /// @param qualified_name Source-facing global identifier including its namespace, if any.
     /// @param type_id Canonical type identity used when a declarator omits ABI information.
     /// @param types Bounded transitive type closure for this source artifact.
-    /// @param declaration Managed C++ declarator, used solely to recover type spelling.
-    /// @return COFF identity, or a diagnostic when the MSVC data encoding is unsupported.
-    [[nodiscard]] static core::Result<std::string> masm_global_link_name(
-        std::string_view qualified_name, std::string_view type_id, std::span<const core::DataTypeDescriptor> types,
-        std::string_view declaration);
     /// Selects source persisted in a native artifact or its newer generated presentation for bounded ABI recovery.
     /// @param envelope Parsed durable function artifact.
     /// @return Generated source retained by the envelope, preferring the RPC presentation when available.

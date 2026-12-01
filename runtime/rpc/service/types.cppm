@@ -4,6 +4,7 @@ export module recode.runtime.rpc.service.types;
 
 import recode.core;
 import recode.runtime.api.project;
+import recode.runtime.source_materialization.providers;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.artifact_change_set;
@@ -17,6 +18,7 @@ export namespace recode::runtime::rpc::service {
 namespace core = recode::core;
 namespace api = recode::runtime::api;
 namespace telemetry = recode::observability::telemetry;
+using recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -236,7 +238,7 @@ public:
         }
         result.emplace("sourceFile", JsonValue{});
         if (context_.facade) {
-            const auto owner = context_.facade->query()->generated_source_file_for_member(
+            const auto owner = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.generated_source_file_for_member(
                 core::GeneratedSourceEntityKind::data_type, type.id,
                 core::GeneratedSourceEntityRole::declaration);
             if (!owner)
@@ -294,7 +296,7 @@ public:
                     throw RpcError{-32602, "typeIds contains an invalid type identity"};
                 identities.push_back(value.string());
             }
-            const auto selected = query->data_types_by_identity_checked(identities);
+            const auto selected = ProjectSourceMaterializationQueryProvider{query}.data_types_by_identity_checked(identities);
             if (!selected) {
                 span.fail(selected.error(), "load_selected_types");
                 throw RpcError{-32001, "Unable to read the selected type summaries: " + selected.error().message};
@@ -312,7 +314,7 @@ public:
             span.attribute("recode.rpc.types_get.limit", static_cast<std::int64_t>(limit));
 
             using Kind = core::contracts::ProjectModelEnumerationKind;
-            auto page = query->project_model_enumeration_page({Kind::data_types}, offset, limit);
+            auto page = ProjectSourceMaterializationQueryProvider{query}.project_model_enumeration_page({Kind::data_types}, offset, limit);
             if (!page) {
                 span.fail(page.error(), "load_type_page");
                 throw RpcError{-32001, "Unable to read the current type page: " + page.error().message};
@@ -342,7 +344,7 @@ public:
                                     core::GeneratedSourceEntityRole::declaration});
         std::unordered_map<std::string, std::pair<std::string, std::string>> source_files_by_type;
         if (!type_members.empty()) {
-            const auto owners = query->generated_source_member_owners(type_members);
+            const auto owners = ProjectSourceMaterializationQueryProvider{query}.generated_source_member_owners(type_members);
             if (!owners) {
                 span.fail(owners.error(), "load_source_file_owners");
                 throw RpcError{-32001, "Unable to load generated source locations for types: " +
@@ -364,7 +366,7 @@ public:
         std::size_t timestamp_batch_count{};
         for (std::size_t offset{}; offset < identities.size(); offset += timestamp_batch_limit) {
             const auto count = std::min(timestamp_batch_limit, identities.size() - offset);
-            const auto timestamps = query->last_modified_at_batch(
+            const auto timestamps = ProjectSourceMaterializationQueryProvider{query}.last_modified_at_batch(
                 std::span<const std::string>{identities}.subspan(offset, count), "type");
             if (!timestamps) {
                 span.fail(timestamps.error(), "load_timestamps");
@@ -424,7 +426,7 @@ public:
             if (!query)
                 throw RpcError{-32001, "Unable to capture the current type report snapshot"};
             using Kind = core::contracts::ProjectModelEnumerationKind;
-            const auto page = query->project_model_enumeration_page({Kind::data_types}, offset, limit);
+            const auto page = ProjectSourceMaterializationQueryProvider{query}.project_model_enumeration_page({Kind::data_types}, offset, limit);
             if (!page)
                 throw RpcError{-32001, "Unable to read the current type report page: " + page.error().message};
             const auto page_valid = core::contracts::validate_project_model_enumeration_page(
@@ -453,7 +455,7 @@ public:
                 for (std::size_t count{}; type_id != referenced_ids.end() && count < name_batch_limit;
                      ++count, ++type_id)
                     name_batch.push_back(*type_id);
-                const auto names = query->data_type_names_checked(name_batch);
+                const auto names = ProjectSourceMaterializationQueryProvider{query}.data_type_names_checked(name_batch);
                 if (!names)
                     throw RpcError{-32001, "Unable to resolve referenced type names: " + names.error().message};
                 for (const auto& name : *names)
@@ -520,7 +522,7 @@ public:
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        const auto type = context_.facade->query()->data_type(id);
+        const auto type = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(id);
         if (!type)
             throw RpcError{-32602, "Unknown data type: " + id};
         return type_detail(*type);
@@ -569,7 +571,7 @@ public:
     integer_bitfield_type_width(std::string_view type_id, std::set<std::string>& active_type_ids) const {
         if (!context_.facade || !active_type_ids.emplace(type_id).second)
             return std::nullopt;
-        const auto type = context_.facade->query()->data_type(type_id);
+        const auto type = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(type_id);
         if (!type) {
             active_type_ids.erase(std::string{type_id});
             return std::nullopt;
@@ -675,11 +677,11 @@ public:
                 if (field_name.empty() || !std::regex_match(field_name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                     throw RpcError{-32602, "Field name must be a valid C++ identifier"};
                 const auto field_type = descriptor_string(value, "typeId");
-                if (field_type.empty() || (field_type != type.id && !context_.facade->query()->data_type(field_type)))
+                if (field_type.empty() || (field_type != type.id && !ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(field_type)))
                     throw RpcError{-32602, "Field references an unknown data type"};
                 if (field_type == type.id)
                     throw RpcError{-32602, "A data type cannot contain itself by value; use a pointer type"};
-                const auto referenced_type = context_.facade->query()->data_type(field_type);
+                const auto referenced_type = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(field_type);
                 if (!referenced_type)
                     throw RpcError{-32602, "Field type has no known positive storage size"};
                 const auto* offset = value.find("offset");
@@ -767,7 +769,7 @@ public:
             value.return_type =
                 descriptor_string(*signature, "returnTypeId", descriptor_string(*signature, "returnType"));
             if (value.return_type.empty() ||
-                (value.return_type != type.id && !context_.facade->query()->data_type(value.return_type)))
+                (value.return_type != type.id && !ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(value.return_type)))
                 throw RpcError{-32602, "Function signature references an unknown return type"};
             value.calling_convention = descriptor_string(*signature, "callingConvention", "unknown");
             if (const auto* storage = signature->find("returnStorage"); storage != nullptr && !storage->is_null()) {
@@ -805,7 +807,7 @@ public:
                         throw RpcError{-32602, "Signature parameter name must be a valid C++ identifier"};
                     const auto parameter_type = descriptor_string(parameter, "typeId");
                     if (parameter_type.empty() ||
-                        (parameter_type != type.id && !context_.facade->query()->data_type(parameter_type)))
+                        (parameter_type != type.id && !ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(parameter_type)))
                         throw RpcError{-32602, "Signature parameter references an unknown data type"};
                     value.parameters.push_back(core::DataTypeParameter{
                         descriptor_string(parameter, "id", type.id + ".parameter." + std::to_string(index)),
@@ -849,7 +851,7 @@ public:
         }
         const auto candidate_type_id = affected_type_id.empty() ? std::string_view{entity_id}
                                                                  : std::string_view{affected_type_id};
-        if (invalidate_type_dependents && context_.facade && context_.facade->query()->data_type(candidate_type_id) &&
+        if (invalidate_type_dependents && context_.facade && ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(candidate_type_id) &&
             context_.invalidate_type_dependents)
             context_.invalidate_type_dependents(candidate_type_id);
         std::set<std::string> invalidated_paths;
@@ -857,8 +859,8 @@ public:
         std::optional<core::GeneratedSourceFile> owning_file;
         if (context_.facade) {
             const auto query = context_.facade->query();
-            if (query->data_type(candidate_type_id)) {
-                const auto file = query->generated_source_file_for_member(
+            if (ProjectSourceMaterializationQueryProvider{query}.data_type(candidate_type_id)) {
+                const auto file = ProjectSourceMaterializationQueryProvider{query}.generated_source_file_for_member(
                     core::GeneratedSourceEntityKind::data_type, candidate_type_id,
                     core::GeneratedSourceEntityRole::declaration);
                 if (!file)
@@ -884,7 +886,7 @@ public:
         auto result = changes.to_json().object();
         result.emplace("entityId", entity_id);
         if (context_.facade && include_type_details) {
-            if (const auto type = context_.facade->query()->data_type(entity_id))
+            if (const auto type = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(entity_id))
                 result.emplace("type", type_detail(*type));
         }
         return JsonValue{std::move(result)};
@@ -897,7 +899,7 @@ public:
         auto type = parse_type_descriptor(params);
         if (type.id.empty())
             type.id = "type." + type.name + "." + std::to_string(++context_.marker_sequence);
-        if (context_.facade->query()->data_type(type.id))
+        if (ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(type.id))
             throw RpcError{-32602, "Data type ID already exists: " + type.id};
         const auto type_id = type.id;
         const auto revision = context_.facade->upsert_data_type(std::move(type));
@@ -914,7 +916,7 @@ public:
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        const auto existing = context_.facade->query()->data_type(id);
+        const auto existing = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.data_type(id);
         if (!existing)
             throw RpcError{-32602, "Unknown data type: " + id};
         if (const auto expected = expected_revision(params); expected && expected->value != existing->revision)
@@ -946,18 +948,18 @@ public:
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
         const auto query = context_.facade->query();
-        const auto existing_type = query->data_type(id);
+        const auto existing_type = ProjectSourceMaterializationQueryProvider{query}.data_type(id);
         if (!existing_type)
             throw RpcError{-32602, "Unknown data type: " + id};
         if (const auto expected = expected_revision(params); expected && expected->value != existing_type->revision)
             throw RpcError{-32602, "Stale data type revision for " + id};
-        const auto dependent_types = query->type_reference_owners_checked(id, "type", {}, 2U);
+        const auto dependent_types = ProjectSourceMaterializationQueryProvider{query}.type_reference_owners_checked(id, "type", {}, 2U);
         if (!dependent_types)
             throw RpcError{-32001, "Unable to check type dependents: " + dependent_types.error().message};
         for (const auto& dependent : *dependent_types)
             if (dependent.owner_id != id)
                 throw RpcError{-32602, "Data type has dependents: " + dependent.owner_id};
-        const auto owner = query->generated_source_file_for_member(
+        const auto owner = ProjectSourceMaterializationQueryProvider{query}.generated_source_file_for_member(
             core::GeneratedSourceEntityKind::data_type, id, core::GeneratedSourceEntityRole::declaration);
         if (!owner)
             throw RpcError{-32001, owner.error().message};
@@ -971,7 +973,7 @@ public:
         if (owner->has_value()) {
             const auto file_id_value = owner->value().id;
             const auto path = owner->value().relative_path;
-            const auto current = context_.facade->query()->generated_source_file(file_id_value);
+            const auto current = ProjectSourceMaterializationQueryProvider{context_.facade->query()}.generated_source_file(file_id_value);
             if (!current)
                 throw RpcError{-32001, current.error().message};
             if (current->has_value() && current->value().members.empty()) {
@@ -999,7 +1001,7 @@ public:
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32001, "Unable to capture the current type impact snapshot"};
-        if (!query->data_type(id))
+        if (!ProjectSourceMaterializationQueryProvider{query}.data_type(id))
             throw RpcError{-32602, "Unknown data type: " + id};
 
         const auto read_limit = [&params] {
@@ -1023,10 +1025,10 @@ public:
         const auto function_cursor = read_cursor("functionCursor");
         const bool include_current_type = type_cursor.empty();
         const auto type_owner_limit = limit + 1U;
-        const auto type_owners = query->type_reference_owners_checked(id, "type", type_cursor, type_owner_limit);
+        const auto type_owners = ProjectSourceMaterializationQueryProvider{query}.type_reference_owners_checked(id, "type", type_cursor, type_owner_limit);
         if (!type_owners)
             throw RpcError{-32001, "Unable to read affected types: " + type_owners.error().message};
-        const auto function_owners = query->type_reference_owners_checked(id, "function", function_cursor, limit + 1U);
+        const auto function_owners = ProjectSourceMaterializationQueryProvider{query}.type_reference_owners_checked(id, "function", function_cursor, limit + 1U);
         if (!function_owners)
             throw RpcError{-32001, "Unable to read affected functions: " + function_owners.error().message};
 
@@ -1059,7 +1061,7 @@ public:
                                         core::GeneratedSourceEntityRole::declaration});
         std::map<std::string, std::string, std::less<>> affected_files;
         if (!selected_members.empty()) {
-            const auto owners = query->generated_source_member_owners(selected_members);
+            const auto owners = ProjectSourceMaterializationQueryProvider{query}.generated_source_member_owners(selected_members);
             if (!owners)
                 throw RpcError{-32001, "Unable to resolve affected generated source files: " + owners.error().message};
             for (const auto& owner : *owners)
@@ -1070,7 +1072,7 @@ public:
             affected_paths.emplace_back(path);
         }
 
-        span.attribute("recode.types.impact.read_revision", static_cast<std::int64_t>(query->current_revision().value));
+        span.attribute("recode.types.impact.read_revision", static_cast<std::int64_t>(ProjectSourceMaterializationQueryProvider{query}.current_revision().value));
         span.attribute("recode.types.impact.page_limit", static_cast<std::int64_t>(limit));
         span.attribute("recode.types.impact.selected_type_count", static_cast<std::int64_t>(types.size()));
         span.attribute("recode.types.impact.selected_function_count", static_cast<std::int64_t>(functions.size()));
@@ -1328,7 +1330,7 @@ private:
             return;
         const auto safe_relative_path = validated_generated_header_path(std::string{relative_path});
         const auto query = context_.facade->query();
-        const auto generic_owner = query->generated_source_file_by_path(safe_relative_path);
+        const auto generic_owner = ProjectSourceMaterializationQueryProvider{query}.generated_source_file_by_path(safe_relative_path);
         if (!generic_owner)
             throw RpcError{-32001, "Unable to check generated-source ownership: " + generic_owner.error().message};
         if (generic_owner->has_value()) {

@@ -17,7 +17,11 @@ import recode.services.source_materialization.source_text_rewriter;
 import recode.services.source_materialization.structure_method_planner;
 import recode.services.source_materialization.text_builder;
 import recode.services.source_materialization.type_rendering;
+import recode.source_materialization.msvc_name_mangler;
+import recode.observability.telemetry;
 import std;
+
+namespace telemetry = recode::observability::telemetry;
 
 namespace {
 
@@ -58,6 +62,41 @@ constexpr std::string_view verified_byte_storage_comment{" // ReCode verified na
 namespace recode::services::source_materialization {
 
 namespace core = recode::core;
+
+/// Project-wide function count above which generated function files receive address-prefix folders.
+export inline constexpr std::size_t default_function_directory_member_limit{1000U};
+
+/// Returns the stable Ghidra-style basename derived only from a function entry address.
+export [[nodiscard]] std::string function_source_name(const core::FunctionSnapshot& function) {
+    std::ostringstream address;
+    address << std::hex << std::uppercase << function.key.entry.offset;
+    return "FUN_" + address.str();
+}
+
+/// Computes the stable paired function paths shared by artifact generation, mutation planning, and source views.
+export [[nodiscard]] core::Result<core::SourceMaterializationFunctionSourcePaths>
+function_source_paths(const core::FunctionSnapshot& function, std::size_t function_count) {
+    const auto name = function_source_name(function);
+    std::filesystem::path suffix;
+    if (function_count > default_function_directory_member_limit) {
+        const std::string_view address_suffix{name.data() + 4U, name.size() - 4U};
+        for (std::size_t length = 2U; length < address_suffix.size(); length += 2U)
+            suffix /= "FUN_" + std::string{address_suffix.substr(0U, length)};
+    }
+    suffix /= name;
+    suffix /= name + ".cpp";
+    const auto namespace_identity = function.namespace_id.empty()
+                                        ? (function.namespace_name.empty() ? std::string{"<global>"}
+                                                                          : function.namespace_name)
+                                        : function.namespace_id.value();
+    const auto namespace_components = core::generated_source_namespace_path(function.namespace_name);
+    const auto implementation = core::generated_source_namespaced_relative_path(
+        "functions", namespace_components, suffix, namespace_identity);
+    auto declaration = implementation;
+    declaration.replace_extension(".h");
+    return core::SourceMaterializationFunctionSourcePaths{implementation.generic_string(),
+                                                          declaration.generic_string()};
+}
 
 namespace {
 
@@ -318,8 +357,31 @@ private:
         if (owner.pointer_depth != 0U || owner.array_rank != 0U || !owner.descriptor)
             return nullptr;
         const auto& fields = owner.descriptor->fields;
-        const auto found = std::ranges::find(fields, trim(member), &core::DataTypeField::name);
-        return found == fields.end() ? nullptr : &*found;
+        member = trim(member);
+        const auto found = std::ranges::find(fields, member, &core::DataTypeField::name);
+        if (found != fields.end())
+            return &*found;
+
+        // Native decompilation can retain a synthetic field_0xN spelling after a project field is renamed.
+        // Resolve that old spelling by layout so the renderer can emit the current field name and keep navigation
+        // attached to the same descriptor identity.
+        constexpr std::string_view synthetic_prefix{"field_0x"};
+        if (!member.starts_with(synthetic_prefix) || member.size() == synthetic_prefix.size())
+            return nullptr;
+        std::uint32_t offset{};
+        const auto digits = member.substr(synthetic_prefix.size());
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+        if (error != std::errc{} || end != digits.data() + digits.size())
+            return nullptr;
+        const core::DataTypeField* selected{};
+        for (const auto& candidate : fields) {
+            if (candidate.offset != offset)
+                continue;
+            if (selected != nullptr)
+                return nullptr;
+            selected = &candidate;
+        }
+        return selected;
     }
 
     /// Borrowed identity lookup; no ownership of the project's descriptor cache.
@@ -336,6 +398,966 @@ private:
 /// The implementation owns no project, SQLite, task queue, RPC, or filesystem lifetime.
 export class SourceMaterializationService final : public core::contracts::ISourceMaterializationService {
 public:
+    /// Delegates function file layout to the same pure path policy used by RPC repository adapters.
+    [[nodiscard]] core::Result<core::SourceMaterializationFunctionSourcePaths>
+    function_source_paths(const core::FunctionSnapshot& function,
+                          std::size_t project_function_count) const override {
+        return recode::services::source_materialization::function_source_paths(function,
+                                                                               project_function_count);
+    }
+
+    /// Rebuilds a function-only generated file from stable member blocks and selected replacements.
+    [[nodiscard]] core::Result<std::string> compose_function_file_blocks(
+        const core::GeneratedSourceFile& file, std::string_view existing_content,
+        std::span<const core::GeneratedSourceFileMember> ordered_members,
+        const std::map<std::string, std::string, std::less<>>& replacement_blocks) const override {
+        constexpr std::size_t maximum_existing_bytes{64U * 1024U * 1024U};
+        constexpr std::size_t maximum_composed_bytes{72U * 1024U * 1024U};
+        constexpr std::size_t maximum_members{9000U};
+        constexpr std::string_view marker_prefix{"// <recode-function id=\""};
+        constexpr std::string_view marker_suffix{"\">"};
+        constexpr std::string_view marker_end{"// </recode-function>"};
+        const auto fail = [](core::DiagnosticCode code, std::string message)
+            -> core::Result<std::string> {
+            return std::unexpected(core::Error::make(code, std::move(message)));
+        };
+        if ((file.kind != core::GeneratedSourceFileKind::header &&
+             file.kind != core::GeneratedSourceFileKind::implementation) ||
+            file.members.empty() || file.members.size() > maximum_members ||
+            ordered_members.size() != file.members.size())
+            return fail(core::DiagnosticCode::invalid_argument,
+                        "Function file composition requires a bounded, role-compatible member layout");
+        if (existing_content.size() > maximum_existing_bytes)
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Existing function file exceeds the 64 MiB composition input budget");
+
+        const auto expected_role = file.kind == core::GeneratedSourceFileKind::header
+                                       ? core::GeneratedSourceEntityRole::declaration
+                                       : core::GeneratedSourceEntityRole::definition;
+        std::unordered_set<std::string_view> expected_ids;
+        expected_ids.reserve(file.members.size());
+        for (const auto& member : file.members) {
+            if (member.entity_kind != core::GeneratedSourceEntityKind::function || member.entity_id.empty() ||
+                member.role != expected_role || !expected_ids.emplace(member.entity_id).second)
+                return fail(core::DiagnosticCode::invalid_argument,
+                            "Function file composition contains an invalid or duplicate member");
+        }
+        std::unordered_set<std::string_view> ordered_ids;
+        ordered_ids.reserve(ordered_members.size());
+        for (const auto& member : ordered_members)
+            if (member.entity_kind != core::GeneratedSourceEntityKind::function ||
+                member.role != expected_role || !expected_ids.contains(member.entity_id) ||
+                !ordered_ids.emplace(member.entity_id).second)
+                return fail(core::DiagnosticCode::invalid_argument,
+                            "Function file composition order does not match its member layout");
+
+        std::map<std::string, std::string, std::less<>> blocks;
+        std::size_t cursor{};
+        while (cursor < existing_content.size()) {
+            const auto line_end = existing_content.find('\n', cursor);
+            const auto end = line_end == std::string_view::npos ? existing_content.size() : line_end;
+            const auto line = existing_content.substr(cursor, end - cursor);
+            const auto marker = line.find(marker_prefix);
+            if (marker == std::string_view::npos) {
+                cursor = line_end == std::string_view::npos ? existing_content.size() : line_end + 1U;
+                continue;
+            }
+            const auto id_start = marker + marker_prefix.size();
+            const auto id_end = line.find(marker_suffix, id_start);
+            if (id_end == std::string_view::npos || id_end == id_start)
+                return fail(core::DiagnosticCode::conflict,
+                            "Generated function file contains a malformed function marker");
+            const std::string id{line.substr(id_start, id_end - id_start)};
+            const auto body_start = line_end == std::string_view::npos ? existing_content.size() : line_end + 1U;
+            const auto close_start = existing_content.find(marker_end, body_start);
+            if (close_start == std::string_view::npos)
+                return fail(core::DiagnosticCode::conflict,
+                            "Generated function file contains an unclosed function marker");
+            auto body_end = close_start;
+            if (body_end > body_start && existing_content[body_end - 1U] == '\n')
+                --body_end;
+            if (!blocks.emplace(id, std::string{existing_content.substr(body_start, body_end - body_start)}).second)
+                return fail(core::DiagnosticCode::conflict,
+                            "Generated function file contains duplicate function markers");
+            const auto close_line_end = existing_content.find('\n', close_start);
+            cursor = close_line_end == std::string_view::npos ? existing_content.size() : close_line_end + 1U;
+        }
+        if (blocks.empty() && !existing_content.empty())
+            return fail(core::DiagnosticCode::conflict,
+                        "Generated function file has content without current member markers");
+
+        std::size_t replacement_bytes{};
+        for (const auto& [identity, content] : replacement_blocks) {
+            if (identity.empty() || content.empty())
+                return fail(core::DiagnosticCode::invalid_argument,
+                            "A generated function block must have an identity and non-empty source");
+            if (content.size() > maximum_composed_bytes - replacement_bytes)
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Replacement function blocks exceed the 72 MiB composition budget");
+            replacement_bytes += content.size();
+            if (expected_ids.contains(identity))
+                blocks.insert_or_assign(identity, content);
+        }
+
+        std::size_t output_bytes{};
+        for (const auto& member : ordered_members) {
+            const auto block = blocks.find(member.entity_id);
+            if (block == blocks.end())
+                return fail(core::DiagnosticCode::conflict,
+                            "Generated function file is missing a current member block");
+            const auto marker_overhead = marker_prefix.size() + member.entity_id.size() + marker_suffix.size() +
+                                         marker_end.size() + 3U;
+            const auto trailing_newline = block->second.ends_with('\n') ? 0U : 1U;
+            if (block->second.size() > maximum_composed_bytes - output_bytes ||
+                maximum_composed_bytes - output_bytes - block->second.size() < marker_overhead + trailing_newline)
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Composed function file exceeds the 72 MiB output budget");
+            output_bytes += marker_overhead + trailing_newline + block->second.size();
+        }
+
+        std::string rendered;
+        rendered.reserve(output_bytes);
+        for (const auto& member : ordered_members) {
+            const auto& body = blocks.find(member.entity_id)->second;
+            rendered += marker_prefix;
+            rendered += member.entity_id;
+            rendered += marker_suffix;
+            rendered.push_back('\n');
+            rendered += body;
+            if (!rendered.ends_with('\n'))
+                rendered.push_back('\n');
+            rendered += marker_end;
+            rendered += "\n\n";
+        }
+        return rendered;
+    }
+
+    /// Extracts selected global declaration blocks and their exact generation metadata from one bounded companion.
+    [[nodiscard]] core::Result<core::SourceMaterializationGlobalDefinitionFragments>
+    extract_global_definition_fragments(
+        const core::SourceMaterializedFile& companion, std::span<const std::string> selected_global_ids,
+        const std::map<std::string, std::string, std::less<>>& namespace_fallbacks,
+        const core::SourceFileIdentity& declaration_file) const override {
+        constexpr std::size_t maximum_companion_bytes{144U * 1024U * 1024U};
+        constexpr std::size_t maximum_selected_globals{65'536U};
+        constexpr std::size_t maximum_source_map_entries{250'000U};
+        constexpr std::size_t maximum_dependency_entries{500'000U};
+        constexpr std::size_t maximum_included_files{65'536U};
+        constexpr std::size_t maximum_include_count{16'384U};
+        constexpr std::size_t maximum_include_bytes{8U * 1024U * 1024U};
+        constexpr std::size_t maximum_identity_bytes{4096U};
+        constexpr std::string_view marker_prefix{"// <recode-global id=\""};
+        constexpr std::string_view marker_suffix{"\">"};
+        constexpr std::string_view marker_end{"// </recode-global>"};
+        const auto fail = [](core::DiagnosticCode code, std::string message)
+            -> core::Result<core::SourceMaterializationGlobalDefinitionFragments> {
+            return std::unexpected(core::Error::make(code, std::move(message)));
+        };
+        if (companion.file_kind != core::GeneratedSourceFileKind::implementation || companion.file_id.empty() ||
+            companion.relative_path.empty() || companion.generation == 0U ||
+            companion.content.size() > maximum_companion_bytes || declaration_file.id.empty() ||
+            declaration_file.id.size() > maximum_identity_bytes || selected_global_ids.size() > maximum_selected_globals)
+            return fail(core::DiagnosticCode::invalid_argument,
+                        "Global-definition fragment capture has an invalid file or exceeds its input budget");
+        std::unordered_set<std::string_view> selected_ids;
+        selected_ids.reserve(selected_global_ids.size());
+        for (const auto& id : selected_global_ids)
+            if (id.empty() || id.size() > maximum_identity_bytes || !selected_ids.emplace(id).second)
+                return fail(core::DiagnosticCode::invalid_argument,
+                            "Global-definition fragment capture contains an invalid or duplicate identity");
+        for (const auto& [id, name_space] : namespace_fallbacks)
+            if (id.empty() || id.size() > maximum_identity_bytes || name_space.size() > 64U * 1024U)
+                return fail(core::DiagnosticCode::invalid_argument,
+                            "Global-definition namespace fallback contains an invalid identity or path");
+
+        core::SourceMaterializationGlobalDefinitionFragments result;
+        result.declaration_file = declaration_file;
+        result.project_revision = companion.project_revision;
+        result.readiness = companion.readiness == core::SourceMaterializationReadiness::current
+                               ? core::SourceMaterializationReadiness::current
+                               : core::SourceMaterializationReadiness::partial;
+        result.dependency_coverage = companion.dependency_coverage == core::SourceDependencyCoverage::complete
+                                         ? core::SourceDependencyCoverage::complete
+                                         : core::SourceDependencyCoverage::partial;
+
+        std::unordered_set<std::string_view> seen_blocks;
+        std::unordered_set<std::string_view> seen_includes;
+        std::vector<std::string> namespace_components;
+        std::unordered_map<std::string_view, std::vector<const core::SourceMapEntry*>> mappings_by_global;
+        mappings_by_global.reserve(std::min(selected_ids.size(), companion.source_map.size()));
+        std::size_t indexed_mapping_count{};
+        std::size_t captured_include_bytes{};
+        for (const auto& mapping : companion.source_map) {
+            if (mapping.entity_kind != core::SourceMaterializationEntityKind::global ||
+                !selected_ids.contains(mapping.entity_id))
+                continue;
+            if (++indexed_mapping_count > maximum_source_map_entries)
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Global-definition companion source maps exceed their entry budget");
+            mappings_by_global[mapping.entity_id].push_back(std::addressof(mapping));
+        }
+        std::size_t cursor{};
+        std::uint32_t line_number{};
+        while (cursor < companion.content.size()) {
+            const auto line_end = companion.content.find('\n', cursor);
+            const auto line_limit = line_end == std::string::npos ? companion.content.size() : line_end;
+            auto line = std::string_view{companion.content}.substr(cursor, line_limit - cursor);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                line.remove_prefix(1U);
+
+            if (line.starts_with(marker_prefix)) {
+                const auto id_start = marker_prefix.size();
+                const auto id_end = line.find(marker_suffix, id_start);
+                if (id_end == std::string_view::npos || id_end == id_start)
+                    return fail(core::DiagnosticCode::conflict,
+                                "Generated global definition contains a malformed member marker");
+                const std::string_view id = line.substr(id_start, id_end - id_start);
+                if (selected_ids.contains(id)) {
+                    const auto body_start =
+                        line_end == std::string::npos ? companion.content.size() : line_end + 1U;
+                    const auto close = companion.content.find(marker_end, body_start);
+                    if (close == std::string::npos)
+                        return fail(core::DiagnosticCode::conflict,
+                                    "Generated global definition contains an unclosed selected member marker");
+                    const auto close_line_end = companion.content.find('\n', close);
+                    const auto block_end = close_line_end == std::string::npos
+                                               ? companion.content.size()
+                                               : close_line_end + 1U;
+                    if (!seen_blocks.emplace(id).second)
+                        return fail(core::DiagnosticCode::conflict,
+                                    "Generated global definition contains duplicate selected member markers");
+                    std::string name_space;
+                    for (const auto& component : namespace_components) {
+                        if (!name_space.empty())
+                            name_space += "::";
+                        name_space += component;
+                    }
+                    if (name_space.empty())
+                        if (const auto fallback = namespace_fallbacks.find(id);
+                            fallback != namespace_fallbacks.end())
+                            name_space = fallback->second;
+
+                    core::SourceMaterializationGlobalDefinitionBlock block;
+                    block.global_id.assign(id);
+                    block.source.assign(companion.content, cursor, block_end - cursor);
+                    block.namespace_path = std::move(name_space);
+                    block.source_start_line = line_number;
+                    if (const auto mappings = mappings_by_global.find(id); mappings != mappings_by_global.end()) {
+                        block.source_map.reserve(mappings->second.size());
+                        for (const auto* mapping : mappings->second)
+                            block.source_map.push_back(*mapping);
+                    }
+                    result.blocks.push_back(std::move(block));
+                    const auto block_line_count = static_cast<std::uint64_t>(std::ranges::count(
+                        std::string_view{companion.content}.substr(cursor, block_end - cursor), '\n'));
+                    if (block_line_count > std::numeric_limits<std::uint32_t>::max() - line_number)
+                        return fail(core::DiagnosticCode::resource_unavailable,
+                                    "Global-definition companion has too many source lines");
+                    line_number += static_cast<std::uint32_t>(block_line_count);
+                    cursor = block_end;
+                    continue;
+                }
+            }
+
+            if (line.starts_with("namespace ") && line.ends_with(" {")) {
+                namespace_components.emplace_back(line.substr(10U, line.size() - 12U));
+            } else if (line.starts_with("} // namespace ")) {
+                const auto component = line.substr(std::string_view{"} // namespace "}.size());
+                if (const auto open = std::ranges::find(namespace_components, component);
+                    open != namespace_components.end())
+                    namespace_components.erase(open, namespace_components.end());
+            } else if (line.starts_with("#include ")) {
+                if (seen_includes.emplace(line).second) {
+                    if (line.empty() || line.size() > maximum_include_bytes ||
+                        line.size() > maximum_include_bytes - captured_include_bytes)
+                        return fail(core::DiagnosticCode::resource_unavailable,
+                                    "Global-definition include directives exceed their byte budget");
+                    captured_include_bytes += line.size();
+                    result.include_directives.emplace_back(line);
+                    if (result.include_directives.size() > maximum_include_count)
+                        return fail(core::DiagnosticCode::resource_unavailable,
+                                    "Global-definition include directives exceed their count budget");
+                }
+            }
+            cursor = line_end == std::string::npos ? companion.content.size() : line_end + 1U;
+            if (line_end != std::string::npos) {
+                if (line_number == std::numeric_limits<std::uint32_t>::max())
+                    return fail(core::DiagnosticCode::resource_unavailable,
+                                "Global-definition companion has too many source lines");
+                ++line_number;
+            }
+        }
+
+        if (companion.dependencies.size() > maximum_dependency_entries ||
+            companion.included_source_files.size() > maximum_included_files ||
+            companion.global_linkages.size() > maximum_selected_globals)
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Global-definition companion metadata exceeds its entry budget");
+        result.dependencies = companion.dependencies;
+        result.included_source_files = companion.included_source_files;
+        if (std::ranges::find(result.included_source_files, declaration_file) == result.included_source_files.end()) {
+            if (result.included_source_files.size() == maximum_included_files)
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Global-definition companion file dependencies exceed their entry budget");
+            result.included_source_files.push_back(declaration_file);
+        }
+        for (const auto& linkage : companion.global_linkages)
+            if (selected_ids.contains(linkage.global_id))
+                result.global_linkages.push_back(linkage);
+        return result;
+    }
+
+    /// Combines selected global fragments into one bounded generation with aligned includes, maps, and ABI facts.
+    [[nodiscard]] core::Result<core::SourceMaterializedFile> compose_global_definition_file(
+        core::SourceMaterializationGlobalDefinitionCompositionRequest request) const override {
+        constexpr std::size_t maximum_global_members{65'536U};
+        constexpr std::size_t maximum_output_bytes{144U * 1024U * 1024U};
+        constexpr std::size_t maximum_map_entries{250'000U};
+        constexpr std::size_t maximum_dependency_entries{500'000U};
+        constexpr std::size_t maximum_included_files{65'536U};
+        constexpr std::size_t maximum_include_count{16'384U};
+        constexpr std::size_t maximum_include_bytes{8U * 1024U * 1024U};
+        const auto fail = [](core::DiagnosticCode code, std::string message)
+            -> core::Result<core::SourceMaterializedFile> {
+            return std::unexpected(core::Error::make(code, std::move(message)));
+        };
+        if (request.file.kind != core::GeneratedSourceFileKind::implementation || request.file.id.empty() ||
+            request.file.relative_path.empty() || request.file_generation == 0U ||
+            request.file.members.empty() || request.file.members.size() > maximum_global_members ||
+            request.fragments.size() > maximum_global_members)
+            return fail(core::DiagnosticCode::invalid_argument,
+                        "Global-definition composition requires a bounded implementation layout and generation");
+        std::unordered_set<std::string_view> selected_ids;
+        selected_ids.reserve(request.file.members.size());
+        for (const auto& member : request.file.members)
+            if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                member.role != core::GeneratedSourceEntityRole::definition || member.entity_id.empty() ||
+                !selected_ids.emplace(member.entity_id).second)
+                return fail(core::DiagnosticCode::invalid_argument,
+                            "Global-definition layout contains an invalid or duplicate member");
+
+        std::map<std::string, core::SourceMaterializationGlobalDefinitionBlock, std::less<>> blocks;
+        std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> linkages;
+        std::set<std::string, std::less<>> includes;
+        std::set<core::SourceEntityDependency> dependency_keys;
+        std::set<core::SourceFileIdentity> included_file_keys;
+        core::SourceMaterializationReadiness readiness{core::SourceMaterializationReadiness::current};
+        core::SourceDependencyCoverage coverage{core::SourceDependencyCoverage::complete};
+        std::size_t captured_block_bytes{};
+        std::size_t captured_map_entries{};
+        std::size_t include_bytes{};
+        for (auto& fragment : request.fragments) {
+            if (fragment.project_revision != request.project_revision || fragment.declaration_file.id.empty())
+                return fail(core::DiagnosticCode::conflict,
+                            "Global-definition fragments do not share the requested project revision");
+            if (fragment.readiness != core::SourceMaterializationReadiness::current)
+                readiness = core::SourceMaterializationReadiness::partial;
+            if (fragment.dependency_coverage != core::SourceDependencyCoverage::complete)
+                coverage = core::SourceDependencyCoverage::partial;
+            for (const auto& include : fragment.include_directives) {
+                if (include.empty() || include.size() > maximum_include_bytes ||
+                    include.size() > maximum_include_bytes - include_bytes)
+                    return fail(core::DiagnosticCode::resource_unavailable,
+                                "Global-definition include directives exceed their byte budget");
+                include_bytes += include.size();
+                includes.emplace(include);
+                if (includes.size() > maximum_include_count)
+                    return fail(core::DiagnosticCode::resource_unavailable,
+                                "Global-definition include directives exceed their count budget");
+            }
+            for (const auto& dependency : fragment.dependencies) {
+                dependency_keys.emplace(dependency);
+                if (dependency_keys.size() > maximum_dependency_entries)
+                    return fail(core::DiagnosticCode::resource_unavailable,
+                                "Global-definition dependencies exceed their entry budget");
+            }
+            for (const auto& included_file : fragment.included_source_files) {
+                included_file_keys.emplace(included_file);
+                if (included_file_keys.size() > maximum_included_files)
+                    return fail(core::DiagnosticCode::resource_unavailable,
+                                "Global-definition file dependencies exceed their entry budget");
+            }
+            for (auto& block : fragment.blocks) {
+                if (!selected_ids.contains(block.global_id))
+                    continue;
+                if (block.source.empty() || block.namespace_path.size() > 64U * 1024U ||
+                    block.source.size() > maximum_output_bytes - captured_block_bytes ||
+                    block.source_map.size() > maximum_map_entries - captured_map_entries)
+                    return fail(core::DiagnosticCode::resource_unavailable,
+                                "Global-definition fragments exceed their source or map budget");
+                captured_block_bytes += block.source.size();
+                captured_map_entries += block.source_map.size();
+                if (!blocks.emplace(block.global_id, std::move(block)).second)
+                    return fail(core::DiagnosticCode::conflict,
+                                "A global definition was captured from more than one declaration owner");
+            }
+            for (const auto& linkage : fragment.global_linkages) {
+                if (!selected_ids.contains(linkage.global_id))
+                    continue;
+                const auto [found, inserted] = linkages.emplace(linkage.global_id, linkage);
+                if (!inserted && (found->second.link_name != linkage.link_name ||
+                                  found->second.qualified_name != linkage.qualified_name ||
+                                  found->second.diagnostic != linkage.diagnostic))
+                    return fail(core::DiagnosticCode::conflict,
+                                "Generated global definitions disagree about their linker identity");
+            }
+        }
+
+        std::vector<core::GeneratedSourceFileMember> ordered_members = request.file.members;
+        if (request.file.order_mode == core::GeneratedSourceOrderMode::automatic && ordered_members.size() > 1U)
+            std::ranges::stable_sort(ordered_members, [&](const auto& left, const auto& right) {
+                const auto left_name = request.symbol_names.find(left.entity_id);
+                const auto right_name = request.symbol_names.find(right.entity_id);
+                const auto left_key = left_name == request.symbol_names.end()
+                                          ? std::string_view{left.entity_id}
+                                          : std::string_view{left_name->second};
+                const auto right_key = right_name == request.symbol_names.end()
+                                           ? std::string_view{right.entity_id}
+                                           : std::string_view{right_name->second};
+                return std::tie(left_key, left.entity_id) < std::tie(right_key, right.entity_id);
+            });
+
+        core::SourceMaterializedFile output;
+        output.file_id = request.file.id;
+        output.source_identity = {request.file.id};
+        output.relative_path = request.file.relative_path;
+        output.file_kind = core::GeneratedSourceFileKind::implementation;
+        output.generation = request.file_generation;
+        output.project_revision = request.project_revision;
+        output.readiness = readiness;
+        output.dependency_coverage = coverage;
+        output.content = "// Generated by ReCode C++23 source projection.\n";
+        std::uint64_t output_line_count{1U};
+        for (const auto& include : includes) {
+            if (include.size() > maximum_output_bytes - output.content.size())
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Global-definition output exceeds its byte budget");
+            output.content += include;
+            output.content.push_back('\n');
+            output_line_count += static_cast<std::uint64_t>(std::ranges::count(include, '\n')) + 1U;
+        }
+        if (!includes.empty()) {
+            output.content.push_back('\n');
+            ++output_line_count;
+        }
+
+        for (const auto& member : ordered_members) {
+            const auto block = blocks.find(member.entity_id);
+            if (block == blocks.end())
+                return fail(core::DiagnosticCode::conflict,
+                            "Generated global-definition file is missing a selected member");
+            const auto open_namespace = TypeRendering::open_source_namespace(block->second.namespace_path);
+            const auto close_namespace = TypeRendering::close_source_namespace(block->second.namespace_path);
+            const auto block_line = output_line_count +
+                                    static_cast<std::uint64_t>(std::ranges::count(open_namespace, '\n'));
+            if (open_namespace.size() > maximum_output_bytes - output.content.size() ||
+                block->second.source.size() > maximum_output_bytes - output.content.size() - open_namespace.size() ||
+                close_namespace.size() >
+                    maximum_output_bytes - output.content.size() - open_namespace.size() - block->second.source.size())
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Global-definition output exceeds its byte budget");
+            output.content += open_namespace;
+            output.content += block->second.source;
+            output.content += close_namespace;
+            output_line_count += static_cast<std::uint64_t>(std::ranges::count(open_namespace, '\n')) +
+                                 static_cast<std::uint64_t>(std::ranges::count(block->second.source, '\n')) +
+                                 static_cast<std::uint64_t>(std::ranges::count(close_namespace, '\n'));
+            const auto delta = static_cast<std::int64_t>(block_line) -
+                               static_cast<std::int64_t>(block->second.source_start_line);
+            for (auto mapping : block->second.source_map) {
+                mapping.file_id = request.file.id;
+                mapping.relative_path = request.file.relative_path;
+                mapping.file_generation = request.file_generation;
+                const auto shift = [delta](std::uint32_t line) {
+                    const auto shifted = static_cast<std::int64_t>(line) + delta;
+                    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                        shifted, 0, std::numeric_limits<std::uint32_t>::max()));
+                };
+                mapping.start_line = shift(mapping.start_line);
+                mapping.end_line = shift(mapping.end_line);
+                output.source_map.push_back(std::move(mapping));
+            }
+        }
+        if (output.source_map.size() > maximum_map_entries ||
+            dependency_keys.size() > maximum_dependency_entries ||
+            included_file_keys.size() > maximum_included_files)
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Global-definition output metadata exceeds its entry budget");
+        output.dependencies.assign(dependency_keys.begin(), dependency_keys.end());
+        output.included_source_files.assign(included_file_keys.begin(), included_file_keys.end());
+        output.global_linkages.reserve(linkages.size());
+        for (auto& [id, linkage] : linkages) {
+            static_cast<void>(id);
+            output.global_linkages.push_back(std::move(linkage));
+        }
+        output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
+        return output;
+    }
+
+    /// Uses a runtime-owned provider to complete one bounded file input before calling the pure renderer.
+    [[nodiscard]] core::Result<core::SourceMaterializationOutput>
+    materialize(core::SourceMaterializationInput& input,
+                const core::contracts::ISourceMaterializationInputProvider& provider,
+                std::stop_token stop) const override {
+        if (stop.stop_requested())
+            return cancelled();
+        if (const auto populated = provider.populate(input, stop); !populated)
+            return std::unexpected(populated.error());
+        if (stop.stop_requested())
+            return cancelled();
+        return materialize(static_cast<const core::SourceMaterializationInput&>(input), stop);
+    }
+
+    /// Reads one ordinal page through the runtime adapter after enforcing the service-level page budget.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapPage>>
+    source_map_page(const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+                    const core::SourceFileIdentity& identity,
+                    std::span<const core::SourceMaterializationSourceMapEntity> entity_filter,
+                    std::optional<std::uint64_t> after_ordinal, std::size_t limit) const override {
+        if (identity.id.empty() || limit == 0U ||
+            limit > core::contracts::maximum_source_materialization_map_page_size ||
+            entity_filter.size() > core::contracts::maximum_source_materialization_map_filter_size)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map page identity or limit is invalid", {}});
+        if (std::ranges::any_of(entity_filter, [](const auto& entity) {
+                return (entity.entity_id.empty() && entity.owner_id.empty()) || entity.entity_id.size() > 4096U ||
+                       entity.owner_id.size() > 4096U ||
+                       static_cast<std::uint8_t>(entity.entity_kind) >
+                           static_cast<std::uint8_t>(core::SourceMaterializationEntityKind::name_space);
+            }))
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map entity filter contains an invalid identity", {}});
+        return runtime.source_file_source_map_page(identity, entity_filter, after_ordinal, limit);
+    }
+
+    /// Reads and validates one indexed page from the selected function artifact map.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationFunctionMapPage>>
+    source_function_map_page(const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+                             std::string_view function_identity,
+                             core::SourceMaterializationFunctionMapKind map_kind,
+                             std::optional<std::uint64_t> after_ordinal, std::size_t limit) const override {
+        if (function_identity.empty() || function_identity.size() > 512U || limit == 0U ||
+            limit > core::contracts::maximum_source_materialization_map_page_size ||
+            static_cast<std::uint8_t>(map_kind) >
+                static_cast<std::uint8_t>(core::SourceMaterializationFunctionMapKind::high_pcode) ||
+            (after_ordinal && *after_ordinal >= core::contracts::maximum_source_materialization_owner_map_entries))
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function source-map page identity or limit is invalid", {}});
+        const auto page = runtime.source_function_map_page(function_identity, map_kind, after_ordinal, limit);
+        if (!page || !page->has_value())
+            return page;
+        const auto& value = **page;
+        if (value.function_identity != function_identity || value.map_kind != map_kind ||
+            value.input_fingerprint.empty() ||
+            value.entries_json.size() > limit ||
+            value.total_entries > core::contracts::maximum_source_materialization_owner_map_entries ||
+            (value.next_cursor &&
+             (value.entries_json.size() != limit || *value.next_cursor >= value.total_entries ||
+              (after_ordinal && *value.next_cursor <= *after_ordinal))) ||
+            (!value.entries_json.empty() && after_ordinal && value.total_entries <= *after_ordinal))
+            return std::unexpected(core::Error{core::DiagnosticCode::projection_failure,
+                                               "Runtime returned an inconsistent function source-map page", {}});
+        return page;
+    }
+
+    /// Collects one owner's persisted ranges from indexed pages under one stable generated-file generation.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapOwnerEntries>>
+    source_map_entries_for_owner(const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+                                 const core::SourceFileIdentity& identity,
+                                 core::SourceMaterializationEntityKind entity_kind,
+                                 std::string_view owner_id, std::size_t maximum_entries) const override {
+        if (identity.id.empty() || identity.id.size() > 4096U || owner_id.empty() || owner_id.size() > 4096U ||
+            maximum_entries == 0U ||
+            maximum_entries > core::contracts::maximum_source_materialization_owner_map_entries ||
+            static_cast<std::uint8_t>(entity_kind) >
+                static_cast<std::uint8_t>(core::SourceMaterializationEntityKind::name_space))
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map owner selection identity or limit is invalid", {}});
+
+        const std::array filter{core::SourceMaterializationSourceMapEntity{
+            .entity_kind = entity_kind,
+            .owner_id = std::string{owner_id},
+        }};
+        core::SourceMaterializationSourceMapOwnerEntries selection;
+        std::optional<std::uint64_t> after_ordinal;
+        bool first_page = true;
+        do {
+            const auto page = source_map_page(runtime, identity, filter, after_ordinal,
+                                              core::contracts::maximum_source_materialization_map_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (!page->has_value()) {
+                if (first_page)
+                    return std::optional<core::SourceMaterializationSourceMapOwnerEntries>{};
+                return std::unexpected(core::Error{core::DiagnosticCode::projection_failure,
+                                                   "Source-map generation disappeared during owner paging", {}});
+            }
+
+            auto& page_value = **page;
+            if (page_value.relative_path.empty() || page_value.file_generation == 0U ||
+                page_value.entries.size() > core::contracts::maximum_source_materialization_map_page_size)
+                return std::unexpected(core::Error{core::DiagnosticCode::projection_failure,
+                                                   "Source-map owner page metadata is invalid", {}});
+            if (first_page) {
+                selection.snapshot.relative_path = page_value.relative_path;
+                selection.snapshot.file_generation = page_value.file_generation;
+                selection.snapshot.project_revision = page_value.project_revision;
+                selection.snapshot.content_digest = page_value.content_digest;
+                selection.total_file_entries = page_value.total_entries;
+                first_page = false;
+            } else if (page_value.relative_path != selection.snapshot.relative_path ||
+                       page_value.file_generation != selection.snapshot.file_generation ||
+                       page_value.project_revision != selection.snapshot.project_revision ||
+                       page_value.content_digest != selection.snapshot.content_digest ||
+                       page_value.total_entries != selection.total_file_entries) {
+                return std::unexpected(core::Error{core::DiagnosticCode::conflict,
+                                                   "Source-map owner pages crossed generated-file generations", {}});
+            }
+            if (page_value.entries.size() > maximum_entries - selection.snapshot.entries.size())
+                return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                                   "Source-map owner selection exceeds its bounded entry limit", {}});
+            if (std::ranges::any_of(page_value.entries, [&](const auto& entry) {
+                    return entry.entity_kind != entity_kind || entry.owner_id != owner_id ||
+                           entry.file_generation != selection.snapshot.file_generation;
+                }))
+                return std::unexpected(core::Error{core::DiagnosticCode::projection_failure,
+                                                   "Source-map owner page returned an entry outside its filter", {}});
+            const auto next_cursor = page_value.next_cursor;
+            if (next_cursor &&
+                (page_value.entries.empty() || (after_ordinal && *next_cursor <= *after_ordinal)))
+                return std::unexpected(core::Error{core::DiagnosticCode::projection_failure,
+                                                   "Source-map owner page cursor failed to advance", {}});
+            selection.snapshot.entries.insert(selection.snapshot.entries.end(),
+                                               std::make_move_iterator(page_value.entries.begin()),
+                                               std::make_move_iterator(page_value.entries.end()));
+            ++selection.page_count;
+            after_ordinal = next_cursor;
+        } while (after_ordinal.has_value());
+
+        return std::optional<core::SourceMaterializationSourceMapOwnerEntries>{std::move(selection)};
+    }
+
+    /// Selects a persisted cursor range from the runtime's bounded indexed candidate set.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapCursor>>
+    source_map_cursor(const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+                      const core::SourceFileIdentity& identity, std::uint32_t line,
+                      std::uint32_t column) const override {
+        if (identity.id.empty())
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map cursor requires a generated-file identity", {}});
+        const auto candidates = runtime.source_file_source_map_candidates(identity, line, column);
+        if (!candidates)
+            return std::unexpected(candidates.error());
+        if (!candidates->has_value())
+            return std::optional<core::SourceMaterializationSourceMapCursor>{};
+        const auto& snapshot = **candidates;
+        const auto selected = SourceMapBuilder::resolve_source_cursor(snapshot.entries, line, column);
+        if (!selected)
+            return std::unexpected(selected.error());
+        core::SourceMaterializationSourceMapCursor result{snapshot.relative_path, snapshot.file_generation,
+                                                          snapshot.project_revision, snapshot.content_digest,
+                                                          std::nullopt};
+        if (selected->has_value())
+            result.entry = snapshot.entries[**selected];
+        return std::optional<core::SourceMaterializationSourceMapCursor>{std::move(result)};
+    }
+
+    /// Resolves line owners from published body ranges, without scanning or parsing generated source text.
+    [[nodiscard]] core::Result<std::optional<std::vector<std::string>>>
+    source_map_function_owners_for_lines(const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+                                         const core::SourceFileIdentity& identity,
+                                         std::span<const std::uint32_t> lines,
+                                         std::size_t maximum_owners) const override {
+        constexpr auto maximum_lines = core::contracts::maximum_source_materialization_mapping_line_filter_size;
+        constexpr auto maximum_candidates =
+            core::contracts::maximum_source_materialization_line_function_candidates;
+        if (identity.id.empty() || identity.id.size() > 4096U || lines.empty() || lines.size() > maximum_lines ||
+            maximum_owners == 0U || maximum_owners > maximum_lines)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-map line-owner selection exceeds its bounded input"));
+        std::vector<std::uint32_t> ordered_lines{lines.begin(), lines.end()};
+        std::ranges::sort(ordered_lines);
+        if (std::ranges::adjacent_find(ordered_lines) != ordered_lines.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-map line-owner selection requires unique lines"));
+
+        const auto candidates = runtime.source_file_source_map_entries_for_lines(identity, ordered_lines,
+                                                                                   maximum_candidates);
+        if (!candidates)
+            return std::unexpected(candidates.error());
+        if (!candidates->has_value())
+            return std::optional<std::vector<std::string>>{};
+        const auto& snapshot = **candidates;
+        if (snapshot.relative_path.empty() || snapshot.file_generation == 0U ||
+            snapshot.entries.size() > maximum_candidates)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-map line-owner result metadata is invalid"));
+
+        std::set<std::string, std::less<>> function_ids;
+        for (const auto& entry : snapshot.entries) {
+            if (entry.entity_kind != core::SourceMaterializationEntityKind::function || entry.entity_id.empty() ||
+                entry.entity_id.size() > 4096U || entry.file_generation != snapshot.file_generation ||
+                entry.end_line < entry.start_line)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map line-owner result contains an invalid range"));
+            const auto first_line = std::ranges::lower_bound(ordered_lines, entry.start_line);
+            const bool intersects = first_line != ordered_lines.end() && *first_line < entry.end_line;
+            if (!intersects)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map line-owner provider returned an unrelated range"));
+            if (entry.role != core::SourceMaterializationRangeRole::definition)
+                continue;
+            function_ids.insert(entry.entity_id);
+            if (function_ids.size() > maximum_owners)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Selected source lines exceed the function-owner limit"));
+        }
+        return std::optional<std::vector<std::string>>{
+            std::vector<std::string>{function_ids.begin(), function_ids.end()}};
+    }
+
+    /// Applies the editor-selection policy without depending on JSON or an RPC transport.
+    [[nodiscard]] core::Result<core::SourceMaterializationRangeSelection>
+    select_source_map_ranges(std::span<const core::SourceMaterializationRangeCandidate> candidates,
+                             core::SourceMaterializationSelectionRange selection,
+                             std::size_t maximum_results) const override {
+        const auto ordered = [](core::SourceMaterializationSelectionRange range) {
+            return std::tie(range.start_line, range.start_column) <=
+                   std::tie(range.end_line, range.end_column);
+        };
+        if (!ordered(selection) || candidates.size() > core::contracts::maximum_source_materialization_selection_candidates ||
+            maximum_results == 0U ||
+            maximum_results > core::contracts::maximum_source_materialization_selection_results)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map selection range or budget is invalid", {}});
+
+        const auto contains = [](core::SourceMaterializationSelectionRange outer,
+                                 core::SourceMaterializationSelectionRange inner) {
+            return std::tie(outer.start_line, outer.start_column) <=
+                       std::tie(inner.start_line, inner.start_column) &&
+                   std::tie(outer.end_line, outer.end_column) >=
+                       std::tie(inner.end_line, inner.end_column);
+        };
+        const auto specificity = [&](std::size_t index) {
+            const auto& candidate = candidates[index];
+            const auto line_span = static_cast<std::uint64_t>(candidate.range.end_line) -
+                                   candidate.range.start_line;
+            const auto character_span = line_span == 0U
+                                            ? static_cast<std::uint64_t>(candidate.range.end_column) -
+                                                  candidate.range.start_column
+                                            : std::numeric_limits<std::uint64_t>::max();
+            return std::tuple{line_span, character_span, candidate.selectable ? 0U : 1U, index};
+        };
+        const auto better = [&](std::size_t left, std::size_t right) {
+            return specificity(left) < specificity(right);
+        };
+        // Keep only the best bounded result set while visiting candidates; even a 250,000-range function map uses
+        // O(maximum_results) retained indexes rather than allocating and sorting an equally large side vector.
+        std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(better)> best{better};
+        std::size_t matching_count{};
+        for (std::size_t index{}; index < candidates.size(); ++index) {
+            const auto& candidate = candidates[index];
+            if (!ordered(candidate.range) || !contains(candidate.range, selection))
+                continue;
+            ++matching_count;
+            if (best.size() < maximum_results) {
+                best.push(index);
+            } else if (specificity(index) < specificity(best.top())) {
+                best.pop();
+                best.push(index);
+            }
+        }
+        core::SourceMaterializationRangeSelection result;
+        result.matching_count = matching_count;
+        result.truncated = matching_count > maximum_results;
+        result.candidate_indexes.reserve(best.size());
+        while (!best.empty()) {
+            result.candidate_indexes.push_back(best.top());
+            best.pop();
+        }
+        std::ranges::sort(result.candidate_indexes,
+                          [&](std::size_t left, std::size_t right) { return specificity(left) < specificity(right); });
+        return result;
+    }
+
+    /// Selects complete map records intersecting requested lines while retaining only the bounded output indexes.
+    [[nodiscard]] core::Result<core::SourceMaterializationRangeSelection>
+    select_source_map_lines(std::span<const core::SourceMaterializationRangeCandidate> candidates,
+                            std::span<const std::uint32_t> lines,
+                            std::size_t maximum_results) const override {
+        if (candidates.size() > core::contracts::maximum_source_materialization_selection_candidates ||
+            lines.empty() || lines.size() > core::contracts::maximum_source_materialization_mapping_line_filter_size ||
+            maximum_results == 0U || maximum_results > core::contracts::maximum_source_materialization_owner_map_entries)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map line selection or budget is invalid", {}});
+        std::vector<std::uint32_t> ordered_lines{lines.begin(), lines.end()};
+        std::ranges::sort(ordered_lines);
+        if (std::ranges::adjacent_find(ordered_lines) != ordered_lines.end())
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Source-map line selection contains duplicate lines", {}});
+        core::SourceMaterializationRangeSelection result;
+        result.candidate_indexes.reserve(std::min(candidates.size(), maximum_results));
+        for (std::size_t index{}; index < candidates.size(); ++index) {
+            const auto& range = candidates[index].range;
+            if (std::tie(range.end_line, range.end_column) < std::tie(range.start_line, range.start_column))
+                continue;
+            const auto line = std::ranges::lower_bound(ordered_lines, range.start_line);
+            if (line == ordered_lines.end() || *line > range.end_line)
+                continue;
+            ++result.matching_count;
+            if (result.candidate_indexes.size() < maximum_results)
+                result.candidate_indexes.push_back(index);
+            else
+                result.truncated = true;
+        }
+        return result;
+    }
+
+    /// Selects semantic and direct-file seeds for a data-type source change without admitting queue work.
+    [[nodiscard]] core::Result<core::SourceMaterializationRefreshPlan>
+    plan_data_type_refresh(const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+                           std::string_view type_id) const override {
+        if (type_id.empty() || type_id.size() > 4096U)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Data-type source refresh identity is invalid", {}});
+        const auto context = runtime.source_data_type_refresh_context(type_id);
+        if (!context)
+            return std::unexpected(context.error());
+        core::SourceMaterializationRefreshPlan plan;
+        // Keep the stable dependency seed even after deletion; the persisted dependency index still needs to find
+        // old users, and the file-owner index can retain the prior header until its refresh is published.
+        plan.dependency_seeds.push_back(
+            {core::SourceDependencyEntityKind::data_type, std::string{type_id}, {}});
+        if (context->generated_header_owner)
+            plan.physical_file_seeds.push_back(*context->generated_header_owner);
+        plan.coverage = context->dependency_coverage;
+        return plan;
+    }
+
+    /// Preserves one explicitly selected function as bounded direct work; queue execution stays runtime-owned.
+    [[nodiscard]] core::Result<core::SourceMaterializationRefreshPlan>
+    plan_function_refresh(const core::SourceMaterializationFunctionRefreshRequest& request) const override {
+        constexpr std::size_t maximum_function_identity_bytes{512U};
+        if (request.function_id.empty() || request.function_id.size() > maximum_function_identity_bytes)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function source refresh identity is invalid", {}});
+        core::SourceMaterializationRefreshPlan plan;
+        plan.function_seeds.push_back(request.function_id);
+        plan.coverage = core::SourceDependencyCoverage::complete;
+        return plan;
+    }
+
+    /// Selects both identities that may occur in reverse references and the current declaration owner.
+    [[nodiscard]] core::Result<core::SourceMaterializationRefreshPlan>
+    plan_global_symbol_refresh(const core::SourceMaterializationGlobalRefreshRequest& request) const override {
+        constexpr std::size_t maximum_identity_bytes{512U};
+        if (request.requested_global_id.empty() || request.requested_global_id.size() > maximum_identity_bytes ||
+            request.canonical_global_id.size() > maximum_identity_bytes ||
+            (request.declaration_file && request.declaration_file->id.size() > 4096U))
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Global source refresh identities are invalid", {}});
+        core::SourceMaterializationRefreshPlan plan;
+        plan.dependency_seeds.push_back({core::SourceDependencyEntityKind::global_symbol,
+                                         request.requested_global_id, {}});
+        if (!request.canonical_global_id.empty() && request.canonical_global_id != request.requested_global_id)
+            plan.dependency_seeds.push_back({core::SourceDependencyEntityKind::global_symbol,
+                                             request.canonical_global_id, {}});
+        if (request.declaration_file && !request.declaration_file->id.empty())
+            plan.physical_file_seeds.push_back(*request.declaration_file);
+        plan.coverage = request.dependency_coverage;
+        return plan;
+    }
+
+    /// Plans one namespace rename and its stable subtree dependencies from a pinned runtime query snapshot.
+    [[nodiscard]] core::Result<core::SourceMaterializationNamespaceRenameRefreshPlan>
+    plan_namespace_rename_refresh(
+        const core::contracts::ISourceMaterializationRuntimeAccess& runtime,
+        const core::SourceMaterializationNamespaceRenameRequest& request) const override {
+        constexpr std::size_t maximum_namespace_identity_bytes{256U};
+        constexpr std::size_t maximum_namespace_path_bytes{4096U};
+        constexpr std::size_t maximum_namespace_name_bytes{4096U};
+        constexpr std::size_t maximum_namespace_count{4096U};
+        telemetry::Span span{"source.service.namespace_refresh_plan", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.namespace.id_bytes",
+                       static_cast<std::int64_t>(request.namespace_id.value().size()));
+        if (request.namespace_id.empty() || request.namespace_id.value().size() > maximum_namespace_identity_bytes ||
+            request.current_path.empty() || request.current_path.size() > maximum_namespace_path_bytes ||
+            request.requested_name.empty() || request.requested_name.size() > maximum_namespace_name_bytes ||
+            (request.selected_header && (request.selected_header->id.empty() ||
+                                         request.selected_header->id.size() > 4096U))) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                  "Namespace refresh request exceeds its identity or size bounds");
+            span.fail(error, "invalid_request");
+            return std::unexpected(error);
+        }
+        auto rename = plan_namespace_rename(request.current_path, request.requested_name);
+        if (!rename) {
+            span.fail(rename.error(), "rename_spelling_invalid");
+            return std::unexpected(rename.error());
+        }
+        if (rename->unchanged) {
+            core::SourceMaterializationNamespaceRenameRefreshPlan plan;
+            plan.namespace_id = request.namespace_id;
+            plan.rename = std::move(*rename);
+            span.result("unchanged");
+            return plan;
+        }
+        const auto context = runtime.source_namespace_refresh_context(request.namespace_id, request.current_path,
+                                                                       maximum_namespace_count);
+        if (!context) {
+            span.fail(context.error(), "runtime_context_failed");
+            return std::unexpected(context.error());
+        }
+        if (!context->namespace_exists || context->current_path != request.current_path) {
+            const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                                  "Namespace identity or current path changed before refresh planning");
+            span.fail(error, "namespace_changed");
+            return std::unexpected(error);
+        }
+        if (context->affected_namespace_ids.empty() ||
+            context->affected_namespace_ids.size() > maximum_namespace_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                  "Namespace refresh subtree is empty or exceeds the result bound");
+            span.fail(error, "namespace_subtree_out_of_bounds");
+            return std::unexpected(error);
+        }
+        core::SourceMaterializationNamespaceRenameRefreshPlan plan;
+        plan.namespace_id = request.namespace_id;
+        plan.rename = std::move(*rename);
+        plan.project_revision = context->project_revision;
+        plan.refresh.coverage = context->dependency_coverage;
+        std::unordered_set<std::string> unique_ids;
+        unique_ids.reserve(context->affected_namespace_ids.size());
+        bool contains_requested_identity{};
+        for (const auto& affected_id : context->affected_namespace_ids) {
+            if (affected_id.empty() || affected_id.value().size() > maximum_namespace_identity_bytes ||
+                !unique_ids.emplace(affected_id.value()).second) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                      "Namespace subtree contains an invalid or duplicate identity");
+                span.fail(error, "invalid_namespace_subtree");
+                return std::unexpected(error);
+            }
+            contains_requested_identity = contains_requested_identity || affected_id == request.namespace_id;
+            plan.refresh.dependency_seeds.push_back(
+                {core::SourceDependencyEntityKind::namespace_id, affected_id.value(), {}});
+        }
+        if (!contains_requested_identity) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "Namespace subtree omits the requested stable identity");
+            span.fail(error, "namespace_identity_missing_from_subtree");
+            return std::unexpected(error);
+        }
+        if (request.selected_header)
+            plan.refresh.physical_file_seeds.push_back(*request.selected_header);
+        span.attribute("recode.source.namespace.refresh_seed_count",
+                       static_cast<std::int64_t>(plan.refresh.dependency_seeds.size()));
+        span.attribute("recode.source.namespace.project_revision",
+                       static_cast<std::int64_t>(plan.project_revision));
+        span.result(plan.rename.unchanged ? "unchanged" : "planned");
+        return plan;
+    }
+
     /// Applies the pointer-to-structure method-selection rule to one bounded candidate snapshot.
     [[nodiscard]] core::Result<std::vector<std::size_t>>
     select_structure_method_candidates(
@@ -383,6 +1405,92 @@ public:
         return GlobalSymbolResolver::resolve(request);
     }
 
+    /// Selects the current project declaration for one cached or synthetic global identity.
+    [[nodiscard]] core::Result<std::string> resolve_global_symbol_identity(
+        const core::SourceMaterializationGlobalCanonicalIdentityRequest& request) const override {
+        constexpr std::size_t maximum_identity_bytes{4096U};
+        const auto fallback = [&] {
+            return request.known_canonical_id.empty() ? std::string{request.requested_id}
+                                                      : std::string{request.known_canonical_id};
+        };
+        if (request.requested_id.empty() || request.requested_id.size() > maximum_identity_bytes ||
+            request.known_canonical_id.size() > maximum_identity_bytes)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Global canonical-identity input is invalid", {}});
+        if (!request.lookup_by_identity || !request.lookup_at_address || !request.has_declaration_owner)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Global canonical-identity providers are incomplete", {}});
+        const bool has_exact_artifact_fact =
+            request.artifact_symbol && request.artifact_symbol->id == request.requested_id;
+
+        if (!request.known_canonical_id.empty() && request.known_canonical_id != request.requested_id) {
+            const auto known = request.lookup_by_identity(request.known_canonical_id);
+            if (!known)
+                return std::unexpected(known.error());
+            if (known->has_value() && ((**known).kind == core::SymbolKind::data ||
+                                       (**known).kind == core::SymbolKind::label))
+                return std::string{request.known_canonical_id};
+        }
+
+        std::optional<core::Address> address;
+        if (has_exact_artifact_fact && !request.artifact_symbol->space.empty() &&
+            !request.artifact_symbol->name.empty()) {
+            address = core::Address{core::AddressSpaceId{request.artifact_symbol->space},
+                                    request.artifact_symbol->address};
+        } else {
+            constexpr std::string_view identity_prefix{"global."};
+            const auto address_marker = request.requested_id.rfind(".0x");
+            if (request.requested_id.starts_with(identity_prefix) && address_marker != std::string_view::npos &&
+                address_marker > identity_prefix.size() && address_marker + 3U < request.requested_id.size()) {
+                const auto address_space =
+                    request.requested_id.substr(identity_prefix.size(), address_marker - identity_prefix.size());
+                const auto hexadecimal = request.requested_id.substr(address_marker + 3U);
+                std::uint64_t offset{};
+                const auto [end, error] =
+                    std::from_chars(hexadecimal.data(), hexadecimal.data() + hexadecimal.size(), offset, 16);
+                if (!address_space.empty() && error == std::errc{} &&
+                    end == hexadecimal.data() + hexadecimal.size())
+                    address = core::Address{core::AddressSpaceId{std::string{address_space}}, offset};
+            }
+        }
+        if (!address)
+            return fallback();
+
+        const core::AddressRange exact_range{*address, *address};
+        std::optional<core::Symbol> selected;
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto candidates = request.lookup_at_address(kind, exact_range);
+            if (!candidates)
+                return std::unexpected(candidates.error());
+            for (const auto& candidate : *candidates) {
+                if (candidate.kind != kind || !candidate.address || *candidate.address != *address ||
+                    candidate.id.value() == request.requested_id ||
+                    (has_exact_artifact_fact &&
+                     (candidate.name != request.artifact_symbol->name ||
+                      candidate.namespace_name != request.artifact_symbol->namespace_name)))
+                    continue;
+                const auto outranks_selected = [&] {
+                    if (!selected)
+                        return true;
+                    const auto candidate_rank =
+                        std::tuple{candidate.data_type.has_value(), candidate.primary, candidate.source_priority};
+                    const auto selected_rank =
+                        std::tuple{selected->data_type.has_value(), selected->primary, selected->source_priority};
+                    return candidate_rank > selected_rank ||
+                           (candidate_rank == selected_rank && candidate.id.value() < selected->id.value());
+                };
+                if (outranks_selected())
+                    selected = candidate;
+            }
+        }
+        if (!selected)
+            return fallback();
+        const auto has_owner = request.has_declaration_owner(selected->id.value());
+        if (!has_owner)
+            return std::unexpected(has_owner.error());
+        return *has_owner ? selected->id.value() : fallback();
+    }
+
     [[nodiscard]] core::Result<void>
     apply_global_symbol_overlay(const core::SourceMaterializationGlobalSymbolOverlayRequest& request) const override {
         return GlobalSymbolPolicy::apply_overlay(request);
@@ -391,6 +1499,11 @@ public:
     [[nodiscard]] core::Result<core::SourceMaterializationGlobalShardOwnership>
     normalize_global_shard_ownership(core::SourceMaterializationGlobalShardOwnershipRequest request) const override {
         return GlobalShardOwnershipPlanner::normalize(std::move(request));
+    }
+
+    [[nodiscard]] std::optional<std::size_t>
+    global_shard_index_from_path(std::string_view path, std::string_view project_root) const override {
+        return GlobalShardPlanner::shard_index_from_path(path, project_root);
     }
 
     /// Assigns previously unowned canonical globals to append-only source header shards.
@@ -1099,6 +2212,62 @@ public:
         return result;
     }
 
+    /// Resolves the object-file symbol from the same typed ABI descriptor used to emit the C++ definition.
+    [[nodiscard]] core::Result<core::SourceMaterializationFunctionLinkage>
+    resolve_function_linkage(const core::SourceMaterializationFunctionLinkageRequest& request,
+                             std::span<const core::DataTypeDescriptor> types) const override {
+        if (request.function_id.empty() || request.qualified_name.empty())
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Function linker identity requires a stable ID and emitted name", {}});
+
+        const auto separator = request.qualified_name.rfind("::");
+        const auto terminal_name = std::string_view{request.qualified_name}.substr(
+            separator == std::string::npos ? 0U : separator + 2U);
+        std::string link_name;
+        if (request.c_linkage || request.qualified_name == "main") {
+            if (terminal_name.empty() ||
+                TypeRendering::source_function_identifier(terminal_name) != terminal_name)
+                return std::unexpected(core::Error{core::DiagnosticCode::unsupported,
+                                                   "C-linkage function name is not a valid emitted identifier", {}});
+            link_name.assign(terminal_name);
+        } else {
+            const auto mangled = recode::source_materialization::masm::MsvcNameMangler{}.function(
+                request.qualified_name, request.signature, types);
+            if (!mangled)
+                return std::unexpected(mangled.error());
+            link_name = *mangled;
+        }
+        if (link_name.empty() || link_name.size() > 4096U)
+            return std::unexpected(core::Error{core::DiagnosticCode::unsupported,
+                                               "Function linker identity exceeds the supported symbol limit", {}});
+        return core::SourceMaterializationFunctionLinkage{request.function_id, request.qualified_name,
+                                                          std::move(link_name), request.c_linkage, {}};
+    }
+
+    /// Resolves the exact typed declarator facts reported by the renderer without inspecting generated text.
+    [[nodiscard]] core::Result<core::SourceMaterializationGlobalLinkage>
+    resolve_global_linkage(const core::SourceMaterializationGlobalLinkageRequest& request,
+                           std::span<const core::DataTypeDescriptor> types) const override {
+        if (request.global_id.empty() || request.qualified_name.empty() || request.global_id.size() > 4096U ||
+            request.qualified_name.size() > 4096U || request.type_id.size() > 4096U ||
+            request.emitted_base_type.size() > 4096U || request.array_extents.size() > 8U ||
+            std::ranges::any_of(request.array_extents, [](std::uint64_t extent) {
+                return extent == 0U || extent > 1'048'576U;
+            }))
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Global linker identity has an invalid emitted declarator", {}});
+        const recode::source_materialization::masm::MsvcGlobalDeclarator declarator{
+            request.emitted_base_type, request.array_extents, request.base_const, request.pointer_depth};
+        const auto mangled = recode::source_materialization::masm::MsvcNameMangler{}.global(
+            request.qualified_name, request.type_id, types, declarator);
+        if (!mangled)
+            return std::unexpected(mangled.error());
+        if (mangled->empty() || mangled->size() > 4096U)
+            return std::unexpected(core::Error{core::DiagnosticCode::unsupported,
+                                               "Global linker identity exceeds the supported symbol limit", {}});
+        return core::SourceMaterializationGlobalLinkage{request.global_id, request.qualified_name, *mangled, {}};
+    }
+
     /// Reconciles one native prototype with its canonical declaration under an explicit source-size bound.
     [[nodiscard]] core::Result<core::SourceMaterializationFunctionDeclarationRewrite>
     rewrite_function_declaration(std::string source, std::string_view declaration,
@@ -1218,6 +2387,32 @@ public:
         return TypeRendering::source_identifier(value);
     }
 
+    /// Applies the source identifier rule and keeps a namespace's existing parent path stable.
+    [[nodiscard]] core::Result<core::SourceMaterializationNamespaceRenamePlan>
+    plan_namespace_rename(std::string_view current_path, std::string_view requested_name) const override {
+        constexpr std::size_t maximum_namespace_path_bytes{64U * 1024U};
+        constexpr std::size_t maximum_namespace_name_bytes{4096U};
+        if (current_path.empty() || current_path.size() > maximum_namespace_path_bytes || requested_name.empty() ||
+            requested_name.size() > maximum_namespace_name_bytes ||
+            TypeRendering::source_identifier(requested_name) != requested_name)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Namespace rename requires a current path and valid C++ identifier", {}});
+
+        const auto separator = current_path.rfind("::");
+        const auto parent_size = separator == std::string_view::npos ? 0U : separator + 2U;
+        if (requested_name.size() > maximum_namespace_path_bytes - parent_size)
+            return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                               "Renamed namespace path exceeds the path-size budget", {}});
+
+        core::SourceMaterializationNamespaceRenamePlan plan;
+        plan.current_path.assign(current_path);
+        plan.updated_path.reserve(parent_size + requested_name.size());
+        plan.updated_path.append(current_path.substr(0U, parent_size));
+        plan.updated_path.append(requested_name);
+        plan.unchanged = plan.updated_path == current_path;
+        return plan;
+    }
+
     /// Returns the sanitized emitted basename of one function.
     [[nodiscard]] std::string source_function_identifier(std::string_view value) const override {
         return TypeRendering::source_function_identifier(value);
@@ -1298,6 +2493,238 @@ public:
 
     [[nodiscard]] bool rewrite_host_msize_base_exception_spec(std::string& source) const override {
         return SourceTextRewriter::rewrite_host_msize_base_exception_spec(source);
+    }
+
+    /// Merges function and global implementation products into one bounded, generation-consistent physical file.
+    [[nodiscard]] core::Result<core::SourceMaterializedFile> compose_implementation_with_global_definitions(
+        core::SourceMaterializationImplementationCompositionRequest request, std::stop_token stop) const override {
+        constexpr std::size_t maximum_output_bytes{144U * 1024U * 1024U};
+        constexpr std::size_t maximum_map_entries{500'000U};
+        constexpr std::size_t maximum_dependency_entries{500'000U};
+        constexpr std::size_t maximum_included_file_entries{65'536U};
+        constexpr std::size_t maximum_preamble_include_count{16'384U};
+        constexpr std::size_t maximum_preamble_include_bytes{8U * 1024U * 1024U};
+        const auto fail = [](core::DiagnosticCode code, std::string message, std::string remediation = {})
+            -> core::Result<core::SourceMaterializedFile> {
+            return std::unexpected(core::Error::make(code, std::move(message), std::move(remediation)));
+        };
+        if (stop.stop_requested())
+            return fail(core::DiagnosticCode::cancelled, "Implementation composition was cancelled");
+        if (request.maximum_output_bytes == 0U || request.maximum_output_bytes > maximum_output_bytes ||
+            request.maximum_map_entries == 0U || request.maximum_map_entries > maximum_map_entries ||
+            request.maximum_dependency_entries == 0U ||
+            request.maximum_dependency_entries > maximum_dependency_entries ||
+            request.maximum_included_file_entries == 0U ||
+            request.maximum_included_file_entries > maximum_included_file_entries ||
+            request.maximum_preamble_include_count == 0U ||
+            request.maximum_preamble_include_count > maximum_preamble_include_count ||
+            request.maximum_preamble_include_bytes == 0U ||
+            request.maximum_preamble_include_bytes > maximum_preamble_include_bytes)
+            return fail(core::DiagnosticCode::invalid_argument,
+                        "Implementation composition budgets must be positive and within their hard limits");
+
+        auto& functions = request.function_output;
+        auto& globals = request.global_output;
+        if (functions.file_kind != core::GeneratedSourceFileKind::implementation ||
+            globals.file_kind != core::GeneratedSourceFileKind::implementation || functions.file_id.empty() ||
+            functions.source_identity.id.empty() || functions.relative_path.empty() || functions.generation == 0U ||
+            functions.file_id != globals.file_id || functions.source_identity != globals.source_identity ||
+            functions.relative_path != globals.relative_path ||
+            functions.project_revision != globals.project_revision ||
+            functions.relative_path.ends_with(".h"))
+            return fail(core::DiagnosticCode::conflict,
+                        "Function and global output do not describe the same implementation generation",
+                        "Capture both products from the same generated-file layout and project revision");
+        if (functions.content.size() > request.maximum_output_bytes ||
+            globals.content.size() > request.maximum_output_bytes - functions.content.size())
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Function and global implementation bytes exceed the composition output budget");
+        if (functions.source_map.size() > request.maximum_map_entries ||
+            globals.source_map.size() > request.maximum_map_entries - functions.source_map.size())
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Function and global source maps exceed the composition entry budget");
+        if (functions.dependencies.size() > request.maximum_dependency_entries ||
+            globals.dependencies.size() > request.maximum_dependency_entries - functions.dependencies.size())
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Function and global dependencies exceed the composition entry budget");
+        if (functions.included_source_files.size() > request.maximum_included_file_entries ||
+            globals.included_source_files.size() >
+                request.maximum_included_file_entries - functions.included_source_files.size())
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Function and global include identities exceed the composition entry budget");
+
+        const auto find_body_start = [stop](std::string_view content) -> core::Result<std::size_t> {
+            std::size_t cursor{};
+            while (cursor < content.size()) {
+                if (stop.stop_requested())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                             "Implementation composition was cancelled"));
+                const auto line_end = content.find('\n', cursor);
+                const auto end = line_end == std::string_view::npos ? content.size() : line_end;
+                auto line = content.substr(cursor, end - cursor);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r'))
+                    line.remove_prefix(1U);
+                if (!line.empty() && !line.starts_with("#include ") &&
+                    !line.starts_with("// Generated by ReCode"))
+                    return cursor;
+                cursor = line_end == std::string_view::npos ? content.size() : line_end + 1U;
+            }
+            return content.size();
+        };
+        const auto function_body_start = find_body_start(functions.content);
+        if (!function_body_start)
+            return std::unexpected(function_body_start.error());
+        const auto global_body_start = find_body_start(globals.content);
+        if (!global_body_start)
+            return std::unexpected(global_body_start.error());
+
+        std::set<std::string, std::less<>> includes;
+        std::size_t include_bytes{};
+        const auto collect_includes = [&](std::string_view content, std::size_t body_start)
+            -> core::Result<void> {
+            std::size_t cursor{};
+            while (cursor < body_start) {
+                if (stop.stop_requested())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                             "Implementation composition was cancelled"));
+                const auto line_end = content.find('\n', cursor);
+                const auto end = line_end == std::string_view::npos ? body_start : std::min(line_end, body_start);
+                auto line = content.substr(cursor, end - cursor);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                    line.remove_prefix(1U);
+                if (line.starts_with("#include ") && !includes.contains(line)) {
+                    if (includes.size() >= request.maximum_preamble_include_count ||
+                        line.size() > request.maximum_preamble_include_bytes - include_bytes)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Implementation include preamble exceeds its count or byte budget"));
+                    includes.emplace(line);
+                    include_bytes += line.size();
+                }
+                cursor = line_end == std::string_view::npos ? body_start : line_end + 1U;
+            }
+            return {};
+        };
+        if (const auto captured = collect_includes(functions.content, *function_body_start); !captured)
+            return std::unexpected(captured.error());
+        if (const auto captured = collect_includes(globals.content, *global_body_start); !captured)
+            return std::unexpected(captured.error());
+
+        std::string combined;
+        const auto append = [&](std::string_view bytes) {
+            if (bytes.size() > request.maximum_output_bytes - combined.size())
+                return false;
+            combined.append(bytes);
+            return true;
+        };
+        if (!append("// Generated by ReCode C++23 source projection.\n"))
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Generated implementation preamble exceeds its output budget");
+        for (const auto& include : includes) {
+            if (stop.stop_requested())
+                return fail(core::DiagnosticCode::cancelled, "Implementation composition was cancelled");
+            if (!append(include) || !append("\n"))
+                return fail(core::DiagnosticCode::resource_unavailable,
+                            "Generated implementation includes exceed the output budget");
+        }
+        if (!includes.empty() && !append("\n"))
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Generated implementation preamble exceeds its output budget");
+        if (!append(std::string_view{functions.content}.substr(*function_body_start)))
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Generated function implementation exceeds the output budget");
+        if (!combined.empty() && !combined.ends_with('\n') && !append("\n"))
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Generated function implementation exceeds the output budget");
+        const auto global_destination_line = static_cast<std::uint32_t>(std::ranges::count(combined, '\n'));
+        if (!append(std::string_view{globals.content}.substr(*global_body_start)))
+            return fail(core::DiagnosticCode::resource_unavailable,
+                        "Generated global definitions exceed the output budget");
+        const auto original_global_line = static_cast<std::uint32_t>(
+            std::ranges::count(std::string_view{globals.content}.substr(0U, *global_body_start), '\n'));
+        const auto line_delta = static_cast<std::int64_t>(global_destination_line) - original_global_line;
+        const auto shift_line = [line_delta](std::uint32_t line) {
+            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(line) + line_delta, 0, std::numeric_limits<std::uint32_t>::max()));
+        };
+
+        for (auto& mapping : functions.source_map) {
+            mapping.file_id = functions.file_id;
+            mapping.relative_path = functions.relative_path;
+            mapping.file_generation = functions.generation;
+        }
+        for (auto& mapping : globals.source_map) {
+            mapping.file_id = functions.file_id;
+            mapping.relative_path = functions.relative_path;
+            mapping.start_line = shift_line(mapping.start_line);
+            mapping.end_line = shift_line(mapping.end_line);
+            mapping.file_generation = functions.generation;
+        }
+        functions.content = std::move(combined);
+        functions.source_map.insert(functions.source_map.end(),
+                                    std::make_move_iterator(globals.source_map.begin()),
+                                    std::make_move_iterator(globals.source_map.end()));
+        for (auto& dependency : globals.dependencies)
+            if (std::ranges::find(functions.dependencies, dependency) == functions.dependencies.end())
+                functions.dependencies.push_back(std::move(dependency));
+        for (auto& included : globals.included_source_files)
+            if (std::ranges::find(functions.included_source_files, included) ==
+                functions.included_source_files.end())
+                functions.included_source_files.push_back(std::move(included));
+
+        const auto merge_function_linkages = [&](std::vector<core::SourceMaterializationFunctionLinkage>& target,
+                                                 std::vector<core::SourceMaterializationFunctionLinkage>& source)
+            -> bool {
+            for (auto& linkage : source) {
+                const auto existing = std::ranges::find(target, linkage.function_id,
+                    &core::SourceMaterializationFunctionLinkage::function_id);
+                if (existing == target.end()) {
+                    target.push_back(std::move(linkage));
+                    continue;
+                }
+                if (existing->qualified_name != linkage.qualified_name || existing->link_name != linkage.link_name ||
+                    existing->c_linkage != linkage.c_linkage || existing->diagnostic != linkage.diagnostic)
+                    return false;
+            }
+            return true;
+        };
+        const auto merge_global_linkages = [&](std::vector<core::SourceMaterializationGlobalLinkage>& target,
+                                               std::vector<core::SourceMaterializationGlobalLinkage>& source)
+            -> bool {
+            for (auto& linkage : source) {
+                const auto existing = std::ranges::find(target, linkage.global_id,
+                    &core::SourceMaterializationGlobalLinkage::global_id);
+                if (existing == target.end()) {
+                    target.push_back(std::move(linkage));
+                    continue;
+                }
+                if (existing->qualified_name != linkage.qualified_name || existing->link_name != linkage.link_name ||
+                    existing->diagnostic != linkage.diagnostic)
+                    return false;
+            }
+            return true;
+        };
+        if (!merge_function_linkages(functions.function_linkages, globals.function_linkages) ||
+            !merge_global_linkages(functions.global_linkages, globals.global_linkages))
+            return fail(core::DiagnosticCode::conflict,
+                        "Function and global outputs contain conflicting ABI linker identities");
+
+        if (globals.readiness == core::SourceMaterializationReadiness::native_refresh_required ||
+            functions.readiness == core::SourceMaterializationReadiness::native_refresh_required)
+            functions.readiness = core::SourceMaterializationReadiness::native_refresh_required;
+        else if (globals.readiness != core::SourceMaterializationReadiness::current ||
+                 functions.readiness == core::SourceMaterializationReadiness::current)
+            functions.readiness = globals.readiness == core::SourceMaterializationReadiness::current
+                                      ? functions.readiness
+                                      : core::SourceMaterializationReadiness::partial;
+        if (globals.dependency_coverage != core::SourceDependencyCoverage::complete) {
+            if (functions.dependency_coverage == core::SourceDependencyCoverage::complete)
+                functions.dependency_coverage = core::SourceDependencyCoverage::partial;
+            else if (globals.dependency_coverage == core::SourceDependencyCoverage::partial)
+                functions.dependency_coverage = core::SourceDependencyCoverage::partial;
+        }
+        functions.content_digest = "sha256:" + core::sha256_digest_hex(functions.content);
+        return functions;
     }
 
     [[nodiscard]] bool rewrite_zero_integer_casts_to_aggregate_types(
@@ -1409,6 +2836,15 @@ public:
             if (!types_by_id.emplace(type.id, std::addressof(type)).second)
                 return invalid("Materialization input contains duplicate data-type identities");
         }
+        std::unordered_map<std::string, const core::FunctionSnapshot*> functions_by_id;
+        functions_by_id.reserve(input.functions.size());
+        for (const auto& function : input.functions)
+            functions_by_id.emplace(function.key.entity.value(), std::addressof(function));
+        std::unordered_map<std::string, const core::SourceMaterializationFunctionArtifact*> artifacts_by_function_id;
+        artifacts_by_function_id.reserve(input.function_artifacts.size());
+        for (const auto& artifact : input.function_artifacts)
+            if (!artifacts_by_function_id.emplace(artifact.function_id, std::addressof(artifact)).second)
+                return invalid("Materialization input contains duplicate function source artifacts");
 
         std::vector<core::GeneratedSourceFile> generated_source_files = input.generated_source_files;
         if (input.file.kind == core::GeneratedSourceFileKind::header &&
@@ -1573,6 +3009,60 @@ public:
                 return TypeRendering::source_spelling(id, find_rendered_type, spelling_cache,
                                                        render_namespace, render_type_name, target_pointer_size);
             };
+        // Artifact signatures can retain a host-safe emitted type spelling while the indexed function snapshot
+        // retains the original analysis type ID. Resolve only those bounded signature/variable roots back through
+        // this file's already-loaded type closure so final-byte member mapping uses stable descriptor identities.
+        std::unordered_set<std::string> unresolved_member_type_spellings;
+        const auto collect_member_type_root = [&](std::string_view identity) {
+            if (!identity.empty() && find_type(identity) == nullptr)
+                unresolved_member_type_spellings.emplace(identity);
+        };
+        for (const auto& function : input.functions) {
+            if (function.signature) {
+                collect_member_type_root(function.signature->return_type.value());
+                for (const auto& parameter : function.signature->parameters)
+                    collect_member_type_root(parameter.type.value());
+            }
+            for (const auto& variable : function.variables)
+                collect_member_type_root(variable.type.value());
+        }
+        for (const auto& artifact : input.function_artifacts)
+            if (artifact.signature) {
+                collect_member_type_root(artifact.signature->return_type.value());
+                for (const auto& parameter : artifact.signature->parameters)
+                    collect_member_type_root(parameter.type.value());
+            }
+        std::unordered_map<std::string, std::string> member_type_ids_by_source_spelling;
+        std::unordered_set<std::string> ambiguous_member_type_spellings;
+        if (!unresolved_member_type_spellings.empty()) {
+            member_type_ids_by_source_spelling.reserve(unresolved_member_type_spellings.size());
+            const auto add_member_type_spelling = [&](std::string spelling, std::string_view type_id) {
+                if (!unresolved_member_type_spellings.contains(spelling) ||
+                    ambiguous_member_type_spellings.contains(spelling))
+                    return;
+                const auto [known, inserted] =
+                    member_type_ids_by_source_spelling.emplace(std::move(spelling), std::string{type_id});
+                if (!inserted && known->second != type_id) {
+                    ambiguous_member_type_spellings.emplace(known->first);
+                    member_type_ids_by_source_spelling.erase(known);
+                }
+            };
+            for (const auto& type : input.types) {
+                auto spelling = render_context.source_type_spelling(type.id);
+                const auto separator = spelling.rfind("::");
+                const auto unqualified = separator == std::string::npos ? spelling : spelling.substr(separator + 2U);
+                add_member_type_spelling(std::move(spelling), type.id);
+                if (!unqualified.empty())
+                    add_member_type_spelling(unqualified, type.id);
+            }
+        }
+        const auto member_mapping_type_id = [&find_type, &member_type_ids_by_source_spelling](std::string_view id) {
+            if (find_type(id) != nullptr)
+                return std::string{id};
+            const auto mapped = member_type_ids_by_source_spelling.find(std::string{id});
+            return mapped == member_type_ids_by_source_spelling.end() ? std::string{id} : mapped->second;
+        };
+        render_context.member_mapping_type_id = member_mapping_type_id;
         render_context.source_type_declaration =
             [&find_rendered_type, render_namespace, render_type_name,
              &resolve_omitted_aliases, target_pointer_size = render_context.target_pointer_size](
@@ -1716,6 +3206,7 @@ public:
         core::SourceMaterializationOutput output;
         std::string global_definition_content;
         std::vector<core::SourceMapEntry> global_definition_map;
+        std::vector<core::SourceMaterializationGlobalLinkageRequest> global_linkage_requests;
 
         if (input.file.kind == core::GeneratedSourceFileKind::header) {
             const auto rendered = render_generated_source_header(input, render_context, stop);
@@ -1731,6 +3222,7 @@ public:
             output_file.source_map = rendered->map;
             global_definition_content = rendered->global_definition_content;
             global_definition_map = rendered->global_definition_map;
+            global_linkage_requests = rendered->global_linkage_requests;
             output.diagnostics = rendered->diagnostics;
             output.global_initializers = rendered->global_initializers;
             if (std::ranges::any_of(output.global_initializers, [](const auto& plan) { return !plan.complete; }))
@@ -1754,6 +3246,45 @@ public:
             return invalid("Generated source exceeds its configured byte budget");
         if (output_file.source_map.size() > input.maximum_map_entries)
             return invalid("Generated source map exceeds its configured entry budget");
+        if (input.file.kind == core::GeneratedSourceFileKind::implementation &&
+            core::generated_source_file_generates_masm(input.file) && input.file.members.size() <= 9000U) {
+            for (const auto& member : input.file.members) {
+                if (member.entity_kind != core::GeneratedSourceEntityKind::function ||
+                    member.role != core::GeneratedSourceEntityRole::definition)
+                    continue;
+                const auto function = functions_by_id.find(member.entity_id);
+                const auto artifact = artifacts_by_function_id.find(member.entity_id);
+                const auto* signature = function != functions_by_id.end() && function->second->signature
+                                            ? std::addressof(*function->second->signature)
+                                            : artifact != artifacts_by_function_id.end() &&
+                                                      artifact->second->signature.has_value()
+                                                  ? std::addressof(*artifact->second->signature)
+                                                  : nullptr;
+                const bool c_linkage = artifact != artifacts_by_function_id.end() && artifact->second->c_linkage;
+                std::string qualified_name;
+                if (artifact != artifacts_by_function_id.end())
+                    qualified_name = artifact->second->emitted_qualified_name;
+                if (qualified_name.empty() && function != functions_by_id.end()) {
+                    const auto name_space = artifact != artifacts_by_function_id.end() &&
+                                                    !artifact->second->resolved_namespace.empty()
+                                                ? std::string_view{artifact->second->resolved_namespace}
+                                                : std::string_view{function->second->namespace_name};
+                    qualified_name = TypeRendering::source_qualified_function_name(function->second->name,
+                                                                                   name_space);
+                }
+                const auto linkage = resolve_function_linkage(
+                    core::SourceMaterializationFunctionLinkageRequest{member.entity_id, qualified_name,
+                                                                      c_linkage, signature},
+                    input.types);
+                if (linkage) {
+                    output_file.function_linkages.push_back(*linkage);
+                } else {
+                    output_file.function_linkages.push_back(core::SourceMaterializationFunctionLinkage{
+                        member.entity_id, std::move(qualified_name), {}, c_linkage,
+                        linkage.error().message});
+                }
+            }
+        }
         output_file.content_digest = content_digest(output_file.content);
         auto dependencies = source_entity_dependencies(input);
         output_file.dependencies = dependencies.dependencies;
@@ -1783,6 +3314,19 @@ public:
             definition_file.dependency_coverage = dependencies.coverage;
             definition_file.dependencies = std::move(dependencies.dependencies);
             definition_file.source_map = std::move(global_definition_map);
+            for (const auto& linkage_request : global_linkage_requests) {
+                const auto linkage = resolve_global_linkage(linkage_request, input.types);
+                if (linkage) {
+                    definition_file.global_linkages.push_back(*linkage);
+                } else {
+                    definition_file.global_linkages.push_back(core::SourceMaterializationGlobalLinkage{
+                        linkage_request.global_id, linkage_request.qualified_name, {}, linkage.error().message});
+                    if (output.diagnostics.size() < 256U)
+                        output.diagnostics.push_back("Unable to resolve global linker identity for " +
+                                                     linkage_request.global_id + ": " + linkage.error().message);
+                    output.readiness = core::SourceMaterializationReadiness::partial;
+                }
+            }
             bool definition_includes_complete{true};
             definition_file.included_source_files = included_source_files(
                 definition_file.content, input, generated_source_files, definition_includes_complete);
@@ -1820,6 +3364,7 @@ private:
         std::string global_definition_content;
         std::vector<core::SourceMapEntry> map;
         std::vector<core::SourceMapEntry> global_definition_map;
+        std::vector<core::SourceMaterializationGlobalLinkageRequest> global_linkage_requests;
         std::vector<std::string> native_refresh_entities;
         std::vector<std::string> diagnostics;
         std::vector<core::SourceMaterializationGlobalInitializerPlan> global_initializers;
@@ -2104,6 +3649,7 @@ private:
             add(artifact.function_id.size());
             add(artifact.source.size());
             add(artifact.resolved_namespace.size());
+            add(artifact.emitted_qualified_name.size());
             if (artifact.signature) {
                 add(sizeof(*artifact.signature));
                 add(artifact.signature->comment.size());
@@ -2291,6 +3837,7 @@ private:
                                                                std::addressof(type_layout));
         std::vector<core::SourceMaterializationGlobalInitializerPlan> initializer_plans;
         std::string global_definition_source;
+        std::vector<core::SourceMaterializationGlobalLinkageRequest> global_linkage_requests;
         const auto global_source =
             [&]() {
                 if (selected_globals.empty())
@@ -2365,7 +3912,8 @@ private:
                                                                     initializer_headers.end());
                 global_definition_source = GeneratedSourceTextBuilder::render_global_file(
                     selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
-                    sorted_initializer_headers, false, input.file.relative_path, false, initializer_comments);
+                    sorted_initializer_headers, false, input.file.relative_path, false, initializer_comments,
+                    std::addressof(global_linkage_requests));
                 return GeneratedSourceTextBuilder::render_global_file(
                     selected_globals, context, {}, {}, {}, std::addressof(input.file), initializer_expressions,
                     {}, true);
@@ -2645,6 +4193,7 @@ private:
         if (native_spellings.truncated)
             result.diagnostics.push_back("Native C type spelling adaptation reached the 8,192-name per-file budget");
         result.global_definition_content = std::move(global_definition_source);
+        result.global_linkage_requests = std::move(global_linkage_requests);
         result.global_initializers = std::move(initializer_plans);
         for (const auto& plan : result.global_initializers)
             for (const auto& diagnostic : plan.diagnostics)
@@ -2700,8 +4249,8 @@ private:
                     !input.replacement_source.empty()) {
                     header = input.replacement_source;
                 } else if (artifact != artifacts_by_id.end() && !artifact->second->source.empty()) {
-                    rendered_signature = artifact->second->signature ? artifact->second->signature
-                                                                       : function->second->signature;
+                    rendered_signature = function->second->signature ? function->second->signature
+                                                                       : artifact->second->signature;
                     auto function_snapshot = *function->second;
                     function_snapshot.signature = rendered_signature;
                     header = GeneratedSourceTextBuilder::render_function_header(
@@ -3280,10 +4829,10 @@ private:
                 continue;
             }
             auto mapped_function = *function->second;
-            const auto signature = has_current_artifact && artifact->second->signature
-                                      ? artifact->second->signature
-                                  : mapped_function.signature
+            const auto signature = mapped_function.signature
                                       ? mapped_function.signature
+                                  : has_current_artifact && artifact->second->signature
+                                      ? artifact->second->signature
                                   : has_current_decompilation
                                       ? decompilation->second->recovered_signature
                                       : std::nullopt;
@@ -3569,6 +5118,9 @@ private:
             std::string name_space;
             std::string name;
             std::string body;
+            std::vector<core::SourceMaterializationFunctionFieldMapping> fields;
+            std::size_t source_offset{};
+            std::size_t source_end{};
             std::size_t manual_order{};
         };
         FunctionRenderResult result;
@@ -3649,10 +5201,18 @@ private:
             }
             auto mapped_function = *function->second;
             const auto signature =
-                artifact != artifacts_by_id.end() && artifact->second->signature ? artifact->second->signature
-                : mapped_function.signature                                      ? mapped_function.signature
+                mapped_function.signature ? mapped_function.signature
+                : artifact != artifacts_by_id.end() && artifact->second->signature ? artifact->second->signature
                 : decompilation != decompilations_by_id.end() ? decompilation->second->recovered_signature
                                                               : std::nullopt;
+            const bool artifact_signature_differs = signature && artifact != artifacts_by_id.end() &&
+                artifact->second->signature &&
+                (signature->return_type.value() != artifact->second->signature->return_type.value() ||
+                 signature->parameters.size() != artifact->second->signature->parameters.size() ||
+                 !std::ranges::equal(signature->parameters, artifact->second->signature->parameters,
+                                     [](const auto& left, const auto& right) {
+                                         return left.type.value() == right.type.value();
+                                     }));
             mapped_function.signature = signature;
             const auto source = artifact != artifacts_by_id.end() ? std::string_view{artifact->second->source}
                                                                   : std::string_view{decompilation->second->c_source};
@@ -3679,7 +5239,7 @@ private:
             const auto declaration_start = GeneratedSourceTextBuilder::function_body_start(source);
             const auto definition_open = source.find('{', declaration_start);
             const auto declaration = source.substr(declaration_start, definition_open - declaration_start);
-            const bool re_render_declaration = uses_wrapped_array_signature ||
+            const bool re_render_declaration = uses_wrapped_array_signature || artifact_signature_differs ||
                                                declaration.find("(void...)") != std::string_view::npos;
             const bool has_hidden_return =
                 (artifact != artifacts_by_id.end() && artifact->second->has_hidden_return_parameter) ||
@@ -4129,7 +5689,11 @@ private:
             static_cast<void>(SourceTextRewriter::rewrite_omitted_aggregate_member_accesses(
                 definition, erased_aggregate_members, maximum_definition_bytes));
             static_cast<void>(SourceTextRewriter::rewrite_raw_offset_members(
-                definition, maximum_definition_bytes, declared_member_names));
+                definition, maximum_definition_bytes, declared_member_names,
+                [&expression_types](std::string_view receiver, std::string_view member, bool pointer) {
+                    const auto* resolved = expression_types.member_of(receiver, member, pointer);
+                    return resolved == nullptr ? std::string{} : TypeRendering::source_identifier(resolved->name);
+                }));
             static_cast<void>(SourceTextRewriter::rewrite_fixed_undefined1_arrays(
                 definition, maximum_definition_bytes, GeneratedSourceTextBuilder::function_body_start(definition)));
             static_cast<void>(SourceTextRewriter::rewrite_integer_casted_assignment_targets(
@@ -4274,10 +5838,50 @@ private:
             if (!member_function && !name_space.empty() && name_space != original_namespace)
                 strip_function_namespace(definition, name_space);
             static_cast<void>(SourceTextRewriter::normalize_function_definition_whitespace(definition));
+
+            std::vector<core::SourceMaterializationFunctionFieldMapping> field_mappings;
+            std::vector<core::SourceMaterializationFunctionVariableTypeCandidate> member_variables;
+            const auto& member_mapping_signature = function->second->signature ? function->second->signature : signature;
+            if (member_mapping_signature) {
+                member_variables.reserve(member_mapping_signature->parameters.size() + mapped_function.variables.size());
+                for (const auto& parameter : member_mapping_signature->parameters)
+                    if (!parameter.name.empty() && !parameter.type.value().empty())
+                        member_variables.push_back({TypeRendering::source_identifier(parameter.name),
+                                                    render_context.member_mapping_type_id
+                                                        ? render_context.member_mapping_type_id(parameter.type.value())
+                                                        : parameter.type.value()});
+            }
+            for (const auto& variable : mapped_function.variables)
+                if (!variable.name.empty() && !variable.type.value().empty())
+                    member_variables.push_back({TypeRendering::source_identifier(variable.name),
+                                                render_context.member_mapping_type_id
+                                                    ? render_context.member_mapping_type_id(variable.type.value())
+                                                    : variable.type.value()});
+            if (!member_variables.empty() && render_context.find_type) {
+                const auto body_start = definition.find('{');
+                if (body_start != std::string::npos) {
+                    const auto mapped_fields = FunctionSourceMapBuilder::map_function_member_accesses(
+                        core::SourceMaterializationFunctionMemberAccessMapRequest{
+                            .source = definition,
+                            .search_start = body_start + 1U,
+                            .variables = member_variables,
+                            .find_type = render_context.find_type,
+                            .maximum_source_bytes = 64U * 1024U * 1024U,
+                            .maximum_candidates = 16384U,
+                            .maximum_candidate_bytes = 64U * 1024U,
+                            .maximum_output_entries = 250000U,
+                            .maximum_output_bytes = 16U * 1024U * 1024U,
+                        });
+                    if (!mapped_fields)
+                        return std::unexpected(mapped_fields.error());
+                    field_mappings = std::move(*mapped_fields);
+                }
+            }
             const auto name = namespace_separator == std::string::npos
                                   ? qualified_name
                                   : qualified_name.substr(namespace_separator + 2U);
-            definitions.push_back({member.entity_id, name_space, name, std::move(definition), ordinal});
+            definitions.push_back({member.entity_id, name_space, name, std::move(definition),
+                                   std::move(field_mappings), 0U, ordinal});
             map_functions.push_back(std::move(mapped_function));
         }
         if (!result.native_refresh_entities.empty())
@@ -4321,12 +5925,14 @@ private:
         if (!implicit_global_declarations.empty())
             result.content.push_back('\n');
         std::vector<std::string> open_namespace_components;
-        for (const auto& definition : definitions) {
+        for (auto& definition : definitions) {
             result.content += transition_source_namespace(open_namespace_components, definition.name_space);
             result.content += "// <recode-function id=\"" + definition.entity_id + "\">\n";
+            definition.source_offset = result.content.size();
             result.content += definition.body;
             if (!result.content.ends_with('\n'))
                 result.content.push_back('\n');
+            definition.source_end = result.content.size();
             result.content += "// </recode-function>\n\n";
         }
         result.content += close_source_namespaces(open_namespace_components);
@@ -4336,6 +5942,74 @@ private:
             if (!map)
                 return std::unexpected(map.error());
             result.map = *map;
+
+            constexpr std::size_t maximum_field_map_entries{250000U};
+            std::size_t field_entry_count{};
+            for (const auto& definition : definitions)
+                if (definition.fields.size() > maximum_field_map_entries - field_entry_count)
+                    return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                                       "Function field source map exceeds its bounded entry budget", {}});
+                else
+                    field_entry_count += definition.fields.size();
+            if (result.map.size() > input.maximum_map_entries ||
+                definitions.size() > input.maximum_map_entries - result.map.size() ||
+                field_entry_count > input.maximum_map_entries - result.map.size() - definitions.size())
+                return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                                   "Function source map exceeds its configured entry budget", {}});
+
+            std::vector<std::size_t> line_starts{0U};
+            for (std::size_t offset{}; offset < result.content.size(); ++offset)
+                if (result.content[offset] == '\n')
+                    line_starts.push_back(offset + 1U);
+            const auto position = [&line_starts, &content = result.content](std::size_t offset) {
+                offset = std::min(offset, content.size());
+                const auto line = static_cast<std::size_t>(
+                    std::upper_bound(line_starts.begin(), line_starts.end(), offset) - line_starts.begin() - 1U);
+                return std::pair{static_cast<std::uint32_t>(line),
+                                 static_cast<std::uint32_t>(offset - line_starts[line])};
+            };
+            const auto context = map_context(input, render_context.source_namespace_name);
+            for (const auto& definition : definitions) {
+                const auto [body_start_line, body_start_column] = position(definition.source_offset);
+                const auto [body_end_line, body_end_column] = position(definition.source_end);
+                result.map.push_back(core::SourceMapEntry{
+                    .file_id = context.file_id,
+                    .relative_path = context.relative_path,
+                    .entity_id = definition.entity_id,
+                    .entity_kind = core::SourceMaterializationEntityKind::function,
+                    .role = core::SourceMaterializationRangeRole::definition,
+                    .name = definition.name,
+                    .start_line = body_start_line,
+                    .start_column = body_start_column,
+                    .end_line = body_end_line,
+                    .end_column = body_end_column,
+                    .column_encoding = core::SourceMaterializationColumnEncoding::utf8_byte,
+                    .file_generation = input.file_generation,
+                });
+            }
+            for (const auto& definition : definitions)
+                for (const auto& mapping : definition.fields) {
+                    const auto absolute_start = definition.source_offset + mapping.range.first;
+                    const auto absolute_end = definition.source_offset + mapping.range.second;
+                    const auto [start_line, start_column] = position(absolute_start);
+                    const auto [end_line, end_column] = position(absolute_end);
+                    result.map.push_back(core::SourceMapEntry{
+                        .file_id = context.file_id,
+                        .relative_path = context.relative_path,
+                        .entity_id = mapping.entity_id,
+                        .entity_kind = core::SourceMaterializationEntityKind::field,
+                        .role = core::SourceMaterializationRangeRole::use,
+                        .owner_id = definition.entity_id,
+                        .referenced_type_id = mapping.type_id,
+                        .name = mapping.name,
+                        .start_line = start_line,
+                        .start_column = start_column,
+                        .end_line = end_line,
+                        .end_column = end_column,
+                        .column_encoding = core::SourceMaterializationColumnEncoding::utf8_byte,
+                        .file_generation = input.file_generation,
+                    });
+                }
         }
         result.diagnostics.push_back(
             "Function declarations and bodies are materialized; instruction, local, and P-Code range maps remain in "

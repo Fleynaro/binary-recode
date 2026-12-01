@@ -1,8 +1,12 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
+import recode.runtime.source_materialization.providers;
 import std;
 
 namespace recode::runtime::rpc::service {
+
+using recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider;
+using recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider;
 
 [[nodiscard]] JsonValue BackendSourceRpcService::source_tree(bool background_generation, bool omit_function_inventory,
                                     bool generation_finalizer) {
@@ -27,6 +31,7 @@ namespace recode::runtime::rpc::service {
     span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
     span.attribute("recode.source.tree.function_inventory_omitted", omit_function_inventory);
     auto query = context_.project_state.facade->query()->pinned_snapshot();
+    const ProjectSourceMaterializationQueryProvider project_provider{query};
     const auto queued_project_headers = context_.project_state.facade->runtime_project_headers_task();
     if (!queued_project_headers)
         throw RpcError{-32001, "Unable to inspect queued project-header generation: " +
@@ -58,7 +63,7 @@ namespace recode::runtime::rpc::service {
         queued_project_headers->value().status != "completed") {
         std::size_t type_count{};
         if (query) {
-            const auto types = query->project_model_enumeration_page(
+            const auto types = project_provider.project_model_enumeration_page(
                 {core::contracts::ProjectModelEnumerationKind::data_types}, 0U, 1U);
             if (!types)
                 throw RpcError{-32001, "Unable to count types while shared headers are queued: " +
@@ -83,7 +88,7 @@ namespace recode::runtime::rpc::service {
     constexpr std::size_t synchronous_catalog_limit{4'096U};
     constexpr std::size_t bounded_complete_inventory_limit{512U};
     if (!generation_finalizer && query && context_.query_state.project_function_count > synchronous_catalog_limit) {
-        const auto type_page = query->project_model_enumeration_page(
+        const auto type_page = project_provider.project_model_enumeration_page(
             {core::contracts::ProjectModelEnumerationKind::data_types}, 0U, 1U);
         if (type_page && core::contracts::validate_project_model_enumeration_page(
                              *type_page, core::contracts::ProjectModelEnumerationKind::data_types, 0U, 1U)) {
@@ -93,7 +98,7 @@ namespace recode::runtime::rpc::service {
     }
     if (!generation_finalizer && (background_generation || omit_function_inventory) && query &&
         context_.query_state.project_function_count <= synchronous_catalog_limit) {
-        const auto types = query->project_model_enumeration_page(
+        const auto types = project_provider.project_model_enumeration_page(
             {core::contracts::ProjectModelEnumerationKind::data_types}, 0U, 1U);
         if (types &&
             core::contracts::validate_project_model_enumeration_page(
@@ -142,7 +147,7 @@ namespace recode::runtime::rpc::service {
                 std::size_t offset{};
                 std::optional<std::size_t> expected_total;
                 while (!expected_total || offset < *expected_total) {
-                    auto page = query->project_model_enumeration_page(
+                    auto page = project_provider.project_model_enumeration_page(
                         {core::contracts::ProjectModelEnumerationKind::functions}, offset, page_size);
                     if (!page)
                         throw RpcError{-32000, page.error().message};
@@ -173,7 +178,7 @@ namespace recode::runtime::rpc::service {
                 std::size_t offset{};
                 std::optional<std::size_t> expected_total;
                 while (!expected_total || offset < *expected_total) {
-                    auto page = query->project_model_enumeration_page(
+                    auto page = project_provider.project_model_enumeration_page(
                         {core::contracts::ProjectModelEnumerationKind::functions}, offset, page_size);
                     if (!page)
                         throw RpcError{-32000, page.error().message};
@@ -226,7 +231,7 @@ namespace recode::runtime::rpc::service {
         for (std::size_t offset{}; offset < materialized_ids.size(); offset += identity_batch_size) {
             const auto count = std::min(identity_batch_size, materialized_ids.size() - offset);
             const auto batch = std::span<const std::string>{materialized_ids}.subspan(offset, count);
-            const auto metadata = query->function_metadata_by_identity(batch);
+            const auto metadata = project_provider.function_metadata_by_identity(batch);
             if (!metadata)
                 throw RpcError{-32000,
                                "Unable to resolve materialized function files: " + metadata.error().message};
@@ -266,29 +271,47 @@ namespace recode::runtime::rpc::service {
     // source/tree only publishes canonical shared files and inventories. The task queue owns all function work.
     const bool full_function_generation_allowed = false;
     const auto project_metadata = source_project_metadata(
-        query, false, function_generation_allowed && full_function_generation_allowed && !omit_function_inventory,
+        query, function_generation_allowed && full_function_generation_allowed && !omit_function_inventory,
         {}, {}, true, true);
     const auto& types = project_metadata->data_types;
     const auto current_source_version = source_version();
     const auto project_id = context_.project_state.descriptor.id;
     const auto generated_root = std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider generated_artifacts{
+        context_.project_state.descriptor.rootPath};
+    const auto generated_file_exists = [this, &generated_artifacts, &span](std::string_view relative_path) {
+        // A task worker may atomically replace this file while source/tree checks its durable inventory. Share the
+        // publisher's path stripe so the filesystem status check cannot observe the replacement window.
+        const std::scoped_lock publication_lock{source_file_publication_lock_for(relative_path)};
+        const auto exists = generated_artifacts.regular_file_exists(relative_path);
+        if (!exists) {
+            span.attribute("recode.source.tree.file.inspection_error.path", relative_path);
+            span.attribute("recode.source.tree.file.inspection_error.message", exists.error().message);
+            span.event("generated_file_inspection_failed");
+            telemetry::log_required(
+                telemetry::Severity::error, "source", "Unable to inspect generated source tree file",
+                std::array{telemetry::Field{"recode.source.tree.file.relative_path", std::string{relative_path}},
+                           telemetry::Field{"recode.error.code",
+                                            std::string{core::diagnostic_code_name(exists.error().code)}},
+                           telemetry::Field{"recode.error.message", exists.error().message}});
+            throw RpcError{-32001, "Unable to inspect generated source file '" + std::string{relative_path} +
+                                       "': " + exists.error().message};
+        }
+        return *exists;
+    };
     const bool global_files_are_current =
         source::GeneratedHeaderManifest::reusable_global_header_manifest(std::filesystem::path(context_.project_state.descriptor.rootPath),
                                         project_id, current_source_version)
             .has_value();
     std::optional<std::size_t> global_manifest_count_to_persist;
     /// Confirms a function file-pair marker still corresponds to two regular files on disk.
-    const auto function_files_exist = [this, &generated_root, query](const auto& function) {
-        std::error_code source_error;
-        std::error_code header_error;
+    const auto function_files_exist = [this, &generated_file_exists, query](const auto& function) {
         const auto source_relative =
             assigned_function_source_relative_path(query, function, core::GeneratedSourceEntityRole::definition);
         const auto header_relative =
             assigned_function_source_relative_path(query, function, core::GeneratedSourceEntityRole::declaration);
-        const bool source_exists = std::filesystem::is_regular_file(generated_root / source_relative, source_error);
-        const bool header_exists = header_relative.empty() ||
-                                   std::filesystem::is_regular_file(generated_root / header_relative, header_error);
-        return source_exists && header_exists && !source_error && !header_error;
+        return generated_file_exists(source_relative.generic_string()) &&
+               (header_relative.empty() || generated_file_exists(header_relative.generic_string()));
     };
     // Function work is intentionally started through taskQueue/startDecompileAll or a selected-function request.
     const bool function_generation_requested = false;
@@ -300,14 +323,16 @@ namespace recode::runtime::rpc::service {
             context_.query_state.project_function_count) &&
         std::ranges::all_of(functions_to_publish,
                             [this, query](const auto& function) {
+                                const auto expected_paths = context_.materialization_service->function_source_paths(
+                                    function, context_.query_state.project_function_count);
+                                if (!expected_paths)
+                                    return false;
                                 return assigned_function_source_relative_path(
                                            query, function, core::GeneratedSourceEntityRole::definition) ==
-                                           source::GeneratedSourceRepository::function_source_relative_path(
-                                               function, ".cpp", context_.query_state.project_function_count) &&
+                                           std::filesystem::path{expected_paths->implementation_relative_path} &&
                                        assigned_function_source_relative_path(
                                            query, function, core::GeneratedSourceEntityRole::declaration) ==
-                                           source::GeneratedSourceRepository::function_source_relative_path(
-                                               function, ".h", context_.query_state.project_function_count);
+                                           std::filesystem::path{expected_paths->declaration_relative_path};
                             }) &&
         std::ranges::all_of(functions_to_publish, function_files_exist);
     if (context_.source_state.generation_project_id != project_id) {
@@ -366,7 +391,7 @@ namespace recode::runtime::rpc::service {
     constexpr auto function_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
     for (std::size_t offset{}; offset < function_file_members.size(); offset += function_owner_batch_size) {
         const auto count = std::min(function_owner_batch_size, function_file_members.size() - offset);
-        const auto owners = query->generated_source_member_owners(
+        const auto owners = project_provider.generated_source_member_owners(
             std::span<const core::GeneratedSourceFileMember>{function_file_members}.subspan(offset, count));
         if (!owners)
             throw RpcError{-32001, "Unable to read generated function file identities: " + owners.error().message};
@@ -391,15 +416,17 @@ namespace recode::runtime::rpc::service {
             std::unique(publication_identities.begin(), publication_identities.end()), publication_identities.end());
         std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> current_publications;
         constexpr std::size_t source_file_record_batch_size{500U};
+        const ProjectSourceMaterializationFileIndexProvider file_index_provider{
+            context_.project_state.facade->source_materialization_file_index_provider()};
         for (std::size_t offset{}; offset < publication_identities.size(); offset += source_file_record_batch_size) {
             const auto count = std::min(source_file_record_batch_size, publication_identities.size() - offset);
-            const auto records = context_.project_state.facade->source_file_records_if_present(
+            const auto records = file_index_provider.source_file_records_if_present(
                 std::span<const core::SourceFileIdentity>{publication_identities}.subspan(offset, count));
             if (!records)
                 throw RpcError{-32001, "Unable to inspect indexed function source publications: " +
                                            records.error().message};
             for (const auto& record : *records)
-                if (!record.pending && record.project_revision == query->current_revision().value)
+                if (!record.pending && record.project_revision == project_provider.current_revision().value)
                     current_publications.emplace(record.identity.id,
                                                  std::pair{record.relative_path, record.project_revision});
         }
@@ -432,14 +459,7 @@ namespace recode::runtime::rpc::service {
                 return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
             }))
             continue;
-        std::error_code status_error;
-        const bool exists =
-            std::filesystem::is_regular_file(generated_root / file.relative_path, status_error);
-        if (status_error == std::errc::no_such_file_or_directory)
-            status_error.clear();
-        if (status_error)
-            throw RpcError{-32001, "Unable to inspect mixed generated header " + file.relative_path + ": " +
-                                       status_error.message()};
+        const bool exists = generated_file_exists(file.relative_path);
         missing_mixed_header = missing_mixed_header || !exists;
     }
     const auto current_header_fingerprint =
@@ -644,7 +664,6 @@ namespace recode::runtime::rpc::service {
         .global_files_are_current = global_files_are_current,
         .source_files = std::span<const source::SourceTreeFile>{source_files},
         .functions = functions_to_publish,
-        .function_layout_count = context_.query_state.project_function_count,
         .function_source_paths =
             [this, query](const auto& function) {
                 return std::pair{assigned_function_source_relative_path(query, function,
@@ -654,6 +673,10 @@ namespace recode::runtime::rpc::service {
                                      query, function, core::GeneratedSourceEntityRole::declaration)
                                      .generic_string()};
             },
+        .global_shard_index_from_path = [this](std::string_view path) {
+            return context_.materialization_service->global_shard_index_from_path(
+                path, context_.project_state.descriptor.rootPath);
+        },
         .function_source_file_id = [this, query, &function_file_ids_by_role](
                                       const core::FunctionSnapshot& function,
                                       core::GeneratedSourceEntityRole role) {
@@ -666,12 +689,12 @@ namespace recode::runtime::rpc::service {
         .function_materialization_pending = defer_function_materialization,
         .function_files_are_current = function_generation_allowed && manifest_current,
         .function_inventory_complete = function_inventory_complete,
-        .managed_function_file_paths = [query]() -> std::optional<std::vector<std::string>> {
+        .managed_function_file_paths = [project_provider]() -> std::optional<std::vector<std::string>> {
             constexpr std::size_t maximum_cleanup_inventory{10'000U};
             std::vector<std::string> paths;
             std::optional<std::string> after_path;
             do {
-                const auto page = query->generated_source_file_page(
+                const auto page = project_provider.generated_source_file_page(
                     {.path_prefix = "functions/", .after_path = after_path, .limit = 100U});
                 if (!page)
                     throw RpcError{-32001, "Unable to read managed function-file paths: " + page.error().message};
@@ -711,6 +734,39 @@ namespace recode::runtime::rpc::service {
         .publish_source_file = [this](const core::SourceMaterializedFile& file) {
             publish_materialized_source_file(file);
         },
+        .ensure_generated_directories = [&generated_artifacts](std::span<const std::string_view> directories) {
+            for (const auto directory : directories) {
+                const auto ensured = generated_artifacts.ensure_directory(directory);
+                if (!ensured)
+                    throw RpcError{-32001, "Unable to prepare generated source directory: " +
+                                               ensured.error().message};
+            }
+        },
+        .generated_file_exists = generated_file_exists,
+        .publish_generated_file = [&generated_artifacts](std::string_view relative_path,
+                                                         std::string_view contents) {
+            const auto published = generated_artifacts.publish(relative_path, contents);
+            if (!published)
+                throw RpcError{-32001, "Unable to publish generated metadata file: " + published.error().message};
+        },
+        .remove_generated_file = [&generated_artifacts](std::string_view relative_path) {
+            const auto removed = generated_artifacts.remove(relative_path);
+            if (!removed)
+                throw RpcError{-32001, "Unable to remove generated source: " + removed.error().message};
+            return *removed;
+        },
+        .remove_stale_files = [&generated_artifacts](std::string_view relative_scan_path,
+                                                     std::span<const std::string_view> extensions,
+                                                     const std::set<std::string>& active_paths, bool recursive,
+                                                     std::span<const std::string_view> excluded_directories,
+                                                     std::function<bool(std::string_view)> candidate_filter) {
+            const auto removed = generated_artifacts.remove_stale_files(
+                relative_scan_path, extensions, active_paths, recursive, excluded_directories,
+                std::move(candidate_filter));
+            if (!removed)
+                throw RpcError{-32001, "Unable to reconcile generated source files: " + removed.error().message};
+            return *removed;
+        },
         .function_artifact_available =
             [this, function_generation_allowed](const auto& function) {
                 return function_generation_allowed && has_cached_function_source_artifact(function);
@@ -721,7 +777,8 @@ namespace recode::runtime::rpc::service {
                        context_.source_state.materialized_function_ids.contains(function.key.entity.value());
             },
         .prepare_global_sources =
-            [this, query, project_metadata, global_files_are_current, generated_root,
+            [this, query, project_provider, project_metadata, global_files_are_current, generated_root,
+             &generated_file_exists,
              &global_manifest_count_to_persist, &span] {
                 if (global_files_are_current) {
                     std::vector<source::SourceTreeFile> files;
@@ -730,7 +787,7 @@ namespace recode::runtime::rpc::service {
                     std::optional<std::string> after_path;
                     do {
                         const auto page =
-                            query->generated_source_file_page({.path_prefix = "globals/",
+                            project_provider.generated_source_file_page({.path_prefix = "globals/",
                                                                .after_path = after_path,
                                                                .limit = 100U,
                                                                .kind = core::GeneratedSourceFileKind::header});
@@ -738,7 +795,7 @@ namespace recode::runtime::rpc::service {
                             throw RpcError{-32001, "Unable to read current global shard inventory: " +
                                                        page.error().message};
                         for (const auto& summary : page->files)
-                            if (source::GeneratedSourceRepository::global_shard_index_from_path(
+                            if (context_.materialization_service->global_shard_index_from_path(
                                     summary.relative_path, context_.project_state.descriptor.rootPath)) {
                                 relative_paths_by_id.emplace(summary.id, summary.relative_path);
                             }
@@ -754,7 +811,7 @@ namespace recode::runtime::rpc::service {
                          offset += core::contracts::maximum_generated_source_file_identity_batch_size) {
                         const auto count = std::min(
                             core::contracts::maximum_generated_source_file_identity_batch_size, file_ids.size() - offset);
-                        const auto layouts = query->generated_source_files_by_identity(
+                        const auto layouts = project_provider.generated_source_files_by_identity(
                             std::span<const std::string>{file_ids}.subspan(offset, count));
                         if (!layouts)
                             throw RpcError{-32001, "Unable to read current global file memberships: " +
@@ -770,16 +827,12 @@ namespace recode::runtime::rpc::service {
                                 continue;
                             }
                             files.push_back({layout, std::nullopt, {}});
-                            std::error_code status_error;
-                            if (!std::filesystem::is_regular_file(generated_root / path->second, status_error) ||
-                                status_error)
+                            if (!generated_file_exists(path->second))
                                 all_files_exist = false;
                             const auto definition_path =
                                 core::generated_global_definition_relative_path(path->second);
-                            status_error.clear();
                             if (!definition_path.empty() &&
-                                (!std::filesystem::is_regular_file(generated_root / definition_path, status_error) ||
-                                 status_error))
+                                !generated_file_exists(definition_path.generic_string()))
                                 all_files_exist = false;
                         }
                     }
@@ -978,7 +1031,8 @@ namespace recode::runtime::rpc::service {
     const auto query = context_.project_state.facade->query();
     if (!query)
         return std::nullopt;
-    const auto revision = query->current_revision().value;
+    const ProjectSourceMaterializationQueryProvider project_provider{query};
+    const auto revision = project_provider.current_revision().value;
     const auto backfill = context_.project_state.facade->runtime_dependency_backfill_progress();
     const auto work = context_.project_state.facade->runtime_decompilation_work_summary();
     if (!backfill || !work || !backfill->has_value())

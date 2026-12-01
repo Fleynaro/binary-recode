@@ -284,6 +284,245 @@ private:
     return plain;
 }
 
+inline constexpr std::size_t maximum_source_map_entries{250'000U};
+inline constexpr std::size_t maximum_source_map_payload_bytes{64U * 1024U * 1024U};
+inline constexpr std::string_view source_map_payload_prefix{"RCSM1:"};
+
+struct SourceMapEntryOffset final {
+    std::size_t ordinal{};
+    std::size_t payload_offset{};
+    std::size_t payload_length{};
+    std::string entity_id;
+    std::string owner_id;
+    std::uint8_t entity_kind{};
+    std::uint8_t range_role{};
+    std::uint32_t start_line{};
+    std::uint32_t start_column{};
+    std::uint32_t end_line{};
+    std::uint32_t end_column{};
+    bool has_edit_target{};
+};
+
+struct SerializedSourceMap final {
+    std::string payload;
+    std::vector<SourceMapEntryOffset> entry_offsets;
+};
+
+/// Appends one length-prefixed source-map field under the per-file encoded-byte budget.
+[[nodiscard]] bool append_source_map_field(std::string& payload, std::string_view value) {
+    constexpr std::size_t maximum_field_bytes{16U * 1024U * 1024U};
+    if (value.size() > maximum_field_bytes || payload.size() > maximum_source_map_payload_bytes ||
+        value.size() + 24U > maximum_source_map_payload_bytes - payload.size())
+        return false;
+    payload.append(std::to_string(value.size()));
+    payload.push_back(':');
+    payload.append(value);
+    return true;
+}
+
+/// Encodes per-entry fields; file identity, path, and generation come from the indexed file row on read.
+[[nodiscard]] core::Result<SerializedSourceMap> serialize_source_map(const core::SourceMaterializedFile& file) {
+    if (file.source_map.size() > maximum_source_map_entries)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Generated source map exceeds the 250,000-entry storage limit"));
+    SerializedSourceMap serialized;
+    auto& payload = serialized.payload;
+    payload = source_map_payload_prefix;
+    serialized.entry_offsets.reserve(file.source_map.size());
+    const auto append = [&](std::string_view value) { return append_source_map_field(payload, value); };
+    if (!append(std::to_string(file.source_map.size())))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Generated source map exceeds its encoded-byte limit"));
+    for (std::size_t ordinal{}; ordinal < file.source_map.size(); ++ordinal) {
+        const auto& entry = file.source_map[ordinal];
+        if ((!entry.file_id.empty() && entry.file_id != file.file_id) ||
+            (!entry.relative_path.empty() && entry.relative_path != file.relative_path) ||
+            (entry.file_generation != 0U && entry.file_generation != file.generation) ||
+            static_cast<std::uint8_t>(entry.entity_kind) >
+                static_cast<std::uint8_t>(core::SourceMaterializationEntityKind::name_space) ||
+            static_cast<std::uint8_t>(entry.role) >
+                static_cast<std::uint8_t>(core::SourceMaterializationRangeRole::instruction) ||
+            static_cast<std::uint8_t>(entry.column_encoding) >
+                static_cast<std::uint8_t>(core::SourceMaterializationColumnEncoding::utf16_code_unit) ||
+            entry.end_line < entry.start_line ||
+            (entry.end_line == entry.start_line && entry.end_column < entry.start_column))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Generated source map contains an invalid identity or range"));
+        const auto optional_numeric = entry.numeric_value ? std::to_string(*entry.numeric_value) : std::string{};
+        const auto optional_address = entry.address_offset ? std::to_string(*entry.address_offset) : std::string{};
+        const std::array<std::string, 19U> fields{
+            entry.entity_id, std::to_string(static_cast<std::uint8_t>(entry.entity_kind)),
+            std::to_string(static_cast<std::uint8_t>(entry.role)), entry.owner_id, entry.related_entity_id,
+            entry.referenced_type_id, entry.edit_target, entry.comment_value, entry.name, entry.namespace_path,
+            entry.namespace_id.value(), optional_numeric, std::to_string(entry.start_line),
+            std::to_string(entry.start_column), std::to_string(entry.end_line), std::to_string(entry.end_column),
+            std::to_string(static_cast<std::uint8_t>(entry.column_encoding)), entry.address_space, optional_address};
+        const auto payload_offset = payload.size();
+        for (const auto& field : fields)
+            if (!append(field))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Generated source map exceeds its 64 MiB encoded working-set limit"));
+        serialized.entry_offsets.push_back({ordinal, payload_offset, payload.size() - payload_offset, entry.entity_id,
+                                             entry.owner_id, static_cast<std::uint8_t>(entry.entity_kind),
+                                             static_cast<std::uint8_t>(entry.role),
+                                             entry.start_line, entry.start_column, entry.end_line, entry.end_column,
+                                             !entry.edit_target.empty()});
+    }
+    return serialized;
+}
+
+/// Reads one length-prefixed field without allocating another copy of the encoded payload.
+[[nodiscard]] std::optional<std::string_view> read_source_map_field(std::string_view payload,
+                                                                    std::size_t& offset) {
+    if (offset >= payload.size())
+        return std::nullopt;
+    const auto separator = payload.find(':', offset);
+    if (separator == std::string_view::npos)
+        return std::nullopt;
+    std::size_t length{};
+    const auto [parsed_end, error] =
+        std::from_chars(payload.data() + offset, payload.data() + separator, length);
+    if (error != std::errc{} || parsed_end != payload.data() + separator ||
+        length > payload.size() - separator - 1U)
+        return std::nullopt;
+    offset = separator + 1U;
+    const auto field = payload.substr(offset, length);
+    offset += length;
+    return field;
+}
+
+/// Decodes one compressed or raw map and binds it to the exact committed file generation.
+[[nodiscard]] core::Result<core::SourceMaterializationSourceMapSnapshot> deserialize_source_map(
+    std::string_view stored, std::string_view file_id, std::string_view relative_path,
+    std::uint64_t generation, std::uint64_t project_revision, std::string_view content_digest,
+    std::size_t expected_entry_count) {
+    if (expected_entry_count > maximum_source_map_entries)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Stored source map exceeds its entry-count limit"));
+    auto restored = restore_artifact_field(stored, maximum_source_map_payload_bytes);
+    if (!restored)
+        return std::unexpected(restored.error());
+    if (restored->size() > maximum_source_map_payload_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Stored source map exceeds its decoded-byte limit"));
+    const auto payload = std::string_view{*restored};
+    if (!payload.starts_with(source_map_payload_prefix))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Stored source map has an unsupported encoding"));
+    std::size_t offset = source_map_payload_prefix.size();
+    const auto count_field = read_source_map_field(payload, offset);
+    if (!count_field)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Stored source map has no valid entry count"));
+    const auto parsed_count = parse_u64(*count_field, "source-map entry count");
+    if (!parsed_count || *parsed_count != expected_entry_count || *parsed_count > maximum_source_map_entries)
+        return std::unexpected(parsed_count ? core::Error::make(
+                                                  core::DiagnosticCode::projection_failure,
+                                                  "Stored source-map entry count does not match its index row")
+                                            : parsed_count.error());
+
+    core::SourceMaterializationSourceMapSnapshot snapshot;
+    snapshot.relative_path = relative_path;
+    snapshot.file_generation = generation;
+    snapshot.project_revision = project_revision;
+    snapshot.content_digest = content_digest;
+    snapshot.entries.reserve(expected_entry_count);
+    const auto malformed = [&] {
+        return core::Error::make(core::DiagnosticCode::projection_failure,
+                                 "Stored source map contains a malformed or truncated entry at byte " +
+                                     std::to_string(offset) + " of " + std::to_string(payload.size()));
+    };
+    const auto read_string = [&]() -> core::Result<std::string> {
+        const auto value = read_source_map_field(payload, offset);
+        if (!value)
+            return std::unexpected(malformed());
+        return std::string{*value};
+    };
+    const auto read_unsigned = [&](std::string_view label) -> core::Result<std::uint64_t> {
+        const auto value = read_source_map_field(payload, offset);
+        if (!value)
+            return std::unexpected(malformed());
+        return parse_u64(*value, label);
+    };
+    const auto read_u32 = [&](std::string_view label) -> core::Result<std::uint32_t> {
+        const auto value = read_unsigned(label);
+        if (!value || *value > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(value ? core::Error::make(core::DiagnosticCode::projection_failure,
+                                                              "Stored source-map coordinate is out of range")
+                                         : value.error());
+        return static_cast<std::uint32_t>(*value);
+    };
+    for (std::size_t index{}; index < expected_entry_count; ++index) {
+        std::array<std::string, 11U> strings;
+        for (auto& value : strings) {
+            auto field = read_string();
+            if (!field)
+                return std::unexpected(field.error());
+            value = std::move(*field);
+        }
+        const auto kind = parse_u64(strings[1], "source-map entity kind");
+        const auto role = parse_u64(strings[2], "source-map range role");
+        if (!kind || !role || *kind > static_cast<std::uint8_t>(core::SourceMaterializationEntityKind::name_space) ||
+            *role > static_cast<std::uint8_t>(core::SourceMaterializationRangeRole::instruction))
+            return std::unexpected(!kind ? kind.error() : !role ? role.error() : malformed());
+        const auto numeric_field = read_string();
+        const auto start_line = read_u32("source-map start line");
+        const auto start_column = read_u32("source-map start column");
+        const auto end_line = read_u32("source-map end line");
+        const auto end_column = read_u32("source-map end column");
+        const auto encoding = read_unsigned("source-map column encoding");
+        auto address_space = read_string();
+        const auto address_offset_field = read_string();
+        if (!numeric_field || !start_line || !start_column || !end_line || !end_column || !encoding ||
+            !address_space || !address_offset_field ||
+            *encoding > static_cast<std::uint8_t>(core::SourceMaterializationColumnEncoding::utf16_code_unit) ||
+            *end_line < *start_line || (*end_line == *start_line && *end_column < *start_column))
+            return std::unexpected(malformed());
+        std::optional<std::int64_t> numeric_value;
+        if (!numeric_field->empty()) {
+            auto parsed = parse_i64(*numeric_field, "source-map numeric value");
+            if (!parsed)
+                return std::unexpected(parsed.error());
+            numeric_value = *parsed;
+        }
+        std::optional<std::uint64_t> address_offset;
+        if (!address_offset_field->empty()) {
+            auto parsed = parse_u64(*address_offset_field, "source-map address offset");
+            if (!parsed)
+                return std::unexpected(parsed.error());
+            address_offset = *parsed;
+        }
+        auto& entry = snapshot.entries.emplace_back();
+        entry.file_id = file_id;
+        entry.relative_path = relative_path;
+        entry.entity_id = std::move(strings[0]);
+        entry.entity_kind = static_cast<core::SourceMaterializationEntityKind>(*kind);
+        entry.role = static_cast<core::SourceMaterializationRangeRole>(*role);
+        entry.owner_id = std::move(strings[3]);
+        entry.related_entity_id = std::move(strings[4]);
+        entry.referenced_type_id = std::move(strings[5]);
+        entry.edit_target = std::move(strings[6]);
+        entry.comment_value = std::move(strings[7]);
+        entry.name = std::move(strings[8]);
+        entry.namespace_path = std::move(strings[9]);
+        entry.namespace_id = core::NamespaceId{std::move(strings[10])};
+        entry.numeric_value = numeric_value;
+        entry.start_line = *start_line;
+        entry.start_column = *start_column;
+        entry.end_line = *end_line;
+        entry.end_column = *end_column;
+        entry.column_encoding = static_cast<core::SourceMaterializationColumnEncoding>(*encoding);
+        entry.file_generation = generation;
+        entry.address_space = std::move(*address_space);
+        entry.address_offset = address_offset;
+    }
+    if (offset != payload.size())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Stored source map contains trailing encoded data"));
+    return snapshot;
+}
+
 /// Owns a SQLite transaction and rolls it back unless artifact and index rows commit together.
 class Transaction final {
 public:
@@ -981,40 +1220,6 @@ private:
                                         artifact.inferred_prototype_json.size();
         const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
             artifact.artifact_json, artifact.cfg_json, artifact.dfg_json, artifact.inferred_prototype_json));
-        const auto compress_fields = [&]() -> core::Result<void> {
-            for (auto* field : {&artifact.artifact_json, &artifact.cfg_json, &artifact.dfg_json,
-                                &artifact.inferred_prototype_json}) {
-                const auto compressed = dependency_index_detail::compress_artifact_field(*field);
-                if (!compressed)
-                    return std::unexpected(compressed.error());
-            }
-            return {};
-        };
-        if (raw_artifact_bytes >= 16U * 1024U * 1024U) {
-            telemetry::Span span{"decompiler.artifact.storage", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "decompiler"};
-            span.attribute("recode.function.id", artifact.function_identity);
-            span.attribute("recode.decompiler.artifact.raw_bytes", static_cast<std::int64_t>(raw_artifact_bytes));
-            const auto started_at = std::chrono::steady_clock::now();
-            const auto compressed = compress_fields();
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started_at);
-            span.attribute("recode.decompiler.artifact.compression_ms", static_cast<std::int64_t>(elapsed.count()));
-            if (!compressed) {
-                span.result("failed");
-                return std::unexpected(compressed.error());
-            }
-            const auto stored_bytes = artifact.artifact_json.size() + artifact.cfg_json.size() + artifact.dfg_json.size() +
-                                      artifact.inferred_prototype_json.size();
-            span.attribute("recode.decompiler.artifact.stored_bytes", static_cast<std::int64_t>(stored_bytes));
-            span.attribute("recode.decompiler.artifact.codec", stored_bytes < raw_artifact_bytes ? "zstd-base64-v1"
-                                                                                                  : "raw");
-            span.result("stored");
-        } else {
-            const auto compressed = compress_fields();
-            if (!compressed)
-                return std::unexpected(compressed.error());
-        }
         const auto now = std::to_string(now_milliseconds());
         std::scoped_lock lock{mutex_};
         auto transaction = begin_transaction();
@@ -1055,6 +1260,50 @@ private:
                                    telemetry::Field{"recode.task.run_id", static_cast<std::int64_t>(artifact.run_id)}});
                 return ArtifactPublicationStatus::superseded;
             }
+        }
+        const auto removed_function_maps = connection_->execute_cached(
+            "DELETE FROM function_artifact_source_map_kinds WHERE function_identity=?;",
+            std::array<std::string, 1>{artifact.function_identity});
+        if (!removed_function_maps)
+            return std::unexpected(removed_function_maps.error());
+        const auto removed_function_map_entries = connection_->execute_cached(
+            "DELETE FROM function_artifact_source_map_entries WHERE function_identity=?;",
+            std::array<std::string, 1>{artifact.function_identity});
+        if (!removed_function_map_entries)
+            return std::unexpected(removed_function_map_entries.error());
+        const auto compress_fields = [&]() -> core::Result<void> {
+            for (auto* field : {&artifact.artifact_json, &artifact.cfg_json, &artifact.dfg_json,
+                                &artifact.inferred_prototype_json}) {
+                const auto compressed = dependency_index_detail::compress_artifact_field(*field);
+                if (!compressed)
+                    return std::unexpected(compressed.error());
+            }
+            return {};
+        };
+        if (raw_artifact_bytes >= 16U * 1024U * 1024U) {
+            telemetry::Span span{"decompiler.artifact.storage", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "decompiler"};
+            span.attribute("recode.function.id", artifact.function_identity);
+            span.attribute("recode.decompiler.artifact.raw_bytes", static_cast<std::int64_t>(raw_artifact_bytes));
+            const auto started_at = std::chrono::steady_clock::now();
+            const auto compressed = compress_fields();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started_at);
+            span.attribute("recode.decompiler.artifact.compression_ms", static_cast<std::int64_t>(elapsed.count()));
+            if (!compressed) {
+                span.result("failed");
+                return std::unexpected(compressed.error());
+            }
+            const auto stored_bytes = artifact.artifact_json.size() + artifact.cfg_json.size() + artifact.dfg_json.size() +
+                                      artifact.inferred_prototype_json.size();
+            span.attribute("recode.decompiler.artifact.stored_bytes", static_cast<std::int64_t>(stored_bytes));
+            span.attribute("recode.decompiler.artifact.codec", stored_bytes < raw_artifact_bytes ? "zstd-base64-v1"
+                                                                                                  : "raw");
+            span.result("stored");
+        } else {
+            const auto compressed = compress_fields();
+            if (!compressed)
+                return std::unexpected(compressed.error());
         }
         const std::array<std::string, 12> artifact_values{
             artifact.function_identity, artifact.input_fingerprint, std::to_string(artifact.project_revision),
@@ -1227,6 +1476,84 @@ public:
                                                   "SQLite did not return the updated RPC presentation artifact")
                                              : projected.error());
         const auto& updated_artifact_json = projected->front().front();
+        const auto cleared_map_kinds = connection_->execute_cached(
+            "DELETE FROM function_artifact_source_map_kinds WHERE function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!cleared_map_kinds)
+            return std::unexpected(cleared_map_kinds.error());
+        const auto cleared_map_entries = connection_->execute_cached(
+            "DELETE FROM function_artifact_source_map_entries WHERE function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!cleared_map_entries)
+            return std::unexpected(cleared_map_entries.error());
+        telemetry::Span map_persist_span{"dependency_index.function_source_map.persist",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "decompilation_index"};
+        map_persist_span.attribute("recode.function.id", function_identity);
+        constexpr std::array map_paths{
+            std::pair{core::SourceMaterializationFunctionMapKind::instruction, "$.instructionMappings"},
+            std::pair{core::SourceMaterializationFunctionMapKind::instruction_coverage,
+                      "$.instructionCoverageMappings"},
+            std::pair{core::SourceMaterializationFunctionMapKind::high_pcode, "$.highPcodeSourceNodes"},
+        };
+        std::size_t total_map_entries{};
+        for (const auto& [map_kind, json_path] : map_paths) {
+            const auto array_metadata = connection_->query_text_rows(
+                "SELECT json_type(?,?),json_array_length(?,?);",
+                std::array<std::string, 4>{std::string(presentation_json), json_path,
+                                           std::string(presentation_json), json_path});
+            if (!array_metadata || array_metadata->size() != 1U || array_metadata->front().size() != 2U)
+                return std::unexpected(array_metadata ? core::Error::make(
+                                                            core::DiagnosticCode::projection_failure,
+                                                            "Function source-map array metadata query was malformed")
+                                                      : array_metadata.error());
+            const auto& array_type = array_metadata->front()[0];
+            std::uint64_t expected_count{};
+            if (array_type == "array") {
+                const auto parsed = dependency_index_detail::parse_u64(array_metadata->front()[1],
+                                                                        "function source-map array size");
+                if (!parsed)
+                    return std::unexpected(parsed.error());
+                expected_count = *parsed;
+            } else if (!array_type.empty() && array_type != "null") {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Function source-map presentation fields must be arrays when present"));
+            }
+            if (expected_count > dependency_index_detail::maximum_source_map_entries - total_map_entries)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Function artifact contains more than 250000 persisted source-map rows",
+                    "Reduce or split the generated mapping payload before publishing this artifact."));
+            const auto kind = std::to_string(static_cast<std::uint8_t>(map_kind));
+            std::int64_t inserted_count{};
+            if (expected_count != 0U) {
+                const auto inserted = connection_->execute_cached(
+                    "INSERT INTO function_artifact_source_map_entries(function_identity,map_kind,entry_ordinal,payload_json) "
+                    "SELECT ?,?,CAST(json_each.key AS INTEGER),json_each.value FROM json_each(?,?);",
+                    std::array<std::string, 4>{std::string(function_identity), kind, std::string(presentation_json),
+                                               json_path});
+                if (!inserted)
+                    return std::unexpected(inserted.error());
+                inserted_count = *inserted;
+                if (inserted_count < 0 || static_cast<std::uint64_t>(inserted_count) != expected_count)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Persisted function source-map row count does not match its presentation array"));
+            }
+            total_map_entries += static_cast<std::size_t>(expected_count);
+            const auto stored_kind = connection_->execute_cached(
+                "INSERT INTO function_artifact_source_map_kinds(function_identity,map_kind,entry_count) VALUES(?,?,?);",
+                std::array<std::string, 3>{std::string(function_identity), kind,
+                                           std::to_string(expected_count)});
+            if (!stored_kind)
+                return std::unexpected(stored_kind.error());
+            map_persist_span.attribute("recode.source.map.kind." + kind + ".count",
+                                       static_cast<std::int64_t>(expected_count));
+        }
+        map_persist_span.attribute("recode.source.map.total_entry_count",
+                                   static_cast<std::int64_t>(total_map_entries));
+        map_persist_span.result("function_source_maps_persisted");
         const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
             updated_artifact_json, *cfg_json, *dfg_json, *inferred_prototype_json));
         auto stored_artifact_json = updated_artifact_json;
@@ -1627,21 +1954,57 @@ public:
     /// The content digest is not used to skip edge replacement: typed owner/path changes may leave bytes unchanged.
     /// @param file Exact output bytes, identity, coverage, semantic dependencies, and include identities that won.
     /// @return Success after the state row and both reverse-index edge families commit together.
-    [[nodiscard]] core::Result<void> publish_source_file_snapshot(const core::SourceMaterializedFile& file) {
+    [[nodiscard]] core::Result<void> publish_source_file_snapshot(
+        const core::SourceMaterializedFile& file,
+        std::optional<std::uint64_t> committed_generation = std::nullopt) {
         const auto& identity = file.source_identity;
+        const auto generation = committed_generation.value_or(file.generation);
         if (identity.id.empty() || identity.id.size() > 4096U || file.relative_path.empty() ||
-            file.relative_path.size() > 4096U || file.generation == 0U ||
-            file.generation > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            file.relative_path.size() > 4096U || generation == 0U ||
+            generation > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             file.project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             file.content_digest.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Source-file index snapshot is missing identity, path, generation, or digest"));
+        std::optional<dependency_index_detail::SerializedSourceMap> stored_source_map;
+        if (!file.source_map.empty()) {
+            auto encoded_map = dependency_index_detail::serialize_source_map(file);
+            if (!encoded_map)
+                return std::unexpected(encoded_map.error());
+            stored_source_map = std::move(*encoded_map);
+        }
         telemetry::Span span{"dependency_index.source_file.snapshot_commit", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "decompilation_index"};
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(identity.id.size()));
         span.attribute("recode.source.file.dependency_count", static_cast<std::int64_t>(file.dependencies.size()));
         span.attribute("recode.source.file.include_count",
                        static_cast<std::int64_t>(file.included_source_files.size()));
+        span.attribute("recode.source.file.source_map_entry_count",
+                       static_cast<std::int64_t>(file.source_map.size()));
+        span.attribute("recode.source.file.source_map_stored_bytes",
+                       static_cast<std::int64_t>(stored_source_map ? stored_source_map->payload.size() : 0U));
+        if (file.function_linkages.size() > 9000U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Generated source file exceeds the 9,000-function linker-metadata budget"));
+        if (file.global_linkages.size() > 1000U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Generated source file exceeds the 1,000-global linker-metadata budget"));
+        for (const auto& linkage : file.function_linkages)
+            if (linkage.function_id.empty() || linkage.function_id.size() > 4096U ||
+                linkage.qualified_name.size() > 4096U || linkage.link_name.size() > 4096U ||
+                linkage.diagnostic.size() > 4096U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated function linker metadata exceeds its identity or text budget"));
+        for (const auto& linkage : file.global_linkages)
+            if (linkage.global_id.empty() || linkage.global_id.size() > 4096U ||
+                linkage.qualified_name.size() > 4096U || linkage.link_name.size() > 4096U ||
+                linkage.diagnostic.size() > 4096U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated global linker metadata exceeds its identity or text budget"));
         const auto lock_started = std::chrono::steady_clock::now();
         std::scoped_lock lock{mutex_};
         const auto lock_acquired = std::chrono::steady_clock::now();
@@ -1661,7 +2024,7 @@ public:
             const auto old_revision = dependency_index_detail::parse_u64(current->front()[1], "source revision");
             if (!old_generation || !old_revision)
                 return std::unexpected(!old_generation ? old_generation.error() : old_revision.error());
-            if (*old_generation > file.generation || *old_revision > file.project_revision)
+            if (*old_generation > generation || *old_revision > file.project_revision)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "A stale source-file snapshot cannot replace a newer generation"));
         }
@@ -1861,11 +2224,119 @@ public:
             "WHERE source_file_state.generation<=excluded.generation AND "
             "source_file_state.project_revision<=excluded.project_revision;",
             std::array<std::string, 8>{project_id_, identity.id, file.relative_path,
-                                      std::to_string(file.generation), std::to_string(file.project_revision),
+                                      std::to_string(generation), std::to_string(file.project_revision),
                                       file.content_digest, std::string{source_coverage_name(file.dependency_coverage)},
                                       std::to_string(now_milliseconds())});
         if (!state)
             return std::unexpected(state.error());
+        if (const auto removed = connection_->execute_cached(
+                "DELETE FROM source_file_maps WHERE project_id=? AND source_id=?;",
+                std::array<std::string, 2>{project_id_, identity.id}); !removed)
+            return std::unexpected(removed.error());
+        if (stored_source_map) {
+            const auto saved_map = connection_->execute_cached(
+                "INSERT INTO source_file_maps(project_id,source_id,generation,entry_count,payload) VALUES(?,?,?,?,?);",
+                std::array<std::string, 5>{project_id_, identity.id, std::to_string(generation),
+                                           std::to_string(file.source_map.size()), stored_source_map->payload});
+            if (!saved_map)
+                return std::unexpected(saved_map.error());
+            constexpr std::size_t maximum_map_offset_rows_per_insert{999U / 15U};
+            for (std::size_t offset{}; offset < stored_source_map->entry_offsets.size();
+                 offset += maximum_map_offset_rows_per_insert) {
+                const auto count = std::min(maximum_map_offset_rows_per_insert,
+                                            stored_source_map->entry_offsets.size() - offset);
+                std::string sql{
+                    "INSERT INTO source_file_map_entry_offsets(project_id,source_id,generation,entry_ordinal,"
+                    "payload_offset,payload_length,entity_kind,range_role,entity_id,owner_id,start_line,start_column,end_line,end_column,"
+                    "has_edit_target) VALUES "};
+                std::vector<std::string> values;
+                    values.reserve(count * 15U);
+                for (std::size_t index{}; index < count; ++index) {
+                    const auto& entry = stored_source_map->entry_offsets[offset + index];
+                    if (index != 0U)
+                        sql.push_back(',');
+                    sql += "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                    values.push_back(project_id_);
+                    values.push_back(identity.id);
+                    values.push_back(std::to_string(generation));
+                    values.push_back(std::to_string(entry.ordinal));
+                    values.push_back(std::to_string(entry.payload_offset));
+                    values.push_back(std::to_string(entry.payload_length));
+                    values.push_back(std::to_string(entry.entity_kind));
+                    values.push_back(std::to_string(entry.range_role));
+                    values.push_back(entry.entity_id);
+                    values.push_back(entry.owner_id);
+                    values.push_back(std::to_string(entry.start_line));
+                    values.push_back(std::to_string(entry.start_column));
+                    values.push_back(std::to_string(entry.end_line));
+                    values.push_back(std::to_string(entry.end_column));
+                    values.push_back(entry.has_edit_target ? "1" : "0");
+                }
+                if (const auto saved_offsets = connection_->execute_cached(sql, values); !saved_offsets)
+                    return std::unexpected(saved_offsets.error());
+            }
+        }
+        if (const auto cleared = connection_->execute_cached(
+                "DELETE FROM source_file_function_linkages WHERE project_id=? AND source_id=?;",
+                std::array<std::string, 2>{project_id_, identity.id}); !cleared)
+            return std::unexpected(cleared.error());
+        constexpr std::size_t maximum_linkage_rows_per_insert{999U / 8U};
+        for (std::size_t offset{}; offset < file.function_linkages.size(); offset += maximum_linkage_rows_per_insert) {
+            const auto count = std::min(maximum_linkage_rows_per_insert, file.function_linkages.size() - offset);
+            std::string sql{
+                "INSERT INTO source_file_function_linkages(project_id,source_id,generation,function_id,qualified_name,"
+                "link_name,c_linkage,diagnostic) VALUES "};
+            std::vector<std::string> values;
+            values.reserve(count * 8U);
+            for (std::size_t index{}; index < count; ++index) {
+                const auto& linkage = file.function_linkages[offset + index];
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?,?,?,?,?,?,?,?)";
+                values.push_back(project_id_);
+                values.push_back(identity.id);
+                values.push_back(std::to_string(generation));
+                values.push_back(linkage.function_id);
+                values.push_back(linkage.qualified_name);
+                values.push_back(linkage.link_name);
+                values.push_back(linkage.c_linkage ? "1" : "0");
+                values.push_back(linkage.diagnostic);
+            }
+            if (const auto inserted = connection_->execute_cached(sql, values); !inserted)
+                return std::unexpected(inserted.error());
+        }
+        if (const auto cleared = connection_->execute_cached(
+                "DELETE FROM source_file_global_linkages WHERE project_id=? AND source_id=?;",
+                std::array<std::string, 2>{project_id_, identity.id}); !cleared)
+            return std::unexpected(cleared.error());
+        constexpr std::size_t maximum_global_linkage_rows_per_insert{999U / 7U};
+        for (std::size_t offset{}; offset < file.global_linkages.size();
+             offset += maximum_global_linkage_rows_per_insert) {
+            const auto count = std::min(maximum_global_linkage_rows_per_insert,
+                                        file.global_linkages.size() - offset);
+            std::string sql{
+                "INSERT INTO source_file_global_linkages(project_id,source_id,generation,global_id,qualified_name,"
+                "link_name,diagnostic) VALUES "};
+            std::vector<std::string> values;
+            values.reserve(count * 7U);
+            for (std::size_t index{}; index < count; ++index) {
+                const auto& linkage = file.global_linkages[offset + index];
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += "(?,?,?,?,?,?,?)";
+                values.push_back(project_id_);
+                values.push_back(identity.id);
+                // The filesystem/index coordinator may advance the committed generation beyond the renderer's
+                // requested generation. Linkage rows must be fenced to the state row committed by this transaction.
+                values.push_back(std::to_string(generation));
+                values.push_back(linkage.global_id);
+                values.push_back(linkage.qualified_name);
+                values.push_back(linkage.link_name);
+                values.push_back(linkage.diagnostic);
+            }
+            if (const auto inserted = connection_->execute_cached(sql, values); !inserted)
+                return std::unexpected(inserted.error());
+        }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         span.attribute("recode.dependency_index.source_file.semantic_insert_batches",
@@ -1892,7 +2363,8 @@ public:
         auto transaction = begin_transaction();
         if (!transaction)
             return std::unexpected(transaction.error());
-        for (const auto table : {"source_file_dependencies", "source_file_state"}) {
+        for (const auto table : {"source_file_dependencies", "source_file_function_linkages",
+                                 "source_file_global_linkages", "source_file_maps", "source_file_state"}) {
             const auto result = connection_->execute_cached(
                 std::string("DELETE FROM ") + table + " WHERE project_id=? AND source_id=?;",
                 std::array<std::string, 2>{project_id_, identity.id});
@@ -2189,6 +2661,682 @@ public:
         return std::optional<SourceFileIndexRecord>{SourceFileIndexRecord{
             identity, rows->front()[0], *generation, *revision, rows->front()[3], *coverage,
             rows->front()[5] == "pending"}};
+    }
+
+    /// Returns linker identities from the exact currently published source-file generation.
+    /// @param identity Stable generated-file identity.
+    /// @return At most 9,000 typed identities selected through the source-file primary key.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_file_function_linkages(const core::SourceFileIdentity& identity) const {
+        if (identity.id.empty() || identity.id.size() > 4096U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Function-linkage lookup requires a stable generated-file identity"));
+        telemetry::Span span{"dependency_index.source_file.function_linkages_lookup",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "decompilation_index"};
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT l.function_id,l.qualified_name,l.link_name,l.c_linkage,l.diagnostic "
+            "FROM source_file_function_linkages AS l JOIN source_file_state AS s "
+            "ON s.project_id=l.project_id AND s.source_id=l.source_id AND s.generation=l.generation "
+            "WHERE l.project_id=? AND l.source_id=? AND s.publication_state='current' "
+            "ORDER BY l.function_id LIMIT 9001;",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!rows) {
+            span.fail(rows.error(), "query_failed");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > 9000U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Published function linker metadata exceeds the 9,000-entry lookup budget"));
+        std::vector<core::SourceMaterializationFunctionLinkage> result;
+        result.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 5U || (row[3] != "0" && row[3] != "1"))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Published function linker metadata contains a malformed row"));
+            result.push_back({row[0], row[1], row[2], row[3] == "1", row[4]});
+        }
+        span.attribute("recode.source.function_linkage.count", static_cast<std::int64_t>(result.size()));
+        span.result("current_generation_loaded");
+        return result;
+    }
+
+    /// Loads the typed source map committed with the current publication generation of one physical file.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map(const core::SourceFileIdentity& identity) const {
+        if (identity.id.empty() || identity.id.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-map lookup requires a valid source-file identity"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT s.relative_path,s.generation,s.project_revision,s.content_digest,m.entry_count,m.payload "
+            "FROM source_file_state AS s JOIN source_file_maps AS m ON m.project_id=s.project_id "
+            "AND m.source_id=s.source_id AND m.generation=s.generation "
+            "WHERE s.project_id=? AND s.source_id=? AND s.publication_state='current';",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::SourceMaterializationSourceMapSnapshot>{};
+        if (rows->size() != 1U || rows->front().size() != 6U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-map snapshot query returned a malformed row"));
+        const auto generation = dependency_index_detail::parse_u64(rows->front()[1], "source-map generation");
+        const auto revision = dependency_index_detail::parse_u64(rows->front()[2], "source-map project revision");
+        const auto count = dependency_index_detail::parse_u64(rows->front()[4], "source-map entry count");
+        if (!generation || !revision || !count || *count > dependency_index_detail::maximum_source_map_entries)
+            return std::unexpected(!generation ? generation.error() : !revision ? revision.error()
+                                      : !count ? count.error()
+                                               : core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                   "Source-map snapshot exceeds its entry-count limit"));
+        auto snapshot = dependency_index_detail::deserialize_source_map(
+            rows->front()[5], identity.id, rows->front()[0], *generation, *revision, rows->front()[3],
+            static_cast<std::size_t>(*count));
+        if (!snapshot)
+            return std::unexpected(snapshot.error());
+        return std::optional<core::SourceMaterializationSourceMapSnapshot>{std::move(*snapshot)};
+    }
+
+    /// Reads one indexed ordinal page of typed mappings, decoding at most `limit` entries.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapPage>>
+    source_file_source_map_page(const core::SourceFileIdentity& identity,
+                                std::span<const core::SourceMaterializationSourceMapEntity> entity_filter,
+                                std::optional<std::uint64_t> after_ordinal, std::size_t limit) const {
+        constexpr auto maximum_page_size = core::contracts::maximum_source_materialization_map_page_size;
+        if (identity.id.empty() || identity.id.size() > 4096U || limit == 0U || limit > maximum_page_size ||
+            entity_filter.size() > core::contracts::maximum_source_materialization_map_filter_size ||
+            (after_ordinal && *after_ordinal >= dependency_index_detail::maximum_source_map_entries))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Source-map page requires a valid file identity, cursor, and a page size from 1 to 256"));
+        telemetry::Span span{"dependency_index.source_map.page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.source.map.page.limit", static_cast<std::int64_t>(limit));
+        span.attribute("recode.source.map.page.filter_count", static_cast<std::int64_t>(entity_filter.size()));
+        if (after_ordinal)
+            span.attribute("recode.source.map.page.after_ordinal", static_cast<std::int64_t>(*after_ordinal));
+        std::scoped_lock lock{mutex_};
+        const auto metadata = connection_->query_text_rows(
+            "SELECT s.relative_path,s.generation,s.project_revision,s.content_digest,m.entry_count "
+            "FROM source_file_state AS s JOIN source_file_maps AS m ON m.project_id=s.project_id "
+            "AND m.source_id=s.source_id AND m.generation=s.generation "
+            "WHERE s.project_id=? AND s.source_id=? AND s.publication_state='current';",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        if (metadata->empty()) {
+            span.result("no_current_map");
+            return std::optional<core::SourceMaterializationSourceMapPage>{};
+        }
+        if (metadata->size() != 1U || metadata->front().size() != 5U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-map page metadata query returned a malformed row"));
+        const auto generation = dependency_index_detail::parse_u64(metadata->front()[1], "source-map generation");
+        const auto revision = dependency_index_detail::parse_u64(metadata->front()[2], "source-map project revision");
+        const auto entry_count = dependency_index_detail::parse_u64(metadata->front()[4], "source-map entry count");
+        if (!generation || !revision || !entry_count || *generation == 0U ||
+            *entry_count > dependency_index_detail::maximum_source_map_entries)
+            return std::unexpected(!generation ? generation.error() : !revision ? revision.error()
+                                      : !entry_count ? entry_count.error()
+                                                     : core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                         "Source-map page metadata is out of range"));
+        core::SourceMaterializationSourceMapPage page;
+        page.relative_path = metadata->front()[0];
+        page.file_generation = *generation;
+        page.project_revision = *revision;
+        page.content_digest = metadata->front()[3];
+        page.total_entries = *entry_count;
+        page.entries.reserve(limit);
+        std::string page_sql{
+            "SELECT o.entry_ordinal,substr(CAST(m.payload AS BLOB),o.payload_offset+1,o.payload_length) "
+            "FROM source_file_map_entry_offsets AS o "
+            "JOIN source_file_maps AS m ON m.project_id=o.project_id AND m.source_id=o.source_id "
+            "AND m.generation=o.generation "
+            "WHERE o.project_id=? AND o.source_id=? AND o.generation=? AND o.entry_ordinal>? "};
+        std::vector<std::string> page_parameters{project_id_, identity.id, std::to_string(*generation),
+                                                 after_ordinal ? std::to_string(*after_ordinal) : std::string{"-1"}};
+        if (!entity_filter.empty()) {
+            const bool owner_index = std::ranges::all_of(entity_filter, [](const auto& entity) {
+                return !entity.owner_id.empty();
+            });
+            page_sql.replace(page_sql.find("FROM source_file_map_entry_offsets AS o"),
+                             std::string_view{"FROM source_file_map_entry_offsets AS o"}.size(),
+                             owner_index
+                                 ? "FROM source_file_map_entry_offsets AS o INDEXED BY source_file_map_entry_by_owner"
+                                 : "FROM source_file_map_entry_offsets AS o INDEXED BY source_file_map_entry_by_identity");
+            page_sql += "AND (";
+            for (std::size_t index{}; index < entity_filter.size(); ++index) {
+                const auto& entity = entity_filter[index];
+                if ((entity.entity_id.empty() && entity.owner_id.empty()) || entity.entity_id.size() > 4096U ||
+                    entity.owner_id.size() > 4096U ||
+                    static_cast<std::uint8_t>(entity.entity_kind) >
+                        static_cast<std::uint8_t>(core::SourceMaterializationEntityKind::name_space))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Source-map entity filter contains an invalid identity"));
+                if (index != 0U)
+                    page_sql += " OR ";
+                if (entity.entity_id.empty()) {
+                    page_sql += "(o.entity_kind=? AND o.owner_id=?)";
+                    page_parameters.push_back(std::to_string(static_cast<std::uint8_t>(entity.entity_kind)));
+                    page_parameters.push_back(entity.owner_id);
+                    continue;
+                }
+                page_sql += entity.owner_id.empty() ? "(o.entity_kind=? AND o.entity_id=?)"
+                                                    : "(o.entity_kind=? AND o.entity_id=? AND o.owner_id=?)";
+                page_parameters.push_back(std::to_string(static_cast<std::uint8_t>(entity.entity_kind)));
+                page_parameters.push_back(entity.entity_id);
+                if (!entity.owner_id.empty())
+                    page_parameters.push_back(entity.owner_id);
+            }
+            page_sql += ") ";
+        }
+        page_sql += "ORDER BY o.entry_ordinal ASC LIMIT ?;";
+        page_parameters.push_back(std::to_string(limit + 1U));
+        const auto rows = connection_->query_text_rows(page_sql, page_parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > limit) {
+            const auto& continuation_row = rows->at(limit - 1U);
+            if (continuation_row.size() != 2U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map continuation row is malformed"));
+            const auto continuation = dependency_index_detail::parse_u64(continuation_row[0],
+                                                                          "source-map continuation ordinal");
+            if (!continuation)
+                return std::unexpected(continuation.error());
+            page.next_cursor = *continuation;
+        }
+        const auto decoded_count = std::min(limit, rows->size());
+        for (std::size_t index{}; index < decoded_count; ++index) {
+            const auto& row = rows->at(index);
+            if (row.size() != 2U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map page row returned malformed columns"));
+            const auto ordinal = dependency_index_detail::parse_u64(row[0], "source-map entry ordinal");
+            if (!ordinal || *ordinal >= *entry_count)
+                return std::unexpected(ordinal ? core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                    "Source-map page ordinal exceeds its map")
+                                               : ordinal.error());
+            std::string single_entry{dependency_index_detail::source_map_payload_prefix};
+            single_entry.append("1:1");
+            single_entry.append(row[1]);
+            auto decoded = dependency_index_detail::deserialize_source_map(
+                single_entry, identity.id, page.relative_path, page.file_generation, page.project_revision,
+                page.content_digest, 1U);
+            if (!decoded)
+                return std::unexpected(decoded.error());
+            if (decoded->entries.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map page entry could not be decoded"));
+            page.entries.push_back(std::move(decoded->entries.front()));
+        }
+        span.attribute("recode.source.map.page.total_entries", static_cast<std::int64_t>(*entry_count));
+        span.attribute("recode.source.map.page.returned_entries", static_cast<std::int64_t>(page.entries.size()));
+        span.attribute("recode.source.map.page.generation", static_cast<std::int64_t>(page.file_generation));
+        span.result(page.next_cursor ? "page_has_more" : "page_complete");
+        return std::optional<core::SourceMaterializationSourceMapPage>{std::move(page)};
+    }
+
+    /// Reads one indexed page from a function artifact's normalized semantic source-map rows.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationFunctionMapPage>>
+    source_function_map_page(std::string_view function_identity,
+                             core::SourceMaterializationFunctionMapKind map_kind,
+                             std::optional<std::uint64_t> after_ordinal, std::size_t limit) const {
+        if (function_identity.empty() || function_identity.size() > 512U || limit == 0U || limit > 256U ||
+            static_cast<std::uint8_t>(map_kind) >
+                static_cast<std::uint8_t>(core::SourceMaterializationFunctionMapKind::high_pcode) ||
+            (after_ordinal && *after_ordinal >= dependency_index_detail::maximum_source_map_entries))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function source-map page identity or limit is invalid"));
+        const auto kind = std::to_string(static_cast<std::uint8_t>(map_kind));
+        telemetry::Span span{"dependency_index.function_source_map.page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.function.id", function_identity);
+        span.attribute("recode.source.map.kind", kind);
+        span.attribute("recode.source.map.page.limit", static_cast<std::int64_t>(limit));
+        if (after_ordinal)
+            span.attribute("recode.source.map.page.after_ordinal", static_cast<std::int64_t>(*after_ordinal));
+        std::scoped_lock lock{mutex_};
+        const auto metadata = connection_->query_text_rows(
+            "SELECT a.input_fingerprint,a.source_task_run_id,COALESCE(m.entry_count,0),"
+            "CASE WHEN m.map_kind IS NULL THEN 0 ELSE 1 END "
+            "FROM function_artifacts AS a LEFT JOIN function_artifact_source_map_kinds AS m "
+            "ON m.function_identity=a.function_identity AND m.map_kind=? WHERE a.function_identity=? "
+            "AND a.schema_version=1;",
+            std::array<std::string, 2>{kind, std::string(function_identity)});
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        if (metadata->empty()) {
+            span.result("no_current_artifact");
+            return std::optional<core::SourceMaterializationFunctionMapPage>{};
+        }
+        if (metadata->size() != 1U || metadata->front().size() != 4U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Function source-map metadata query returned a malformed row"));
+        if (metadata->front()[3] != "1") {
+            span.result("no_cached_function_source_map");
+            return std::optional<core::SourceMaterializationFunctionMapPage>{};
+        }
+        const auto run_id = dependency_index_detail::parse_u64(metadata->front()[1], "source-map artifact run ID");
+        const auto total = dependency_index_detail::parse_u64(metadata->front()[2], "function source-map entry count");
+        if (!run_id || !total || *total > dependency_index_detail::maximum_source_map_entries)
+            return std::unexpected(!run_id ? run_id.error()
+                                   : !total   ? total.error()
+                                              : core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                  "Function source-map entry count exceeds its limit"));
+        const auto latest_run = latest_function_run_locked(function_identity);
+        if (!latest_run)
+            return std::unexpected(latest_run.error());
+        if (*latest_run > *run_id) {
+            span.result("artifact_superseded");
+            return std::optional<core::SourceMaterializationFunctionMapPage>{};
+        }
+        if (after_ordinal && *after_ordinal >= *total)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function source-map cursor exceeds the current map"));
+        const auto rows = connection_->query_text_rows(
+            "SELECT entry_ordinal,payload_json FROM function_artifact_source_map_entries "
+            "WHERE function_identity=? AND map_kind=? AND entry_ordinal>? "
+            "ORDER BY entry_ordinal ASC LIMIT ?;",
+            std::array<std::string, 4>{std::string(function_identity), kind,
+                                       after_ordinal ? std::to_string(*after_ordinal) : std::string{"-1"},
+                                       std::to_string(limit + 1U)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        core::SourceMaterializationFunctionMapPage page;
+        page.function_identity = std::string(function_identity);
+        page.input_fingerprint = metadata->front()[0];
+        page.source_task_run_id = *run_id;
+        page.map_kind = map_kind;
+        page.total_entries = *total;
+        page.entries_json.reserve(std::min(limit, rows->size()));
+        if (rows->size() > limit) {
+            const auto ordinal = dependency_index_detail::parse_u64(rows->at(limit - 1U)[0],
+                                                                     "function source-map continuation ordinal");
+            if (!ordinal)
+                return std::unexpected(ordinal.error());
+            page.next_cursor = *ordinal;
+        }
+        std::uint64_t expected_ordinal = after_ordinal ? *after_ordinal + 1U : 0U;
+        for (std::size_t index{}; index < std::min(limit, rows->size()); ++index) {
+            const auto& row = rows->at(index);
+            if (row.size() != 2U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Function source-map page returned malformed columns"));
+            const auto ordinal = dependency_index_detail::parse_u64(row[0], "function source-map row ordinal");
+            if (!ordinal || *ordinal != expected_ordinal++ || row[1].empty())
+                return std::unexpected(ordinal ? core::Error::make(
+                                                    core::DiagnosticCode::projection_failure,
+                                                    "Function source-map page contains a missing or malformed row")
+                                               : ordinal.error());
+            page.entries_json.push_back(row[1]);
+        }
+        span.attribute("recode.source.map.page.total_entries", static_cast<std::int64_t>(page.total_entries));
+        span.attribute("recode.source.map.page.returned_entries", static_cast<std::int64_t>(page.entries_json.size()));
+        span.attribute("recode.source.map.page.source_task_run_id", static_cast<std::int64_t>(page.source_task_run_id));
+        span.result(page.next_cursor ? "page_has_more" : "page_complete");
+        return std::optional<core::SourceMaterializationFunctionMapPage>{std::move(page)};
+    }
+
+    /// Reads at most 64 indexed ranges that contain one cursor, without loading the complete map payload.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_candidates(const core::SourceFileIdentity& identity, std::uint32_t line,
+                                      std::uint32_t column) const {
+        constexpr std::size_t maximum_candidates{64U};
+        if (identity.id.empty() || identity.id.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-map lookup requires a valid source-file identity"));
+        telemetry::Span span{"dependency_index.source_map.cursor_candidates", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.source.map.cursor.line", static_cast<std::int64_t>(line));
+        span.attribute("recode.source.map.cursor.column", static_cast<std::int64_t>(column));
+        std::scoped_lock lock{mutex_};
+        const auto metadata = connection_->query_text_rows(
+            "SELECT s.relative_path,s.generation,s.project_revision,s.content_digest,m.entry_count "
+            "FROM source_file_state AS s JOIN source_file_maps AS m ON m.project_id=s.project_id "
+            "AND m.source_id=s.source_id AND m.generation=s.generation "
+            "WHERE s.project_id=? AND s.source_id=? AND s.publication_state='current';",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        if (metadata->empty()) {
+            span.result("no_current_map");
+            return std::optional<core::SourceMaterializationSourceMapSnapshot>{};
+        }
+        if (metadata->size() != 1U || metadata->front().size() != 5U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-map cursor metadata query returned a malformed row"));
+        const auto generation = dependency_index_detail::parse_u64(metadata->front()[1], "source-map generation");
+        const auto revision = dependency_index_detail::parse_u64(metadata->front()[2], "source-map project revision");
+        const auto entry_count = dependency_index_detail::parse_u64(metadata->front()[4], "source-map entry count");
+        if (!generation || !revision || !entry_count || *generation == 0U ||
+            *entry_count > dependency_index_detail::maximum_source_map_entries)
+            return std::unexpected(!generation ? generation.error() : !revision ? revision.error()
+                                      : !entry_count ? entry_count.error()
+                                                     : core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                         "Source-map cursor metadata is out of range"));
+
+        core::SourceMaterializationSourceMapSnapshot snapshot;
+        snapshot.relative_path = metadata->front()[0];
+        snapshot.file_generation = *generation;
+        snapshot.project_revision = *revision;
+        snapshot.content_digest = metadata->front()[3];
+        snapshot.entries.reserve(maximum_candidates);
+        if (*entry_count == 0U) {
+            span.attribute("recode.source.map.entry_count", std::int64_t{0});
+            span.attribute("recode.source.map.candidate_count", std::int64_t{0});
+            span.result("empty_map");
+            return std::optional<core::SourceMaterializationSourceMapSnapshot>{std::move(snapshot)};
+        }
+
+        const auto candidates = connection_->query_text_rows(
+            "SELECT substr(CAST(m.payload AS BLOB),o.payload_offset+1,o.payload_length) "
+            "FROM source_file_map_entry_offsets AS o INDEXED BY source_file_map_cursor_by_start "
+            "JOIN source_file_maps AS m ON m.project_id=o.project_id AND m.source_id=o.source_id "
+            "AND m.generation=o.generation "
+            "WHERE o.project_id=? AND o.source_id=? AND o.generation=? AND o.start_line<=? AND o.end_line>=? "
+            "AND (o.start_line<? OR o.start_column<=?) AND (o.end_line>? OR o.end_column>?) "
+            "ORDER BY (o.end_line-o.start_line) ASC,"
+            "CASE WHEN o.end_line=o.start_line THEN (o.end_column-o.start_column) ELSE 4294967295 END ASC,"
+            "o.has_edit_target DESC,o.entry_ordinal ASC LIMIT 64;",
+            std::array<std::string, 9>{project_id_, identity.id, std::to_string(*generation), std::to_string(line),
+                                      std::to_string(line), std::to_string(line), std::to_string(column),
+                                      std::to_string(line), std::to_string(column)});
+        if (!candidates)
+            return std::unexpected(candidates.error());
+        for (const auto& row : *candidates) {
+            if (row.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map cursor candidate query returned a malformed row"));
+            std::string single_entry{dependency_index_detail::source_map_payload_prefix};
+            single_entry.append("1:1");
+            single_entry.append(row.front());
+            auto decoded = dependency_index_detail::deserialize_source_map(
+                single_entry, identity.id, snapshot.relative_path, snapshot.file_generation,
+                snapshot.project_revision, snapshot.content_digest, 1U);
+            if (!decoded)
+                return std::unexpected(decoded.error());
+            if (decoded->entries.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map cursor candidate could not be decoded"));
+            snapshot.entries.push_back(std::move(decoded->entries.front()));
+        }
+        span.attribute("recode.source.map.entry_count", static_cast<std::int64_t>(*entry_count));
+        span.attribute("recode.source.map.candidate_count", static_cast<std::int64_t>(snapshot.entries.size()));
+        span.attribute("recode.source.map.candidate_limit", static_cast<std::int64_t>(maximum_candidates));
+        span.result(snapshot.entries.empty() ? "cursor_miss" : "indexed_candidates_loaded");
+        return std::optional<core::SourceMaterializationSourceMapSnapshot>{std::move(snapshot)};
+    }
+
+    /// Reads only function-definition body ranges intersecting bounded lines through a predecessor index seek.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_entries_for_lines(const core::SourceFileIdentity& identity,
+                                             std::span<const std::uint32_t> lines, std::size_t limit) const {
+        constexpr auto maximum_lines = core::contracts::maximum_source_materialization_mapping_line_filter_size;
+        constexpr auto maximum_limit = core::contracts::maximum_source_materialization_line_function_candidates;
+        if (identity.id.empty() || identity.id.size() > 4096U || lines.empty() || lines.size() > maximum_lines ||
+            limit == 0U || limit > maximum_limit || !std::ranges::is_sorted(lines) ||
+            std::ranges::adjacent_find(lines) != lines.end())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Source-map line lookup requires sorted unique lines and a candidate limit from 1 to 512"));
+        telemetry::Span span{"dependency_index.source_map.line_candidates", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.source.map.line_filter_count", static_cast<std::int64_t>(lines.size()));
+        span.attribute("recode.source.map.line_index_seek_count", static_cast<std::int64_t>(lines.size()));
+        span.attribute("recode.source.map.line_candidate_limit", static_cast<std::int64_t>(limit));
+        std::scoped_lock lock{mutex_};
+        const auto metadata = connection_->query_text_rows(
+            "SELECT s.relative_path,s.generation,s.project_revision,s.content_digest,m.entry_count "
+            "FROM source_file_state AS s JOIN source_file_maps AS m ON m.project_id=s.project_id "
+            "AND m.source_id=s.source_id AND m.generation=s.generation "
+            "WHERE s.project_id=? AND s.source_id=? AND s.publication_state='current';",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        if (metadata->empty()) {
+            span.result("no_current_map");
+            return std::optional<core::SourceMaterializationSourceMapSnapshot>{};
+        }
+        if (metadata->size() != 1U || metadata->front().size() != 5U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Source-map line metadata query returned a malformed row"));
+        const auto generation = dependency_index_detail::parse_u64(metadata->front()[1], "source-map generation");
+        const auto revision = dependency_index_detail::parse_u64(metadata->front()[2], "source-map project revision");
+        const auto entry_count = dependency_index_detail::parse_u64(metadata->front()[4], "source-map entry count");
+        if (!generation || !revision || !entry_count || *generation == 0U ||
+            *entry_count > dependency_index_detail::maximum_source_map_entries)
+            return std::unexpected(!generation ? generation.error() : !revision ? revision.error()
+                                      : !entry_count ? entry_count.error()
+                                                     : core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                         "Source-map line metadata is out of range"));
+
+        std::string candidates_sql{"WITH requested_lines(line) AS (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(lines.size() + 4U);
+        for (std::size_t index{}; index < lines.size(); ++index) {
+            if (index != 0U)
+                candidates_sql.push_back(',');
+            candidates_sql += "(?)";
+            parameters.push_back(std::to_string(lines[index]));
+        }
+        candidates_sql +=
+            "),matching_entries(entry_ordinal,payload) AS ("
+            "SELECT DISTINCT o.entry_ordinal,substr(CAST(m.payload AS BLOB),o.payload_offset+1,o.payload_length) "
+            "FROM requested_lines AS r "
+            "CROSS JOIN source_file_map_entry_offsets AS o INDEXED BY source_file_map_line_owner_by_start "
+            "CROSS JOIN source_file_maps AS m "
+            "WHERE m.project_id=o.project_id AND m.source_id=o.source_id AND m.generation=o.generation "
+            "AND o.project_id=? AND o.source_id=? AND o.generation=? AND o.entity_kind=0 AND o.range_role=1 "
+            "AND o.start_line=(SELECT p.start_line FROM source_file_map_entry_offsets AS p "
+            "INDEXED BY source_file_map_line_owner_by_start WHERE p.project_id=o.project_id "
+            "AND p.source_id=o.source_id AND p.generation=o.generation AND p.entity_kind=0 AND p.range_role=1 "
+            "AND p.start_line<=r.line ORDER BY p.start_line DESC,p.entry_ordinal DESC LIMIT 1) "
+            "AND o.end_line>r.line) "
+            "SELECT payload FROM matching_entries ORDER BY entry_ordinal LIMIT ?;";
+        parameters.push_back(project_id_);
+        parameters.push_back(identity.id);
+        parameters.push_back(std::to_string(*generation));
+        parameters.push_back(std::to_string(limit + 1U));
+        const auto rows = connection_->query_text_rows(candidates_sql, parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > limit)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Source-map line selection exceeds its candidate limit"));
+
+        core::SourceMaterializationSourceMapSnapshot snapshot;
+        snapshot.relative_path = metadata->front()[0];
+        snapshot.file_generation = *generation;
+        snapshot.project_revision = *revision;
+        snapshot.content_digest = metadata->front()[3];
+        snapshot.entries.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map line candidate query returned a malformed row"));
+            std::string single_entry{dependency_index_detail::source_map_payload_prefix};
+            single_entry.append("1:1");
+            single_entry.append(row.front());
+            auto decoded = dependency_index_detail::deserialize_source_map(
+                single_entry, identity.id, snapshot.relative_path, snapshot.file_generation,
+                snapshot.project_revision, snapshot.content_digest, 1U);
+            if (!decoded)
+                return std::unexpected(decoded.error());
+            if (decoded->entries.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Source-map line candidate could not be decoded"));
+            snapshot.entries.push_back(std::move(decoded->entries.front()));
+        }
+        span.attribute("recode.source.map.line_candidate_count", static_cast<std::int64_t>(snapshot.entries.size()));
+        span.attribute("recode.source.map.line_map_generation", static_cast<std::int64_t>(snapshot.file_generation));
+        span.result(snapshot.entries.empty() ? "line_miss" : "indexed_candidates_loaded");
+        return std::optional<core::SourceMaterializationSourceMapSnapshot>{std::move(snapshot)};
+    }
+
+    /// Resolves current linker identities for a bounded function-ID batch using the dedicated function index.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_function_linkages(std::span<const std::string> function_ids) const {
+        constexpr std::size_t maximum_linkage_identity_batch{500U};
+        if (function_ids.size() > maximum_linkage_identity_batch ||
+            std::ranges::any_of(function_ids, [](const auto& id) { return id.empty() || id.size() > 4096U; }) ||
+            !std::ranges::is_sorted(function_ids) ||
+            std::ranges::adjacent_find(function_ids) != function_ids.end())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Function-linkage lookup requires at most 500 sorted, distinct stable identities"));
+        if (function_ids.empty())
+            return std::vector<core::SourceMaterializationFunctionLinkage>{};
+
+        std::string sql{"WITH requested(function_id) AS (VALUES "};
+        std::vector<std::string> values;
+        values.reserve(function_ids.size() + 1U);
+        for (std::size_t index{}; index < function_ids.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "(?)";
+            values.push_back(function_ids[index]);
+        }
+        sql += ") SELECT l.function_id,l.qualified_name,l.link_name,l.c_linkage,l.diagnostic "
+               "FROM requested AS r JOIN source_file_function_linkages AS l ON l.function_id=r.function_id "
+               "JOIN source_file_state AS s ON s.project_id=l.project_id AND s.source_id=l.source_id "
+               "AND s.generation=l.generation WHERE l.project_id=? AND s.publication_state='current' "
+               "ORDER BY l.function_id,l.source_id LIMIT 501;";
+        values.push_back(project_id_);
+        telemetry::Span span{"dependency_index.source.function_linkages_batch_lookup",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "decompilation_index"};
+        span.attribute("recode.source.function_linkage.requested_count",
+                       static_cast<std::int64_t>(function_ids.size()));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows) {
+            span.fail(rows.error(), "query_failed");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > maximum_linkage_identity_batch)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Function-linkage batch exceeds the 500-row lookup budget"));
+        std::vector<core::SourceMaterializationFunctionLinkage> result;
+        result.reserve(std::min(rows->size(), function_ids.size()));
+        for (const auto& row : *rows) {
+            if (row.size() != 5U || (row[3] != "0" && row[3] != "1"))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Function-linkage batch returned a malformed row"));
+            if (!result.empty() && result.back().function_id == row[0])
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "A function has multiple current generated linker identities"));
+            result.push_back({row[0], row[1], row[2], row[3] == "1", row[4]});
+        }
+        span.attribute("recode.source.function_linkage.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result("current_linker_identities_loaded");
+        return result;
+    }
+
+    /// Returns exact emitted global linker identities for one current generated-file generation.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationGlobalLinkage>>
+    source_file_global_linkages(const core::SourceFileIdentity& identity) const {
+        if (identity.id.empty() || identity.id.size() > 4096U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Global-linkage lookup requires a stable generated-file identity"));
+        telemetry::Span span{"dependency_index.source_file.global_linkages_lookup",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "decompilation_index"};
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT l.global_id,l.qualified_name,l.link_name,l.diagnostic "
+            "FROM source_file_global_linkages AS l JOIN source_file_state AS s "
+            "ON s.project_id=l.project_id AND s.source_id=l.source_id AND s.generation=l.generation "
+            "WHERE l.project_id=? AND l.source_id=? AND s.publication_state='current' "
+            "ORDER BY l.global_id LIMIT 1001;",
+            std::array<std::string, 2>{project_id_, identity.id});
+        if (!rows) {
+            span.fail(rows.error(), "query_failed");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > 1000U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Published global linker metadata exceeds the 1,000-entry lookup budget"));
+        std::vector<core::SourceMaterializationGlobalLinkage> result;
+        result.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Published global linker metadata contains a malformed row"));
+            result.push_back({row[0], row[1], row[2], row[3]});
+        }
+        span.attribute("recode.source.global_linkage.count", static_cast<std::int64_t>(result.size()));
+        span.result("current_generation_loaded");
+        return result;
+    }
+
+    /// Resolves linker identities for at most 500 sorted stable global IDs through the dedicated reverse index.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationGlobalLinkage>>
+    source_global_linkages(std::span<const std::string> global_ids) const {
+        constexpr std::size_t maximum_linkage_identity_batch{500U};
+        if (global_ids.size() > maximum_linkage_identity_batch ||
+            std::ranges::any_of(global_ids, [](const auto& id) { return id.empty() || id.size() > 4096U; }) ||
+            !std::ranges::is_sorted(global_ids) || std::ranges::adjacent_find(global_ids) != global_ids.end())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Global-linkage lookup requires at most 500 sorted, distinct stable identities"));
+        if (global_ids.empty())
+            return std::vector<core::SourceMaterializationGlobalLinkage>{};
+        std::string sql{"WITH requested(global_id) AS (VALUES "};
+        std::vector<std::string> values;
+        values.reserve(global_ids.size() + 1U);
+        for (std::size_t index{}; index < global_ids.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "(?)";
+            values.push_back(global_ids[index]);
+        }
+        sql += ") SELECT l.global_id,l.qualified_name,l.link_name,l.diagnostic "
+               "FROM requested AS r JOIN source_file_global_linkages AS l ON l.global_id=r.global_id "
+               "JOIN source_file_state AS s ON s.project_id=l.project_id AND s.source_id=l.source_id "
+               "AND s.generation=l.generation WHERE l.project_id=? AND s.publication_state='current' "
+               "ORDER BY l.global_id,l.source_id LIMIT 501;";
+        values.push_back(project_id_);
+        telemetry::Span span{"dependency_index.source.global_linkages_batch_lookup",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "decompilation_index"};
+        span.attribute("recode.source.global_linkage.requested_count", static_cast<std::int64_t>(global_ids.size()));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows) {
+            span.fail(rows.error(), "query_failed");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > maximum_linkage_identity_batch)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Global-linkage batch exceeds the 500-row lookup budget"));
+        std::vector<core::SourceMaterializationGlobalLinkage> result;
+        result.reserve(std::min(rows->size(), global_ids.size()));
+        for (const auto& row : *rows) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Global-linkage batch returned a malformed row"));
+            if (!result.empty() && result.back().global_id == row[0])
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "A global has multiple current generated linker identities"));
+            result.push_back({row[0], row[1], row[2], row[3]});
+        }
+        span.attribute("recode.source.global_linkage.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result("current_linker_identities_loaded");
+        return result;
     }
 
     /// Returns the highest source project revision already published by this project.
@@ -2716,6 +3864,14 @@ public:
                 if (!invalidated)
                     return std::unexpected(invalidated.error());
             }
+            // Coverage describes a fully enumerated registry. Clear the previous revision's denominator in the
+            // same transaction as the scan reset so artifact publications cannot advance a stale ready count.
+            const auto reset_coverage = connection_->execute_cached(
+                "UPDATE dependency_project_coverage SET indexed_revision=?,total_functions=0,complete_functions=0,"
+                "status='unknown',updated_at_ms=?,artifact_ready_functions=0 WHERE singleton=1;",
+                std::array<std::string, 2>{std::to_string(project_revision), std::to_string(now)});
+            if (!reset_coverage)
+                return std::unexpected(reset_coverage.error());
             const auto reset_state = connection_->execute_cached(
                 "UPDATE dependency_backfill_state SET extractor_version=?,project_revision=?,"
                 "cursor_last_modified_at=NULL,cursor_function_identity='',total_functions=0,enumeration_complete=0,"
@@ -3329,12 +4485,22 @@ public:
     /// @param project_revision Current recovered project revision after all relevant durable jobs have published.
     /// @return Updated project coverage, or storage/backfill progress diagnostics.
     [[nodiscard]] core::Result<void> reconcile_coverage(std::uint64_t project_revision) {
+        telemetry::Span span{"dependency_index.coverage.reconcile", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "dependency_index"};
+        span.attribute("recode.project.id", project_id_);
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(project_revision));
         const auto progress = backfill_progress();
         if (!progress)
             return std::unexpected(progress.error());
         if (!progress->has_value() || !progress->value().enumeration_complete ||
-            progress->value().project_revision != project_revision)
-            return set_coverage(project_revision, 0U, 0U);
+            progress->value().project_revision != project_revision) {
+            const auto reset = set_coverage(project_revision, 0U, 0U);
+            if (reset)
+                span.result("backfill_incomplete");
+            else
+                span.fail(reset.error(), "reset_incomplete_coverage");
+            return reset;
+        }
         std::scoped_lock lock{mutex_};
         const auto counts = connection_->query_text_rows(
             "SELECT count(*),sum(CASE WHEN status IN ('complete','no_code') THEN 1 ELSE 0 END),"
@@ -3368,6 +4534,11 @@ public:
                                        std::to_string(*artifact_ready)});
         if (!stored)
             return std::unexpected(stored.error());
+        span.attribute("recode.dependency_coverage.total_functions", static_cast<std::int64_t>(*total));
+        span.attribute("recode.dependency_coverage.complete_functions", static_cast<std::int64_t>(*complete));
+        span.attribute("recode.dependency_coverage.artifact_ready_functions",
+                       static_cast<std::int64_t>(*artifact_ready));
+        span.result("reconciled");
         return {};
     }
 
@@ -3738,7 +4909,7 @@ private:
     /// Applies the dependency/artifact schema without touching other independently versioned components.
     /// @return Success or a schema/version diagnostic that leaves existing rows intact.
     [[nodiscard]] core::Result<void> initialize_schema() {
-        constexpr std::uint64_t current_schema_version{13U};
+        constexpr std::uint64_t current_schema_version{20U};
         const auto existing_tables = connection_->query_text_rows(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
             "('function_artifacts','source_file_state','source_file_dependencies','dependency_backfill_functions',"
@@ -3784,6 +4955,16 @@ private:
                 "artifact_json TEXT NOT NULL,cfg_json TEXT NOT NULL,dfg_json TEXT NOT NULL,inferred_prototype_json TEXT "
                 "NOT NULL,digest TEXT NOT NULL,global_dependency_inputs_json TEXT NOT NULL DEFAULT '',"
                 "updated_at_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS function_artifact_source_map_kinds(function_identity TEXT NOT NULL,"
+                "map_kind INTEGER NOT NULL CHECK(map_kind BETWEEN 0 AND 2),entry_count INTEGER NOT NULL "
+                "CHECK(entry_count BETWEEN 0 AND 250000),PRIMARY KEY(function_identity,map_kind));"
+                "CREATE TABLE IF NOT EXISTS function_artifact_source_map_entries(function_identity TEXT NOT NULL,"
+                "map_kind INTEGER NOT NULL CHECK(map_kind BETWEEN 0 AND 2),entry_ordinal INTEGER NOT NULL "
+                "CHECK(entry_ordinal>=0),payload_json TEXT NOT NULL CHECK(length(payload_json)>0),"
+                "PRIMARY KEY(function_identity,map_kind,entry_ordinal));"
+                "CREATE TRIGGER IF NOT EXISTS function_artifact_source_map_delete AFTER DELETE ON function_artifacts BEGIN "
+                "DELETE FROM function_artifact_source_map_kinds WHERE function_identity=OLD.function_identity;"
+                "DELETE FROM function_artifact_source_map_entries WHERE function_identity=OLD.function_identity;END;"
                 "CREATE TABLE IF NOT EXISTS function_artifact_work_metrics(project_id TEXT NOT NULL,function_identity TEXT "
                 "NOT NULL,source_line_count INTEGER NOT NULL CHECK(source_line_count>=0),updated_at_ms INTEGER NOT NULL,"
                 "PRIMARY KEY(project_id,function_identity));"
@@ -3799,6 +4980,47 @@ private:
                 "content_digest TEXT NOT NULL,dependency_coverage TEXT NOT NULL CHECK(dependency_coverage IN "
                 "('complete','partial','unknown')),publication_state TEXT NOT NULL CHECK(publication_state IN "
                 "('pending','current')),updated_at_ms INTEGER NOT NULL,PRIMARY KEY(project_id,source_id));"
+                "CREATE TABLE IF NOT EXISTS source_file_maps(project_id TEXT NOT NULL,source_id TEXT NOT NULL,"
+                "generation INTEGER NOT NULL,entry_count INTEGER NOT NULL CHECK(entry_count BETWEEN 1 AND 250000),"
+                "payload TEXT NOT NULL,PRIMARY KEY(project_id,source_id,generation),"
+                "FOREIGN KEY(project_id,source_id) REFERENCES source_file_state(project_id,source_id) ON DELETE CASCADE);"
+                "CREATE TABLE IF NOT EXISTS source_file_map_entry_offsets(project_id TEXT NOT NULL,source_id TEXT NOT NULL,"
+                "generation INTEGER NOT NULL,entry_ordinal INTEGER NOT NULL CHECK(entry_ordinal>=0),"
+                "payload_offset INTEGER NOT NULL CHECK(payload_offset>=0),payload_length INTEGER NOT NULL CHECK(payload_length>0),"
+                "entity_kind INTEGER NOT NULL CHECK(entity_kind BETWEEN 0 AND 8),"
+                "range_role INTEGER NOT NULL DEFAULT 0 CHECK(range_role BETWEEN 0 AND 7),"
+                "entity_id TEXT NOT NULL,owner_id TEXT NOT NULL,"
+                "start_line INTEGER NOT NULL CHECK(start_line>=0),start_column INTEGER NOT NULL CHECK(start_column>=0),"
+                "end_line INTEGER NOT NULL CHECK(end_line>=start_line),end_column INTEGER NOT NULL CHECK(end_column>=0),"
+                "has_edit_target INTEGER NOT NULL CHECK(has_edit_target IN (0,1)),"
+                "PRIMARY KEY(project_id,source_id,generation,entry_ordinal),"
+                "FOREIGN KEY(project_id,source_id,generation) REFERENCES source_file_maps(project_id,source_id,generation) "
+                "ON DELETE CASCADE);"
+                "CREATE INDEX IF NOT EXISTS source_file_map_cursor_by_start ON source_file_map_entry_offsets("
+                "project_id,source_id,generation,start_line,start_column,end_line,end_column,has_edit_target,entry_ordinal);"
+                "CREATE INDEX IF NOT EXISTS source_file_map_cursor_by_end ON source_file_map_entry_offsets("
+                "project_id,source_id,generation,end_line,end_column,start_line,start_column,has_edit_target,entry_ordinal);"
+                "CREATE INDEX IF NOT EXISTS source_file_map_entry_by_identity ON source_file_map_entry_offsets("
+                "project_id,source_id,generation,entity_kind,entity_id,entry_ordinal);"
+                "CREATE INDEX IF NOT EXISTS source_file_map_entry_by_owner ON source_file_map_entry_offsets("
+                "project_id,source_id,generation,owner_id,entity_kind,entry_ordinal);"
+                "CREATE INDEX IF NOT EXISTS source_file_map_line_owner_by_start ON source_file_map_entry_offsets("
+                "project_id,source_id,generation,start_line,entry_ordinal) WHERE entity_kind=0 AND range_role=1;"
+                "CREATE TABLE IF NOT EXISTS source_file_function_linkages(project_id TEXT NOT NULL,source_id TEXT NOT NULL,"
+                "generation INTEGER NOT NULL,function_id TEXT NOT NULL,qualified_name TEXT NOT NULL,link_name TEXT NOT NULL,"
+                "c_linkage INTEGER NOT NULL CHECK(c_linkage IN (0,1)),diagnostic TEXT NOT NULL,"
+                "PRIMARY KEY(project_id,source_id,function_id));"
+                "CREATE INDEX IF NOT EXISTS source_file_function_linkages_generation ON source_file_function_linkages("
+                "project_id,source_id,generation,function_id);"
+                "CREATE INDEX IF NOT EXISTS source_file_function_linkages_by_function ON source_file_function_linkages("
+                "project_id,function_id,source_id,generation);"
+                "CREATE TABLE IF NOT EXISTS source_file_global_linkages(project_id TEXT NOT NULL,source_id TEXT NOT NULL,"
+                "generation INTEGER NOT NULL,global_id TEXT NOT NULL,qualified_name TEXT NOT NULL,link_name TEXT NOT NULL,"
+                "diagnostic TEXT NOT NULL,PRIMARY KEY(project_id,source_id,global_id));"
+                "CREATE INDEX IF NOT EXISTS source_file_global_linkages_generation ON source_file_global_linkages("
+                "project_id,source_id,generation,global_id);"
+                "CREATE INDEX IF NOT EXISTS source_file_global_linkages_by_global ON source_file_global_linkages("
+                "project_id,global_id,source_id,generation);"
                 "CREATE INDEX IF NOT EXISTS source_file_state_recovery ON source_file_state(project_id,publication_state,"
                 "source_id);"
                 "CREATE INDEX IF NOT EXISTS source_file_state_path_lookup ON source_file_state(project_id,relative_path,"
@@ -3867,7 +5089,7 @@ private:
             !schema)
             return std::unexpected(schema.error());
         const auto recorded = connection_->execute_cached(
-            "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index',13) "
+            "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index',20) "
             "ON CONFLICT(component) DO NOTHING;");
         if (!recorded)
             return std::unexpected(recorded.error());
@@ -3944,20 +5166,67 @@ private:
                 "DROP TRIGGER IF EXISTS dependency_source_coverage_insert;"
                 "DROP TRIGGER IF EXISTS dependency_source_coverage_update;"
                 "DROP TRIGGER IF EXISTS dependency_source_coverage_delete;"
-                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_insert "
+                "DROP TRIGGER IF EXISTS dependency_backfill_total_insert;"
+                "DROP TRIGGER IF EXISTS dependency_backfill_total_update;"
+                "DROP TRIGGER IF EXISTS dependency_backfill_total_delete;"
+                "DROP TRIGGER IF EXISTS dependency_project_coverage_function_insert;"
+                "DROP TRIGGER IF EXISTS dependency_project_coverage_function_update;"
+                "DROP TRIGGER IF EXISTS dependency_project_coverage_function_delete;"
+                "DROP TRIGGER IF EXISTS dependency_artifact_coverage_insert;"
+                "DROP TRIGGER IF EXISTS dependency_artifact_coverage_update;"
+                "DROP TRIGGER IF EXISTS dependency_artifact_coverage_delete;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_v2_insert "
                 "AFTER INSERT ON dependency_backfill_functions WHEN NEW.status<>'removed' BEGIN "
                 "UPDATE dependency_backfill_state SET total_functions=total_functions+1 "
-                "WHERE project_id=NEW.project_id AND enumeration_complete=1; END;"
-                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_update "
+                "WHERE project_id=NEW.project_id AND enumeration_complete=1; "
+                "UPDATE dependency_project_coverage SET total_functions=total_functions+1,"
+                "complete_functions=complete_functions+CASE WHEN NEW.status IN ('complete','no_code') THEN 1 ELSE 0 END,"
+                "status=CASE WHEN total_functions+1=complete_functions+"
+                "CASE WHEN NEW.status IN ('complete','no_code') THEN 1 ELSE 0 END THEN 'complete' "
+                "WHEN complete_functions+CASE WHEN NEW.status IN ('complete','no_code') THEN 1 ELSE 0 END=0 "
+                "THEN 'unknown' ELSE 'partial' END,updated_at_ms=NEW.updated_at_ms WHERE singleton=1 "
+                "AND indexed_revision=(SELECT project_revision FROM dependency_backfill_state WHERE "
+                "project_id=NEW.project_id AND enumeration_complete=1) "
+                "AND total_functions+1=(SELECT total_functions FROM dependency_backfill_state WHERE "
+                "project_id=NEW.project_id AND enumeration_complete=1); END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_v2_update "
                 "AFTER UPDATE OF status ON dependency_backfill_functions BEGIN "
                 "UPDATE dependency_backfill_state SET total_functions=MAX(0,total_functions+"
                 "CASE WHEN NEW.status<>'removed' THEN 1 ELSE 0 END-"
                 "CASE WHEN OLD.status<>'removed' THEN 1 ELSE 0 END) "
-                "WHERE project_id=NEW.project_id AND enumeration_complete=1; END;"
-                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_delete "
+                "WHERE project_id=NEW.project_id AND enumeration_complete=1; "
+                "UPDATE dependency_project_coverage SET total_functions=MAX(0,total_functions+"
+                "CASE WHEN NEW.status<>'removed' THEN 1 ELSE 0 END-CASE WHEN OLD.status<>'removed' THEN 1 ELSE 0 END),"
+                "complete_functions=MAX(0,complete_functions+"
+                "CASE WHEN NEW.status IN ('complete','no_code') THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status IN ('complete','no_code') THEN 1 ELSE 0 END),"
+                "status=CASE WHEN total_functions+CASE WHEN NEW.status<>'removed' THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status<>'removed' THEN 1 ELSE 0 END>0 AND total_functions+"
+                "CASE WHEN NEW.status<>'removed' THEN 1 ELSE 0 END-CASE WHEN OLD.status<>'removed' THEN 1 ELSE 0 END="
+                "complete_functions+CASE WHEN NEW.status IN ('complete','no_code') THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status IN ('complete','no_code') THEN 1 ELSE 0 END THEN 'complete' "
+                "WHEN complete_functions+CASE WHEN NEW.status IN ('complete','no_code') THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status IN ('complete','no_code') THEN 1 ELSE 0 END=0 THEN 'unknown' ELSE 'partial' END,"
+                "updated_at_ms=NEW.updated_at_ms WHERE singleton=1 "
+                "AND indexed_revision=(SELECT project_revision FROM dependency_backfill_state WHERE "
+                "project_id=NEW.project_id AND enumeration_complete=1) "
+                "AND total_functions+CASE WHEN NEW.status<>'removed' THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status<>'removed' THEN 1 ELSE 0 END=(SELECT total_functions FROM "
+                "dependency_backfill_state WHERE project_id=NEW.project_id AND enumeration_complete=1); END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_backfill_total_v2_delete "
                 "AFTER DELETE ON dependency_backfill_functions WHEN OLD.status<>'removed' BEGIN "
                 "UPDATE dependency_backfill_state SET total_functions=MAX(0,total_functions-1) "
-                "WHERE project_id=OLD.project_id AND enumeration_complete=1; END;"
+                "WHERE project_id=OLD.project_id AND enumeration_complete=1; "
+                "UPDATE dependency_project_coverage SET total_functions=MAX(0,total_functions-1),"
+                "complete_functions=MAX(0,complete_functions-CASE WHEN OLD.status IN ('complete','no_code') THEN 1 ELSE 0 END),"
+                "status=CASE WHEN total_functions-1>0 AND total_functions-1="
+                "complete_functions-CASE WHEN OLD.status IN ('complete','no_code') THEN 1 ELSE 0 END THEN 'complete' "
+                "WHEN complete_functions-CASE WHEN OLD.status IN ('complete','no_code') THEN 1 ELSE 0 END=0 "
+                "THEN 'unknown' ELSE 'partial' END,updated_at_ms=OLD.updated_at_ms WHERE singleton=1 "
+                "AND indexed_revision=(SELECT project_revision FROM dependency_backfill_state WHERE "
+                "project_id=OLD.project_id AND enumeration_complete=1) AND total_functions-1="
+                "(SELECT total_functions FROM dependency_backfill_state WHERE project_id=OLD.project_id "
+                "AND enumeration_complete=1); END;"
                 "DROP INDEX IF EXISTS dependency_backfill_source_pending;"
                 "DROP INDEX IF EXISTS dependency_backfill_source_ready;"
                 "CREATE INDEX IF NOT EXISTS dependency_backfill_artifact_pending "
@@ -3967,26 +5236,38 @@ private:
                 "CREATE INDEX IF NOT EXISTS dependency_backfill_artifact_ready "
                 "ON dependency_backfill_functions(project_id,function_identity) "
                 "WHERE status='no_code' OR (artifact_fingerprint<>'' AND artifact_fingerprint=input_fingerprint);"
-                "CREATE TRIGGER IF NOT EXISTS dependency_artifact_coverage_insert "
+                "CREATE TRIGGER IF NOT EXISTS dependency_artifact_coverage_v2_insert "
                 "AFTER INSERT ON dependency_backfill_functions BEGIN "
                 "UPDATE dependency_project_coverage SET artifact_ready_functions=artifact_ready_functions+CASE "
                 "WHEN NEW.status<>'removed' AND (NEW.status='no_code' OR "
                 "(NEW.artifact_fingerprint<>'' AND NEW.artifact_fingerprint=NEW.input_fingerprint)) THEN 1 ELSE 0 END "
-                "WHERE singleton=1 AND total_functions>0; END;"
-                "CREATE TRIGGER IF NOT EXISTS dependency_artifact_coverage_update "
+                "WHERE singleton=1 AND ((NOT EXISTS(SELECT 1 FROM dependency_backfill_state "
+                "WHERE project_id=NEW.project_id) AND total_functions>0) OR (indexed_revision=(SELECT project_revision FROM "
+                "dependency_backfill_state WHERE project_id=NEW.project_id AND enumeration_complete=1) "
+                "AND total_functions=(SELECT total_functions FROM dependency_backfill_state WHERE "
+                "project_id=NEW.project_id AND enumeration_complete=1))); END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_artifact_coverage_v2_update "
                 "AFTER UPDATE ON dependency_backfill_functions BEGIN "
                 "UPDATE dependency_project_coverage SET artifact_ready_functions=MAX(0,artifact_ready_functions+"
                 "CASE WHEN NEW.status<>'removed' AND (NEW.status='no_code' OR "
                 "(NEW.artifact_fingerprint<>'' AND NEW.artifact_fingerprint=NEW.input_fingerprint)) THEN 1 ELSE 0 END-"
                 "CASE WHEN OLD.status<>'removed' AND (OLD.status='no_code' OR "
                 "(OLD.artifact_fingerprint<>'' AND OLD.artifact_fingerprint=OLD.input_fingerprint)) THEN 1 ELSE 0 END) "
-                "WHERE singleton=1 AND total_functions>0; END;"
-                "CREATE TRIGGER IF NOT EXISTS dependency_artifact_coverage_delete "
+                "WHERE singleton=1 AND ((NOT EXISTS(SELECT 1 FROM dependency_backfill_state "
+                "WHERE project_id=NEW.project_id) AND total_functions>0) OR (indexed_revision=(SELECT project_revision FROM "
+                "dependency_backfill_state WHERE project_id=NEW.project_id AND enumeration_complete=1) "
+                "AND total_functions=(SELECT total_functions FROM dependency_backfill_state WHERE "
+                "project_id=NEW.project_id AND enumeration_complete=1))); END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_artifact_coverage_v2_delete "
                 "AFTER DELETE ON dependency_backfill_functions BEGIN "
                 "UPDATE dependency_project_coverage SET artifact_ready_functions=MAX(0,artifact_ready_functions-CASE "
                 "WHEN OLD.status<>'removed' AND (OLD.status='no_code' OR "
                 "(OLD.artifact_fingerprint<>'' AND OLD.artifact_fingerprint=OLD.input_fingerprint)) THEN 1 ELSE 0 END) "
-                "WHERE singleton=1 AND total_functions>0; END;"); !support)
+                "WHERE singleton=1 AND ((NOT EXISTS(SELECT 1 FROM dependency_backfill_state "
+                "WHERE project_id=OLD.project_id) AND total_functions>0) OR (indexed_revision=(SELECT project_revision FROM "
+                "dependency_backfill_state WHERE project_id=OLD.project_id AND enumeration_complete=1) "
+                "AND total_functions=(SELECT total_functions FROM dependency_backfill_state WHERE "
+                "project_id=OLD.project_id AND enumeration_complete=1))); END;"); !support)
             return std::unexpected(support.error());
         return {};
     }
@@ -4164,12 +5445,31 @@ private:
         if (!revision || !total || !complete || !artifact_ready)
             return std::unexpected(!revision ? revision.error() : !total ? total.error()
                                                 : !complete ? complete.error() : artifact_ready.error());
-        if (*complete > *total || *artifact_ready > *total)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Dependency or artifact coverage exceeds the current "
-                                                     "function count (total=" + std::to_string(*total) +
-                                                     ", complete=" + std::to_string(*complete) +
-                                                     ", artifact_ready=" + std::to_string(*artifact_ready) + ")"));
+        if (*complete > *total || *artifact_ready > *total) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Dependency or artifact coverage exceeds the current "
+                                                 "function count (total=" + std::to_string(*total) +
+                                                 ", complete=" + std::to_string(*complete) +
+                                                 ", artifact_ready=" + std::to_string(*artifact_ready) + ")");
+            telemetry::Span span{"dependency_index.coverage.invariant_violation", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "dependency_index"};
+            span.attribute("recode.project.id", project_id_);
+            span.attribute("recode.dependency_coverage.total_functions", static_cast<std::int64_t>(*total));
+            span.attribute("recode.dependency_coverage.complete_functions", static_cast<std::int64_t>(*complete));
+            span.attribute("recode.dependency_coverage.artifact_ready_functions",
+                           static_cast<std::int64_t>(*artifact_ready));
+            span.fail(error, "validate_coverage_counters");
+            telemetry::log(telemetry::Severity::error, "dependency_index",
+                           "Dependency coverage counters exceed their registered function total",
+                           std::array{telemetry::Field{"recode.project.id", project_id_},
+                                      telemetry::Field{"recode.dependency_coverage.total_functions",
+                                                       static_cast<std::int64_t>(*total)},
+                                      telemetry::Field{"recode.dependency_coverage.complete_functions",
+                                                       static_cast<std::int64_t>(*complete)},
+                                      telemetry::Field{"recode.dependency_coverage.artifact_ready_functions",
+                                                       static_cast<std::int64_t>(*artifact_ready)}});
+            return std::unexpected(error);
+        }
         return DependencyCoverageSummary{*revision, *total, *complete, *total - *complete, *artifact_ready,
                                          rows->front()[3] == "complete" && *total == *complete};
     }

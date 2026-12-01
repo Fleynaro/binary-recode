@@ -24,6 +24,7 @@ This directory contains isolated RPC contract and helper tests that do not requi
 
 ### Policies and asynchronous behavior
 
+- [`backend_source_rpc_architecture_tests.cppm`](backend_source_rpc_architecture_tests.cppm) guards the source endpoint partitions against direct SQLite/dependency-index access, generated-file writers, filesystem publication, and project-query calls that belong behind runtime providers.
 - [`trace_recording_tests.cppm`](trace_recording_tests.cppm) checks recorder startup, stop, cancellation, timeout, and shutdown with a controlled asynchronous provider.
 
 ### Shared test support

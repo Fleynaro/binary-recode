@@ -159,6 +159,41 @@ struct SourceMaterializationFunctionArtifact final {
     std::string resolved_namespace;
     /// Native ABI recovery identified an implicit first parameter that points to the result object.
     bool has_hidden_return_parameter{};
+    /// Exact source-facing qualified name emitted into the implementation after namespace/name overlays.
+    /// Runtime captures this while preparing the artifact; the renderer must not rediscover it from generated C++.
+    std::string emitted_qualified_name;
+    /// Whether the generated definition has C language linkage.
+    bool c_linkage{};
+};
+
+/// Requests a linker identity for one function using the same ABI facts used to emit its C++ definition.
+struct SourceMaterializationFunctionLinkageRequest final {
+    /// Stable function identity used to pair the result with a generated-source member.
+    std::string function_id;
+    /// Exact emitted qualified C++ name, after namespace and identifier overlays.
+    std::string qualified_name;
+    /// True when the emitted declaration explicitly uses C language linkage.
+    bool c_linkage{};
+    /// Effective ABI signature used by the emitted source. Borrowed for the synchronous call.
+    const FunctionSignature* signature{};
+};
+
+/// Describes the exact declarator shape selected while emitting one generated global definition.
+struct SourceMaterializationGlobalLinkageRequest final {
+    /// Stable global identity matching the generated-file member.
+    std::string global_id;
+    /// Exact qualified C++ identifier emitted by the renderer.
+    std::string qualified_name;
+    /// Canonical type identity, empty when the renderer selected its fixed-width storage fallback.
+    std::string type_id;
+    /// Explicit emitted base type for string and unknown-byte fallback declarations.
+    std::string emitted_base_type;
+    /// Exact emitted array extents; empty for a scalar or pointer object.
+    std::vector<std::uint64_t> array_extents;
+    /// Whether the emitted array elements have const qualification.
+    bool base_const{};
+    /// Pointer indirections around the base element type, preserved from the renderer's type graph.
+    std::size_t pointer_depth{};
 };
 
 /// One ordered source-only edit applied to a decompiled function before it is published as C++.
@@ -659,12 +694,13 @@ struct SourceMaterializationInput final {
     std::uint64_t maximum_map_entries{250000U};
 };
 
-/// Requests recovery of one function ABI from its bounded generated C++ definition.
+/// Requests recovery of one function ABI from bounded native decompiler C output.
+/// Generated C++ artifacts already carry their typed ABI; this parser is only for native-source recovery.
 /// The caller resolves project type names and stable IDs through its already indexed view.
 struct SourceMaterializationFunctionSignatureRecoveryRequest final {
-    /// Generated function source inspected for its declaration and definition body.
+    /// Original native decompiler C inspected for its declaration and definition body.
     std::string_view source;
-    /// Exact source-level function spelling emitted by the materializer.
+    /// Stable or source-level function spelling used to identify its native declaration.
     std::string_view function_name;
     /// Resolves a normalized source spelling through the caller's indexed project type view.
     std::function<std::optional<DataTypeId>(std::string_view)> resolve_project_type_spelling;
@@ -706,6 +742,23 @@ struct SourceMaterializationGlobalSymbolIdentityResolutionRequest final {
     std::size_t maximum_address_ranges_per_batch{128U};
     /// Maximum distinct type identities sent to one size lookup.
     std::size_t maximum_type_ids_per_batch{4096U};
+};
+
+/// Resolves a synthetic or stale global identity to its current canonical declaration owner.
+/// The service applies address/name/source-priority policy; runtime callbacks perform only indexed reads.
+struct SourceMaterializationGlobalCanonicalIdentityRequest final {
+    /// Requested stable, generated, or synthetic address-backed identity.
+    std::string_view requested_id;
+    /// Alias identity already known by the current runtime session, if any.
+    std::string_view known_canonical_id;
+    /// Optional exact generated artifact fact used to disambiguate duplicate project symbols at one address.
+    std::optional<GeneratedGlobalSymbol> artifact_symbol;
+    /// Looks up one proposed canonical project identity.
+    std::function<Result<std::optional<Symbol>>(std::string_view)> lookup_by_identity;
+    /// Loads data/label candidates at the exact address through the runtime's indexed address query.
+    std::function<Result<std::vector<Symbol>>(SymbolKind, const AddressRange&)> lookup_at_address;
+    /// Checks whether the candidate has a persisted declaration-file owner.
+    std::function<Result<bool>(std::string_view)> has_declaration_owner;
 };
 
 /// Supplies runtime-owned overlay lookups for one canonical generated global.

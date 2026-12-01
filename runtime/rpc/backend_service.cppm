@@ -9,6 +9,7 @@ export module recode.runtime.rpc.backend_service;
 
 import recode.core;
 import recode.runtime.api.project;
+import recode.runtime.source_materialization.providers;
 import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.observability.telemetry;
@@ -72,6 +73,7 @@ using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::EventsRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
+using recode::runtime::rpc::service::GeneratedFunctionSourceArtifact;
 using recode::runtime::rpc::service::listing_row_address;
 using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingUnknownSpan;
@@ -2705,8 +2707,8 @@ private:
         constexpr std::size_t maximum_synchronous_cache_invalidations{10'000U};
         constexpr std::uint32_t page_size{500U};
         do {
-            const auto page = project_state_.facade->dependent_functions(
-                {decompilation_index::DependencyEntityKind::data_type, std::string{changed_type_id}, {}},
+            const auto page = project_state_.facade->source_dependent_functions(
+                {core::SourceDependencyEntityKind::data_type, std::string{changed_type_id}, {}},
                 after_function_identity.value_or(std::string{}), page_size);
             if (!page) {
                 span.attribute("recode.source.type_dependents.lookup_error", page.error().message);
@@ -2994,11 +2996,10 @@ private:
             // source snapshot left by the prior backend process.
             telemetry::Span revision_span{"source.project_revision.restore", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "source"};
-            const auto dependency_index = project_state_.facade->dependency_index();
             const auto project_query = project_state_.facade->query();
-            if (!dependency_index || !project_query)
+            if (!project_query)
                 throw RpcError{-32001, "Unable to restore the generated-source revision watermark."};
-            const auto latest_file_revision = dependency_index->latest_source_file_project_revision();
+            const auto latest_file_revision = project_state_.facade->latest_source_file_project_revision();
             if (!latest_file_revision) {
                 revision_span.fail(latest_file_revision.error(), "source_file_revision_watermark");
                 throw RpcError{-32001, "Unable to read the generated-source revision watermark: " +
@@ -3084,8 +3085,10 @@ private:
                                                           source_cache_generation_id, defer_masm_companion, stop);
             });
         project_state_.facade->set_generated_masm_companion_task_publisher(
-            [this](const auto& identity, auto revision, std::string_view fingerprint, std::stop_token stop) {
-                return source_rpc_.regenerate_masm_companion(identity, revision, fingerprint, stop);
+            [this](const auto& identity, auto revision, std::string_view fingerprint,
+                   bool source_dependencies_refresh_requested, std::stop_token stop) {
+                return source_rpc_.regenerate_masm_companion(identity, revision, fingerprint,
+                                                              source_dependencies_refresh_requested, stop);
             });
         project_state_.facade->set_generated_masm_data_section_task_publisher(
             [this](const core::MemoryRegion& region, std::string_view artifact_name, auto revision,
@@ -4279,7 +4282,7 @@ private:
                         source::GeneratedFunctionArtifactBuildMode::source_text, report_instructions);
                     if (!artifact)
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
-                    return artifact->source;
+                    return GeneratedFunctionSourceArtifact{artifact->source, artifact->signature};
                 },
             .durable_source = [this](const core::FunctionSnapshot& function) -> std::optional<std::string> {
                 // Durable native C predates process-local editor overlays, so only a pristine source view may reuse it.
@@ -4307,24 +4310,17 @@ private:
                 [this, project_query](const core::FunctionSnapshot& function) -> source::GeneratedArtifactHandle {
                 return source_rpc_.generated_function_artifact(function, nullptr, nullptr, project_query);
             },
-            .recover_signature =
-                [this, project_query](const core::FunctionSnapshot& function, std::string_view source) {
-                    return source_rpc_.function_signature_for_source(function, source, project_query);
-                },
-            .report_signature_from_source =
+            .report_signature_from_artifact =
                 [this, project_query](
-                    const core::FunctionSnapshot& function, std::string_view source,
+                    const core::FunctionSnapshot& function, const core::FunctionSignature& signature,
                     std::shared_ptr<const core::contracts::IProjectQuery> report_query)
                     -> std::optional<std::string> {
                     const auto query = report_query ? std::move(report_query) : project_query;
-                    const auto signature = source_rpc_.function_signature_for_source(function, source, query);
-                    if (!signature)
-                        return std::nullopt;
                     const auto type_query = query ? query->pinned_snapshot() : nullptr;
                     const auto name = function.name.empty()
                                           ? core::make_function_identifier(function.key.entry.offset)
                                           : function.name;
-                    return function_signature_text(name, *signature, type_query);
+                    return function_signature_text(name, signature, type_query);
                 },
             .refresh_model = [this] { refresh_model(); },
             .refresh_function_snapshot =
@@ -4552,6 +4548,8 @@ private:
         auto project_query = std::move(pinned_query);
         if (!project_query && query_state_.project_query)
             project_query = query_state_.project_query->pinned_snapshot();
+        const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider
+            project_query_provider{project_query, project_state_.facade};
         std::unordered_map<std::string, std::string> type_name_cache;
         ListingTypeSpellingCache type_spelling_cache;
         return ListingRpcService{ListingRpcContext{
@@ -4571,35 +4569,37 @@ private:
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner, bool include_pcode) {
                 return instruction_value(instruction, owner, false, include_pcode);
             },
-            [project_query](core::Address address, std::stop_token cancellation) {
+            [project_query, project_query_provider](core::Address address, std::stop_token cancellation) {
                 if (!project_query)
                     return core::Result<core::contracts::ListingAddressLookup>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
-                return project_query->lookup_listing_address(address, cancellation);
+                return project_query_provider.lookup_listing_address(address, cancellation);
             },
-            [project_query](core::Address address, std::size_t offset, std::size_t limit) {
+            [project_query, project_query_provider](core::Address address, std::size_t offset, std::size_t limit) {
                 if (!project_query)
                     return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return project_query->references_from_page_checked(address, offset, limit);
+                return project_query_provider.references_from_page_checked(address, offset, limit);
             },
-            [project_query](core::Address address, std::size_t offset, std::size_t limit) {
+            [project_query, project_query_provider](core::Address address, std::size_t offset, std::size_t limit) {
                 if (!project_query)
                     return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return project_query->references_to_page_checked(address, offset, limit);
+                return project_query_provider.references_to_page_checked(address, offset, limit);
             },
-            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+            [project_query, project_query_provider](std::span<const core::Address> addresses, std::size_t offset,
+                                                     std::size_t limit) {
                 if (!project_query)
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return project_query->references_to_pages(addresses, offset, limit);
+                return project_query_provider.references_to_pages(addresses, offset, limit);
             },
-            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+            [project_query, project_query_provider](std::span<const core::Address> addresses, std::size_t offset,
+                                                     std::size_t limit) {
                 if (!project_query)
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
-                return project_query->references_from_pages(addresses, offset, limit);
+                return project_query_provider.references_from_pages(addresses, offset, limit);
             },
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);
@@ -4610,12 +4610,12 @@ private:
                         core::DiagnosticCode::resource_unavailable, "Project memory is unavailable"))};
                 return project_state_.facade->read_project_memory(std::move(address), size);
             },
-            [project_query](std::span<const core::Address> addresses) {
+            [project_query, project_query_provider](std::span<const core::Address> addresses) {
                 if (!project_query)
                     return core::Result<std::vector<core::contracts::ProjectModelFunctionContainmentMatch>>{
                         std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                           "Project function-owner query is unavailable"))};
-                return project_query->function_candidates_containing_batch(addresses);
+                return project_query_provider.function_candidates_containing_batch(addresses);
             },
             [project_query](bool expand_unknown_bytes) {
                 if (!project_query)
@@ -4642,17 +4642,19 @@ private:
                             core::DiagnosticCode::projection_failure, "Project mixed Listing query is unavailable"))};
                 return project_query->listing_view_segments(expand_unknown_bytes);
             },
-            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+            [project_query, project_query_provider](std::span<const core::Address> addresses, std::size_t offset,
+                                                     std::size_t limit) {
                 if (!project_query)
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project control-flow reference query is unavailable"))};
-                return project_query->control_flow_references_to_pages(addresses, offset, limit);
+                return project_query_provider.control_flow_references_to_pages(addresses, offset, limit);
             },
-            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+            [project_query, project_query_provider](std::span<const core::Address> addresses, std::size_t offset,
+                                                     std::size_t limit) {
                 if (!project_query)
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project control-flow reference query is unavailable"))};
-                return project_query->control_flow_references_from_pages(addresses, offset, limit);
+                return project_query_provider.control_flow_references_from_pages(addresses, offset, limit);
             },
             [this](std::optional<std::uint64_t> cursor_last_modified, std::string_view cursor_id,
                    std::size_t limit) -> core::Result<core::ListingBookmarkPage> {

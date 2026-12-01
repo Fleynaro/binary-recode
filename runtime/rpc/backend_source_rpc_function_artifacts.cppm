@@ -2,6 +2,7 @@ module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
 import recode.services.source_materialization.source_text_rewriter;
+import recode.runtime.source_materialization.providers;
 
 namespace recode::runtime::rpc::service {
 namespace {
@@ -216,37 +217,13 @@ void BackendSourceRpcService::append_function_declaration_source_map_entries(
     const core::GeneratedSourceFile* indexed_file_layout) const {
     std::vector<core::DataTypeDescriptor> types;
     constexpr std::size_t maximum_signature_type_closure{4096U};
-    constexpr std::size_t query_batch_size{400U};
     if (signature && query) {
-        std::vector<std::string> pending_type_ids;
-        std::unordered_set<std::string> requested_type_ids;
-        const auto enqueue_type = [&](std::string_view type_id) {
-            if (type_id.empty() || !requested_type_ids.emplace(type_id).second)
-                return;
-            if (requested_type_ids.size() > maximum_signature_type_closure)
-                throw RpcError{-32001, "Function signature type closure exceeds the source-map budget"};
-            pending_type_ids.emplace_back(type_id);
-        };
-        enqueue_type(signature->return_type.value());
-        for (const auto& parameter : signature->parameters)
-            enqueue_type(parameter.type.value());
-
-        types.reserve(std::min(pending_type_ids.size() * 2U, maximum_signature_type_closure));
-        for (std::size_t cursor{}; cursor < pending_type_ids.size();) {
-            const auto count = std::min(query_batch_size, pending_type_ids.size() - cursor);
-            const auto batch = std::span<const std::string>{pending_type_ids}.subspan(cursor, count);
-            auto selected = query->data_types_by_identity_checked(batch);
-            if (!selected)
-                throw RpcError{-32001,
-                               "Unable to load function signature source-map types: " + selected.error().message};
-            for (auto& type : *selected) {
-                if ((type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array) &&
-                    !type.element_type.empty())
-                    enqueue_type(type.element_type);
-                types.push_back(std::move(type));
-            }
-            cursor += count;
-        }
+        auto loaded_types = recode::runtime::source_materialization::source_map_signature_type_closure(
+            query, *signature, maximum_signature_type_closure);
+        if (!loaded_types)
+            throw RpcError{-32001, "Unable to load function signature source-map types: " +
+                                       loaded_types.error().message};
+        types = std::move(*loaded_types);
     }
 
     const auto normalized_relative_path = GeneratedSourceRepository::generated_source_relative_path(
@@ -260,7 +237,9 @@ void BackendSourceRpcService::append_function_declaration_source_map_entries(
     if (indexed_file_layout != nullptr && indexed_file_layout->relative_path == relative_path) {
         file_id = indexed_file_layout->id;
     } else if (query) {
-        const auto selected_file = query->generated_source_file_by_path(relative_path);
+        recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+            query};
+        const auto selected_file = project_query_provider.generated_source_file_by_path(relative_path);
         if (!selected_file)
             throw RpcError{-32001, "Unable to resolve generated source-map file identity: " +
                                        selected_file.error().message};
@@ -485,15 +464,6 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             !force_rebuild_from_durable_input && durable->has_value()) {
             if (!generation_scoped_source_text_cache) {
                 cache_key += ":" + durable->value().input_fingerprint;
-                if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
-                    artifact_span.attribute("recode.source.function.artifact_path", "process_source_text_cache");
-                    artifact_span.attribute("recode.source.function.artifact_source_bytes",
-                                            static_cast<std::int64_t>(cached->source.size()));
-                    artifact_span.result("process_source_text_cache_hit");
-                    if (cache_hit != nullptr)
-                        *cache_hit = true;
-                    return cached;
-                }
             }
         }
         // Another process can publish a different function generation while this service stays alive. A
@@ -520,13 +490,17 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                     const auto* presented_source = presentation->find("source");
                     if (presented_source == nullptr || !presented_source->is_string())
                         throw RpcError{-32000, "Durable generated-function presentation has no source text"};
+                    auto signature = function.signature;
+                    if (!signature)
+                        signature = durable_inferred_signature;
                     const bool has_current_presentation =
                         GeneratedFunctionArtifact::has_current_presentation_schema(*presentation);
+                    const bool presentation_signature_matches =
+                        GeneratedFunctionArtifact::source_signature_matches(*presentation, signature);
+                    artifact_span.attribute("recode.source.function.durable_signature_matches_current",
+                                            presentation_signature_matches);
                     if (!force_rebuild_from_durable_input && !presented_source->string().empty() &&
                         has_current_presentation && !has_process_local_overlays) {
-                        auto signature = function.signature;
-                        if (!signature)
-                            signature = durable_inferred_signature;
                         const auto durable_call_targets = durable_pcode_call_targets(envelope);
                         auto dependency_query = project_query ? project_query
                                                               : context_.project_state.facade->query();
@@ -553,21 +527,39 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                             // Compare only the compact callee dependency list before taking the source-only fast
                             // path. A changed/missing dependency forces a rebuild from durable native input while
                             // avoiding restoration of debugger-only graph DTOs on the common cache hit.
-                            if (stored_dependencies && *stored_dependencies == current_dependencies) {
-                                source::GeneratedFunctionArtifact artifact;
-                                artifact.source = presented_source->string();
-                                artifact.signature = std::move(signature);
-                                artifact.callee_dependencies = *stored_dependencies;
-                                artifact.high_pcode_complete = false;
-                                if (const auto* hidden_return = presentation->find("hasHiddenReturnParameter");
-                                    hidden_return != nullptr && hidden_return->is_boolean())
-                                    artifact.has_hidden_return_parameter = hidden_return->boolean();
-                                if (const auto* local_variables = presentation->find("highPcodeLocalVariables");
-                                    local_variables != nullptr && local_variables->is_array())
-                                    artifact.high_pcode_local_variables = local_variables->array();
-                                if (const auto* source_local_types = presentation->find("sourceLocalTypes");
-                                    source_local_types != nullptr && source_local_types->is_array())
-                                    artifact.source_local_types = source_local_types->array();
+                            if (stored_dependencies && *stored_dependencies == current_dependencies &&
+                                presentation_signature_matches) {
+                                // A durable input fingerprint covers native decompiler inputs, but editable
+                                // prototypes/comments live in the canonical function snapshot and can change without
+                                // changing that fingerprint. Validate the process-local source-text copy against the
+                                // same current signature and dependency generation before reusing its bytes.
+                                if (!generation_scoped_source_text_cache) {
+                                    if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
+                                        const auto cached_presentation = cached->to_json();
+                                        const bool cached_signature_matches =
+                                            GeneratedFunctionArtifact::has_current_presentation_schema(
+                                                cached_presentation) &&
+                                            GeneratedFunctionArtifact::source_signature_matches(
+                                                cached_presentation, signature);
+                                        if (cached_signature_matches &&
+                                            cached->callee_dependencies == current_dependencies) {
+                                            artifact_span.attribute("recode.source.function.artifact_path",
+                                                                    "process_source_text_cache");
+                                            artifact_span.attribute(
+                                                "recode.source.function.artifact_source_bytes",
+                                                static_cast<std::int64_t>(cached->source.size()));
+                                            artifact_span.result("process_source_text_cache_hit");
+                                            if (cache_hit != nullptr)
+                                                *cache_hit = true;
+                                            return cached;
+                                        }
+                                        artifact_span.attribute(
+                                            "recode.source.function.process_cache_signature_matches_current",
+                                            cached_signature_matches);
+                                    }
+                                }
+                                auto artifact = source::GeneratedFunctionArtifact::from_source_text_json(
+                                    *presentation, std::move(signature), *stored_dependencies);
                                 artifact_span.attribute("recode.source.function.artifact_path",
                                                         "durable_source_text_fast_path");
                                 artifact_span.attribute("recode.source.function.artifact_source_bytes",
@@ -595,6 +587,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                                                                  artifact.instruction_coverage_mappings.empty() &&
                                                                  has_recoverable_source_map_input;
                             if (artifact.callee_dependencies == current_dependencies &&
+                                presentation_signature_matches &&
                                 artifact.high_pcode_complete && !navigation_data_missing)
                                 return context_.source_state.repository.get_or_create_artifact(
                                     cache_key, [&] { return std::move(artifact); });
@@ -628,9 +621,14 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             // a pending result keeps the RPC thread free while preserving queue retries and generation fencing.
             if (!context_.project_state.analyzed)
                 throw RpcError{-32001, "Analyze the project before generating function source."};
-            const std::vector<std::string> function_ids{function_id};
-            const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
-                {}, function_ids, existing_artifact_needs_upgrade, 0);
+            const auto refresh_plan = context_.materialization_service->plan_function_refresh(
+                core::SourceMaterializationFunctionRefreshRequest{.function_id = function_id});
+            if (!refresh_plan)
+                throw RpcError{-32001, "Function source refresh could not be planned: " +
+                                           refresh_plan.error().message};
+            const auto queued = context_.project_state.facade->enqueue_source_materialization_refresh_plan(
+                *refresh_plan, existing_artifact_needs_upgrade, 0, {}, false,
+                context_.source_state.source_revision);
             if (!queued)
                 throw RpcError{-32001, "Function source could not be queued for " + function_id + ": " +
                                            queued.error().message};
@@ -655,6 +653,8 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin project metadata for generated function source."};
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+        query, context_.project_state.facade};
     // Function publication needs the types and globals referenced by this function only. Loading the complete
     // project type catalog here turns one queued function into an 82k-type walk on large imports and blocks
     // unrelated RPCs behind the backend request gate. Keep project-wide source metadata on explicit inventory
@@ -662,7 +662,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     auto metadata = std::make_shared<SourceProjectMetadata>();
     metadata->project_id = context_.project_state.descriptor.id;
     metadata->project_root = context_.project_state.descriptor.rootPath;
-    metadata->revision = query->current_revision().value;
+    metadata->revision = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{query}.current_revision().value;
     struct FunctionTypeCache final {
         std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> descriptors;
         std::unordered_map<std::string, std::optional<std::string>> type_source_paths;
@@ -674,7 +674,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     auto function_type_cache = std::make_shared<FunctionTypeCache>();
     function_type_cache->descriptors.reserve(64U);
     const auto find_function_type =
-        [query, function_type_cache](std::string_view type_id) -> const core::DataTypeDescriptor* {
+        [project_query_provider, function_type_cache](std::string_view type_id) -> const core::DataTypeDescriptor* {
         if (type_id.empty())
             return nullptr;
         const std::string key{type_id};
@@ -685,7 +685,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             function_type_cache->budget_exceeded = true;
             return nullptr;
         }
-        auto descriptor = query->data_type(type_id);
+        auto descriptor = project_query_provider.data_type(type_id);
         if (descriptor) {
             // Bound concurrent queue workers to at most 64 MiB of retained type descriptors. The estimate
             // includes nested fields, enum members, and function parameters, not only the outer vector slots.
@@ -716,7 +716,8 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         return inserted->second ? std::addressof(*inserted->second) : nullptr;
     };
     const auto find_function_type_source_path =
-        [query, function_type_cache, find_function_type](std::string_view type_id) -> std::optional<std::string> {
+        [project_query_provider, function_type_cache, find_function_type](std::string_view type_id)
+            -> std::optional<std::string> {
         const std::string key{type_id};
         if (const auto found = function_type_cache->type_source_paths.find(key);
             found != function_type_cache->type_source_paths.end())
@@ -726,7 +727,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             function_type_cache->type_source_paths.emplace(key, std::nullopt);
             return std::nullopt;
         }
-        const auto generic_owner = query->generated_source_file_for_member(
+        const auto generic_owner = project_query_provider.generated_source_file_for_member(
             core::GeneratedSourceEntityKind::data_type, type->id, core::GeneratedSourceEntityRole::declaration);
         if (!generic_owner)
             throw RpcError{-32001,
@@ -767,7 +768,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         const core::AddressRange candidate_extent{
             core::Address{ram_space, constant_address_candidates.front()},
             core::Address{ram_space, constant_address_candidates.back()}};
-        auto mapped_regions = query->memory_regions_in_range(candidate_extent, 512U);
+        auto mapped_regions = project_query_provider.memory_regions_in_range(candidate_extent, 512U);
         if (mapped_regions) {
             const auto is_mapped_address = [&](std::uint64_t offset) {
                 auto region = std::ranges::upper_bound(*mapped_regions, offset, {}, [](const auto& candidate) {
@@ -812,7 +813,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
     // P-Code often references a member or array element inside a typed global. Resolve the object that covers each
     // referenced address, then load the owning symbol at the object's start. Exact-address-only lookup loses the
     // canonical global identity for these interior references and leaves generated functions without its header.
-    auto selected_data_objects = query->data_objects_covering_addresses(global_addresses);
+    auto selected_data_objects = project_query_provider.data_objects_covering_addresses(global_addresses);
     if (!selected_data_objects) {
         global_context_span.fail(selected_data_objects.error(), "load_function_data_objects");
         throw RpcError{-32001,
@@ -870,7 +871,8 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         global_address_ranges.push_back(core::AddressRange{address, address});
     std::vector<core::Symbol> function_global_symbols;
     for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
-        auto selected_symbols = query->symbols_of_kind_in_address_ranges(kind, global_address_ranges);
+        auto selected_symbols = project_query_provider.symbols_of_kind_in_address_ranges(kind,
+                                                                                         global_address_ranges);
         if (!selected_symbols) {
             global_context_span.fail(selected_symbols.error(), "load_function_global_symbols");
             throw RpcError{-32001, "Unable to read function global symbols: " + selected_symbols.error().message};
@@ -920,7 +922,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         } else if (reused_report_snapshot) {
             source_map_instructions = supplied_function_instructions;
         } else if (!reused_instruction_provenance) {
-            source_map_owned_instructions = query->instructions_in(function.body);
+            source_map_owned_instructions = project_query_provider.instructions_in(function.body);
             source_map_instructions = source_map_owned_instructions;
         }
         source_map_span.attribute("recode.source.function.instruction_count",
@@ -995,7 +997,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         .data_objects = std::span<const core::DataObject>{*selected_data_objects},
         .symbols = std::span<const core::Symbol>{function_global_symbols},
         .find_data_type = find_function_type,
-        .expression_type_ids_by_spelling = [query](std::string_view text) {
+        .expression_type_ids_by_spelling = [project_query_provider](std::string_view text) {
             // Batch exact qualified names through the projection; declarations may retain native type spellings
             // instead of stable IDs. Keep this optional evidence bounded and local to the function's build.
             const auto spellings = source::GeneratedSourceTextBuilder::qualified_source_identifiers(text, 128U);
@@ -1008,7 +1010,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
             }
             std::map<std::string, std::string, std::less<>> ids;
             if (!candidates.empty()) {
-                const auto owners = query->data_type_name_owners_checked(candidates);
+                const auto owners = project_query_provider.data_type_name_owners_checked(candidates);
                 if (owners) {
                     for (const auto& owner : *owners)
                         ids.try_emplace(owner.namespace_name + "::" + owner.name, owner.type_id);
@@ -1065,15 +1067,16 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                        ? nullptr
                        : std::addressof((*selected_data_objects)[found->second]);
         },
-        .read_readonly_global_bytes = [query, facade = context_.project_state.facade](std::uint64_t address,
-                                                                                    std::uint32_t size)
+        .read_readonly_global_bytes = [query, project_query_provider,
+                                       facade = context_.project_state.facade](std::uint64_t address,
+                                                                              std::uint32_t size)
             -> std::optional<core::Bytes> {
             if (!query || !facade || size == 0U || size > 64U ||
                 address > std::numeric_limits<std::uint64_t>::max() - (size - 1U))
                 return std::nullopt;
             const core::Address start{core::AddressSpaceId{"ram"}, address};
             const core::Address end{start.space, address + size - 1U};
-            const auto regions = query->memory_regions_in_range({start, end}, 2U);
+            const auto regions = project_query_provider.memory_regions_in_range(core::AddressRange{start, end}, 2U);
             // Never invent bytes for ambiguous storage, uninitialized ranges, or writable memory.
             if (!regions || regions->size() != 1U)
                 return std::nullopt;
@@ -1124,10 +1127,30 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         .parameter_symbol_names = generated_parameter_symbol_names,
         .local_symbol_names = generated_local_symbol_names,
         .signature_for_source =
-            [this, query, metadata](const auto& target, std::string_view source_text,
-                                    bool has_hidden_return_parameter) {
-                return function_signature_for_source(target, source_text, query, metadata.get(), false,
-                                                     has_hidden_return_parameter);
+            [this, query, metadata, &artifact_span](const auto& target, std::string_view source_text,
+                                    bool has_hidden_return_parameter)
+                -> std::optional<core::SourceMaterializationFunctionSignatureRecovery> {
+                std::string declaration_name;
+                bool c_linkage{};
+                const bool has_authoritative_snapshot =
+                    target.signature && (target.signature->source == "user" || target.signature->source == "pdb" ||
+                                         target.signature->source == "imported");
+                artifact_span.attribute(
+                    "recode.source.function.signature_selection",
+                    has_authoritative_snapshot ? "authoritative_snapshot"
+                    : target.signature    ? "native_with_snapshot_metadata"
+                                          : "native_decompiler");
+                // Recover ABI from the original decompiler input only when the snapshot is absent or weak. User,
+                // PDB, and imported prototypes remain authoritative for emitted source and retain their comments.
+                // Mapping requests consume this typed result; they never parse generated C++.
+                auto signature = function_signature_for_source(target, source_text, query, metadata.get(), false,
+                                                               has_hidden_return_parameter, &declaration_name,
+                                                               &c_linkage);
+                artifact_span.attribute("recode.source.function.signature_available", signature.has_value());
+                if (!signature)
+                    return std::nullopt;
+                return core::SourceMaterializationFunctionSignatureRecovery{
+                    std::move(*signature), 0U, std::move(declaration_name), c_linkage};
             },
         .imported_function_calls = [&function_source_text_context, &find_function_type](
                                        const core::FunctionSnapshot&, std::string_view source_text,
@@ -1324,22 +1347,29 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
                 const auto header = generated_function_header(target, source_text, signature, query, metadata);
                 std::vector<std::string> paths;
                 std::set<std::string, std::less<>> unique_paths;
-                std::istringstream lines{header};
-                std::string line;
-                while (std::getline(lines, line)) {
+                std::string_view remaining_lines{header};
+                while (true) {
+                    const auto line_end = remaining_lines.find('\n');
+                    auto line = remaining_lines.substr(0U, line_end);
+                    if (!line.empty() && line.back() == '\r')
+                        line.remove_suffix(1U);
                     const auto first = line.find_first_not_of(" \t");
-                    if (first == std::string::npos ||
-                        !std::string_view{line}.substr(first).starts_with("#include \""))
-                        continue;
-                    const auto path_start = line.find('"', first);
-                    const auto path_end =
-                        path_start == std::string::npos ? std::string::npos : line.find('"', path_start + 1U);
-                    if (path_start != std::string::npos && path_end != std::string::npos &&
-                        path_end > path_start + 1U) {
-                        auto path = line.substr(path_start + 1U, path_end - path_start - 1U);
-                        if (unique_paths.emplace(path).second)
-                            paths.push_back(std::move(path));
+                    if (first != std::string_view::npos &&
+                        std::string_view{line}.substr(first).starts_with("#include \"")) {
+                        const auto path_start = line.find('"', first);
+                        const auto path_end = path_start == std::string_view::npos
+                                                  ? std::string_view::npos
+                                                  : line.find('"', path_start + 1U);
+                        if (path_start != std::string_view::npos && path_end != std::string_view::npos &&
+                            path_end > path_start + 1U) {
+                            auto path = std::string{line.substr(path_start + 1U, path_end - path_start - 1U)};
+                            if (unique_paths.emplace(path).second)
+                                paths.push_back(std::move(path));
+                        }
                     }
+                    if (line_end == std::string_view::npos)
+                        break;
+                    remaining_lines.remove_prefix(line_end + 1U);
                 }
                 // A function's own declaration header cannot declare types used only by its local variables.
                 // Pull the owning generated header for each distinct local type into the implementation unit.
@@ -1375,7 +1405,7 @@ BackendSourceRpcService::generated_function_artifact(const core::FunctionSnapsho
         // Source presentation uses the pinned current namespace catalog by identity so the generated function
         // declaration cannot mix that cached spelling with types resolved from this current query.
         const std::array namespace_identity{build_function.namespace_id};
-        const auto current_names = query->namespace_paths_by_identity_checked(namespace_identity);
+        const auto current_names = project_query_provider.namespace_paths_by_identity_checked(namespace_identity);
         if (!current_names)
             throw RpcError{-32001,
                            "Unable to resolve the current function namespace: " + current_names.error().message};
@@ -1552,6 +1582,7 @@ BackendSourceRpcService::assigned_function_source_relative_paths(const std::shar
         std::ranges::transform(functions, paths.begin(), default_path);
         return paths;
     }
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{query};
 
     constexpr std::size_t maximum_functions_per_batch =
         core::contracts::maximum_generated_source_member_owner_batch_size / 2U;
@@ -1569,7 +1600,7 @@ BackendSourceRpcService::assigned_function_source_relative_paths(const std::shar
         }
         std::ranges::sort(members);
         members.erase(std::unique(members.begin(), members.end()), members.end());
-        const auto resolved = query->generated_source_member_owners(members);
+        const auto resolved = project_query_provider.generated_source_member_owners(members);
         if (!resolved)
             throw RpcError{-32001, "Unable to resolve callee source owners: " + resolved.error().message};
         std::map<core::GeneratedSourceFileMember, const core::contracts::GeneratedSourceMemberOwner*>
@@ -1605,10 +1636,13 @@ BackendSourceRpcService::assigned_function_source_relative_path(const std::share
     const auto default_path = source::GeneratedSourceRepository::function_source_relative_path(
         function, extension, context_.query_state.project_function_count);
     if (query) {
+        recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+            query};
         const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::function,
                                                      function.key.entity.value(), role};
         const auto owner =
-            query->generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
+            project_query_provider.generated_source_file_for_member(member.entity_kind, member.entity_id,
+                                                                     member.role);
         if (!owner)
             throw RpcError{-32001, "Unable to resolve assigned function source path: " + owner.error().message};
         if (owner->has_value())
@@ -1617,7 +1651,7 @@ BackendSourceRpcService::assigned_function_source_relative_path(const std::share
             const core::GeneratedSourceFileMember definition_member{core::GeneratedSourceEntityKind::function,
                                                                     function.key.entity.value(),
                                                                     core::GeneratedSourceEntityRole::definition};
-            const auto definition_owner = query->generated_source_file_for_member(
+            const auto definition_owner = project_query_provider.generated_source_file_for_member(
                 definition_member.entity_kind, definition_member.entity_id, definition_member.role);
             if (!definition_owner)
                 throw RpcError{-32001, "Unable to resolve assigned function definition path: " +
@@ -1636,7 +1670,11 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
     const auto query = context_.project_state.facade->query();
     if (!query)
         throw RpcError{-32001, "Unable to query function source ownership."};
-    const auto expected_revision = query->current_revision();
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+        query, context_.project_state.facade};
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
+    const auto expected_revision = project_query_provider.current_revision();
     const std::array members{
         core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::function, function.key.entity.value(),
                                         core::GeneratedSourceEntityRole::definition},
@@ -1647,13 +1685,13 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
     for (std::size_t index{}; index < members.size(); ++index) {
         if (index == 1U && header_relative.empty())
             continue;
-        const auto owner = query->generated_source_file_for_member(members[index].entity_kind,
-                                                                   members[index].entity_id, members[index].role);
+        const auto owner = project_query_provider.generated_source_file_for_member(
+            members[index].entity_kind, members[index].entity_id, members[index].role);
         if (!owner)
             throw RpcError{-32001, "Unable to resolve function file membership: " + owner.error().message};
         if (owner->has_value())
             continue;
-        const auto by_path = query->generated_source_file_by_path(paths[index]);
+        const auto by_path = project_query_provider.generated_source_file_by_path(paths[index]);
         if (!by_path)
             throw RpcError{-32001, "Unable to resolve function file path: " + by_path.error().message};
         core::GeneratedSourceFile file;
@@ -1666,15 +1704,15 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
             if (std::ranges::find(file.members, members[index]) == file.members.end())
                 file.members.push_back(members[index]);
         } else {
-            const auto unmanaged_target =
-                std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / paths[index];
-            std::error_code target_status_error;
-            if (std::filesystem::exists(unmanaged_target, target_status_error))
+            const auto unmanaged_target = artifact_provider.regular_file_exists(paths[index]);
+            if (!unmanaged_target) {
+                const auto code = unmanaged_target.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001;
+                throw RpcError{code, "Unable to inspect the default generated function path: " +
+                                        unmanaged_target.error().message};
+            }
+            if (*unmanaged_target)
                 throw RpcError{-32602, "The default generated function path already contains an unmanaged file: " +
                                            paths[index]};
-            if (target_status_error)
-                throw RpcError{-32001, "Unable to inspect the default generated function path: " +
-                                           target_status_error.message()};
             file.id = "generated-source:" + paths[index];
             file.relative_path = paths[index];
             file.kind =
@@ -1695,14 +1733,16 @@ BackendSourceRpcService::ensure_function_file_layouts(const core::FunctionSnapsh
                 committed->value - expected_revision.value, std::memory_order_release);
     }
     const auto updated_query = context_.project_state.facade->query();
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider updated_query_provider{
+        updated_query, context_.project_state.facade};
     std::vector<core::GeneratedSourceFile> result;
     result.reserve(2U);
     for (std::size_t index{}; index < members.size(); ++index) {
         if (index == 1U && header_relative.empty())
             continue;
         const auto& member = members[index];
-        const auto owner =
-            updated_query->generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
+        const auto owner = updated_query_provider.generated_source_file_for_member(
+            member.entity_kind, member.entity_id, member.role);
         if (!owner)
             throw RpcError{-32001, "Unable to reload function file ownership: " + owner.error().message};
         if (!owner->has_value())
@@ -1740,10 +1780,12 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin the generated implementation's project query."};
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+        query, context_.project_state.facade};
 
     core::SourceMaterializationInput input;
     input.project_id = context_.project_state.descriptor.id;
-    input.project_revision = query->current_revision().value;
+    input.project_revision = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{query}.current_revision().value;
     input.target_pointer_size = target_pointer_size();
     input.target_wchar_size = target_wchar_size();
     input.builtin_user_operation_names = context_.project_state.facade->user_operation_names();
@@ -1753,8 +1795,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     input.file = function_file;
     input.source_identity = {file.id};
     input.include_paired_header = false; // Prepared artifacts already contain the exact per-function headers.
-    input.include_source_map =
-        false; // The editor uses the detailed function artifact maps for implementation cursors.
+    input.include_source_map = true; // Persist the physical-file map at generation time; RPC must not realign it later.
     input.functions.reserve(function_ids.size());
     constexpr auto batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
     telemetry::Span function_snapshot_span{"source.function.implementation.function_snapshot_read",
@@ -1762,7 +1803,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                            "source"};
     for (std::size_t offset{}; offset < function_ids.size(); offset += batch_size) {
         const auto count = std::min(batch_size, function_ids.size() - offset);
-        const auto selected = query->function_snapshots_by_identity(
+        const auto selected = project_query_provider.function_snapshots_by_identity(
             std::span<const std::string>{function_ids}.subspan(offset, count));
         if (!selected)
             throw RpcError{-32001, "Unable to read functions owned by the generated implementation: " +
@@ -1776,7 +1817,6 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     telemetry::Span function_dependency_span{"source.function.implementation.function_dependencies",
                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                              "source"};
-    populate_function_dependency_snapshots(input, query);
     function_dependency_span.attribute("recode.source.file.function_count",
                                        static_cast<std::int64_t>(input.function_dependencies.size()));
     function_dependency_span.result("function_dependencies_loaded");
@@ -1825,7 +1865,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
     for (std::size_t offset{}; offset < declaration_members.size(); offset += owner_batch_size) {
         const auto count = std::min(owner_batch_size, declaration_members.size() - offset);
-        const auto owners = query->generated_source_member_owners(
+        const auto owners = project_query_provider.generated_source_member_owners(
             std::span<const core::GeneratedSourceFileMember>{declaration_members}.subspan(offset, count));
         if (!owners)
             throw RpcError{-32001, "Unable to resolve current function declaration headers for the generated "
@@ -1994,6 +2034,14 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
         selected.function_id = function_id;
         selected.source = std::move(source_text);
         selected.signature = artifact.signature;
+        selected.c_linkage = artifact.c_linkage;
+        auto emitted_name = function.name;
+        if (const auto rename = context_.source_state.function_renames.find(std::string{function_id});
+            rename != context_.source_state.function_renames.end())
+            emitted_name = rename->second.second;
+        emitted_name = context_.materialization_service->source_function_identifier(emitted_name);
+        selected.emitted_qualified_name = TypeRendering::source_qualified_function_name(
+            emitted_name, resolved_function_namespace(function));
         selected.imported_function_calls = artifact.imported_function_calls;
         for (const auto& binding : selected.imported_function_calls)
             if (!binding.library_header_path.empty())
@@ -2139,7 +2187,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     constexpr auto callee_batch_size = core::contracts::maximum_function_snapshot_identity_batch_size;
     for (std::size_t offset{}; offset < native_callee_function_ids.size(); offset += callee_batch_size) {
         const auto count = std::min(callee_batch_size, native_callee_function_ids.size() - offset);
-        const auto selected = query->function_snapshots_by_identity(
+        const auto selected = project_query_provider.function_snapshots_by_identity(
             std::span<const std::string>{native_callee_function_ids}.subspan(offset, count));
         if (!selected)
             throw RpcError{-32001, "Unable to load direct callee signatures for implementation type rendering: " +
@@ -2158,7 +2206,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     const auto type_name_candidates = native_type_name_candidates(native_local_type_spellings,
                                                                    input.function_artifacts);
     if (!type_name_candidates.empty()) {
-        const auto type_owners = query->data_type_name_owners_checked(type_name_candidates);
+        const auto type_owners = project_query_provider.data_type_name_owners_checked(type_name_candidates);
         if (!type_owners)
             throw RpcError{-32001, "Unable to resolve native implementation types: " + type_owners.error().message};
         for (const auto& owner : *type_owners)
@@ -2223,7 +2271,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                 continue;
             input.dependency_files.push_back(type_file);
         }
-        const auto primitive = query->generated_source_file("generated-source:types/builtins.h");
+        const auto primitive = project_query_provider.generated_source_file("generated-source:types/builtins.h");
         if (!primitive)
             throw RpcError{-32001, "Unable to resolve the implementation primitive header: " +
                                        primitive.error().message};
@@ -2255,22 +2303,30 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
 
     std::set<std::string, std::less<>> referenced_function_headers;
     for (const auto& artifact : input.function_artifacts) {
-        std::istringstream lines{artifact.source};
-        std::string line;
-        while (std::getline(lines, line)) {
+        std::string_view remaining_lines{artifact.source};
+        while (true) {
+            const auto line_end = remaining_lines.find('\n');
+            auto line = remaining_lines.substr(0U, line_end);
+            if (!line.empty() && line.back() == '\r')
+                line.remove_suffix(1U);
             const auto first = line.find_first_not_of(" \t");
-            if (first == std::string::npos || !std::string_view{line}.substr(first).starts_with("#include"))
-                continue;
-            const auto include = std::string_view{line}.substr(first);
-            const auto quote_start = include.find('"');
-            const auto quote_end = quote_start == std::string_view::npos ? std::string_view::npos
-                                                                         : include.find('"', quote_start + 1U);
-            if (quote_start == std::string_view::npos || quote_end == std::string_view::npos)
-                continue;
-            auto path = std::filesystem::path{include.substr(quote_start + 1U, quote_end - quote_start - 1U)}
-                            .generic_string();
-            if (path.starts_with("functions/") && path.ends_with(".h"))
-                referenced_function_headers.emplace(std::move(path));
+            if (first != std::string_view::npos &&
+                std::string_view{line}.substr(first).starts_with("#include")) {
+                const auto include = line.substr(first);
+                const auto quote_start = include.find('"');
+                const auto quote_end = quote_start == std::string_view::npos ? std::string_view::npos
+                                                                             : include.find('"', quote_start + 1U);
+                if (quote_start != std::string_view::npos && quote_end != std::string_view::npos) {
+                    auto path = std::filesystem::path{
+                                    include.substr(quote_start + 1U, quote_end - quote_start - 1U)}
+                                    .generic_string();
+                    if (path.starts_with("functions/") && path.ends_with(".h"))
+                        referenced_function_headers.emplace(std::move(path));
+                }
+            }
+            if (line_end == std::string_view::npos)
+                break;
+            remaining_lines.remove_prefix(line_end + 1U);
         }
     }
     std::unordered_set<std::string> known_function_header_paths;
@@ -2285,7 +2341,7 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     constexpr auto include_batch_size = core::contracts::maximum_generated_source_file_path_lookup_count;
     for (std::size_t offset{}; offset < unresolved_header_paths.size(); offset += include_batch_size) {
         const auto count = std::min(include_batch_size, unresolved_header_paths.size() - offset);
-        const auto summaries = query->generated_source_file_summaries_by_path(
+        const auto summaries = project_query_provider.generated_source_file_summaries_by_path(
             std::span<const std::string>{unresolved_header_paths}.subspan(offset, count));
         if (!summaries)
             throw RpcError{-32001, "Unable to resolve function include identities for the generated "
@@ -2316,7 +2372,44 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
                                      telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
     materialize_span.attribute("recode.source.file.function_count",
                                static_cast<std::int64_t>(input.functions.size()));
-    const auto output = materializer.materialize(input, {});
+    if (!input.functions.empty() && input.functions.front().signature) {
+        std::string parameter_type_ids;
+        for (const auto& parameter : input.functions.front().signature->parameters) {
+            if (!parameter_type_ids.empty())
+                parameter_type_ids.push_back(',');
+            parameter_type_ids.append(parameter.type.value());
+            if (parameter_type_ids.size() >= 4096U)
+                break;
+        }
+        materialize_span.attribute("recode.source.file.snapshot_parameter_type_ids", parameter_type_ids);
+    }
+    if (!input.function_artifacts.empty() && input.function_artifacts.front().signature) {
+        std::string parameter_type_ids;
+        for (const auto& parameter : input.function_artifacts.front().signature->parameters) {
+            if (!parameter_type_ids.empty())
+                parameter_type_ids.push_back(',');
+            parameter_type_ids.append(parameter.type.value());
+            if (parameter_type_ids.size() >= 4096U)
+                break;
+        }
+        materialize_span.attribute("recode.source.file.artifact_parameter_type_ids", parameter_type_ids);
+    }
+    if (!context_.project_state.facade)
+        throw RpcError{-32001, "The active project runtime is unavailable for implementation input capture."};
+    const auto input_provider = context_.project_state.facade->source_materialization_input_provider(query);
+    const auto output = materializer.materialize(input, input_provider, {});
+    std::size_t materialized_field_map_entries{};
+    if (output)
+        for (const auto& materialized_file : output->files) {
+            materialize_span.attribute("recode.source.file.materialized_map_entry_count",
+                                       static_cast<std::int64_t>(materialized_file.source_map.size()));
+            materialized_field_map_entries += static_cast<std::size_t>(std::ranges::count_if(
+                materialized_file.source_map, [](const auto& entry) {
+                    return entry.entity_kind == core::SourceMaterializationEntityKind::field;
+                }));
+        }
+    materialize_span.attribute("recode.source.file.materialized_field_map_entry_count",
+                               static_cast<std::int64_t>(materialized_field_map_entries));
     materialize_span.result(output ? "materialized" : "failed");
     materialize_span.end();
     if (!output)
@@ -2332,76 +2425,32 @@ void BackendSourceRpcService::publish_grouped_function_implementation_file(const
     });
     if (has_global_definitions) {
         auto global_output = materialize_global_definition_file_layout(file);
-        const auto find_body_start = [](std::string_view content) {
-            std::size_t cursor{};
-            while (cursor < content.size()) {
-                const auto line_end = content.find('\n', cursor);
-                const auto end = line_end == std::string_view::npos ? content.size() : line_end;
-                auto line = content.substr(cursor, end - cursor);
-                while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r'))
-                    line.remove_prefix(1U);
-                if (!line.empty() && !line.starts_with("#include ") &&
-                    !line.starts_with("// Generated by ReCode"))
-                    return cursor;
-                cursor = line_end == std::string_view::npos ? content.size() : line_end + 1U;
-            }
-            return content.size();
-        };
-        const auto collect_includes = [](std::string_view content, std::size_t body_start,
-                                         std::set<std::string, std::less<>>& includes) {
-            std::size_t cursor{};
-            while (cursor < body_start) {
-                const auto line_end = content.find('\n', cursor);
-                const auto end = line_end == std::string_view::npos ? body_start : std::min(line_end, body_start);
-                auto line = content.substr(cursor, end - cursor);
-                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
-                    line.remove_prefix(1U);
-                if (line.starts_with("#include "))
-                    includes.emplace(line);
-                cursor = line_end == std::string_view::npos ? body_start : line_end + 1U;
-            }
-        };
-        const auto function_body_start = find_body_start(materialized.content);
-        const auto global_body_start = find_body_start(global_output.content);
-        std::set<std::string, std::less<>> includes;
-        collect_includes(materialized.content, function_body_start, includes);
-        collect_includes(global_output.content, global_body_start, includes);
-        std::string combined{"// Generated by ReCode C++23 source projection.\n"};
-        for (const auto& include : includes)
-            combined += include + "\n";
-        if (!includes.empty())
-            combined.push_back('\n');
-        combined.append(materialized.content.substr(function_body_start));
-        if (!combined.empty() && !combined.ends_with('\n'))
-            combined.push_back('\n');
-        const auto global_destination_line = static_cast<std::uint32_t>(std::ranges::count(combined, '\n'));
-        combined.append(global_output.content.substr(global_body_start));
-        const auto original_global_line = static_cast<std::uint32_t>(
-            std::ranges::count(std::string_view{global_output.content}.substr(0U, global_body_start), '\n'));
-        const auto line_delta = static_cast<std::int64_t>(global_destination_line) - original_global_line;
-        for (auto& mapping : global_output.source_map) {
-            const auto shift = [line_delta](std::uint32_t line) {
-                return static_cast<std::uint32_t>(std::max<std::int64_t>(
-                    0, static_cast<std::int64_t>(line) + line_delta));
-            };
-            mapping.start_line = shift(mapping.start_line);
-            mapping.end_line = shift(mapping.end_line);
+        telemetry::Span composition_span{"source.materializer.implementation_composition",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+        composition_span.attribute("recode.source.file.relative_path", file.relative_path);
+        composition_span.attribute("recode.source.file.function_bytes",
+                                   static_cast<std::int64_t>(materialized.content.size()));
+        composition_span.attribute("recode.source.file.global_bytes",
+                                   static_cast<std::int64_t>(global_output.content.size()));
+        composition_span.attribute("recode.source.file.function_map_entries",
+                                   static_cast<std::int64_t>(materialized.source_map.size()));
+        composition_span.attribute("recode.source.file.global_map_entries",
+                                   static_cast<std::int64_t>(global_output.source_map.size()));
+        core::SourceMaterializationImplementationCompositionRequest composition_request{
+            .function_output = std::move(materialized), .global_output = std::move(global_output)};
+        const auto composed = context_.materialization_service->compose_implementation_with_global_definitions(
+            std::move(composition_request), {});
+        if (!composed) {
+            composition_span.fail(composed.error(), "implementation_composition_failed");
+            throw RpcError{-32001, "Unable to compose function and global implementation output: " +
+                                       composed.error().message};
         }
-        materialized.content = std::move(combined);
-        materialized.source_map.insert(materialized.source_map.end(), global_output.source_map.begin(),
-                                       global_output.source_map.end());
-        for (const auto& dependency : global_output.dependencies)
-            if (std::ranges::find(materialized.dependencies, dependency) == materialized.dependencies.end())
-                materialized.dependencies.push_back(dependency);
-        for (const auto& included : global_output.included_source_files)
-            if (std::ranges::find(materialized.included_source_files, included) ==
-                materialized.included_source_files.end())
-                materialized.included_source_files.push_back(included);
-        if (global_output.readiness != core::SourceMaterializationReadiness::current)
-            materialized.readiness = core::SourceMaterializationReadiness::partial;
-        if (global_output.dependency_coverage != core::SourceDependencyCoverage::complete)
-            materialized.dependency_coverage = core::SourceDependencyCoverage::partial;
-        materialized.content_digest = "sha256:" + core::sha256_digest_hex(materialized.content);
+        materialized = std::move(*composed);
+        composition_span.attribute("recode.source.file.composed_bytes",
+                                   static_cast<std::int64_t>(materialized.content.size()));
+        composition_span.attribute("recode.source.file.composed_map_entries",
+                                   static_cast<std::int64_t>(materialized.source_map.size()));
+        composition_span.result("function_and_global_outputs_composed");
     }
     publish_materialized_source_file(materialized);
 }
@@ -2481,62 +2530,21 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
                                 : core::GeneratedSourceEntityRole::definition))
             throw RpcError{-32602, "Function files currently require role-compatible function members."};
 
-    const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                        std::filesystem::path{file.relative_path};
-    std::error_code error;
-    std::filesystem::create_directories(target.parent_path(), error);
-    if (error)
-        throw RpcError{-32001, "Unable to create the generated function-file directory: " + error.message()};
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
+    constexpr std::uintmax_t maximum_existing_function_file_bytes{64U * 1024U * 1024U};
+    const auto existing = artifact_provider.read_bounded(file.relative_path, maximum_existing_function_file_bytes);
+    if (!existing)
+        throw RpcError{-32001, "Unable to read the existing generated function file: " + existing.error().message};
     std::string current;
-    {
-        std::ifstream input{target, std::ios::binary};
-        if (input)
-            current.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
-        else if (std::filesystem::exists(target, error) && !error)
-            throw RpcError{-32001, "Unable to read the existing generated function file."};
-        error.clear();
-    }
+    if (existing->has_value())
+        current = std::move(existing->value());
 
-    constexpr std::string_view marker_prefix{"// <recode-function id=\""};
-    constexpr std::string_view marker_suffix{"\">"};
-    constexpr std::string_view marker_end{"// </recode-function>"};
-    std::map<std::string, std::string> blocks;
-    std::size_t cursor{};
-    while (cursor < current.size()) {
-        const auto line_end = current.find('\n', cursor);
-        const auto end = line_end == std::string::npos ? current.size() : line_end;
-        const auto line = std::string_view{current}.substr(cursor, end - cursor);
-        const auto marker = line.find(marker_prefix);
-        if (marker == std::string_view::npos) {
-            cursor = line_end == std::string::npos ? current.size() : line_end + 1U;
-            continue;
-        }
-        const auto id_start = marker + marker_prefix.size();
-        const auto id_end = line.find(marker_suffix, id_start);
-        if (id_end == std::string_view::npos)
-            throw RpcError{-32001, "The generated function file contains a malformed function marker."};
-        const std::string id{line.substr(id_start, id_end - id_start)};
-        const auto body_start = line_end == std::string::npos ? current.size() : line_end + 1U;
-        auto close_start = current.find(marker_end, body_start);
-        if (close_start == std::string::npos)
-            throw RpcError{-32001, "The generated function file contains an unclosed function marker in " +
-                                       target.string() + " for " + id + " (" +
-                                       std::to_string(current.size()) + " bytes)."};
-        auto body_end = close_start;
-        if (body_end > body_start && current[body_end - 1U] == '\n')
-            --body_end;
-        if (!blocks.emplace(id, current.substr(body_start, body_end - body_start)).second)
-            throw RpcError{-32001, "The generated function file contains duplicate function markers."};
-        const auto close_line_end = current.find('\n', close_start);
-        cursor = close_line_end == std::string::npos ? current.size() : close_line_end + 1U;
-    }
-
-    if (blocks.empty() && !current.empty())
-        throw RpcError{-32001, "The generated function file has content without current member markers."};
+    std::map<std::string, std::string, std::less<>> replacement_blocks;
     if (replacement_member) {
         if (replacement_text.empty())
             throw RpcError{-32602, "A generated function block cannot be empty."};
-        blocks.insert_or_assign(replacement_member->entity_id, std::string{replacement_text});
+        replacement_blocks.insert_or_assign(replacement_member->entity_id, std::string{replacement_text});
     }
     if (replacement_sources != nullptr)
         for (const auto& [function_id, artifact] : *replacement_sources) {
@@ -2544,7 +2552,7 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
                 throw RpcError{-32602, "A generated function block cannot be empty."};
             if (std::ranges::any_of(file.members,
                                     [&](const auto& member) { return member.entity_id == function_id; }))
-                blocks.insert_or_assign(function_id, artifact->source);
+                replacement_blocks.insert_or_assign(function_id, artifact->source);
         }
 
     std::vector<core::GeneratedSourceFileMember> ordered = file.members;
@@ -2558,11 +2566,14 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
             ids.push_back(member.entity_id);
         std::map<std::string, std::string> names;
         constexpr std::size_t metadata_batch_size{500U};
-        const auto query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        const auto live_query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+            query, context_.project_state.facade};
         for (std::size_t offset{}; query && offset < ids.size(); offset += metadata_batch_size) {
             const auto count = std::min(metadata_batch_size, ids.size() - offset);
-            const auto page =
-                query->function_metadata_by_identity(std::span<const std::string>{ids}.subspan(offset, count));
+            const auto page = project_query_provider.function_metadata_by_identity(
+                std::span<const std::string>{ids}.subspan(offset, count));
             if (!page)
                 throw RpcError{-32001, "Unable to sort generated function members: " + page.error().message};
             for (const auto& item : *page)
@@ -2578,21 +2589,25 @@ void BackendSourceRpcService::publish_function_file_layout(const core::Generated
             return std::tie(left_key, left.entity_id) < std::tie(right_key, right.entity_id);
         });
     }
-    std::string rendered;
-    for (const auto& member : ordered) {
-        const auto block = blocks.find(member.entity_id);
-        if (block == blocks.end())
-            throw RpcError{-32001, "Generated function file is missing member " + member.entity_id};
-        rendered += "// <recode-function id=\"" + member.entity_id + "\">\n";
-        rendered += block->second;
-        if (!rendered.ends_with('\n'))
-            rendered.push_back('\n');
-        rendered += std::string{marker_end} + "\n\n";
+    telemetry::Span block_composition_span{"source.function.file.block_composition",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "source"};
+    block_composition_span.attribute("recode.source.file.member_count",
+                                     static_cast<std::int64_t>(ordered.size()));
+    block_composition_span.attribute("recode.source.file.existing_bytes",
+                                     static_cast<std::int64_t>(current.size()));
+    block_composition_span.attribute("recode.source.file.replacement_count",
+                                     static_cast<std::int64_t>(replacement_blocks.size()));
+    const auto composed = context_.materialization_service->compose_function_file_blocks(
+        file, current, ordered, replacement_blocks);
+    if (!composed) {
+        block_composition_span.fail(composed.error(), "function_file_composition_failed");
+        throw RpcError{-32001, "Unable to compose generated function file: " + composed.error().message};
     }
-    source::GeneratedSourceRepository::write_generated(target, rendered, error);
-    if (error)
-        throw RpcError{-32001, "Unable to publish the generated function file: " + error.message()};
-    publish_raw_source_file(file, rendered);
+    block_composition_span.attribute("recode.source.file.composed_bytes",
+                                     static_cast<std::int64_t>(composed->size()));
+    block_composition_span.result("function_file_composed");
+    publish_raw_source_file(file, *composed);
     mark_function_file_members_materialized(file);
 }
 
@@ -2610,7 +2625,9 @@ BackendSourceRpcService::generated_function_header(const core::FunctionSnapshot&
         auto render_context = generated_source_text_context(project_query, {}, false, false);
         const auto query = project_query ? project_query->pinned_snapshot() : nullptr;
         if (query) {
-            const auto primitive = query->generated_source_file("generated-source:types/builtins.h");
+            recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_query_provider{
+                query, context_.project_state.facade};
+            const auto primitive = project_query_provider.generated_source_file("generated-source:types/builtins.h");
             if (!primitive)
                 throw RpcError{-32001,
                                "Unable to resolve the generated primitive header: " + primitive.error().message};

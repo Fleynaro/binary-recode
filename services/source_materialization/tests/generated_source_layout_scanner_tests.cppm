@@ -114,6 +114,50 @@ TEST(GeneratedSourceLayoutScanner, ReadsOneBoundedFunctionMemberAndReturnsItsLin
     EXPECT_EQ(GeneratedSourceLayoutScanner::function_member_line_offset(line_input, "function.f", 1024U, 32U), 2U);
 }
 
+TEST(GeneratedSourceLayoutScanner, SelectsOnlyFunctionBlocksContainingRequestedLines) {
+    std::istringstream input{
+        "// prelude\n"
+        "// <recode-function id=\"function.first\">\n"
+        "int first() {\n"
+        "    return 1;\n"
+        "}\n"
+        "// </recode-function>\n"
+        "// separator\n"
+        "// <recode-function id=\"function.second\">\n"
+        "int second() { return 2; }\n"
+        "// </recode-function>\n"};
+    const std::array requested_lines{3U, 8U, 12U};
+
+    const auto selection = GeneratedSourceLayoutScanner::functions_covering_source_lines(
+        input, requested_lines, 1024U, 32U, 8U);
+
+    ASSERT_TRUE(selection.has_value()) << selection.error().message;
+    EXPECT_EQ(selection->function_ids, (std::vector<std::string>{"function.first", "function.second"}));
+    EXPECT_EQ(selection->matched_line_count, 2U);
+}
+
+TEST(GeneratedSourceLayoutScanner, RejectsMalformedOrOutOfBudgetFunctionLineSelections) {
+    const std::array requested_lines{1U};
+    std::istringstream nested{
+        "// <recode-function id=\"function.first\">\n"
+        "// <recode-function id=\"function.second\">\n"
+        "// </recode-function>\n"};
+    EXPECT_FALSE(GeneratedSourceLayoutScanner::functions_covering_source_lines(
+                     nested, requested_lines, 1024U, 32U, 8U)
+                     .has_value());
+
+    std::istringstream oversized{"12345"};
+    EXPECT_FALSE(GeneratedSourceLayoutScanner::functions_covering_source_lines(
+                     oversized, requested_lines, 4U, 32U, 8U)
+                     .has_value());
+
+    const std::array duplicate_lines{1U, 1U};
+    std::istringstream empty{};
+    EXPECT_FALSE(GeneratedSourceLayoutScanner::functions_covering_source_lines(
+                     empty, duplicate_lines, 1024U, 32U, 8U)
+                     .has_value());
+}
+
 TEST(GeneratedSourceLayoutScanner, AlignsToTheDefinitionInsteadOfARecursiveCall) {
     constexpr std::string_view source{
         "void caller() {\n"

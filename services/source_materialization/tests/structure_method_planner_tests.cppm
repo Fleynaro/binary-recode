@@ -78,6 +78,30 @@ TEST(StructureMethodPlanner, UsesNamespaceDerivedPathsAndPreservesValidatedOverr
     EXPECT_EQ(override->implementation_relative_path, "custom/actor_methods.cpp");
 }
 
+TEST(StructureMethodPlanner, RejectsUnsafeExplicitHeaderPathsBeforeOwnershipPlanning) {
+    core::DataTypeDescriptor actor;
+    actor.id = "type.actor";
+    actor.name = "Actor";
+    actor.kind = core::DataTypeKind::structure;
+    SourceMaterializationService service;
+
+    for (const auto path : {std::string_view{}, std::string_view{"..\\escape.h"},
+                            std::string_view{"nested/../escape.h"}, std::string_view{"nested/./escape.h"},
+                            std::string_view{"rooted\\escape.h.cpp"}, std::string_view{"C:\\escape.h"},
+                            std::string_view{"nested:escape.h"}, std::string_view{"nested\\escape.cpp"}})
+        EXPECT_FALSE(service.structure_method_file_paths(actor, path).has_value()) << path;
+
+    std::string too_many_components;
+    for (std::size_t index{}; index < 128U; ++index)
+        too_many_components += "a/";
+    too_many_components += "methods.h";
+    EXPECT_FALSE(service.structure_method_file_paths(actor, too_many_components).has_value());
+
+    std::string oversized(4097U, 'a');
+    oversized += ".h";
+    EXPECT_FALSE(service.structure_method_file_paths(actor, oversized).has_value());
+}
+
 TEST(StructureMethodPlanner, PlansTargetMembershipAndPrunesEmptyOldFiles) {
     auto function = function_with_first_parameter("function.actor_update", "type.pointer_actor");
     const std::vector<core::FunctionSnapshot> functions{function};

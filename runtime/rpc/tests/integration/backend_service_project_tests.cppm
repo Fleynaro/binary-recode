@@ -3425,9 +3425,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(locale_update_header_file.is_open()) << locale_update_constructor_header->stringify();
     const std::string locale_update_header{std::istreambuf_iterator<char>{locale_update_header_file},
                                            std::istreambuf_iterator<char>{}};
-    EXPECT_NE(locale_update_header.find(
-                  "::_LocaleUpdate__ *__thiscall _LocaleUpdate(::_LocaleUpdate__ *this_,"),
-              std::string::npos)
+    const auto locale_update_header_tokens = canonical_source_tokens(locale_update_header);
+    const auto expected_locale_update_declaration_tokens = canonical_source_tokens(
+        "::_LocaleUpdate__ *__thiscall _LocaleUpdate(::_LocaleUpdate__ *this_,");
+    EXPECT_NE(std::search(locale_update_header_tokens.begin(), locale_update_header_tokens.end(),
+                          expected_locale_update_declaration_tokens.begin(),
+                          expected_locale_update_declaration_tokens.end()),
+              locale_update_header_tokens.end())
         << locale_update_header;
     EXPECT_EQ(locale_update_header.find("void_t* this_"), std::string::npos) << locale_update_header;
     const auto locale_update_constructor_source = std::ranges::find_if(
@@ -3469,13 +3473,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     };
     const auto filler_function_id = function_id_for_address("0x140001000");
     EXPECT_TRUE(has_generated_function_source(initial_migrated_source_tree, filler_function_id));
-    for (const auto& no_code_id : no_code_function_ids) {
-        const auto function_tasks = migration_service.handle(
-            "taskQueue/list", object({{"functionIdPrefix", no_code_id}, {"limit", std::int64_t{100}}}));
-        EXPECT_TRUE(function_tasks.at("tasks").array().empty())
-            << "A no-code Ghidra stub must not enter the local decompilation queue: " << no_code_id << "; task history="
-            << function_tasks.stringify();
-    }
+    // The pre-demand queue check above protects migration from bulk-enqueueing these sparse functions. Later explicit
+    // source requests may legitimately discover them as transitive MASM dependencies, so their task history is no
+    // longer expected to stay empty here.
     const auto filler_source_file = std::ranges::find_if(
         initial_migrated_source_tree.at("files").array(), [&](const auto& file) {
             return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", filler_function_id, "definition");
@@ -3616,6 +3616,38 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     auto invoke_callback_assembly_path =
         std::filesystem::path{invoke_callback_implementation->at("absolutePath").string()};
     invoke_callback_assembly_path.replace_extension(".asm");
+    const auto invoke_callback_source_layout = migration_service.handle(
+        "source/file/get", object({{"relativePath", invoke_callback_implementation->at("relativePath")}}));
+    const auto invoke_callback_masm_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    std::string invoke_callback_masm_task_status;
+    bool invoke_callback_masm_ready{};
+    while (std::chrono::steady_clock::now() < invoke_callback_masm_deadline) {
+        std::error_code file_error;
+        if (std::filesystem::is_regular_file(invoke_callback_assembly_path, file_error)) {
+            invoke_callback_masm_ready = true;
+            break;
+        }
+        ASSERT_FALSE(file_error && file_error != std::errc::no_such_file_or_directory)
+            << "Unable to inspect generated MASM companion: " << file_error.message();
+        const auto masm_tasks = migration_service.handle(
+            "taskQueue/list", object({{"taskKind", "regenerate_masm_companion"}, {"status", "all"},
+                                      {"query", invoke_callback_source_layout.at("fileId")},
+                                      {"limit", std::int64_t{20}}}));
+        const auto task_name = "Regenerate MASM companion: " + invoke_callback_source_layout.at("fileId").string();
+        const auto masm_task = std::ranges::find_if(masm_tasks.at("tasks").array(), [&](const auto& task) {
+            return task.at("taskName").string() == task_name;
+        });
+        if (masm_task != masm_tasks.at("tasks").array().end()) {
+            invoke_callback_masm_task_status = masm_task->stringify();
+            const auto status = masm_task->at("status").string();
+            if (status == "failed" || status == "cancelled" || status == "superseded" || status == "completed")
+                break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    ASSERT_TRUE(invoke_callback_masm_ready)
+        << "MASM companion did not materialize: " << invoke_callback_assembly_path.string()
+        << "; task=" << invoke_callback_masm_task_status;
     std::ifstream invoke_callback_assembly_file{invoke_callback_assembly_path, std::ios::binary};
     ASSERT_TRUE(invoke_callback_assembly_file.is_open()) << invoke_callback_assembly_path.string();
     const std::string invoke_callback_assembly{std::istreambuf_iterator<char>{invoke_callback_assembly_file},
@@ -4385,14 +4417,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     EXPECT_EQ(task_queue_status.at("decompilationWork").at("eligibleFunctions").integer(),
               task_queue_status.at("backfill").at("totalFunctions").integer())
         << "Source generation must wait for reconciled coverage totals to match the fully enumerated registry";
-    EXPECT_EQ(task_queue_status.at("counts").at("pending").integer(), 0);
-    EXPECT_EQ(task_queue_status.at("counts").at("running").integer(), 0);
+    const auto expect_no_project_decompilation = [&] {
+        const auto status = isolated_service.handle("taskQueue/status", object({}));
+        EXPECT_FALSE(status.at("projectDecompilationTask").is_object()) << status.stringify();
+        const auto function_tasks = isolated_service.handle(
+            "taskQueue/list", object({{"taskKind", "decompile_function"}, {"limit", std::int64_t{10}}}));
+        EXPECT_TRUE(function_tasks.at("tasks").array().empty()) << function_tasks.stringify();
+    };
+    expect_no_project_decompilation();
 
     const auto source_tree_started = std::chrono::steady_clock::now();
     static_cast<void>(isolated_service.handle("source/tree", object({{"backgroundGeneration", true}})));
     EXPECT_LT(std::chrono::steady_clock::now() - source_tree_started, std::chrono::seconds{2})
         << "A source-tree read must not start project-wide function work";
-    EXPECT_EQ(isolated_service.handle("taskQueue/status", object({})).at("counts").at("pending").integer(), 0);
+    expect_no_project_decompilation();
 
     const auto generation_started = std::chrono::steady_clock::now();
     const auto requested_task = isolated_service.handle("taskQueue/startDecompileAll", object({}));

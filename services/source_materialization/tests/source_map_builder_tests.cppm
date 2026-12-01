@@ -130,6 +130,7 @@ TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCur
                   source_text.find("3; // offset 4"),
                   bit_width->end_column - bit_width->start_column),
               "3");
+
 }
 
 /// Forward declarations are emitted before type markers, so they need an identity mapping of their own for F2.

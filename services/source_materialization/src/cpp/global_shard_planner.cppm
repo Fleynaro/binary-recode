@@ -12,6 +12,44 @@ namespace core = recode::core;
 /// Plans stable assignments for canonical globals that have no indexed file member.
 class GlobalShardPlanner final {
 public:
+    /// Resolves relative, recode-prefixed, and project-absolute paths to a reserved global shard index.
+    [[nodiscard]] static std::optional<std::size_t> shard_index_from_path(std::string_view path,
+                                                                          std::string_view project_root) {
+        std::string normalized{path};
+        std::ranges::replace(normalized, '\\', '/');
+        constexpr std::string_view global_prefix{"globals/"};
+        constexpr std::string_view default_name{"default"};
+        if (normalized.starts_with("recode/"))
+            normalized.erase(0U, std::string_view{"recode/"}.size());
+        auto absolute_root = (std::filesystem::path{project_root} / "recode").generic_string();
+        std::ranges::replace(absolute_root, '\\', '/');
+        const auto absolute_prefix = absolute_root + "/";
+        if (normalized.size() >= absolute_prefix.size() &&
+            std::equal(absolute_prefix.begin(), absolute_prefix.end(), normalized.begin(),
+                       [](unsigned char expected, unsigned char actual) {
+                           return std::tolower(expected) == std::tolower(actual);
+                       }))
+            normalized.erase(0U, absolute_prefix.size());
+        if (!normalized.starts_with(global_prefix) || !normalized.ends_with(".h"))
+            return std::nullopt;
+        const std::filesystem::path relative{normalized};
+        if (relative.lexically_normal().generic_string() != normalized || relative.is_absolute() ||
+            relative.has_root_name() || relative.has_root_directory())
+            return std::nullopt;
+        const auto filename = relative.filename().generic_string();
+        const auto name = std::string_view{filename}.substr(0U, filename.size() - 2U);
+        if (name == default_name)
+            return 0U;
+        if (!name.starts_with("default_") || name.size() <= std::string_view{"default_"}.size())
+            return std::nullopt;
+        const auto digits = name.substr(std::string_view{"default_"}.size());
+        std::size_t index{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+        if (error != std::errc{} || end != digits.data() + digits.size() || index == 0U)
+            return std::nullopt;
+        return index;
+    }
+
     /// Keeps existing ownership fixed and appends new declarations in address/name order.
     [[nodiscard]] static core::Result<core::SourceMaterializationGlobalShardPlan>
     plan(core::SourceMaterializationGlobalShardPlanRequest request) {

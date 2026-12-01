@@ -1058,6 +1058,8 @@ struct GeneratedSourceFileSummary final {
     std::string relative_path;
     /// `.h` or `.cpp` source role.
     GeneratedSourceFileKind kind{GeneratedSourceFileKind::header};
+    /// Whether implementation members are wrapped in per-namespace source blocks.
+    bool group_by_namespace{};
 };
 
 /// Cursor request for a path-prefix search over existing generated-source files.
@@ -3009,7 +3011,8 @@ public:
             if (!file)
                 return std::unexpected(file.error());
             if (file->has_value())
-                summaries.push_back({file->value().id, file->value().relative_path, file->value().kind});
+                summaries.push_back({file->value().id, file->value().relative_path, file->value().kind,
+                                     file->value().group_by_namespace});
         }
         return summaries;
     }

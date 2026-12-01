@@ -227,12 +227,13 @@ TEST(SoftwareModelReferenceProjection, GeneratedSourcePathSummariesUseOneSnapsho
     paths.reserve(file_count);
     drafts.reserve(file_count);
     for (std::size_t index{}; index < file_count; ++index) {
-        const auto file_id = "generated-source:module-" + std::to_string(index) + ".h";
-        const auto path = "modules/module-" + std::to_string(index) + ".h";
+        const auto file_id = "generated-source:module-" + std::to_string(index) + ".cpp";
+        const auto path = "modules/module-" + std::to_string(index) + ".cpp";
         core::GeneratedSourceFile file;
         file.id = file_id;
         file.relative_path = path;
-        file.kind = core::GeneratedSourceFileKind::header;
+        file.kind = core::GeneratedSourceFileKind::implementation;
+        file.group_by_namespace = index == 3U;
         drafts.push_back(core::events::generated_source_file_state_changed(
             project, file, core::CorrelationId{"generated-source-path-batch-" + std::to_string(index)}));
         paths.push_back(path);
@@ -258,6 +259,10 @@ TEST(SoftwareModelReferenceProjection, GeneratedSourcePathSummariesUseOneSnapsho
     EXPECT_EQ(captured.size(), 1U);
     EXPECT_EQ(summaries[0].relative_path, paths[0]);
     EXPECT_EQ(summaries.back().relative_path, paths.back());
+    const auto grouped_summary = std::ranges::find(summaries, "generated-source:module-3.cpp",
+                                                   &core::contracts::GeneratedSourceFileSummary::id);
+    ASSERT_NE(grouped_summary, summaries.end());
+    EXPECT_TRUE(grouped_summary->group_by_namespace);
 }
 
 /// Verifies XREF views prefer the active decoded flow over an analyzer-imported duplicate route.

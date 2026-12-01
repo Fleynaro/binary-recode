@@ -28,20 +28,22 @@ namespace telemetry = recode::observability::telemetry;
 
 namespace {
 
-/// Removes the compiler-managed sret argument before native parameter names are matched to editable ordinals.
-TEST(RuntimeRpcFunction, SourceParameterNamesExcludeHiddenReturnStorage) {
-    constexpr std::string_view source{
-        "pair * GetRangeOfTrysToCheck(pair *__return_storage_ptr__, TryBlockMap *param_1, int4 param_2, "
-        "_xDISPATCHER_CONTEXT *param_3, _s_FuncInfo *param_4, int4 param_5) { return __return_storage_ptr__; }"};
+/// Keeps the ABI signature beside generated source so RPC consumers do not parse emitted C++ text.
+TEST(RuntimeRpcFunction, GeneratedSourceArtifactCarriesTypedSignature) {
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"pair_pointer"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "rethidden", .type = core::DataTypeId{"pair_pointer"}},
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"try_block_map_pointer"}},
+        core::FunctionParameter{.name = "param_2", .type = core::DataTypeId{"type.int4"}},
+    };
+    const rpc_service::GeneratedFunctionSourceArtifact artifact{
+        .source = "pair * GetRangeOfTrysToCheck(...) { }", .signature = signature};
 
-    const auto ordinary_names = rpc_service::detail::source_parameter_names(
-        source, "GetRangeOfTrysToCheck", true);
-    const auto names_without_hidden_return = rpc_service::detail::source_parameter_names(
-        source, "GetRangeOfTrysToCheck", false);
-
-    EXPECT_EQ(ordinary_names, (std::vector<std::string>{"param_1", "param_2", "param_3", "param_4", "param_5"}));
-    EXPECT_EQ(names_without_hidden_return,
-              (std::vector<std::string>{"__return_storage_ptr__", "param_1", "param_2", "param_3", "param_4", "param_5"}));
+    ASSERT_TRUE(artifact.signature.has_value());
+    EXPECT_EQ(artifact.signature->return_type, signature.return_type);
+    ASSERT_EQ(artifact.signature->parameters.size(), 3U);
+    EXPECT_EQ(artifact.signature->parameters[1].name, "param_1");
 }
 
 /// Confirms function entry lookup binary-searches the canonical ordered vector and preserves duplicate-entry order.
@@ -888,7 +890,8 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
                                                 std::shared_ptr<const core::contracts::IProjectQuery>) {
             generator_called = true;
             cache_hit = false;
-            return std::string{"void generated(void) {}"};
+            return rpc_service::GeneratedFunctionSourceArtifact{
+                .source = "void generated(void) {}", .signature = std::nullopt};
         },
         .durable_source = [&durable_source_called](const core::FunctionSnapshot&) {
             durable_source_called = true;
@@ -939,7 +942,8 @@ TEST(RuntimeRpcFunction, DecompilerGetReturnsQueuedStatusWhenSourceIsAcceptedByT
         .source_revision = source_revision,
         .generated_source = [&queue_requested](const core::FunctionSnapshot&, bool&,
                                                std::span<const core::Instruction>,
-                                               std::shared_ptr<const core::contracts::IProjectQuery>) -> std::string {
+                                               std::shared_ptr<const core::contracts::IProjectQuery>)
+            -> rpc_service::GeneratedFunctionSourceArtifact {
             queue_requested = true;
             throw recode::runtime::rpc::RpcError{
                 -32001, "Function source is queued for asynchronous generation: function.queued-source"};

@@ -28,87 +28,13 @@ using recode::runtime::rpc::service::source::TypeRendering;
 
 namespace detail {
 
-/// Extracts ordinary native parameter identifiers, accounting for compiler-managed return storage when present.
-/// @param source Decompiled function text whose declaration and body remain owned by the facade.
-/// @param function_name Canonical function name used to locate the declaration before its parameter list.
-/// @param has_hidden_return_parameter Whether the native declaration begins with compiler-managed return storage.
-/// @return Ordinary parameter names in declaration order, excluding hidden return storage and an empty `void` list.
-[[nodiscard]] std::vector<std::string> source_parameter_names(std::string_view source,
-                                                               std::string_view function_name,
-                                                               bool has_hidden_return_parameter) {
-    auto name_offset = function_name.empty() ? std::string_view::npos : source.find(function_name);
-    auto open = name_offset == std::string_view::npos ? std::string_view::npos
-                                                     : source.find('(', name_offset + function_name.size());
-    if (open == std::string_view::npos)
-        open = source.find('(');
-    if (open == std::string_view::npos)
-        return {};
-
-    std::size_t close = open + 1U;
-    std::size_t depth = 1U;
-    for (; close < source.size() && depth != 0U; ++close) {
-        if (source[close] == '(')
-            ++depth;
-        else if (source[close] == ')')
-            --depth;
-    }
-    if (depth != 0U)
-        return {};
-    --close;
-
-    const auto trim = [](std::string_view value) {
-        const auto start = value.find_first_not_of(" \t\r\n");
-        if (start == std::string_view::npos)
-            return value.substr(value.size());
-        const auto end = value.find_last_not_of(" \t\r\n");
-        return value.substr(start, end - start + 1U);
-    };
-    std::vector<std::string> names;
-    std::size_t parameter_start = open + 1U;
-    std::size_t nested_parentheses = 0U;
-    std::size_t nested_brackets = 0U;
-    const auto append_parameter_name = [&](std::string_view parameter) {
-        parameter = trim(parameter);
-        if (parameter.empty() || parameter == "void" || parameter == "...")
-            return;
-        auto end = parameter.size();
-        while (end > 0U && std::isspace(static_cast<unsigned char>(parameter[end - 1U])))
-            --end;
-        auto start = end;
-        while (start > 0U) {
-            const auto character = static_cast<unsigned char>(parameter[start - 1U]);
-            if (std::isalnum(character) == 0 && parameter[start - 1U] != '_')
-                break;
-            --start;
-        }
-        if (start == end)
-            return;
-        const auto candidate = parameter.substr(start, end - start);
-        if (!std::isalpha(static_cast<unsigned char>(candidate.front())) && candidate.front() != '_')
-            return;
-        names.emplace_back(candidate);
-    };
-    for (std::size_t cursor = open + 1U; cursor < close; ++cursor) {
-        if (source[cursor] == '(')
-            ++nested_parentheses;
-        else if (source[cursor] == ')' && nested_parentheses != 0U)
-            --nested_parentheses;
-        else if (source[cursor] == '[')
-            ++nested_brackets;
-        else if (source[cursor] == ']' && nested_brackets != 0U)
-            --nested_brackets;
-        else if (source[cursor] == ',' && nested_parentheses == 0U && nested_brackets == 0U) {
-            append_parameter_name(source.substr(parameter_start, cursor - parameter_start));
-            parameter_start = cursor + 1U;
-        }
-    }
-    append_parameter_name(source.substr(parameter_start, close - parameter_start));
-    if (has_hidden_return_parameter && !names.empty())
-        names.erase(names.begin());
-    return names;
-}
-
 } // namespace detail
+
+/// Carries generated source bytes and the exact typed ABI captured by the same materialization generation.
+struct GeneratedFunctionSourceArtifact final {
+    std::string source;
+    std::optional<core::FunctionSignature> signature;
+};
 
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
@@ -159,8 +85,9 @@ struct FunctionRpcContext final {
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Callback that returns generated function source and reports whether it was cached.
-    std::function<std::string(const core::FunctionSnapshot&, bool&, std::span<const core::Instruction>,
-                              std::shared_ptr<const core::contracts::IProjectQuery>)>
+    std::function<GeneratedFunctionSourceArtifact(const core::FunctionSnapshot&, bool&,
+                                                   std::span<const core::Instruction>,
+                                                   std::shared_ptr<const core::contracts::IProjectQuery>)>
         generated_source;
     /// Callback that returns an unmodified current durable source artifact when no process-local source overlays apply.
     std::function<std::optional<std::string>(const core::FunctionSnapshot&)> durable_source;
@@ -168,14 +95,11 @@ struct FunctionRpcContext final {
     std::function<std::uint64_t()> source_version;
     /// Callback that retrieves the generated high-P-code artifact for a function.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> high_pcode_artifact;
-    /// Callback that recovers a function signature for generated source.
-    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
-        recover_signature;
-    /// Callback that formats a recoverable generated-source signature for report output.
+    /// Callback that formats a typed signature captured by the same generated artifact.
     std::function<std::optional<std::string>(
-        const core::FunctionSnapshot&, std::string_view,
+        const core::FunctionSnapshot&, const core::FunctionSignature&,
         std::shared_ptr<const core::contracts::IProjectQuery>)>
-        report_signature_from_source;
+        report_signature_from_artifact;
     /// Callback that refreshes the full model after an instruction-history edit that may change candidate membership.
     std::function<void()> refresh_model;
     /// Callback that replaces one canonical function snapshot without rebuilding unrelated project indexes.
@@ -1112,10 +1036,14 @@ public:
             const auto generated = context_.high_pcode_artifact(function);
             if (generated && !generated->source.empty()) {
                 if (!previous_signature)
-                    previous_signature = context_.recover_signature(function, generated->source);
-                // An analyzed signature can use PDB names while its body retains native param_N identifiers.
-                native_source_parameter_names = detail::source_parameter_names(
-                    generated->source, function.name, generated->has_hidden_return_parameter);
+                    previous_signature = generated->signature;
+                // The signature is captured from native decompiler provenance at the point it is emitted. Use its
+                // typed parameter names directly instead of parsing the generated function declaration again.
+                if (generated->signature) {
+                    native_source_parameter_names.reserve(generated->signature->parameters.size());
+                    for (const auto& parameter : generated->signature->parameters)
+                        native_source_parameter_names.push_back(parameter.name);
+                }
             }
         }
         std::vector<std::string> native_parameter_names;
@@ -1255,7 +1183,7 @@ public:
             span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
 
             std::string durable_text;
-            std::string generated_text;
+            GeneratedFunctionSourceArtifact generated_artifact;
             // Prefer the RPC artifact builder whenever it is wired: native durable C can be empty or omit current
             // prototype and symbol overlays, while the builder reconciles those with SQLite-backed provenance.
             const bool can_build_current_artifact = static_cast<bool>(context_.generated_source);
@@ -1271,11 +1199,10 @@ public:
                 cache_hit = true;
                 span.attribute("recode.decompiler.source_artifact.durable_hit", true);
             } else {
-                // The callback returns by value; retain its bytes until the JSON response has copied them.
-                generated_text = context_.generated_source(function, cache_hit, {}, {});
-                if (generated_text.empty())
+                generated_artifact = context_.generated_source(function, cache_hit, {}, {});
+                if (generated_artifact.source.empty())
                     throw RpcError{-32001, "Generated function artifact has no C source for " + function_id};
-                artifact = &generated_text;
+                artifact = &generated_artifact.source;
                 span.attribute("recode.decompiler.source_artifact.durable_hit", false);
             }
             span.attribute("recode.decompiler.source_artifact.cache_hit", cache_hit);
@@ -2255,80 +2182,6 @@ private:
         return delimiter + (needs_padding ? " " : "") + std::string{value} + (needs_padding ? " " : "") + delimiter;
     }
 
-    /// Recovers the emitted declarator spelling when the projected summary has no usable signature.
-    /// @param source Generated function source already built for this report.
-    /// @param function_name Current unqualified function name.
-    /// @return The source declaration through its balanced parameter list, or no value if absent.
-    [[nodiscard]] static std::optional<std::string>
-    report_signature_from_generated_source(std::string_view source, std::string_view function_name) {
-        if (source.empty() || function_name.empty())
-            return std::nullopt;
-        const auto is_identifier_character = [](char character) {
-            const auto value = static_cast<unsigned char>(character);
-            return std::isalnum(value) || character == '_';
-        };
-        for (auto name_offset = source.find(function_name); name_offset != std::string_view::npos;
-             name_offset = source.find(function_name, name_offset + 1U)) {
-            const auto name_end = name_offset + function_name.size();
-            if (is_identifier_character(function_name.front()) && name_offset > 0U &&
-                is_identifier_character(source[name_offset - 1U]))
-                continue;
-            if (is_identifier_character(function_name.back()) && name_end < source.size() &&
-                is_identifier_character(source[name_end]))
-                continue;
-            const auto open = source.find_first_not_of(" \t\r\n", name_end);
-            if (open == std::string_view::npos || source[open] != '(')
-                continue;
-
-            const auto line_start = source.rfind('\n', name_offset);
-            const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
-            auto return_prefix = source.substr(declaration_start, name_offset - declaration_start);
-            const auto first = return_prefix.find_first_not_of(" \t\r");
-            if (first == std::string_view::npos)
-                continue;
-            return_prefix.remove_prefix(first);
-            if (return_prefix.starts_with("#") || return_prefix.starts_with("//") ||
-                return_prefix.starts_with("/*") || return_prefix.starts_with("*"))
-                continue;
-            const auto last = return_prefix.find_last_not_of(" \t\r");
-            if (last == std::string_view::npos)
-                continue;
-            return_prefix = return_prefix.substr(0U, last + 1U);
-
-            // A namespace-level definition may spell `namespace::name`; report only the current function name,
-            // matching the existing report formatter while retaining the emitted return type.
-            if (return_prefix.ends_with("::")) {
-                const auto return_type_end = return_prefix.find_last_of(" \t\r");
-                if (return_type_end == std::string_view::npos)
-                    continue;
-                return_prefix = return_prefix.substr(0U, return_type_end);
-                const auto trimmed_end = return_prefix.find_last_not_of(" \t\r");
-                if (trimmed_end == std::string_view::npos)
-                    continue;
-                return_prefix = return_prefix.substr(0U, trimmed_end + 1U);
-            }
-
-            std::size_t depth{};
-            auto close = std::string_view::npos;
-            for (auto cursor = open; cursor < source.size(); ++cursor) {
-                if (source[cursor] == '(')
-                    ++depth;
-                else if (source[cursor] == ')' && depth > 0U && --depth == 0U) {
-                    close = cursor;
-                    break;
-                }
-            }
-            if (close == std::string_view::npos)
-                continue;
-            std::string signature{return_prefix};
-            signature.push_back(' ');
-            signature.append(function_name);
-            signature.append(source.substr(name_end, close + 1U - name_end));
-            return signature;
-        }
-        return std::nullopt;
-    }
-
     /// Builds a fenced code block that remains valid when decompiler output contains backticks.
     /// @param content Decompiled source or low-P-Code text placed inside the fence.
     /// @param language Optional Markdown code-language hint such as `c` or `text`.
@@ -2553,6 +2406,7 @@ private:
             generated_source_instructions.push_back(*instruction);
 
         std::string decompiled_source;
+        std::optional<core::FunctionSignature> generated_signature;
         try {
             if (!context_.generated_source)
                 throw std::runtime_error("generated source callback is unavailable");
@@ -2560,22 +2414,21 @@ private:
             // Source-map construction uses the same function body rows as the report's low-P-Code section. Keep the
             // bounded owning buffer alive through the callback so source generation does not deserialize that body
             // from SQLite a second time.
-            decompiled_source = context_.generated_source(function, cache_hit,
-                                                           std::span<const core::Instruction>{generated_source_instructions},
-                                                           listing_snapshot);
+            auto generated_artifact = context_.generated_source(
+                function, cache_hit, std::span<const core::Instruction>{generated_source_instructions},
+                listing_snapshot);
+            decompiled_source = std::move(generated_artifact.source);
+            generated_signature = std::move(generated_artifact.signature);
         } catch (const std::exception& error) {
             // Preserve useful address and P-Code evidence when source generation fails for one function.
             decompiled_source = "<decompilation failed: " + std::string{error.what()} + ">";
         } catch (...) {
             decompiled_source = "<decompilation failed: unknown error>";
         }
-        if (signature.find('(') == std::string::npos && context_.report_signature_from_source) {
-            if (const auto recovered =
-                    context_.report_signature_from_source(function, decompiled_source, listing_snapshot))
-                signature = *recovered;
-        }
-        if (signature.find('(') == std::string::npos) {
-            if (const auto recovered = report_signature_from_generated_source(decompiled_source, rendered.name))
+        if (signature.find('(') == std::string::npos && generated_signature &&
+            context_.report_signature_from_artifact) {
+            if (const auto recovered = context_.report_signature_from_artifact(function, *generated_signature,
+                                                                                listing_snapshot))
                 signature = *recovered;
         }
         const auto calling_convention = function.signature ? function.signature->calling_convention.name : std::string{};

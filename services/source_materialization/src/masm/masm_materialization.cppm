@@ -6,6 +6,11 @@ import std;
 import recode.source_materialization.masm.data_sections;
 import recode.core.address;
 import recode.core.diagnostics;
+import recode.core.memory_region;
+import recode.core.reference;
+import recode.core.source_materialization;
+import recode.core.function;
+import recode.core.contracts.project_query;
 
 export namespace recode::source_materialization::masm {
 
@@ -29,6 +34,348 @@ struct ResolvedReference final {
     std::string link_name;
     /// Byte offset from the proven global or mapped-section start.
     std::uint64_t addend{};
+};
+
+/// One generated C++ global with a valid linker identity, offered as an owner for captured data addresses.
+struct DataGlobalOwnerCandidate final {
+    std::string entity_id;
+    std::string link_name;
+    std::string display_name;
+    core::Address address;
+    std::uint32_t storage_size{};
+};
+
+/// Describes why the nearest preceding generated global could or could not own a data address.
+enum class DataGlobalOwnerMatchKind : std::uint8_t {
+    none,
+    exact,
+    interior,
+    outside_storage
+};
+
+/// Result of resolving one address against the bounded set of generated globals captured for a source file.
+struct DataGlobalOwnerMatch final {
+    /// Points into the resolver's immutable candidate storage; valid while that resolver remains alive.
+    const DataGlobalOwnerCandidate* owner{};
+    std::uint64_t addend{};
+    DataGlobalOwnerMatchKind kind{DataGlobalOwnerMatchKind::none};
+};
+
+/// Applies the shared MASM policy for mapping captured data addresses to generated global linker identities.
+/// Candidates are runtime-selected and file-scoped; an interior address is owned only while it remains inside the
+/// nearest preceding global's known storage extent.
+class DataGlobalOwnerResolver final {
+public:
+    explicit DataGlobalOwnerResolver(std::vector<DataGlobalOwnerCandidate> candidates)
+        : candidates_(std::move(candidates)) {
+        std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
+            if (left.address.space != right.address.space)
+                return left.address.space < right.address.space;
+            if (left.address.offset != right.address.offset)
+                return left.address.offset < right.address.offset;
+            return left.entity_id < right.entity_id;
+        });
+        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
+            return left.entity_id == right.entity_id;
+        }), candidates_.end());
+    }
+
+    /// Resolves a target using the same deterministic nearest-start order as the emitted global aliases.
+    [[nodiscard]] DataGlobalOwnerMatch resolve(const core::Address& target) const {
+        const auto after = std::upper_bound(candidates_.begin(), candidates_.end(),
+            std::pair{target.space.name(), target.offset}, [](const auto& key, const auto& candidate) {
+                return key.first < candidate.address.space.name() ||
+                       (key.first == candidate.address.space.name() && key.second < candidate.address.offset);
+            });
+        if (after == candidates_.begin())
+            return {};
+
+        const auto nearest = std::prev(after);
+        if (nearest->address.space != target.space)
+            return {};
+
+        const auto offset = target.offset - nearest->address.offset;
+        if (offset == 0U)
+            return {std::addressof(*nearest), offset, DataGlobalOwnerMatchKind::exact};
+        // Several generated identities may describe the same exact storage start while carrying different
+        // declarations/sizes. Keep the historical stable-ID preference where possible, but do not reject an
+        // interior relocation merely because the preferred alias has a smaller extent than another alias.
+        auto alias = nearest;
+        for (;;) {
+            if (alias->storage_size != 0U && offset < alias->storage_size)
+                return {std::addressof(*alias), offset, DataGlobalOwnerMatchKind::interior};
+            if (alias == candidates_.begin())
+                break;
+            const auto previous = std::prev(alias);
+            if (previous->address.space != nearest->address.space ||
+                previous->address.offset != nearest->address.offset)
+                break;
+            alias = previous;
+        }
+        return {nullptr, 0U, DataGlobalOwnerMatchKind::outside_storage};
+    }
+
+private:
+    std::vector<DataGlobalOwnerCandidate> candidates_;
+};
+
+/// One indexed reference captured from a data section before its storage encoding is proven.
+struct DataSectionReferenceCandidate final {
+    std::uint64_t source_offset{};
+    std::optional<core::Address> target;
+    std::string target_entity;
+    std::string location_name;
+    bool external{};
+};
+
+/// Function facts needed to select a generated relocation target without querying project state.
+struct DataSectionFunctionTarget final {
+    core::Address entry;
+    bool external{};
+    std::string library_name;
+    std::string link_name;
+    std::string display_name;
+};
+
+/// Indexed symbol facts used to construct an import slot for a data-section reference.
+struct DataSectionExternalTarget final {
+    std::string entity_id;
+    bool external{};
+    std::string library_name;
+    std::string api_name;
+    std::string external_identity;
+};
+
+/// Service-selected relocation overlays and owner-resolution diagnostics for one captured section.
+struct DataSectionReferencePlan final {
+    std::vector<data_sections::Relocation> relocations;
+    std::vector<data_sections::ImportSlot> import_slots;
+    std::vector<data_sections::UnresolvedReferenceField> unresolved_fields;
+    std::size_t exact_global_owner_matches{};
+    std::size_t interior_global_owner_matches{};
+    std::size_t outside_global_owner_extents{};
+};
+
+/// Resolves captured data-section references into relocations, import slots, or explicit unresolved fields.
+/// Runtime supplies only bounded indexed facts and a byte reader; this policy owns conflict handling, storage
+/// encoding proof, linker-target precedence, and generated-global extent checks.
+[[nodiscard]] inline core::Result<DataSectionReferencePlan> plan_data_section_reference_overlays(
+    std::span<const DataSectionReferenceCandidate> references,
+    std::span<const DataSectionFunctionTarget> functions,
+    std::span<const DataSectionExternalTarget> external_targets,
+    std::vector<DataGlobalOwnerCandidate> global_owners, std::size_t section_size, std::uint8_t pointer_size,
+    std::uint64_t preferred_image_base, const data_sections::ByteReader& read_bytes) {
+    if (section_size == 0U || read_bytes == nullptr || (pointer_size != 4U && pointer_size != 8U))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM data-section reference planning requires a bounded section reader"));
+    if (!std::ranges::is_sorted(references, {}, &DataSectionReferenceCandidate::source_offset) ||
+        !std::ranges::is_sorted(functions, {}, &DataSectionFunctionTarget::entry) ||
+        !std::ranges::is_sorted(external_targets, {}, &DataSectionExternalTarget::entity_id))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "MASM data-section facts must be ordered before planning"));
+
+    DataGlobalOwnerResolver global_owner_resolver{std::move(global_owners)};
+    DataSectionReferencePlan plan;
+    constexpr std::size_t byte_window_limit{64U * 1024U};
+    std::vector<std::uint8_t> byte_window;
+    std::uint64_t byte_window_start{std::numeric_limits<std::uint64_t>::max()};
+    const auto find_function = [functions](const core::Address& address) -> const DataSectionFunctionTarget* {
+        const auto found = std::ranges::lower_bound(functions, address, {}, &DataSectionFunctionTarget::entry);
+        return found != functions.end() && found->entry == address ? std::addressof(*found) : nullptr;
+    };
+    const auto find_external = [external_targets](std::string_view id) -> const DataSectionExternalTarget* {
+        const auto found = std::ranges::lower_bound(external_targets, std::string{id}, {},
+                                                    &DataSectionExternalTarget::entity_id);
+        return found != external_targets.end() && found->entity_id == id ? std::addressof(*found) : nullptr;
+    };
+    const auto read_encoding = [&](std::size_t candidate_index, std::uint64_t target_address)
+        -> core::Result<std::optional<data_sections::ReferenceFieldEncoding>> {
+        const auto source_offset = references[candidate_index].source_offset;
+        if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
+            return std::optional<data_sections::ReferenceFieldEncoding>{};
+        const auto cached = byte_window_start != std::numeric_limits<std::uint64_t>::max() &&
+                            source_offset >= byte_window_start &&
+                            source_offset - byte_window_start <= byte_window.size() &&
+                            std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset)) <=
+                                byte_window.size() - static_cast<std::size_t>(source_offset - byte_window_start);
+        if (!cached) {
+            const auto maximum_end = std::min<std::uint64_t>(section_size, source_offset + byte_window_limit);
+            auto read_end = std::min<std::uint64_t>(section_size, source_offset + 8U);
+            for (auto index = candidate_index; index < references.size(); ++index) {
+                const auto next_offset = references[index].source_offset;
+                if (next_offset < source_offset || next_offset > maximum_end ||
+                    next_offset - source_offset > byte_window_limit - 8U)
+                    break;
+                if (next_offset <= section_size && section_size - static_cast<std::size_t>(next_offset) >= 4U)
+                    read_end = std::max(read_end, std::min<std::uint64_t>(section_size, next_offset + 8U));
+            }
+            byte_window_start = source_offset;
+            byte_window.resize(static_cast<std::size_t>(read_end - source_offset));
+            const auto read_result = read_bytes(byte_window_start, byte_window);
+            if (!read_result)
+                return std::unexpected(read_result.error());
+        }
+        const auto byte_offset = static_cast<std::size_t>(source_offset - byte_window_start);
+        const auto encoding = data_sections::match_reference_field_encoding(
+            std::span<const std::uint8_t>{byte_window}.subspan(byte_offset), target_address,
+            preferred_image_base, pointer_size);
+        return encoding;
+    };
+
+    std::size_t cursor{};
+    while (cursor < references.size()) {
+        const auto source_offset = references[cursor].source_offset;
+        auto group_end = cursor + 1U;
+        while (group_end < references.size() && references[group_end].source_offset == source_offset)
+            ++group_end;
+        const auto& first = references[cursor];
+        const bool ambiguous = std::ranges::any_of(references.subspan(cursor + 1U, group_end - cursor - 1U),
+            [&first](const auto& current) {
+                return current.target != first.target || current.target_entity != first.target_entity ||
+                       current.external != first.external;
+            });
+        if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
+            const auto* external = find_external(first.target_entity);
+            const auto* function = first.target ? find_function(*first.target) : nullptr;
+            const bool imported_function = function != nullptr && function->external;
+            if (first.external || imported_function || (external != nullptr && external->external)) {
+                std::string library = external == nullptr ? std::string{"external"} : external->library_name;
+                std::string api = external == nullptr ? first.location_name : external->api_name;
+                if (imported_function) {
+                    library = function->library_name.empty() ? std::string{"external"} : function->library_name;
+                    api = function->display_name;
+                }
+                if (external != nullptr && !external->external_identity.empty()) {
+                    const auto split = external->external_identity.find('!');
+                    if (split != std::string::npos) {
+                        library = external->external_identity.substr(0U, split);
+                        api = external->external_identity.substr(split + 1U);
+                    }
+                }
+                if (api.empty())
+                    api = first.location_name.empty() ? first.target_entity : first.location_name;
+                if (pointer_size <= section_size - source_offset)
+                    plan.import_slots.push_back({source_offset, pointer_size, std::move(library), std::move(api)});
+            } else if (first.target && !first.external) {
+                const auto encoding = read_encoding(cursor, first.target->offset);
+                if (!encoding)
+                    return std::unexpected(encoding.error());
+                if (!encoding->has_value()) {
+                    cursor = group_end;
+                    continue;
+                }
+                if (function != nullptr && !function->external && !function->link_name.empty()) {
+                    plan.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
+                                                data_sections::assembler_link_name(function->link_name),
+                                                data_sections::SymbolKind::function, function->display_name, 0});
+                } else if (function != nullptr && !function->external) {
+                    plan.unresolved_fields.push_back(
+                        {source_offset, encoding->value().width,
+                         "Function pointer to " + function->display_name +
+                             "; source declaration is not materialized"});
+                } else {
+                    const auto owner_match = global_owner_resolver.resolve(*first.target);
+                    switch (owner_match.kind) {
+                        case DataGlobalOwnerMatchKind::exact:
+                            ++plan.exact_global_owner_matches;
+                            break;
+                        case DataGlobalOwnerMatchKind::interior:
+                            ++plan.interior_global_owner_matches;
+                            break;
+                        case DataGlobalOwnerMatchKind::outside_storage:
+                            ++plan.outside_global_owner_extents;
+                            break;
+                        case DataGlobalOwnerMatchKind::none:
+                            break;
+                    }
+                    if (owner_match.owner && owner_match.addend <=
+                                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                        plan.relocations.push_back(
+                            {source_offset, encoding->value().width, encoding->value().encoding,
+                             data_sections::assembler_link_name(owner_match.owner->link_name),
+                             data_sections::SymbolKind::global, owner_match.owner->display_name,
+                             static_cast<std::int64_t>(owner_match.addend)});
+                    }
+                }
+            }
+        }
+        cursor = group_end;
+    }
+    return plan;
+}
+
+/// One generated C++ global offered as an owner for copied or referenced addresses.
+struct GlobalOwnerCandidate final {
+    std::string entity_id;
+    core::Address address;
+};
+
+/// Reports the outcome of resolving a symbol owner against a captured PE section catalog.
+enum class GlobalOwnerMatchKind : std::uint8_t {
+    none,
+    exact,
+    interior,
+    ambiguous_alias,
+    cross_section
+};
+
+/// Result of resolving one address against runtime-captured global and memory-region candidates.
+struct GlobalOwnerMatch final {
+    std::optional<std::pair<std::string, std::uint64_t>> owner;
+    GlobalOwnerMatchKind kind{GlobalOwnerMatchKind::none};
+    bool crosses_split_regions{};
+};
+
+/// Resolves an address to an exact or interior global using captured address and PE-section catalogs.
+class GlobalOwnerResolver final {
+public:
+    explicit GlobalOwnerResolver(std::vector<GlobalOwnerCandidate> candidates) : candidates_(std::move(candidates)) {
+        std::ranges::sort(candidates_, [](const auto& left, const auto& right) {
+            if (left.address.space != right.address.space)
+                return left.address.space < right.address.space;
+            if (left.address.offset != right.address.offset)
+                return left.address.offset < right.address.offset;
+            return left.entity_id < right.entity_id;
+        });
+        candidates_.erase(std::unique(candidates_.begin(), candidates_.end(), [](const auto& left, const auto& right) {
+            return left.entity_id == right.entity_id;
+        }), candidates_.end());
+    }
+
+    [[nodiscard]] GlobalOwnerMatch resolve(
+        const core::Address& target,
+        const std::map<core::Address, core::MemoryRegion>& address_regions,
+        std::span<const core::MemoryRegion> section_regions) const {
+        const auto after = std::upper_bound(candidates_.begin(), candidates_.end(),
+            std::pair{target.space.name(), target.offset}, [](const auto& key, const auto& candidate) {
+                return key.first < candidate.address.space.name() ||
+                       (key.first == candidate.address.space.name() && key.second < candidate.address.offset);
+            });
+        if (after == candidates_.begin())
+            return {};
+        const auto nearest = std::prev(after);
+        if (nearest->address.space != target.space)
+            return {};
+        const auto target_region = address_regions.find(target);
+        const auto owner_region = address_regions.find(nearest->address);
+        if (target_region == address_regions.end() || owner_region == address_regions.end() ||
+            !data_sections::share_contiguous_pe_section(section_regions, nearest->address, target))
+            return {{}, GlobalOwnerMatchKind::cross_section, false};
+        const bool split_regions = target_region->second.id != owner_region->second.id;
+        if (target.offset == nearest->address.offset)
+            return {{std::pair{nearest->entity_id, std::uint64_t{0U}}}, GlobalOwnerMatchKind::exact, split_regions};
+        if (nearest != candidates_.begin()) {
+            const auto previous = std::prev(nearest);
+            if (previous->address.space == nearest->address.space &&
+                previous->address.offset == nearest->address.offset)
+                return {{}, GlobalOwnerMatchKind::ambiguous_alias, split_regions};
+        }
+        return {{std::pair{nearest->entity_id, target.offset - nearest->address.offset}},
+                GlobalOwnerMatchKind::interior, split_regions};
+    }
+
+private:
+    std::vector<GlobalOwnerCandidate> candidates_;
 };
 
 /// One captured instruction boundary. Assembly text is the source for MASM instruction emission; bytes validate
@@ -76,6 +423,14 @@ struct ReadOnlyData final {
     bool switch_table{}; ///< Proven DWORD dispatch table, rather than a byte-typed storage label.
     std::string global_alias_link_name; ///< Generated global identity when this range is only a private fallback.
     std::uint64_t global_alias_addend{}; ///< Offset from the generated global to this range's source address.
+};
+
+/// Service-selected relocation fields and the exact address identities required for later runtime resolution.
+struct MemoryCopyRelocationPlan final {
+    std::vector<MemoryRelocation> relocations;
+    std::vector<core::Address> target_addresses;
+    std::vector<std::string> target_entity_ids;
+    std::size_t overlapping_field_count{};
 };
 
 /// Exact numeric token that names a referenced memory base in decoded x86 operands.
@@ -180,6 +535,171 @@ struct MemoryOperand final {
     return match;
 }
 
+/// Identifies a captured control-flow edge that should resolve to a code definition or procedure label.
+[[nodiscard]] inline bool is_function_reference(core::ReferenceKind kind) noexcept {
+    switch (kind) {
+    case core::ReferenceKind::conditional_jump:
+    case core::ReferenceKind::unconditional_jump:
+    case core::ReferenceKind::conditional_call:
+    case core::ReferenceKind::unconditional_call:
+    case core::ReferenceKind::computed_jump:
+    case core::ReferenceKind::computed_call:
+    case core::ReferenceKind::call_override_unconditional:
+    case core::ReferenceKind::jump_override_unconditional:
+    case core::ReferenceKind::callother_override_call:
+    case core::ReferenceKind::callother_override_jump:
+    case core::ReferenceKind::thunk:
+    case core::ReferenceKind::conditional_computed_jump:
+    case core::ReferenceKind::conditional_computed_call:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Reads a little-endian DWORD without depending on the host's alignment or byte order.
+[[nodiscard]] inline std::uint32_t read_little_endian_dword(std::span<const std::uint8_t> bytes) noexcept {
+    return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+           (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
+}
+
+/// Describes the table base and preferred-image-base register proven by one x64 jump-table dispatch sequence.
+struct SwitchTableBase final {
+    core::Address address;
+    std::string image_base_register;
+};
+
+/// Recognizes the bounded x64 load/add/indirect-jump sequence used for image-relative DWORD switch tables.
+/// The caller remains responsible for cross-checking this candidate against projected references/destinations.
+[[nodiscard]] inline std::optional<SwitchTableBase> resolve_switch_table_base(
+    const Instruction& load, const Instruction& add, const Instruction& jump, std::uint64_t image_base) {
+    if (image_base == 0U || load.bytes.size() < 6U)
+        return std::nullopt;
+    const auto canonical = [](std::string_view text) {
+        std::string value;
+        for (const unsigned char c : text.substr(0U, text.find_first_of(";#")))
+            if (!std::isspace(c))
+                value.push_back(static_cast<char>(std::toupper(c)));
+        return value;
+    };
+    const auto transfer = canonical(jump.assembly);
+    if (!transfer.starts_with("JMPR"))
+        return std::nullopt;
+    const auto result = transfer.substr(3U);
+    const auto sum = canonical(add.assembly);
+    const auto prefix = "ADD" + result + ',';
+    if (!sum.starts_with(prefix) || sum.size() == prefix.size())
+        return std::nullopt;
+    const auto base_register = sum.substr(prefix.size());
+    const auto assembly = canonical(load.assembly);
+    const auto destination = result.size() == 3U && std::isalpha(static_cast<unsigned char>(result[1]))
+        ? "E" + result.substr(1U) : result + 'D';
+    if (!assembly.starts_with("MOV" + destination + ",DWORDPTR[") || !assembly.contains('*'))
+        return std::nullopt;
+    const auto memory = std::string_view{assembly}.substr(assembly.find('[') + 1U);
+    if (!memory.starts_with(base_register + '+') && !memory.contains('+' + base_register + '+') &&
+        !memory.ends_with('+' + base_register + ']'))
+        return std::nullopt;
+    const auto rva = read_little_endian_dword(std::span<const std::uint8_t>{load.bytes}.last(4U));
+    if (rva > std::numeric_limits<std::uint64_t>::max() - image_base)
+        return std::nullopt;
+    const core::Address address{load.address.space, image_base + rva};
+    const auto operand = memory_operand(load.assembly, address.offset, image_base);
+    if (!operand || !operand->image_relative || operand->width != 4U)
+        return std::nullopt;
+    return SwitchTableBase{address, base_register};
+}
+
+/// Returns whether text is a bounded, lexically safe MSVC decorated linker identity.
+[[nodiscard]] inline bool valid_msvc_link_name(std::string_view value) noexcept {
+    return !value.empty() && value.size() <= 4096U && value.front() == '?' &&
+           std::ranges::all_of(value, [](unsigned char character) {
+               return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                      (character >= '0' && character <= '9') || character == '_' || character == '@' ||
+                      character == '$' || character == '?';
+           });
+}
+
+/// Creates the deterministic private procedure identity used by one MASM object for an unresolved code target.
+[[nodiscard]] inline std::string local_function_link_name(const core::Address& address,
+                                                            std::string_view database_name = {}) {
+    std::string result{"?__recode_local_function_"};
+    const auto append_identifier_fragment = [&result](std::string_view value) {
+        for (const unsigned char character : value) {
+            if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                (character >= '0' && character <= '9') || character == '_')
+                result.push_back(static_cast<char>(character));
+            else if (!result.ends_with('_'))
+                result.push_back('_');
+            if (result.size() >= 120U)
+                break;
+        }
+    };
+    append_identifier_fragment(database_name);
+    if (!database_name.empty())
+        result.push_back('_');
+    append_identifier_fragment(address.space.name());
+    if (!result.ends_with('_'))
+        result.push_back('_');
+    result += std::format("{:x}", address.offset);
+    result += "@@YAXXZ";
+    return result;
+}
+
+/// Creates a deterministic private data label for a copied mapped range.
+[[nodiscard]] inline std::string local_read_only_data_label(const core::Address& address) {
+    std::string label{"L_rdata_"};
+    for (const unsigned char character : address.space.name()) {
+        if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') || character == '_')
+            label.push_back(static_cast<char>(character));
+        else if (!label.ends_with('_'))
+            label.push_back('_');
+    }
+    label += '_' + std::format("{:x}", address.offset);
+    return label;
+}
+
+/// Union of compatible memory reads that require one bounded private data copy.
+struct MemoryReadRequirements final {
+    std::size_t width{};
+    bool indexed{};
+    bool address_only{};
+
+    void include(const MemoryReadRequirements& candidate) noexcept {
+        width = std::max(width, candidate.width);
+        indexed |= candidate.indexed;
+        address_only |= candidate.address_only;
+    }
+};
+
+/// Applies MASM service policy to one reference before runtime decides whether it can read/copy that address.
+/// Writable, executable, unresolved, scalar, control-flow and ambiguous operand references are not data copies.
+[[nodiscard]] inline std::optional<MemoryReadRequirements> classify_read_only_memory_read(
+    const Instruction& instruction, const core::Reference& reference, const core::MemoryRegion& region,
+    std::uint64_t image_base) {
+    if (!reference.target || reference.external || is_function_reference(reference.kind) ||
+        reference.kind == core::ReferenceKind::scalar || reference.kind == core::ReferenceKind::fallthrough ||
+        reference.location_kind == core::ReferenceLocationKind::stack ||
+        reference.location_kind == core::ReferenceLocationKind::register_location)
+        return std::nullopt;
+    const auto kind = core::effective_reference_kind(reference);
+    if (kind == core::ReferenceKind::write || kind == core::ReferenceKind::write_indirect ||
+        kind == core::ReferenceKind::read_write || kind == core::ReferenceKind::read_write_indirect)
+        return std::nullopt;
+    if (!region.initialized || !region.permissions.readable || region.permissions.writable)
+        return std::nullopt;
+    const auto operand = memory_operand(instruction.assembly, reference.target->offset, image_base);
+    if (!operand || (reference.operand_index && *reference.operand_index < 4U &&
+                     *reference.operand_index != operand->operand_index))
+        return std::nullopt;
+    const bool address_only = instruction.assembly.starts_with("LEA ");
+    if (address_only || region.permissions.executable || reference.target->offset == image_base ||
+        operand->width == 0U)
+        return std::nullopt;
+    return MemoryReadRequirements{operand->width, operand->indexed, address_only};
+}
+
 /// All bounded source facts needed to materialize one `.cpp` file's `.asm` companion.
 struct Input final {
     std::string implementation_relative_path;
@@ -189,6 +709,64 @@ struct Input final {
     std::vector<ReadOnlyData> read_only_data;
     std::size_t maximum_output_bytes{96U * 1024U * 1024U};
 };
+
+/// Captured address indexes passed from runtime so switch-table policy does not rebuild project-wide lookup state.
+using InstructionLocationIndex =
+    std::map<core::Address, std::vector<std::pair<std::size_t, std::size_t>>>;
+using ReferenceAddressIndex = std::map<core::Address, std::vector<core::Reference>>;
+
+/// One already-classified instruction reference whose project lookups are complete and ready for attachment.
+/// Runtime resolves target identities and linker names; the service owns instruction fanout and local-stub policy.
+struct InstructionReferenceBinding final {
+    core::Address source_address; ///< Captured instruction address that owns this reference.
+    ResolvedReference reference; ///< Linker-facing target and readable identity selected from bounded project facts.
+    std::string unresolved_function_name; ///< Original Listing/reference spelling used for a local fallback link name.
+    bool function_reference{}; ///< Whether a missing nonlocal target must receive a private RET stub.
+    bool local_branch{}; ///< Whether every instruction at the source address branches to this target locally.
+};
+
+/// Bounded outcome counters for attaching references to captured instruction rows.
+struct InstructionReferenceAttachment final {
+    std::size_t attached_reference_count{}; ///< Number of instruction rows that received a reference.
+    std::size_t local_function_stub_count{}; ///< Number of deduplicated local RET stubs appended to the input.
+    std::size_t local_branch_count{}; ///< Number of bindings resolved to local instruction labels.
+};
+
+/// A proven x64 image-relative switch dispatch candidate selected from one bounded file capture.
+struct SwitchTableDispatchCandidate final {
+    std::size_t function_index{};
+    core::Address load;
+    core::Address table;
+    std::set<core::Address> allowed;
+};
+
+/// Validated DWORD destinations and any selected-function instructions still needed for a dispatch table.
+struct SwitchTableSlotResolution final {
+    std::vector<core::Address> slots;
+    std::vector<core::Address> missing_function_instructions;
+};
+
+/// Consecutive captured Listing rows that form a safe candidate case tail.
+struct SwitchTableCaseTailCapture final {
+    std::vector<Instruction> instructions;
+    std::vector<core::Address> addresses;
+    bool ends_in_return{};
+};
+
+/// Explicit per-file admission limits shared by runtime capture and the deterministic MASM renderer.
+struct CaptureLimits final {
+    std::size_t functions{9'000U};
+    std::size_t instructions{25'000U};
+    std::size_t instruction_bytes{2U * 1024U * 1024U};
+    std::size_t references{8'192U};
+    std::size_t types{16'384U};
+    std::size_t read_only_data_bytes{16U * 1024U * 1024U};
+    std::size_t read_only_data_range_bytes{64U * 1024U};
+    std::size_t diagnostic_events{16U};
+    std::size_t diagnostic_bytes{512U};
+};
+
+inline constexpr CaptureLimits capture_limits{};
 
 /// Complete MASM text and compileability diagnostics for one source file.
 struct Output final {
@@ -202,6 +780,427 @@ struct Output final {
 /// Database-free deterministic renderer for MSVC MASM source companions.
 class MaterializationService final {
 public:
+    /// Selects switch dispatch candidates from captured instructions and runtime-provided address indexes.
+    /// The scan is proportional to the bounded file input and does not read project state.
+    [[nodiscard]] std::vector<SwitchTableDispatchCandidate>
+    detect_switch_table_dispatches(const Input& input, const InstructionLocationIndex& instruction_locations,
+                                   const ReferenceAddressIndex& references_by_address) const {
+        std::vector<SwitchTableDispatchCandidate> candidates;
+        for (std::size_t function_index{}; function_index < input.functions.size(); ++function_index) {
+            const auto& function = input.functions[function_index];
+            const auto next_instruction = [&](const Instruction& current) -> const Instruction* {
+                if (current.address.offset > std::numeric_limits<std::uint64_t>::max() - current.bytes.size())
+                    return nullptr;
+                const auto location = instruction_locations.find(
+                    core::Address{current.address.space, current.address.offset + current.bytes.size()});
+                if (location == instruction_locations.end())
+                    return nullptr;
+                const auto owner = std::ranges::find(location->second, function_index,
+                                                     &std::pair<std::size_t, std::size_t>::first);
+                return owner == location->second.end()
+                           ? nullptr
+                           : std::addressof(function.instructions[owner->second]);
+            };
+            std::set<std::string, std::less<>> image_base_registers;
+            for (const auto& load : function.instructions) {
+                if (input.preferred_image_base != 0U && load.assembly.starts_with("LEA ")) {
+                    if (const auto anchor = memory_operand(load.assembly, input.preferred_image_base, 0U);
+                        anchor && !anchor->indexed) {
+                        const auto first = load.assembly.find_first_not_of(" \t", 4U);
+                        const auto last = load.assembly.find_first_of(" \t,", first);
+                        if (first < last)
+                            image_base_registers.emplace(load.assembly.substr(first, last - first));
+                    }
+                }
+                if (!load.assembly.starts_with("MOV ") || !load.assembly.contains('['))
+                    continue;
+                const auto* add = next_instruction(load);
+                const auto* jump = add ? next_instruction(*add) : nullptr;
+                if (!jump)
+                    continue;
+                const auto base = resolve_switch_table_base(load, *add, *jump, input.preferred_image_base);
+                if (!base || !image_base_registers.contains(base->image_base_register))
+                    continue;
+                SwitchTableDispatchCandidate candidate{function_index, load.address, base->address, {}};
+                if (const auto dispatch = references_by_address.find(jump->address);
+                    dispatch != references_by_address.end())
+                    for (const auto& edge : dispatch->second)
+                        if (edge.target && (edge.kind == core::ReferenceKind::computed_jump ||
+                                            edge.kind == core::ReferenceKind::conditional_computed_jump))
+                            candidate.allowed.emplace(*edge.target);
+                const auto load_references = references_by_address.find(load.address);
+                const bool projected_table = load_references != references_by_address.end() &&
+                    std::ranges::any_of(load_references->second, [&](const auto& edge) {
+                        return edge.target == candidate.table && !is_function_reference(edge.kind);
+                    });
+                if (!candidate.allowed.empty() || projected_table)
+                    candidates.push_back(std::move(candidate));
+            }
+        }
+        return candidates;
+    }
+
+    /// Validates the RVA slots captured for one proven switch dispatch and identifies missing local case entries.
+    /// Bytes and function snapshots are supplied by runtime; this policy performs no project or memory reads.
+    [[nodiscard]] core::Result<std::optional<SwitchTableSlotResolution>> resolve_switch_table_slots(
+        const Input& input, std::span<const core::FunctionSnapshot> functions,
+        const SwitchTableDispatchCandidate& candidate, std::span<const std::uint8_t> bytes,
+        const InstructionLocationIndex& instruction_locations) const {
+        constexpr std::size_t maximum_switch_table_bytes{256U * sizeof(std::uint32_t)};
+        if (candidate.function_index >= input.functions.size() || candidate.function_index >= functions.size() ||
+            input.functions[candidate.function_index].entity_id !=
+                functions[candidate.function_index].key.entity.value() ||
+            bytes.size() > maximum_switch_table_bytes)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Switch-table resolution does not match a bounded selected MASM function"));
+
+        const auto& function = functions[candidate.function_index];
+        std::set<core::Address> seen;
+        SwitchTableSlotResolution resolution;
+        for (std::size_t offset{}; offset + sizeof(std::uint32_t) <= bytes.size();
+             offset += sizeof(std::uint32_t)) {
+            const auto rva = read_little_endian_dword(bytes.subspan(offset));
+            if (rva == 0U || rva > std::numeric_limits<std::uint64_t>::max() - input.preferred_image_base)
+                break;
+            const core::Address target{candidate.table.space, input.preferred_image_base + rva};
+            if (!candidate.allowed.empty() && !candidate.allowed.contains(target))
+                break;
+            // Without computed edges, accept only plausible nearby code addresses; runtime still requires exact
+            // labels and ownership checks before it recovers omitted Listing instructions.
+            if (candidate.allowed.empty() &&
+                (target.offset < function.key.entry.offset ||
+                 (target.offset > candidate.load.offset && target.offset - candidate.load.offset > 4096U)))
+                break;
+            seen.emplace(target);
+            resolution.slots.push_back(target);
+        }
+        if (resolution.slots.empty() || (!candidate.allowed.empty() && seen != candidate.allowed))
+            return std::optional<SwitchTableSlotResolution>{};
+
+        for (const auto& target : seen) {
+            const auto location = instruction_locations.find(target);
+            if (location == instruction_locations.end() ||
+                std::ranges::none_of(location->second, [&](const auto& item) {
+                    return item.first == candidate.function_index;
+                }))
+                resolution.missing_function_instructions.push_back(target);
+        }
+        return std::optional<SwitchTableSlotResolution>{std::move(resolution)};
+    }
+
+    /// Retains only exact contiguous, straight-line Listing rows for a bounded imported switch case tail.
+    /// Runtime queries the range; service policy decides which rows can be considered for recovery.
+    [[nodiscard]] core::Result<SwitchTableCaseTailCapture> capture_switch_table_case_tail(
+        std::span<const core::contracts::ListingQueryRecord> records, core::Address first) const {
+        constexpr std::size_t maximum_record_count{256U};
+        constexpr std::size_t maximum_instruction_bytes{15U};
+        if (records.size() > maximum_record_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Switch-table case-tail Listing page exceeds its 256-row budget"));
+
+        SwitchTableCaseTailCapture capture;
+        capture.instructions.reserve(records.size());
+        capture.addresses.reserve(records.size());
+        auto cursor = first.offset;
+        for (const auto& row : records) {
+            const auto& decoded = row.instruction;
+            if (decoded.key.address.space != first.space || decoded.key.address.offset != cursor ||
+                decoded.length == 0U || decoded.length > maximum_instruction_bytes ||
+                decoded.length != decoded.bytes.size() ||
+                (decoded.flow.kind != core::FlowKind::none && decoded.flow.kind != core::FlowKind::return_op) ||
+                decoded.assembly.empty())
+                break;
+            auto assembly = decoded.assembly;
+            if (!decoded.mnemonic.empty() && !assembly.starts_with(decoded.mnemonic))
+                assembly = decoded.mnemonic + ' ' + assembly;
+            capture.addresses.push_back(decoded.key.address);
+            capture.instructions.push_back(
+                {decoded.key.address, decoded.bytes.values(), std::move(assembly), {}, {}});
+            if (decoded.flow.kind == core::FlowKind::return_op || decoded.mnemonic == "RET") {
+                capture.ends_in_return = true;
+                break;
+            }
+            if (cursor > std::numeric_limits<std::uint64_t>::max() - decoded.length)
+                break;
+            cursor += decoded.length;
+        }
+        return capture;
+    }
+
+    /// Proves and coalesces relocations for one bounded private memory copy.
+    /// Runtime supplies captured bytes and indexed reference rows; this method owns field recognition,
+    /// clipping, conflicts, and overlap policy without reading project state.
+    [[nodiscard]] core::Result<MemoryCopyRelocationPlan> plan_memory_copy_relocations(
+        const ReadOnlyData& copy, core::Address capture_start, std::size_t halo_before,
+        std::span<const std::uint8_t> captured_bytes, std::span<const core::Reference> references,
+        std::span<const core::Address> switch_targets, std::uint64_t preferred_image_base,
+        const InstructionLocationIndex& instruction_locations) const {
+        constexpr std::size_t maximum_reference_count{8192U};
+        constexpr std::size_t maximum_capture_bytes{capture_limits.read_only_data_bytes + 14U};
+        if (copy.bytes.empty() || copy.bytes.size() > capture_limits.read_only_data_bytes ||
+            references.size() > maximum_reference_count || captured_bytes.size() > maximum_capture_bytes ||
+            halo_before > 7U || copy.source_address.space != capture_start.space ||
+            capture_start.offset > copy.source_address.offset ||
+            copy.source_address.offset - capture_start.offset != halo_before ||
+            halo_before > captured_bytes.size() || copy.bytes.size() > captured_bytes.size() - halo_before ||
+            !std::ranges::equal(copy.bytes, captured_bytes.subspan(halo_before, copy.bytes.size())))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "MASM relocation planning requires a bounded, byte-matched memory copy and reference page"));
+        if ((!copy.switch_table && !switch_targets.empty()) ||
+            (copy.switch_table && switch_targets.size() > copy.bytes.size() / sizeof(std::uint32_t)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "MASM switch-table targets do not fit their captured DWORD storage"));
+
+        std::map<std::size_t, MemoryRelocation> fields;
+        if (copy.switch_table)
+            for (std::size_t slot{}; slot < switch_targets.size(); ++slot) {
+                const auto& target = switch_targets[slot];
+                const auto kind = instruction_locations.contains(target) ? ReferenceKind::local_label
+                                                                           : ReferenceKind::external;
+                fields.emplace(slot * sizeof(std::uint32_t), MemoryRelocation{
+                    slot * sizeof(std::uint32_t), sizeof(std::uint32_t), MemoryRelocationEncoding::image_relative,
+                    {target, kind}});
+            }
+
+        MemoryCopyRelocationPlan plan;
+        for (const auto& edge : references) {
+            if (edge.source.space != capture_start.space || edge.source.offset < capture_start.offset ||
+                edge.source.offset - capture_start.offset >= captured_bytes.size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "MASM relocation reference falls outside its captured byte window"));
+            if (!edge.target || edge.source_reference || edge.target->space != copy.source_address.space ||
+                edge.kind == core::ReferenceKind::fallthrough || edge.kind == core::ReferenceKind::scalar ||
+                edge.location_kind == core::ReferenceLocationKind::stack ||
+                edge.location_kind == core::ReferenceLocationKind::register_location)
+                continue;
+
+            const auto source_offset = static_cast<std::size_t>(edge.source.offset - capture_start.offset);
+            const auto field_bytes = captured_bytes.subspan(source_offset);
+            const auto encoding = data_sections::match_reference_field_encoding(
+                field_bytes, edge.target->offset, preferred_image_base, 8U);
+            auto width = encoding ? encoding->width : std::uint8_t{};
+            auto format = encoding && encoding->encoding == data_sections::RelocationEncoding::image_relative
+                              ? MemoryRelocationEncoding::image_relative
+                              : MemoryRelocationEncoding::pointer;
+            if (!encoding && edge.location_kind == core::ReferenceLocationKind::offset_memory && edge.offset &&
+                *edge.offset > 0 && field_bytes.size() >= sizeof(std::uint32_t) &&
+                read_little_endian_dword(field_bytes) == static_cast<std::uint64_t>(*edge.offset)) {
+                width = sizeof(std::uint32_t);
+                format = MemoryRelocationEncoding::section_relative;
+            }
+            if (width == 0U || source_offset + width <= halo_before)
+                continue;
+
+            const auto start = std::max(source_offset, halo_before) - halo_before;
+            const auto copy_end = halo_before + copy.bytes.size();
+            const auto end = std::min(source_offset + width, copy_end) - halo_before;
+            ResolvedReference target{*edge.target, ReferenceKind::external};
+            if (source_offset >= halo_before && end - start == width) {
+                target.link_name = edge.target_entity ? edge.target_entity->value() : std::string{};
+                plan.target_addresses.push_back(*edge.target);
+                if (edge.target_entity)
+                    plan.target_entity_ids.push_back(edge.target_entity->value());
+                // Runtime resolves this evidence against the destination section before emission.
+                if (format == MemoryRelocationEncoding::section_relative)
+                    target.addend = static_cast<std::uint64_t>(*edge.offset);
+            } else {
+                target.kind = ReferenceKind::local_data;
+            }
+            const auto [selected, inserted] = fields.try_emplace(start, MemoryRelocation{
+                start, end - start, format, std::move(target)});
+            if (!inserted && (selected->second.target.target != *edge.target ||
+                              selected->second.width != end - start || selected->second.encoding != format)) {
+                selected->second.width = std::max(selected->second.width, end - start);
+                selected->second.target = {*edge.target, ReferenceKind::local_data};
+            }
+        }
+
+        plan.relocations.reserve(fields.size());
+        for (auto& [offset, field] : fields) {
+            if (!plan.relocations.empty()) {
+                auto& previous = plan.relocations.back();
+                if (offset < previous.offset + previous.width) {
+                    previous.width = std::max(previous.offset + previous.width, offset + field.width) - previous.offset;
+                    previous.target.kind = ReferenceKind::local_data;
+                    previous.target.link_name.clear();
+                    ++plan.overlapping_field_count;
+                    continue;
+                }
+            }
+            plan.relocations.push_back(std::move(field));
+        }
+        std::ranges::sort(plan.target_addresses);
+        plan.target_addresses.erase(std::unique(plan.target_addresses.begin(), plan.target_addresses.end()),
+                                    plan.target_addresses.end());
+        std::ranges::sort(plan.target_entity_ids);
+        plan.target_entity_ids.erase(std::unique(plan.target_entity_ids.begin(), plan.target_entity_ids.end()),
+                                     plan.target_entity_ids.end());
+        return plan;
+    }
+
+    /// Attaches the exact persisted ABI linker identities to the bounded function set for one file generation.
+    /// This keeps name lookup and missing/ambiguous metadata policy out of the RPC adapter and never scans C++ text.
+    [[nodiscard]] core::Result<void>
+    apply_function_linkages(Input& input,
+                            std::span<const core::SourceMaterializationFunctionLinkage> linkages) const {
+        constexpr std::size_t maximum_function_count{9'000U};
+        if (input.functions.size() > maximum_function_count || linkages.size() > maximum_function_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "MASM function linkage metadata exceeds the 9,000-record file budget"));
+
+        std::unordered_map<std::string_view, const core::SourceMaterializationFunctionLinkage*> by_function;
+        by_function.reserve(linkages.size());
+        for (const auto& linkage : linkages) {
+            if (linkage.function_id.empty() || linkage.function_id.size() > 512U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "MASM function linkage metadata contains an invalid function identity"));
+            if (!by_function.emplace(linkage.function_id, std::addressof(linkage)).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "MASM function linkage metadata contains a duplicate function identity: " +
+                        linkage.function_id));
+        }
+
+        std::unordered_set<std::string_view> seen_functions;
+        seen_functions.reserve(input.functions.size());
+        for (auto& function : input.functions) {
+            if (function.entity_id.empty() || function.entity_id.size() > 512U ||
+                !seen_functions.emplace(function.entity_id).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "MASM input contains an invalid or duplicate function identity"));
+            const auto found = by_function.find(function.entity_id);
+            if (found == by_function.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "The published source generation has no linker metadata for function " + function.entity_id +
+                        "; regenerate its C++ source before MASM."));
+            const auto& linkage = *found->second;
+            if (linkage.link_name.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "Unable to resolve the generated ABI linker identity for " + function.entity_id + ": " +
+                        linkage.diagnostic));
+            function.msvc_link_name = linkage.link_name;
+        }
+        return {};
+    }
+
+    /// Converts one runtime-captured Listing row into the corresponding bounded MASM input instruction.
+    /// The query provider owns paging; conversion and source-address indexing stay with materialization policy.
+    [[nodiscard]] core::Result<void> append_listing_instruction(
+        Input& input, std::span<const core::FunctionSnapshot> selected_functions, std::size_t function_index,
+        const core::contracts::ListingQueryRecord& record, InstructionLocationIndex& instruction_locations,
+        std::vector<core::Address>& reference_addresses) const {
+        if (function_index >= selected_functions.size() || function_index >= input.functions.size() ||
+            input.functions[function_index].entity_id != selected_functions[function_index].key.entity.value())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "MASM Listing row no longer matches its selected function identity"));
+
+        const auto& function = selected_functions[function_index];
+        const auto& instruction = record.instruction;
+        Instruction converted;
+        converted.address = instruction.key.address;
+        converted.bytes = instruction.bytes.values();
+        converted.assembly = instruction.assembly;
+        // Native providers can store the mnemonic separately and put only operands in assembly. GZF rows may
+        // already include it; prefix only when the first token is different.
+        if (!instruction.mnemonic.empty()) {
+            const auto text = std::string_view{instruction.assembly};
+            const auto first = text.substr(0U, text.find_first_of(" \t"));
+            if (!std::ranges::equal(first, instruction.mnemonic, [](unsigned char left, unsigned char right) {
+                    return std::toupper(left) == std::toupper(right);
+                })) {
+                converted.assembly = instruction.mnemonic;
+                if (!text.empty())
+                    converted.assembly += ' ' + instruction.assembly;
+            }
+        }
+        if (instruction.flow.target && function.body.contains(*instruction.flow.target))
+            converted.branch_target = instruction.flow.target;
+
+        const auto converted_index = input.functions[function_index].instructions.size();
+        instruction_locations[instruction.key.address].emplace_back(function_index, converted_index);
+        reference_addresses.push_back(instruction.key.address);
+        input.functions[function_index].instructions.push_back(std::move(converted));
+        return {};
+    }
+
+    /// Attaches pre-resolved references to every captured instruction at its source address.
+    /// This keeps source-to-instruction fanout, local branch labels, missing-function stubs, and post-capture
+    /// instruction ordering in the materialization service while runtime retains indexed entity resolution.
+    /// @param input Mutable bounded MASM input whose function and instruction indices match the runtime capture.
+    /// @param instruction_locations Capture-built address index mapping each instruction to its owning function row.
+    /// @param bindings Ordered project-resolved references; callers keep source order stable for deterministic output.
+    /// @param sort_instruction_addresses Whether supplemental switch-case instructions require final address sorting.
+    /// @return Attachment and local-stub counts, or a diagnostic for invalid capture indices or budget overflow.
+    [[nodiscard]] core::Result<InstructionReferenceAttachment> attach_instruction_references(
+        Input& input, const InstructionLocationIndex& instruction_locations,
+        std::span<const InstructionReferenceBinding> bindings, bool sort_instruction_addresses) const {
+        constexpr auto maximum_reference_bindings = capture_limits.references + capture_limits.instructions;
+        if (input.functions.size() > capture_limits.functions || bindings.size() > maximum_reference_bindings)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "MASM instruction reference attachment exceeds the per-file capture budget"));
+
+        InstructionReferenceAttachment result;
+        std::map<core::Address, Function> local_function_stubs;
+        for (const auto& binding : bindings) {
+            auto reference = binding.reference;
+            if (binding.local_branch) {
+                reference.kind = ReferenceKind::local_label;
+                ++result.local_branch_count;
+            } else if (binding.function_reference && reference.link_name.empty()) {
+                // A target outside this materialized file still needs a defined local symbol for object linking;
+                // the stub stays private and makes no claim about the target's runtime behavior.
+                const auto [stub, inserted] = local_function_stubs.try_emplace(reference.target);
+                if (inserted) {
+                    stub->second.entity_id = "masm.local.function." + reference.target.space.name() + ":" +
+                                             std::format("{:x}", reference.target.offset);
+                    stub->second.display_name = binding.unresolved_function_name;
+                    stub->second.msvc_link_name = local_function_link_name(reference.target,
+                                                                           binding.unresolved_function_name);
+                    stub->second.public_definition = false;
+                    stub->second.instructions.push_back(
+                        {reference.target, {0xC3U}, "RET", std::nullopt, {}});
+                }
+                reference.link_name = stub->second.msvc_link_name;
+            }
+
+            const auto locations = instruction_locations.find(binding.source_address);
+            if (locations == instruction_locations.end())
+                continue;
+            for (const auto& [function_index, instruction_index] : locations->second) {
+                if (function_index >= input.functions.size() ||
+                    instruction_index >= input.functions[function_index].instructions.size() ||
+                    input.functions[function_index].instructions[instruction_index].address != binding.source_address)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "MASM instruction reference index no longer matches its captured input"));
+                input.functions[function_index].instructions[instruction_index].references.push_back(reference);
+                ++result.attached_reference_count;
+            }
+        }
+
+        result.local_function_stub_count = local_function_stubs.size();
+        for (auto& [address, stub] : local_function_stubs) {
+            static_cast<void>(address);
+            input.functions.push_back(std::move(stub));
+        }
+        if (sort_instruction_addresses)
+            for (auto& function : input.functions)
+                std::ranges::sort(function.instructions, {}, &Instruction::address);
+        return result;
+    }
+
     /// Renders one bounded MASM implementation file without performing queries or file I/O.
     [[nodiscard]] core::Result<Output> materialize(const Input& input) const {
         if (input.implementation_relative_path.empty() ||

@@ -1,4 +1,4 @@
-// Module purpose: Produces supported MSVC x64 decorated names from generated C++ spellings and canonical type facts.
+// Module purpose: Produces supported MSVC x64 decorated names from emitted identifiers and typed ABI facts.
 export module recode.source_materialization.msvc_name_mangler;
 
 import std;
@@ -8,12 +8,34 @@ import recode.core.function_signature;
 
 export namespace recode::source_materialization::masm {
 
+/// Typed facts from the emitted global declarator; this value avoids reparsing generated C++ text.
+struct MsvcGlobalDeclarator final {
+    /// Emitted base spelling for a renderer-selected fallback; empty selects the canonical type graph.
+    std::string_view base_type_spelling;
+    /// Emitted array extents, outermost first.
+    std::span<const std::uint64_t> array_extents;
+    /// Whether the first array element is const-qualified.
+    bool base_const{};
+    /// Pointer indirections around the base element type, captured from the same type graph as the C++ output.
+    std::size_t pointer_depth{};
+};
+
 /// Pure MSVC x64 C++ name mangler for ordinary external function and data definitions.
 class MsvcNameMangler final {
+private:
+    struct EmittedGlobalType final {
+        std::string base_name;
+        std::size_t pointer_depth{};
+        std::vector<std::uint64_t> array_extents;
+        bool base_const{};
+        bool top_level_const{};
+        char aggregate_tag{'U'};
+    };
+
 public:
     /// Decorates one ordinary function using the free-function form emitted by C++ materialization.
     /// @param qualified_name Exact emitted function spelling, optionally namespace-qualified with `::`.
-    /// @param signature Recovered return and parameter types; must be non-null and non-variadic.
+    /// @param signature Recovered return and parameter types; must be non-null.
     /// @param types Type descriptors used to resolve canonical identities; transient spellings are also supported.
     /// @return The x64 MSVC linker name, or an unsupported diagnostic for an unrepresentable signature.
     /// The source renderer spells recovered `thiscall` receivers as explicit parameters inside namespaces.
@@ -25,9 +47,6 @@ public:
             return unsupported("Function name is empty or not a canonical qualified C++ identifier");
         if (signature == nullptr)
             return unsupported("An exact function signature is required to produce an MSVC linker identity");
-        if (signature->variadic)
-            return unsupported("Variadic function name decoration is not supported by the current MSVC profile");
-
         TypeEncodingContext context;
         std::string result{"?"};
         result += parts.back();
@@ -44,45 +63,90 @@ public:
             return unsupported("The function return type has no supported MSVC x64 type encoding");
         result += *return_code;
 
-        if (signature->parameters.empty()) {
+        if (signature->parameters.empty() && !signature->variadic) {
             result += "XZ";
             return result;
         }
         for (const auto& parameter : signature->parameters) {
             const auto parameter_code = type_code(parameter.type.value(), types, true, context, nullptr, true);
-            if (!parameter_code)
-                return unsupported("A function parameter has no supported MSVC x64 type encoding: " +
-                                   parameter.name);
+            if (!parameter_code) {
+                std::string diagnostic = "A function parameter has no supported MSVC x64 type encoding: `" +
+                                         parameter.name + "` (type id `" + parameter.type.value() + "`";
+                if (const auto* descriptor = find_type(parameter.type.value(), types); descriptor != nullptr) {
+                    const auto append_bounded = [&](std::string_view label, std::string_view value) {
+                        if (value.empty())
+                            return;
+                        constexpr std::size_t maximum_diagnostic_field_bytes{128U};
+                        diagnostic += ", ";
+                        diagnostic += label;
+                        diagnostic += " `";
+                        diagnostic.append(value.substr(0U, maximum_diagnostic_field_bytes));
+                        if (value.size() > maximum_diagnostic_field_bytes)
+                            diagnostic += "...";
+                        diagnostic += "`";
+                    };
+                    diagnostic += ", kind " + std::to_string(static_cast<unsigned>(descriptor->kind));
+                    diagnostic += ", size " + std::to_string(descriptor->size);
+                    diagnostic += descriptor->signed_value ? ", signed" : ", unsigned";
+                    append_bounded("name", descriptor->name);
+                    append_bounded("source name", descriptor->source_name);
+                } else {
+                    diagnostic += ", descriptor missing";
+                }
+                diagnostic += ")";
+                return unsupported(std::move(diagnostic));
+            }
             result += *parameter_code;
         }
-        result += "@Z";
+        // MSVC terminates a variadic parameter sequence with Z, then emits the usual outer Z.
+        // For example, `void f(char const*, ...)` is `?f@@YAXPEBDZZ`.
+        if (signature->variadic)
+            result.push_back('Z');
+        else
+            result.push_back('@');
+        result.push_back('Z');
         return result;
     }
 
-    /// Decorates one ordinary externally linked global definition, preferring its emitted declaration spelling.
-    /// @param qualified_name Exact emitted global spelling, optionally namespace-qualified with `::`.
-    /// @param type_id Canonical global type identity; its aggregate tag remains authoritative.
-    /// @param types Available descriptors used to resolve the canonical identity.
-    /// @param cpp_declaration Optional exact emitted definition used to recover spelling and declarator qualifiers.
-    /// @return The x64 MSVC linker name, or an unsupported diagnostic for an unrepresentable global type.
+    /// Decorates one global from the canonical type graph when no emitted fallback declarator is needed.
+    [[nodiscard]] core::Result<std::string> global(std::string_view qualified_name, std::string_view type_id,
+                                                   std::span<const core::DataTypeDescriptor> types) const {
+        return global_with_declarator(qualified_name, type_id, types, std::nullopt);
+    }
+
+    /// Decorates one global from the typed declarator facts captured by the source emitter.
     [[nodiscard]] core::Result<std::string> global(std::string_view qualified_name, std::string_view type_id,
                                                    std::span<const core::DataTypeDescriptor> types,
-                                                   std::string_view cpp_declaration = {}) const {
+                                                   const MsvcGlobalDeclarator& declarator) const {
+        std::optional<EmittedGlobalType> emitted_type;
+        if (!declarator.base_type_spelling.empty()) {
+            emitted_type.emplace();
+            emitted_type->base_name = declarator.base_type_spelling;
+            emitted_type->array_extents.assign(declarator.array_extents.begin(), declarator.array_extents.end());
+            emitted_type->base_const = declarator.base_const;
+            emitted_type->top_level_const = declarator.base_const;
+            emitted_type->pointer_depth = declarator.pointer_depth;
+            emitted_type->aggregate_tag = aggregate_type_tag(type_id, types).value_or('U');
+        }
+        return global_with_declarator(qualified_name, type_id, types, std::move(emitted_type));
+    }
+
+private:
+    [[nodiscard]] core::Result<std::string> global_with_declarator(
+        std::string_view qualified_name, std::string_view type_id,
+        std::span<const core::DataTypeDescriptor> types,
+        std::optional<EmittedGlobalType> emitted_declarator) const {
         const auto parts = split_qualified_name(qualified_name);
         if (parts.empty())
             return unsupported("Global name is empty or not a canonical qualified C++ identifier");
-
         TypeEncodingContext context;
         for (auto component = parts.rbegin(); component != parts.rend(); ++component)
             context.name_back_references.emplace_back(*component);
-        auto parsed_declaration = cpp_declaration.empty()
-                                      ? std::optional<SourceGlobalType>{}
-                                      : source_global_type(parts.back(), cpp_declaration);
         const auto canonical_aggregate_tag = aggregate_type_tag(type_id, types);
-        if (parsed_declaration && canonical_aggregate_tag)
-            parsed_declaration->aggregate_tag = *canonical_aggregate_tag;
-        const auto declaration_base_code = parsed_declaration
-                                               ? transient_type_code(parsed_declaration->base_name, false)
+        if (emitted_declarator && canonical_aggregate_tag)
+            emitted_declarator->aggregate_tag = *canonical_aggregate_tag;
+        const auto declaration_base_code = emitted_declarator
+                                               ? transient_type_code(emitted_declarator->base_name, false)
                                                : std::optional<std::string>{};
         const bool declaration_has_intrinsic_type = declaration_base_code &&
                                                     declaration_base_code->front() != 'U' &&
@@ -91,21 +155,21 @@ public:
         std::optional<std::string> code;
         bool pointer_object = is_pointer_object(type_id, types);
         bool top_level_const{};
-        if (parsed_declaration && (declaration_has_intrinsic_type || canonical_aggregate_tag)) {
-            code = source_global_type_code(*parsed_declaration, std::addressof(context));
-            pointer_object = parsed_declaration->array_extents.empty() &&
-                             parsed_declaration->pointer_depth != 0U;
-            top_level_const = parsed_declaration->top_level_const ||
-                              (!parsed_declaration->array_extents.empty() && parsed_declaration->base_const);
+        if (emitted_declarator && (declaration_has_intrinsic_type || canonical_aggregate_tag)) {
+            code = emitted_global_declarator_type_code(*emitted_declarator, std::addressof(context));
+            pointer_object = emitted_declarator->array_extents.empty() &&
+                             emitted_declarator->pointer_depth != 0U;
+            top_level_const = emitted_declarator->top_level_const ||
+                              (!emitted_declarator->array_extents.empty() && emitted_declarator->base_const);
         }
         if (!code)
             code = global_type_code(type_id, types, context);
-        if (!code && parsed_declaration) {
-            code = source_global_type_code(*parsed_declaration, std::addressof(context));
-            pointer_object = parsed_declaration->array_extents.empty() &&
-                             parsed_declaration->pointer_depth != 0U;
-            top_level_const = parsed_declaration->top_level_const ||
-                              (!parsed_declaration->array_extents.empty() && parsed_declaration->base_const);
+        if (!code && emitted_declarator) {
+            code = emitted_global_declarator_type_code(*emitted_declarator, std::addressof(context));
+            pointer_object = emitted_declarator->array_extents.empty() &&
+                             emitted_declarator->pointer_depth != 0U;
+            top_level_const = emitted_declarator->top_level_const ||
+                              (!emitted_declarator->array_extents.empty() && emitted_declarator->base_const);
         }
         if (!code)
             return unsupported("The global type has no supported MSVC x64 type encoding");
@@ -125,7 +189,6 @@ public:
         return result;
     }
 
-private:
     /// Retains one complete parameter type so later parameters can reuse its ABI spelling.
     struct TypeBackReference final {
         /// Full encoded type spelling used as a fallback match when aliases share an ABI type.
@@ -140,15 +203,6 @@ private:
         std::vector<TypeBackReference> back_references;
         /// Ordered identifier fragments used by aggregate and scope-name compression.
         std::vector<std::string> name_back_references;
-    };
-
-    struct SourceGlobalType final {
-        std::string base_name;
-        std::size_t pointer_depth{};
-        std::vector<std::uint64_t> array_extents;
-        bool base_const{};
-        bool top_level_const{};
-        char aggregate_tag{'U'};
     };
 
     [[nodiscard]] static core::Result<std::string> unsupported(std::string message) {
@@ -506,6 +560,17 @@ private:
                 return record_type_back_reference(std::move(*code), context, save_type_back_reference, type_id);
             }
             case core::DataTypeKind::unknown:
+                if (type->name == "wchar_t" || type->name == "wchar" || type->name == "wchar_t_" ||
+                    type->source_name == "wchar_t" || type->source_name == "wchar_t_" ||
+                    type->source_name == "wchar")
+                    return record_type_back_reference("_W", context, save_type_back_reference, type_id);
+                if (type->size == 0U) {
+                    const auto spelling = !type->source_name.empty() ? std::string_view{type->source_name}
+                                                                       : std::string_view{type->name};
+                    if (const auto alias = transient_type_code(spelling, parameter_position,
+                                                               std::addressof(context)))
+                        return record_type_back_reference(*alias, context, save_type_back_reference, type_id);
+                }
                 if (type->size == 1U) return type->signed_value ? "C" : "E";
                 if (type->size == 2U) return type->signed_value ? "F" : "G";
                 if (type->size == 4U) return type->signed_value ? "H" : "I";
@@ -575,132 +640,12 @@ private:
         return std::nullopt;
     }
 
-    [[nodiscard]] static std::optional<SourceGlobalType> source_global_type(
-        std::string_view variable_name, std::string_view declaration) {
-        if (!valid_identifier(variable_name))
-            return std::nullopt;
-        // Managed definitions may include trailing type annotations containing the same identifier as the
-        // variable. Stop at the declaration terminator as well as at the start of an initializer.
-        const auto terminator = declaration.find_first_of("={;");
-        const auto declarator_end = terminator == std::string_view::npos ? declaration.size() : terminator;
-        std::size_t name_position{};
-        std::optional<std::size_t> declarator_position;
-        while ((name_position = declaration.find(variable_name, name_position)) != std::string_view::npos &&
-               name_position < declarator_end) {
-            const auto before_ok = name_position == 0U ||
-                !((declaration[name_position - 1U] >= 'a' && declaration[name_position - 1U] <= 'z') ||
-                  (declaration[name_position - 1U] >= 'A' && declaration[name_position - 1U] <= 'Z') ||
-                  (declaration[name_position - 1U] >= '0' && declaration[name_position - 1U] <= '9') ||
-                  declaration[name_position - 1U] == '_');
-            const auto end = name_position + variable_name.size();
-            const auto after_ok = end == declaration.size() ||
-                !((declaration[end] >= 'a' && declaration[end] <= 'z') ||
-                  (declaration[end] >= 'A' && declaration[end] <= 'Z') ||
-                  (declaration[end] >= '0' && declaration[end] <= '9') || declaration[end] == '_');
-            if (before_ok && after_ok) {
-                declarator_position = name_position;
-            }
-            name_position += variable_name.size();
-        }
-        if (!declarator_position)
-            return std::nullopt;
-        name_position = *declarator_position;
-
-        auto before = trim(declaration.substr(0U, name_position));
-        const auto last_line = before.find_last_of("\n;");
-        if (last_line != std::string_view::npos)
-            before = trim(before.substr(last_line + 1U));
-        while (before.starts_with("static ") || before.starts_with("extern ") ||
-               before.starts_with("inline ") || before.starts_with("constexpr ") ||
-               before.starts_with("constinit ")) {
-            const auto separator = before.find(' ');
-            before = trim(before.substr(separator + 1U));
-        }
-
-        SourceGlobalType parsed;
-        auto declaration_tail = declaration.substr(name_position + variable_name.size());
-        declaration_tail = trim(declaration_tail);
-        while (declaration_tail.starts_with("[")) {
-            const auto close = declaration_tail.find(']');
-            if (close == std::string_view::npos)
-                return std::nullopt;
-            const auto extent_text = trim(declaration_tail.substr(1U, close - 1U));
-            std::uint64_t extent{1U};
-            if (!extent_text.empty()) {
-                const auto [end, error] = std::from_chars(extent_text.data(), extent_text.data() + extent_text.size(), extent);
-                if (error != std::errc{} || end != extent_text.data() + extent_text.size() || extent == 0U)
-                    return std::nullopt;
-            }
-            parsed.array_extents.push_back(extent);
-            declaration_tail = trim(declaration_tail.substr(close + 1U));
-        }
-
-        std::string cleaned;
-        cleaned.reserve(before.size());
-        std::size_t cursor{};
-        while (cursor < before.size()) {
-            const auto character = before[cursor];
-            if (character == '*') {
-                ++parsed.pointer_depth;
-                cleaned.push_back(' ');
-                ++cursor;
-                continue;
-            }
-            if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_') {
-                const auto begin = cursor++;
-                while (cursor < before.size() &&
-                       ((before[cursor] >= 'a' && before[cursor] <= 'z') ||
-                        (before[cursor] >= 'A' && before[cursor] <= 'Z') ||
-                        (before[cursor] >= '0' && before[cursor] <= '9') || before[cursor] == '_'))
-                    ++cursor;
-                const auto token = before.substr(begin, cursor - begin);
-                if (token == "const") {
-                    parsed.base_const = true;
-                    parsed.top_level_const = parsed.pointer_depth != 0U;
-                } else if (token == "volatile" || token == "static" || token == "extern" ||
-                           token == "inline" || token == "constexpr" || token == "constinit") {
-                    // These declaration modifiers do not contribute an ABI type component.
-                } else if ((token == "struct" || token == "class") && parsed.aggregate_tag != 'W') {
-                    parsed.aggregate_tag = 'U';
-                } else if (token == "union") {
-                    parsed.aggregate_tag = 'T';
-                } else if (token == "enum") {
-                    parsed.aggregate_tag = 'W';
-                } else {
-                    if (!cleaned.empty() && cleaned.back() != ' ' && !cleaned.ends_with("::"))
-                        cleaned.push_back(' ');
-                    cleaned.append(token);
-                }
-                continue;
-            }
-            if (character == ':' && cursor + 1U < before.size() && before[cursor + 1U] == ':') {
-                cleaned += "::";
-                cursor += 2U;
-                continue;
-            }
-            if (character == ' ' || character == '\t') {
-                if (!cleaned.empty() && cleaned.back() != ' ')
-                    cleaned.push_back(' ');
-                ++cursor;
-                continue;
-            }
-            // Attributes and reference declarators are intentionally not guessed.
-            if (character != '&')
-                return std::nullopt;
-            ++cursor;
-        }
-        parsed.base_name = std::string{trim(cleaned)};
-        if (parsed.base_name.empty())
-            return std::nullopt;
-        return parsed;
-    }
-
-    /// Encodes the exact emitted global declaration while retaining canonical aggregate-kind metadata.
-    /// @param type Parsed declarator spelling, qualifiers, pointer depth, and array extents.
+    /// Encodes typed emitted global declarator facts while retaining canonical aggregate-kind metadata.
+    /// @param type Emitted base spelling, qualifiers, pointer depth, and array extents.
     /// @param context Global-name substitutions shared with the selected C++ object identity.
     /// @return The global's base and declarator type encoding, or no value for unsupported syntax.
-    [[nodiscard]] static std::optional<std::string> source_global_type_code(
-        const SourceGlobalType& type, TypeEncodingContext* context = nullptr) {
+    [[nodiscard]] static std::optional<std::string> emitted_global_declarator_type_code(
+        const EmittedGlobalType& type, TypeEncodingContext* context = nullptr) {
         auto base_code = transient_type_code(type.base_name, false);
         const bool transient_is_aggregate = base_code &&
                                             (base_code->starts_with('U') || base_code->starts_with('T') ||
@@ -719,23 +664,16 @@ private:
             std::string code{type.base_const ? "QB" : "PA"};
             if (type.array_extents.size() > 1U) {
                 // C++ arrays decay one dimension at a time in the MSVC global-data type encoding.
-                const auto inner_extent = type.array_extents[1U];
-                code += "Y0";
-                if (inner_extent <= 10U) {
-                    code += static_cast<char>('0' + inner_extent - 1U);
-                } else {
-                    // MSVC encodes larger extents as hexadecimal nibbles A-P, then terminates the number.
-                    std::array<char, 16U> digits{};
-                    const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), inner_extent, 16);
-                    if (error != std::errc{})
+                const auto inner_rank = type.array_extents.size() - 2U;
+                if (inner_rank > 6U)
+                    return std::nullopt;
+                code.push_back('Y');
+                code.push_back(static_cast<char>('0' + inner_rank));
+                for (std::size_t dimension = 1U; dimension < type.array_extents.size(); ++dimension) {
+                    const auto encoded_extent = array_dimension_code(type.array_extents[dimension]);
+                    if (!encoded_extent)
                         return std::nullopt;
-                    for (auto digit = digits.data(); digit != end; ++digit) {
-                        const auto nibble = (*digit >= '0' && *digit <= '9')
-                            ? static_cast<unsigned char>(*digit - '0')
-                            : static_cast<unsigned char>(*digit - 'a' + 10);
-                        code.push_back(static_cast<char>('A' + nibble));
-                    }
-                    code.push_back('@');
+                    code += *encoded_extent;
                 }
             }
             for (std::size_t pointer{}; pointer < type.pointer_depth; ++pointer)
@@ -837,21 +775,24 @@ private:
         } else if (identity == "char") {
             base_code = "D";
         } else if (identity == "signed char" || identity == "int1" || identity == "int8_t" ||
-                   identity == "std::int8_t") {
+                   identity == "int1_" || identity == "std::int8_t") {
             base_code = "C";
         } else if (identity == "unsigned char" || identity == "uint1" || identity == "undefined1" ||
-                   identity == "byte" || identity == "uint8_t" || identity == "std::uint8_t") {
+                   identity == "uint1_" || identity == "byte" || identity == "uint8_t" ||
+                   identity == "std::uint8_t") {
             base_code = "E";
-        } else if (identity == "short" || identity == "int2" || identity == "int16_t" ||
+        } else if (identity == "short" || identity == "int2" || identity == "int2_" || identity == "int16_t" ||
                    identity == "std::int16_t") {
             base_code = "F";
-        } else if (identity == "unsigned short" || identity == "uint2" || identity == "undefined2" ||
+        } else if (identity == "unsigned short" || identity == "uint2" || identity == "uint2_" ||
+                   identity == "undefined2" ||
                    identity == "uint16_t" || identity == "std::uint16_t") {
             base_code = "G";
-        } else if (identity == "int" || identity == "int4" || identity == "int32_t" ||
+        } else if (identity == "int" || identity == "int4" || identity == "int4_" || identity == "int32_t" ||
                    identity == "std::int32_t") {
             base_code = "H";
-        } else if (identity == "unsigned int" || identity == "uint4" || identity == "uint32_t" ||
+        } else if (identity == "unsigned int" || identity == "uint4" || identity == "uint4_" ||
+                   identity == "uint32_t" ||
                    identity == "std::uint32_t" || identity == "undefined4") {
             base_code = "I";
         } else if (identity == "long") {
@@ -860,12 +801,15 @@ private:
             base_code = "K";
         } else if (identity == "long long" || identity == "int8" || identity == "int64_t" ||
                    identity == "std::int64_t" ||
-                   identity == "long64" || identity == "undefined8s") {
+                   identity == "int8_" || identity == "long64" || identity == "undefined8s") {
             base_code = "_J";
         } else if (identity == "unsigned long long" || identity == "uint8" || identity == "uint64_t" ||
                    identity == "std::uint64_t" ||
-                   identity == "ulong64" || identity == "undefined8") {
+                   identity == "uint8_" || identity == "ulong64" || identity == "undefined8") {
             base_code = "_K";
+        } else if (identity == "type.pdb.primitive.void_pointer") {
+            base_code = "X";
+            pointer_depth = 1U;
         } else if (identity == "float" || identity == "float4") {
             base_code = "M";
         } else if (identity == "double" || identity == "float8") {

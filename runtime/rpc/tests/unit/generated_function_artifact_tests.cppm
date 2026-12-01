@@ -9,6 +9,7 @@ export module recode.runtime.rpc.tests.generated_function_artifact;
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.tests.scoped_rpc_project;
 import recode.runtime.decompilation_index.snapshot;
+import recode.runtime.source_materialization.providers;
 import recode.services.source_materialization;
 import recode.runtime.rpc.service.backend_source_rpc;
 import recode.runtime.rpc.service.source.project_metadata;
@@ -24,6 +25,94 @@ namespace debugger_model = recode::core::debugger;
 namespace http = recode::runtime::rpc::http;
 namespace rpc_service = recode::runtime::rpc::service;
 
+/// Rejects cached generated C++ when its persisted typed prototype no longer matches the current project snapshot.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DurableSourceCacheRequiresMatchingTypedSignature) {
+    core::FunctionSignature persisted_signature;
+    persisted_signature.return_type = core::DataTypeId{"type.uint32"};
+    persisted_signature.comment = "Original function comment";
+    core::FunctionParameter parameter;
+    parameter.id = "parameter-0";
+    parameter.name = "value";
+    parameter.type = core::DataTypeId{"type.uint32"};
+    parameter.comment = "Original parameter comment";
+    persisted_signature.parameters.push_back(std::move(parameter));
+
+    source::GeneratedFunctionArtifact artifact;
+    artifact.signature = persisted_signature;
+    const auto presentation = artifact.to_json();
+
+    EXPECT_TRUE(source::GeneratedFunctionArtifact::source_signature_matches(presentation, persisted_signature));
+
+    auto different_origin = persisted_signature;
+    different_origin.source = "archive";
+    EXPECT_TRUE(source::GeneratedFunctionArtifact::source_signature_matches(presentation, different_origin));
+
+    auto changed_comment = persisted_signature;
+    changed_comment.comment = "Updated function comment";
+    EXPECT_FALSE(source::GeneratedFunctionArtifact::source_signature_matches(presentation, changed_comment));
+
+    auto changed_parameter_comment = persisted_signature;
+    changed_parameter_comment.parameters.front().comment = "Updated parameter comment";
+    EXPECT_FALSE(source::GeneratedFunctionArtifact::source_signature_matches(presentation,
+                                                                               changed_parameter_comment));
+
+    EXPECT_TRUE(source::GeneratedFunctionArtifact::source_signature_matches(presentation, std::nullopt));
+}
+
+/// Resolves an imported GZF pointer spelling to its canonical pointee for function-header source mapping.
+TEST(RuntimeRpcSourceMapTypeClosure, ResolvesImportedPointerSpellingToCanonicalType) {
+    ScopedRpcProject project;
+    core::DataTypeDescriptor ped;
+    ped.id = "type.engine.ped";
+    ped.name = "Ped";
+    ped.namespace_name = "engine";
+    ped.kind = core::DataTypeKind::structure;
+    ASSERT_TRUE(project.facade()->upsert_data_type(std::move(ped)));
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.this_call = true;
+    signature.parameters = {core::FunctionParameter{.name = "this",
+                                                    .type = core::DataTypeId{"engine::Ped_*"},
+                                                    .ordinal = 0U,
+                                                    .id = "FUN_140002080.parameter.0"}};
+    const auto types = recode::runtime::source_materialization::source_map_signature_type_closure(
+        project.facade()->query(), signature, 16U);
+    ASSERT_TRUE(types.has_value()) << types.error().message;
+
+    const auto pointer = std::ranges::find(*types, "engine::Ped_*", &core::DataTypeDescriptor::id);
+    ASSERT_NE(pointer, types->end());
+    EXPECT_EQ(pointer->kind, core::DataTypeKind::pointer);
+    EXPECT_EQ(pointer->element_type, "type.engine.ped");
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"FUN_140002080"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x140002080U}};
+    function.name = "damage";
+    function.namespace_name = "engine::Ped";
+    const auto source_type_name = [](const core::DataTypeDescriptor& type) {
+        return type.id == "type.engine.ped" ? std::string{"Ped_"} : type.name;
+    };
+    const core::SourceMaterializationSourceMapContext map_context{
+        .file_id = "functions.engine.Ped.damage.header",
+        .relative_path = "functions/engine/Ped/FUN_140002080.h",
+        .file_generation = 1U,
+        .source_type_name = source_type_name,
+    };
+    constexpr std::string_view header = "void_t __thiscall engine::Ped::damage(engine::Ped_* this_);\n";
+    const auto entries = recode::services::source_materialization::SourceMapBuilder::map_function_declaration(
+        header, function, signature, *types, map_context);
+    ASSERT_TRUE(entries.has_value()) << entries.error().message;
+    const auto receiver_type = std::ranges::find_if(*entries, [](const auto& entry) {
+        return entry.entity_kind == core::SourceMaterializationEntityKind::data_type &&
+               entry.related_entity_id == "FUN_140002080.parameter.0" && entry.edit_target == "type";
+    });
+    ASSERT_NE(receiver_type, entries->end());
+    EXPECT_EQ(receiver_type->entity_id, "engine::Ped_*");
+    EXPECT_EQ(receiver_type->referenced_type_id, "engine::Ped_*");
+    EXPECT_EQ(receiver_type->related_entity_id, "FUN_140002080.parameter.0");
+}
+
 /// Verifies a call-site ABI lookup can recover source from the native artifact before RPC presentation publication.
 TEST(RuntimeRpcRecoveredSignatureSource, UsesNativeSourceWhenRpcPresentationIsAbsent) {
     constexpr std::string_view native_source{
@@ -37,21 +126,25 @@ TEST(RuntimeRpcRecoveredSignatureSource, UsesNativeSourceWhenRpcPresentationIsAb
     EXPECT_EQ(*source, native_source);
 }
 
-/// Prefers the current RPC presentation when both durable source forms are present, with native source as fallback.
-TEST(RuntimeRpcRecoveredSignatureSource, PrefersRpcPresentationAndFallsBackFromEmptyPresentation) {
+/// Never selects generated ReCode C++ for signature recovery, even when the original native source is absent.
+TEST(RuntimeRpcRecoveredSignatureSource, NeverParsesGeneratedPresentationForSignatureRecovery) {
     const auto current = JsonValue::parse(
         R"({"source":"native","rpcArtifact":{"source":"presented"}})");
-    const auto empty_presentation = JsonValue::parse(
-        R"({"source":"native","rpcArtifact":{"source":""}})");
+    const auto generated_only = JsonValue::parse(
+        R"({"rpcArtifact":{"source":"uint32_t GeneratedName(uint64_t value) { return value; }"}})");
+    const auto empty_native_with_generated = JsonValue::parse(
+        R"({"source":"","rpcArtifact":{"source":"presented"}})");
 
     const auto current_source = rpc_service::BackendSourceRpcService::durable_source_for_signature_recovery(current);
-    const auto fallback_source =
-        rpc_service::BackendSourceRpcService::durable_source_for_signature_recovery(empty_presentation);
+    const auto generated_only_source =
+        rpc_service::BackendSourceRpcService::durable_source_for_signature_recovery(generated_only);
+    const auto empty_native_source =
+        rpc_service::BackendSourceRpcService::durable_source_for_signature_recovery(empty_native_with_generated);
 
     ASSERT_TRUE(current_source);
-    ASSERT_TRUE(fallback_source);
-    EXPECT_EQ(*current_source, "presented");
-    EXPECT_EQ(*fallback_source, "native");
+    EXPECT_EQ(*current_source, "native");
+    EXPECT_FALSE(generated_only_source);
+    EXPECT_FALSE(empty_native_source);
 }
 
 /// Keeps sibling artifacts produced after a coordinator run starts out of that run's signature inputs.
@@ -544,7 +637,15 @@ namespace {
         .local_symbol_names = local_symbol_names,
         // Preserve the canonical snapshot signature so both native and signature-backed paths use production logic.
         .signature_for_source = [&function](const core::FunctionSnapshot&,
-                                            std::string_view, bool) { return function.signature; },
+                                            std::string_view, bool)
+            -> std::optional<core::SourceMaterializationFunctionSignatureRecovery> {
+            if (!function.signature)
+                return std::nullopt;
+            return core::SourceMaterializationFunctionSignatureRecovery{
+                .signature = *function.signature,
+                .declaration_name = function.name,
+            };
+        },
         // Route every artifact through the real declaration renderer under test.
         .render_function_declaration =
             [&text_context](const core::FunctionSnapshot& target, std::string_view generated_source,
@@ -1771,11 +1872,18 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     signature.return_type = core::DataTypeId{"type.int4"};
     signature.calling_convention.name = "cdecl";
     signature.source = "durable_inferred";
+    signature.parameters = {core::FunctionParameter{.name = "native_arg",
+                                                    .type = core::DataTypeId{"type.native_arg"},
+                                                    .ordinal = 0U,
+                                                    .id = "function:calculate.parameter.0"}};
+    artifact.signature = signature;
 
     const auto serialized = artifact.to_json().stringify();
     const auto decoded = JsonValue::parse(serialized);
     EXPECT_EQ(decoded.at("schemaVersion").integer(), source::GeneratedFunctionArtifact::presentation_schema_version);
-    const auto restored = source::GeneratedFunctionArtifact::from_json(decoded, signature);
+    auto fallback_signature = signature;
+    fallback_signature.return_type = core::DataTypeId{"type.canonical_fallback"};
+    const auto restored = source::GeneratedFunctionArtifact::from_json(decoded, fallback_signature);
     ASSERT_EQ(restored.globals.size(), 1U);
     EXPECT_EQ(restored.globals.front().namespace_name, "engine");
     EXPECT_EQ(decoded.at("globals").array().front().at("namespaceName").string(), "engine");
@@ -1814,6 +1922,9 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
               serialize_array(artifact.instruction_coverage_mappings));
     ASSERT_TRUE(restored.signature.has_value());
     EXPECT_EQ(restored.signature->return_type, signature.return_type);
+    ASSERT_EQ(restored.signature->parameters.size(), 1U);
+    EXPECT_EQ(restored.signature->parameters.front().name, "native_arg");
+    EXPECT_EQ(restored.signature->parameters.front().type, core::DataTypeId{"type.native_arg"});
     ASSERT_EQ(restored.local_symbol_bindings.size(), 1U);
     const auto& restored_local = restored.local_symbol_bindings.at("function:calculate.local.result");
     EXPECT_EQ(restored_local.name, local.name);
@@ -1852,6 +1963,51 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripPreservesImportedF
     EXPECT_EQ(imported_calls->array().front().at("callName").string(), "KERNEL32_DLL::WriteFile");
     EXPECT_EQ(imported_calls->array().front().at("parameterTypeSpellings").array().size(), 2U);
     EXPECT_TRUE(imported_calls->array().front().at("pointerParameters").array().front().boolean());
+}
+
+/// Keeps the C-linkage ABI fact on the source-only durable cache path used by MASM companion generation.
+TEST(RuntimeRpcGeneratedFunctionArtifact, SourceTextPresentationRestoresCLinkageWithoutLoadingGraphData) {
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.native_return"};
+    signature.source = "native_decompiler";
+    signature.parameters = {core::FunctionParameter{.name = "native_parameter",
+                                                    .type = core::DataTypeId{"type.native_parameter"},
+                                                    .ordinal = 0U,
+                                                    .id = "exported_api.parameter.0"}};
+    source::GeneratedFunctionArtifact generated;
+    generated.source = "extern \"C\" int exported_api(int native_parameter) { return native_parameter; }";
+    generated.signature = signature;
+    generated.c_linkage = true;
+    generated.high_pcode_complete = false;
+    auto presentation = generated.to_json();
+    presentation.object().insert_or_assign(
+        "highPcodeOperations", JsonValue::Array{object({{"largeGraph", true}})});
+    presentation.object().insert_or_assign(
+        "highPcodeLocalVariables", JsonValue::Array{object({{"name", "local"}})});
+    presentation.object().insert_or_assign(
+        "sourceLocalTypes", JsonValue::Array{object({{"typeId", "type.int4"}})});
+    auto fallback_signature = signature;
+    fallback_signature.return_type = core::DataTypeId{"type.fallback"};
+    const std::vector<source::GeneratedFunctionCalleeDependency> dependencies{
+        {"callee-1", "callee", "ns", "ns::callee", "ns/callee.h"}};
+
+    const auto restored = source::GeneratedFunctionArtifact::from_source_text_json(
+        presentation, fallback_signature, dependencies);
+
+    EXPECT_TRUE(restored.c_linkage);
+    EXPECT_FALSE(restored.high_pcode_complete);
+    EXPECT_EQ(restored.source,
+              "extern \"C\" int exported_api(int native_parameter) { return native_parameter; }");
+    ASSERT_TRUE(restored.signature.has_value());
+    EXPECT_EQ(restored.signature->return_type, core::DataTypeId{"type.native_return"});
+    ASSERT_EQ(restored.signature->parameters.size(), 1U);
+    EXPECT_EQ(restored.signature->parameters.front().name, "native_parameter");
+    EXPECT_EQ(restored.signature->parameters.front().type, core::DataTypeId{"type.native_parameter"});
+    ASSERT_EQ(restored.callee_dependencies.size(), 1U);
+    EXPECT_EQ(restored.callee_dependencies.front().function_id, "callee-1");
+    ASSERT_EQ(restored.high_pcode_local_variables.size(), 1U);
+    ASSERT_EQ(restored.source_local_types.size(), 1U);
+    EXPECT_TRUE(restored.high_pcode_operations.empty());
 }
 
 /// Ensures cached source from an older generation schema is never treated as current after source-rule changes.
@@ -2224,7 +2380,9 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
                                std::span<const core::Instruction>,
                                std::shared_ptr<const core::contracts::IProjectQuery>) {
             cache_hit = false;
-            return "void " + function.name + "(void)\n{\n  return;\n}\n";
+            return rpc_service::GeneratedFunctionSourceArtifact{
+                .source = "void " + function.name + "(void)\n{\n  return;\n}\n",
+                .signature = function.signature};
         },
     };
     rpc_service::FunctionRpcService endpoint{std::move(context)};

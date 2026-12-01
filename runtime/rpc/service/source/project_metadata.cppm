@@ -1,11 +1,11 @@
-// Module purpose: Loads and retains one bounded revision-scoped source catalog snapshot from indexed project queries.
-// It owns cache limits and derived type/global indexes; RPC handlers retain request orchestration and publication.
+// Module purpose: Loads bounded revision-scoped source catalogs and derived metadata for source RPC adapters.
 export module recode.runtime.rpc.service.source.project_metadata;
 
 import recode.core;
 import recode.observability.telemetry;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.type_rendering;
+import recode.runtime.source_materialization.providers;
 import recode.services.source_materialization.text_builder;
 import std;
 
@@ -14,78 +14,6 @@ export namespace recode::runtime::rpc::service::source {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::RpcError;
-
-/// Address-interval index retained by one source project metadata snapshot.
-struct SourceGlobalSymbolIntervalIndex final {
-    /// Indices into the immutable typed-global vector, ordered by address within one address space.
-    std::vector<std::size_t> symbol_indices;
-    /// Inclusive maximum covered address at every prefix, allowing backwards lookup to stop when no earlier interval
-    /// fits.
-    std::vector<std::uint64_t> prefix_last_addresses;
-};
-
-/// Loads complete generic file records for a bounded or paged set of type identities.
-/// Membership is resolved through the shared owner index, then each mixed file is hydrated once by file ID.
-[[nodiscard]] core::Result<std::vector<core::GeneratedSourceFile>>
-generated_source_files_for_types(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                 std::span<const std::string> type_ids) {
-    if (!query)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "A project query is required to resolve generated-source owners"));
-    constexpr auto batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
-    std::vector<core::GeneratedSourceFileMember> members;
-    members.reserve(type_ids.size());
-    for (const auto& type_id : type_ids)
-        members.push_back({core::GeneratedSourceEntityKind::data_type, type_id,
-                           core::GeneratedSourceEntityRole::declaration});
-
-    std::set<std::string, std::less<>> file_ids;
-    for (std::size_t offset{}; offset < members.size(); offset += batch_size) {
-        const auto count = std::min(batch_size, members.size() - offset);
-        const auto owners = query->generated_source_member_owners(
-            std::span<const core::GeneratedSourceFileMember>{members}.subspan(offset, count));
-        if (!owners)
-            return std::unexpected(owners.error());
-        for (const auto& owner : *owners)
-            file_ids.emplace(owner.file_id);
-    }
-
-    std::vector<std::string> identities(file_ids.begin(), file_ids.end());
-    std::vector<core::GeneratedSourceFile> files;
-    files.reserve(identities.size());
-    constexpr auto file_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
-    constexpr std::string_view member_hydration_limit_message{
-        "Generated-source file batch exceeds the 50000-member hydration bound"};
-    const auto append_file_batch = [&](auto&& self, std::span<const std::string> batch) -> core::Result<void> {
-        const auto selected = query->generated_source_files_by_identity(batch);
-        if (selected) {
-            files.insert(files.end(), selected->begin(), selected->end());
-            return {};
-        }
-        const auto& error = selected.error();
-        if (batch.size() <= 1U || error.code != core::DiagnosticCode::invalid_argument ||
-            error.message != member_hydration_limit_message)
-            return std::unexpected(error);
-
-        // Physical files have different membership sizes. Split only an overloaded identity batch so a few large
-        // headers do not make the entire metadata snapshot fail at the fixed SQLite hydration cap.
-        const auto middle = batch.size() / 2U;
-        if (const auto first = self(self, batch.first(middle)); !first)
-            return first;
-        return self(self, batch.subspan(middle));
-    };
-    for (std::size_t offset{}; offset < identities.size(); offset += file_batch_size) {
-        const auto count = std::min(file_batch_size, identities.size() - offset);
-        if (const auto loaded = append_file_batch(
-                append_file_batch, std::span<const std::string>{identities}.subspan(offset, count));
-            !loaded)
-            return std::unexpected(loaded.error());
-    }
-    std::ranges::sort(files, [](const auto& left, const auto& right) {
-        return std::tie(left.relative_path, left.id) < std::tie(right.relative_path, right.id);
-    });
-    return files;
-}
 
 /// Hashes owned project IDs and borrowed string views identically so hot metadata lookups do not allocate key copies.
 struct SourceMetadataStringHash final {
@@ -135,12 +63,8 @@ struct SourceProjectMetadata final {
     std::unordered_map<std::string, std::unordered_set<std::string>> omitted_header_dependencies;
     /// Cyclic type-header components used to prefetch complete by-value declarations regardless of include order.
     std::unordered_map<std::string, std::size_t> cyclic_header_component_by_path;
-    /// Per-space interval indices for resolving global p-code addresses without scanning every typed symbol.
-    std::map<std::string, SourceGlobalSymbolIntervalIndex, std::less<>> global_symbol_intervals;
     /// Normalized source spelling to canonical type ID for recovering prototypes from native generated C text.
     std::map<std::string, core::DataTypeId> type_ids_by_source_spelling;
-    /// Indicates which optional project-wide indices have been constructed for this snapshot.
-    bool global_symbol_intervals_indexed{};
     /// Distinguishes a symbol-free function snapshot from one whose project symbol catalog was loaded.
     bool global_data_symbols_loaded{};
     /// Prevents retrying the bounded string-root lookup for a provider that reports it as unsupported.
@@ -270,12 +194,13 @@ public:
            std::uint64_t project_metadata_epoch_input) const {
         if (!query)
             return {};
+        const runtime::source_materialization::ProjectSourceMaterializationQueryProvider source_provider{query};
         const auto project_id = std::string{project_id_view};
         const auto project_root = std::string{project_root_view};
         const auto symbol_family_revision =
-            query->project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
+            source_provider.project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
         const auto type_family_revision =
-            query->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+            source_provider.project_model_family_revision(core::contracts::ProjectModelFamily::types);
         if (!symbol_family_revision || !type_family_revision)
             return {};
         const auto project_metadata_epoch = project_metadata_epoch_input;
@@ -291,15 +216,14 @@ public:
 
     /// Loads source-generation descriptors once per pinned revision and reuses them within an estimated heap budget.
     /// @param query Pinned project query whose revision and event snapshot stay stable for this read.
-    /// @param build_global_symbol_intervals Build the project-wide address interval index used by source maps.
     /// @param build_source_type_spellings Build the type-name index used by native prototype fallback.
     /// @return Immutable copied metadata, shared across builds only when its estimated heap fits the budget.
     /// @throws RpcError when any metadata page is incomplete, has the wrong row family, or cannot be read.
     [[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
     load(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
          std::string_view project_id_view, std::string_view project_root_view,
-         std::uint64_t project_metadata_epoch_input, bool build_global_symbol_intervals = true,
-         bool build_source_type_spellings = true, std::string_view project_id_override = {},
+         std::uint64_t project_metadata_epoch_input, bool build_source_type_spellings = true,
+         std::string_view project_id_override = {},
          std::string_view project_root_override = {}, bool load_global_data_symbols = true,
          bool load_all_data_types = true) const {
         telemetry::Span span{"source.project_metadata.snapshot", telemetry::current_operation_id(),
@@ -310,25 +234,25 @@ public:
             span.fail(error, "missing_query");
             throw RpcError{-32001, error.message};
         }
+        const runtime::source_materialization::ProjectSourceMaterializationQueryProvider source_provider{query};
         const auto project_id =
             project_id_override.empty() ? std::string{project_id_view} : std::string{project_id_override};
         const auto project_root = project_root_override.empty() ? std::string{project_root_view}
                                                                 : std::string{project_root_override};
-        const bool include_global_data_symbols = load_global_data_symbols || build_global_symbol_intervals;
-        const auto revision = query->current_revision().value;
+        const bool include_global_data_symbols = load_global_data_symbols;
+        const auto revision = source_provider.current_revision().value;
         const auto project_metadata_epoch =
             project_metadata_epoch_input;
         const auto symbol_family_revision =
-            query->project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
+            source_provider.project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
         const auto type_family_revision =
-            query->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+            source_provider.project_model_family_revision(core::contracts::ProjectModelFamily::types);
         if (!symbol_family_revision || !type_family_revision) {
             const auto& error = !symbol_family_revision ? symbol_family_revision.error() : type_family_revision.error();
             span.fail(error, "read_metadata_family_revision");
             throw RpcError{-32001, "Unable to read source metadata family watermarks: " + error.message};
         }
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision));
-        span.attribute("recode.source.metadata.build_global_symbol_intervals", build_global_symbol_intervals);
         span.attribute("recode.source.metadata.build_source_type_spellings", build_source_type_spellings);
         span.attribute("recode.source.metadata.load_global_data_symbols", include_global_data_symbols);
         // A single construction lock prevents the two source workers from replaying identical SQLite pages on a cold
@@ -344,7 +268,6 @@ public:
             source_project_metadata_cache_->symbol_family_revision == *symbol_family_revision &&
             source_project_metadata_cache_->type_family_revision == *type_family_revision &&
             source_project_metadata_cache_->project_metadata_epoch == project_metadata_epoch &&
-            (!build_global_symbol_intervals || source_project_metadata_cache_->global_symbol_intervals_indexed) &&
             (!include_global_data_symbols || source_project_metadata_cache_->global_data_symbols_loaded) &&
             (!include_global_data_symbols || source_project_metadata_cache_->string_global_address_lookup_attempted) &&
             (!load_all_data_types || source_project_metadata_cache_->all_data_types_loaded) &&
@@ -371,7 +294,6 @@ public:
         metadata->type_family_revision = *type_family_revision;
         metadata->project_metadata_epoch = project_metadata_epoch;
         metadata->estimated_bytes = sizeof(SourceProjectMetadata) + project_id.capacity() + project_root.capacity();
-        metadata->global_symbol_intervals_indexed = build_global_symbol_intervals && include_global_data_symbols;
         metadata->global_data_symbols_loaded = include_global_data_symbols;
         metadata->all_data_types_loaded = load_all_data_types;
         metadata->source_type_spellings_indexed = build_source_type_spellings;
@@ -382,7 +304,7 @@ public:
             std::size_t offset{};
             std::optional<std::size_t> expected_total;
             while (!expected_total || offset < *expected_total) {
-                auto page = query->project_model_enumeration_page({kind}, offset, page_size);
+                auto page = source_provider.project_model_enumeration_page({kind}, offset, page_size);
                 if (!page)
                     return std::unexpected(page.error());
                 if (const auto valid = core::contracts::validate_project_model_enumeration_page(
@@ -444,8 +366,8 @@ public:
                 std::size_t offset{};
                 std::optional<std::size_t> expected_total;
                 while (!expected_total || offset < *expected_total) {
-                    auto page = query->project_symbol_classification_page(core::SymbolKind::data, source, offset,
-                                                                          classification_page_size);
+                    auto page = source_provider.project_symbol_classification_page(core::SymbolKind::data, source, offset,
+                                                                                     classification_page_size);
                     if (!page) {
                         if (page.error().code == core::DiagnosticCode::unsupported) {
                             classification_pages_supported = false;
@@ -525,7 +447,7 @@ public:
                 if (addresses.empty())
                     continue;
 
-                auto roots = query->data_objects_starting_at(addresses, true);
+                auto roots = source_provider.data_objects_starting_at(addresses, true);
                 if (!roots) {
                     if (roots.error().code == core::DiagnosticCode::unsupported) {
                         // Do not guess from a synthesized symbol name when a provider cannot expose string facts.
@@ -561,7 +483,8 @@ public:
             type_ids.reserve(metadata->data_types.size());
             for (const auto& type : metadata->data_types)
                 type_ids.push_back(type.id);
-            auto source_files = generated_source_files_for_types(query, type_ids);
+            auto source_files =
+                source_provider.generated_source_files_for_types(type_ids);
             if (!source_files) {
                 span.fail(source_files.error(), "read_generated_source_file_owners");
                 throw RpcError{-32001, "Unable to read generated source files: " + source_files.error().message};
@@ -612,12 +535,12 @@ public:
                 if (batch.empty())
                     continue;
 
-                auto selected_types = query->data_types_by_identity_checked(batch);
+                auto selected_types = source_provider.data_types_by_identity_checked(batch);
                 std::vector<core::DataTypeDescriptor> compatibility_types;
                 if (!selected_types && selected_types.error().code == core::DiagnosticCode::unsupported) {
                     compatibility_types.reserve(batch.size());
                     for (const auto& type_id : batch)
-                        if (auto type = query->data_type(type_id))
+                        if (auto type = source_provider.data_type(type_id))
                             compatibility_types.push_back(std::move(*type));
                 } else if (!selected_types) {
                     closure_span.fail(selected_types.error(), "read_global_dependency_types");
@@ -687,12 +610,13 @@ public:
                 }
             }
 
-            auto source_files = generated_source_files_for_types(query, emitted_dependency_ids);
+            auto source_files =
+                source_provider.generated_source_files_for_types(emitted_dependency_ids);
             if (!source_files) {
                 closure_span.fail(source_files.error(), "read_global_dependency_files");
                 throw RpcError{-32001, "Unable to resolve global generated source files: " + source_files.error().message};
             }
-            auto primitive_file = query->generated_source_file("generated-source:types/builtins.h");
+            auto primitive_file = source_provider.generated_source_file("generated-source:types/builtins.h");
             if (!primitive_file) {
                 closure_span.fail(primitive_file.error(), "read_primitive_generated_source_file");
                 throw RpcError{-32001, "Unable to read the primitive generated source file: " +
@@ -752,57 +676,13 @@ public:
             "recode.source.metadata.type_index_build_elapsed_us",
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started)
                 .count());
-        if (build_global_symbol_intervals) {
-            stage_started = std::chrono::steady_clock::now();
-            for (std::size_t symbol_index = 0; symbol_index < metadata->global_data_symbols.size(); ++symbol_index) {
-                const auto& symbol = metadata->global_data_symbols[symbol_index];
-                if (!symbol.address || !symbol.data_type)
-                    continue;
-                const auto type = metadata->type_indices.find(symbol.data_type->value());
-                if (type == metadata->type_indices.end() || metadata->data_types[type->second].size == 0U)
-                    continue;
-                auto& intervals = metadata->global_symbol_intervals[symbol.address->space.name()];
-                intervals.symbol_indices.push_back(symbol_index);
-            }
-            for (auto& [space, intervals] : metadata->global_symbol_intervals) {
-                std::ranges::sort(intervals.symbol_indices, [&](std::size_t left, std::size_t right) {
-                    const auto& left_symbol = metadata->global_data_symbols[left];
-                    const auto& right_symbol = metadata->global_data_symbols[right];
-                    return std::tie(left_symbol.address->offset, left_symbol.name, left_symbol.id.value()) <
-                           std::tie(right_symbol.address->offset, right_symbol.name, right_symbol.id.value());
-                });
-                std::uint64_t prefix_maximum{};
-                intervals.prefix_last_addresses.reserve(intervals.symbol_indices.size());
-                for (const auto symbol_index : intervals.symbol_indices) {
-                    const auto& symbol = metadata->global_data_symbols[symbol_index];
-                    const auto type = metadata->type_indices.find(symbol.data_type->value());
-                    const auto size = metadata->data_types[type->second].size;
-                    const auto start = symbol.address->offset;
-                    const auto delta = static_cast<std::uint64_t>(size) - 1U;
-                    const auto last = delta > std::numeric_limits<std::uint64_t>::max() - start
-                                          ? std::numeric_limits<std::uint64_t>::max()
-                                          : start + delta;
-                    prefix_maximum = std::max(prefix_maximum, last);
-                    intervals.prefix_last_addresses.push_back(prefix_maximum);
-                }
-                metadata->estimated_bytes =
-                    add_estimated_bytes(metadata->estimated_bytes,
-                                        space.capacity() + intervals.symbol_indices.capacity() * sizeof(std::size_t) +
-                                            intervals.prefix_last_addresses.capacity() * sizeof(std::uint64_t) + 96U);
-            }
-            span.attribute(
-                "recode.source.metadata.global_intervals_build_elapsed_us",
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stage_started)
-                    .count());
-        }
         metadata->estimated_bytes = add_estimated_bytes(
             metadata->estimated_bytes,
             (metadata->data_types.capacity() - metadata->data_types.size()) * sizeof(core::DataTypeDescriptor) +
                 (metadata->global_data_symbols.capacity() - metadata->global_data_symbols.size()) *
                     sizeof(core::Symbol) +
                 (metadata->generated_source_files.capacity() - metadata->generated_source_files.size()) *
-                    sizeof(core::GeneratedSourceFile) +
-                metadata->global_symbol_intervals.size() * 96U);
+                    sizeof(core::GeneratedSourceFile));
         for (const auto& [space, address] : metadata->string_global_addresses) {
             static_cast<void>(address);
             metadata->estimated_bytes =
@@ -849,8 +729,6 @@ public:
                        static_cast<std::int64_t>(metadata->global_data_symbols.size()));
         span.attribute("recode.source.metadata.generated_file_count",
                        static_cast<std::int64_t>(metadata->generated_source_files.size()));
-        span.attribute("recode.source.metadata.global_symbol_intervals_indexed",
-                       metadata->global_symbol_intervals_indexed);
         span.attribute("recode.source.metadata.source_type_spellings_indexed", metadata->source_type_spellings_indexed);
         span.attribute(
             "recode.source.metadata.estimated_bytes",

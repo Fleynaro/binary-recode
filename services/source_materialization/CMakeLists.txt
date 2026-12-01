@@ -29,7 +29,7 @@ target_sources(recode_source_materialization PUBLIC
         src/masm/msvc_name_mangler.cppm
 )
 add_library(ReCode::SourceMaterialization ALIAS recode_source_materialization)
-target_link_libraries(recode_source_materialization PUBLIC ReCode::Core)
+target_link_libraries(recode_source_materialization PUBLIC ReCode::Core ReCode::Observability)
 target_compile_features(recode_source_materialization PUBLIC cxx_std_23)
 
 if(BUILD_TESTING)

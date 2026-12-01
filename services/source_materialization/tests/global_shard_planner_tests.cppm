@@ -84,4 +84,22 @@ TEST(GlobalShardPlanner, RejectsOverBudgetCandidatesAndOversizedExistingShards) 
     ASSERT_FALSE(too_large.has_value());
 }
 
+TEST(GlobalShardPlanner, ResolvesReservedGlobalShardPathsAcrossSupportedPathForms) {
+    SourceMaterializationService service;
+    EXPECT_EQ(service.global_shard_index_from_path("globals/default.h", "C:/Project"), 0U);
+    EXPECT_EQ(service.global_shard_index_from_path("recode/globals/default_0027.h", "C:/Project"), 27U);
+    EXPECT_EQ(service.global_shard_index_from_path("c:/project/ReCode/globals/default_3.h", "C:/Project"), 3U);
+    EXPECT_EQ(service.global_shard_index_from_path("C:\\Project\\recode\\globals\\default_4.h", "C:/Project"),
+              4U);
+}
+
+TEST(GlobalShardPlanner, RejectsCustomMalformedAndEscapingGlobalPaths) {
+    SourceMaterializationService service;
+    EXPECT_FALSE(service.global_shard_index_from_path("globals/custom.h", "C:/Project"));
+    EXPECT_FALSE(service.global_shard_index_from_path("globals/default_0.h", "C:/Project"));
+    EXPECT_FALSE(service.global_shard_index_from_path("globals/default_2.h.bak", "C:/Project"));
+    EXPECT_FALSE(service.global_shard_index_from_path("globals/../default_2.h", "C:/Project"));
+    EXPECT_FALSE(service.global_shard_index_from_path("C:/Elsewhere/recode/globals/default.h", "C:/Project"));
+}
+
 } // namespace recode::services::source_materialization::tests

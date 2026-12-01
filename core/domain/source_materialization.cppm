@@ -16,6 +16,33 @@ struct SourceFileIdentity final {
     auto operator<=>(const SourceFileIdentity&) const = default;
 };
 
+/// Linker identity attached to one generated function in the same source generation.
+/// Failed identities retain a diagnostic and are never replaced by an address-derived public symbol.
+struct SourceMaterializationFunctionLinkage final {
+    /// Stable function identity matching the generated-file member.
+    std::string function_id;
+    /// Exact qualified identifier emitted into C++.
+    std::string qualified_name;
+    /// Exact COFF linker symbol used by MASM references and definitions.
+    std::string link_name;
+    /// Whether the C++ definition has C language linkage.
+    bool c_linkage{};
+    /// Why the linker identity could not be produced; empty when link_name is valid.
+    std::string diagnostic;
+};
+
+/// Linker identity for a generated global definition, paired with the same physical source generation.
+struct SourceMaterializationGlobalLinkage final {
+    /// Stable global identity matching the generated-file member.
+    std::string global_id;
+    /// Exact qualified C++ identifier emitted by the source renderer.
+    std::string qualified_name;
+    /// Exact COFF linker symbol used by MASM references and data sections.
+    std::string link_name;
+    /// Why the linker identity could not be produced; empty when link_name is valid.
+    std::string diagnostic;
+};
+
 /// Identifies a semantic project entity kind shared by source files and native dependency extraction.
 enum class SourceDependencyEntityKind : std::uint8_t {
     function, ///< A function identity whose declaration or generated body is used by this file.
@@ -36,6 +63,30 @@ enum class SourceDependencyCoverage : std::uint8_t {
     complete, ///< Every supported structured and native dependency class was accounted for.
     partial, ///< Some dependencies are known, but at least one relevant input was unresolved.
     unknown, ///< No trustworthy dependency extraction result is available for this file.
+};
+
+/// Bounded indexed facts the materialization service needs to plan a data-type source refresh.
+struct SourceMaterializationTypeRefreshContext final {
+    /// True when the stable type identity exists in the current project projection.
+    bool type_exists{};
+    /// Current generated declaration owner, when this type already belongs to a materialized header.
+    std::optional<SourceFileIdentity> generated_header_owner;
+    /// Coverage of the persisted reverse dependency index at the current project revision.
+    SourceDependencyCoverage dependency_coverage{SourceDependencyCoverage::unknown};
+};
+
+/// Revision-pinned indexed namespace facts needed to plan the bounded refresh after a namespace rename.
+struct SourceMaterializationNamespaceRefreshContext final {
+    /// Whether the requested stable identity currently owns the supplied current path.
+    bool namespace_exists{};
+    /// Current path resolved through the namespace identity index.
+    std::string current_path;
+    /// The namespace and its bounded current descendants, used as stable dependency seeds.
+    std::vector<NamespaceId> affected_namespace_ids;
+    /// Project revision observed by the same pinned query used to resolve the namespace IDs.
+    std::uint64_t project_revision{};
+    /// Completeness of the persisted reverse dependency index at the pinned project revision.
+    SourceDependencyCoverage dependency_coverage{SourceDependencyCoverage::unknown};
 };
 
 /// Names one stable semantic entity used by a materialized source file.
@@ -74,12 +125,18 @@ struct NamespacePathMapping final {
 
 /// In-memory lookup form for the small persisted namespace map. It uses memory proportional only to edited namespace
 /// paths, and each descriptor lookup checks the path's own ancestor prefixes instead of scanning every mapping.
+struct NamespaceIdentityHash final {
+    [[nodiscard]] std::size_t operator()(const NamespaceId& identity) const noexcept {
+        return std::hash<std::string_view>{}(identity.value());
+    }
+};
+
 struct NamespacePathMappingIndex final {
     std::unordered_map<std::string, std::string> current_by_original;
     /// Reverse lookup avoids walking the sparse map for each current qualified type spelling.
     std::unordered_map<std::string, std::string> original_by_current;
     /// Current presentation path by stable namespace identity; reused spellings remain separate identities.
-    std::unordered_map<NamespaceId, std::string> current_by_id;
+    std::unordered_map<NamespaceId, std::string, NamespaceIdentityHash> current_by_id;
     /// Exact current paths win over ambiguous old spellings in path-only presentation lookups.
     std::unordered_set<std::string> current_paths;
 };

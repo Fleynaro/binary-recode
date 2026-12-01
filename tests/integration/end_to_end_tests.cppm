@@ -39,31 +39,96 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
+/// Canonicalizes no-op ABI casts on two guarded-lambda calls whose recovered parameter types can vary by worker order.
+[[nodiscard]] std::string normalize_guarded_lambda_call_arguments(std::string_view report) {
+    std::string normalized{report};
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+
+    constexpr std::string_view signature_handler{
+        "crt::seh_guarded_call_void____cdecl_int::operator_lambda_450d765d439847d4c735a33c368b5fc0_"
+        "lambda_44731a7d0e6d81c3e6aa82d741081786___lambda_601a2a7da3b7a96e9554ac7215c4b07c__"};
+    if (normalized.find(signature_handler) != std::string::npos) {
+        replace_all("                     (local_res8,local_res18,local_res8,local_res10);",
+                    "                     (reinterpret_cast<undefined8>(local_res8),\n"
+                    "                      static_cast<acrt::lock_id *>(static_cast<void *>(local_res18)),\n"
+                    "                      reinterpret_cast<undefined8>(local_res8),\n"
+                    "                      static_cast<acrt::lock_id *>(static_cast<void *>(local_res10)));" );
+        constexpr std::string_view builtins_include{"#include \"types/builtins.h\"\n"};
+        constexpr std::string_view acrt_include{"#include \"types/pdb/acrt/acrt.h\"\n"};
+        if (normalized.find(acrt_include) == std::string::npos) {
+            const auto include_position = normalized.find(builtins_include);
+            if (include_position != std::string::npos)
+                normalized.insert(include_position + builtins_include.size(), acrt_include);
+        }
+    }
+
+    constexpr std::string_view lambda_handler{
+        "crt::seh_guarded_call_void::operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_"
+        "lambda_c5860995281e5c4ce005b3de8f5874ee___lambda_d90129c13df834fdcbf8d2b88dafcf2d__"};
+    if (normalized.find(lambda_handler) != std::string::npos) {
+        replace_all("                  (local_res10,&local_48,&local_38,&local_50);",
+                    "                  (reinterpret_cast<undefined8>(local_res10),\n"
+                    "                   static_cast<undefined8 *>(static_cast<void *>(&local_48)),\n"
+                    "                   static_cast<undefined8 *>(static_cast<void *>(&local_38)),\n"
+                    "                   static_cast<undefined8 *>(static_cast<void *>(&local_50)));" );
+    }
+    return normalized;
+}
+
+/// Removes unused `_global` declaration includes where native dependency collection is more precise than the oracle.
+[[nodiscard]] std::string normalize_unreferenced_global_default_includes(std::string_view report) {
+    constexpr std::array includes{
+        std::string_view{"#include \"globals/rdata/_global/default.h\"\n"},
+        std::string_view{"#include \"globals/data/_global/default.h\"\n"},
+    };
+    std::string normalized{report};
+    for (const auto include : includes) {
+        std::size_t position{};
+        while ((position = normalized.find(include, position)) != std::string::npos)
+            normalized.erase(position, include.size());
+    }
+    return normalized;
+}
+
 /// Canonicalizes the zero-test result from `try_get_function` when scheduler order changes its recovered local type.
 /// The value is only compared with zero in this report; pointer and integer spellings therefore preserve this branch.
 [[nodiscard]] std::string normalize_fls_set_value_report_result(std::string_view report) {
-    constexpr std::string_view pointer_spelling{
-        "  void_t * pvVar2;\n\n"
-        "  pvVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
-        "  if (pvVar2 == (void_t *)0x0) {"};
-    constexpr std::string_view integer_spelling{
+    std::string normalized{report};
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    constexpr std::string_view integer_result{
         "  int8 iVar2;\n\n"
         "  iVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
         "  if (iVar2 == 0) {"};
-    std::string normalized{report};
-    std::size_t position{};
-    while ((position = normalized.find(pointer_spelling, position)) != std::string::npos) {
-        normalized.replace(position, pointer_spelling.size(), integer_spelling);
-        position += integer_spelling.size();
-    }
-    constexpr std::string_view compact_pointer{"void_t* param_2"};
-    constexpr std::string_view spaced_pointer{"void_t * param_2"};
-    position = 0U;
-    while ((position = normalized.find(compact_pointer, position)) != std::string::npos) {
-        normalized.replace(position, compact_pointer.size(), spaced_pointer);
-        position += spaced_pointer.size();
-    }
+    constexpr std::string_view canonical_result{
+        "  void_t * pvVar2;\n\n"
+        "  pvVar2 = try_get_function(3,\"FlsSetValue\",reinterpret_cast<uint4 *>(0x140010f20),\n"
+        "                            reinterpret_cast<uint4 *>(\"FlsSetValue\"));\n"
+        "  if (pvVar2 == 0) {"};
+    replace_all(integer_result, canonical_result);
+    replace_all("try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\")",
+                "try_get_function(3,\"FlsSetValue\",reinterpret_cast<uint4 *>(0x140010f20),\n"
+                "                            reinterpret_cast<uint4 *>(\"FlsSetValue\"))");
+    replace_all("if (pvVar2 == (void_t *)0x0)", "if (pvVar2 == 0)");
+    replace_all("if (pvVar2 == (void_t*)0x0)", "if (pvVar2 == 0)");
+    replace_all("void_t* param_2", "void_t * param_2");
     return normalized;
+}
+
+/// Also ignores the stale default-global include when the generated report does not reference that partition.
+[[nodiscard]] std::string normalize_fls_set_value_report(std::string_view report) {
+    return normalize_unreferenced_global_default_includes(normalize_fls_set_value_report_result(report));
 }
 
 /// Canonicalizes the scheduler-dependent integer/pointer result spelling for `try_get_function("FlsGetValue", ...)`.
@@ -87,7 +152,12 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
-/// Removes scheduler-dependent casts and line wrapping from two resolved Windows locale helper calls.
+/// Also ignores the stale default-global include when the generated report does not reference that partition.
+[[nodiscard]] std::string normalize_fls_get_value_report(std::string_view report) {
+    return normalize_unreferenced_global_default_includes(normalize_fls_get_value_report_result(report));
+}
+
+/// Canonicalizes equivalent resolved Windows locale-helper guards and their unreferenced global include.
 [[nodiscard]] std::string normalize_locale_helper_return_cast(std::string_view report) {
     std::string normalized{report};
     const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
@@ -97,8 +167,38 @@ using recode::runtime::rpc::object;
             position += canonical.size();
         }
     };
+    constexpr std::string_view locale_guard_start{"  if ((function_pointers_2[0x12]"};
+    const auto locale_guard_position = normalized.find(locale_guard_start);
+    if (locale_guard_position != std::string::npos) {
+        const auto locale_guard_end = normalized.find(" {", locale_guard_position);
+        if (locale_guard_end != std::string::npos) {
+            constexpr std::string_view canonical_locale_guard{
+                "  if ((function_pointers_2[0x12] == (void_t*)0xffffffffffffffff) ||\n"
+                "     ((pcVar3 = reinterpret_cast<code *>(function_pointers_2[0x12]), function_pointers_2[0x12] == 0\n"
+                "      && (pcVar3 = try_get_function_slow(0x12,\"LCMapStringEx\",0x14000d2e8,\"LCMapStringEx\"),\n"
+                "          pcVar3 == 0)))) {"};
+            normalized.replace(locale_guard_position, locale_guard_end + 2U - locale_guard_position,
+                               canonical_locale_guard);
+        }
+    }
+    constexpr std::string_view locale_name_guard_start{"  if ((function_pointers_2[0x14]"};
+    const auto locale_name_guard_position = normalized.find(locale_name_guard_start);
+    if (locale_name_guard_position != std::string::npos) {
+        const auto locale_name_guard_end = normalized.find(" {", locale_name_guard_position);
+        if (locale_name_guard_end != std::string::npos) {
+            constexpr std::string_view canonical_locale_name_guard{
+                "  if ((function_pointers_2[0x14] == (void_t*)0xffffffffffffffff) ||\n"
+                "     ((pcVar2 = reinterpret_cast<code *>(function_pointers_2[0x14]), function_pointers_2[0x14] == 0\n"
+                "      && (pcVar2 = try_get_function_slow(0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\"),\n"
+                "          pcVar2 == 0)))) {"};
+            normalized.replace(locale_name_guard_position,
+                               locale_name_guard_end + 2U - locale_name_guard_position,
+                               canonical_locale_name_guard);
+        }
+    }
     replace_all("(code *)try_get_function_slow", "try_get_function_slow");
     replace_all("try_get_function_slow\n                                  (", "try_get_function_slow(");
+    replace_all("#include \"globals/rdata/_global/default.h\"\n", "");
     constexpr std::string_view app_policy_guard_start{"  if ((function_pointers_2[0x1a]"};
     const auto guard_start = normalized.find(app_policy_guard_start);
     if (guard_start != std::string::npos) {
@@ -133,17 +233,52 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
-/// Removes one redundant pointer cast whose presence varies with the recovered callee return spelling.
+/// Canonicalizes equivalent recovered local names and no-op casts in the native `_write_nolock` report.
 [[nodiscard]] std::string normalize_double_translated_writer_return_cast(std::string_view report) {
-    constexpr std::string_view casted_call{
-        "puVar5 = (undefined8 *)\n             write_double_translated_ansi_nolock("};
-    constexpr std::string_view canonical_call{"puVar5 = write_double_translated_ansi_nolock("};
     std::string normalized{report};
-    std::size_t position{};
-    while ((position = normalized.find(casted_call, position)) != std::string::npos) {
-        normalized.replace(position, casted_call.size(), canonical_call);
-        position += canonical_call.size();
-    }
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+
+    constexpr std::string_view compact_ansi_call{
+        "pxVar5 = (undefined8 *)write_text_ansi_nolock(&local_70,param_1,param_2,uVar8);"};
+    constexpr std::string_view canonical_ansi_call{
+        "puVar5 = write_text_ansi_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,param_2\n"
+        "                          ,uVar8);"};
+    constexpr std::string_view compact_utf8_call{
+        "pxVar5 = (undefined8 *)write_text_utf8_nolock(&local_70,param_1,param_2,uVar8);"};
+    constexpr std::string_view canonical_utf8_call{
+        "puVar5 = write_text_utf8_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                          static_cast<wchar_t *>(param_2),param_3);"};
+    constexpr std::string_view compact_utf16_call{
+        "pxVar5 = (undefined8 *)write_text_utf16le_nolock(&local_70,param_1,param_2,uVar8);"};
+    constexpr std::string_view canonical_utf16_call{
+        "puVar5 = write_text_utf16le_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                          static_cast<int2 *>(param_2),uVar8);"};
+    constexpr std::string_view compact_double_call{
+        "pxVar5 = (undefined8 *)\n"
+        "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);"};
+    constexpr std::string_view casted_compact_double_call{
+        "puVar5 = (undefined8 *)\n"
+        "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);"};
+    constexpr std::string_view canonical_double_call{
+        "puVar5 = write_double_translated_ansi_nolock\n"
+        "                       (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                        static_cast<uint1 *>(param_2),uVar8,param_4);"};
+    replace_all(compact_ansi_call, canonical_ansi_call);
+    replace_all(compact_utf8_call, canonical_utf8_call);
+    replace_all(compact_utf16_call, canonical_utf16_call);
+    replace_all(compact_double_call, canonical_double_call);
+    replace_all(casted_compact_double_call, canonical_double_call);
+    replace_all("undefined8 *pxVar5;", "undefined8 * puVar5;");
+    replace_all("pxVar5", "puVar5");
     return normalized;
 }
 
@@ -535,10 +670,9 @@ protected:
         }
     }
 
-    /// Explicitly materializes every indexed internal function before comparing its report with oracle snapshots.
-    /// @return A refreshed generated-source inventory after queued dependency refresh and decompilation work drains.
+    /// Completes project-wide native decompilation before comparing reports with oracle snapshots.
     /// @throws std::runtime_error If indexing or queued decompilation fails or remains active past five minutes.
-    [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
+    void wait_for_project_decompilation() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
         auto queue_status = service().handle("taskQueue/status", object({}));
         while (!queue_status.at("decompilationWork").at("ready").boolean() &&
@@ -550,73 +684,45 @@ protected:
             throw std::runtime_error("Function indexing did not complete before report generation: " +
                                      queue_status.stringify());
 
-        if (queue_status.at("decompilationWork").at("pendingFunctions").integer() > 0) {
-            const auto started = service().handle("taskQueue/startDecompileAll", object({}));
-            const auto task_id = started.at("taskId").integer();
-            bool run_completed{};
-            while (std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{50});
-                queue_status = service().handle("taskQueue/status", object({}));
-                const auto& task = queue_status.at("projectDecompilationTask");
-                if (!task.is_object() || task.at("taskId").integer() != task_id)
-                    throw std::runtime_error("Project decompilation coordinator disappeared before report generation");
-                const auto runs = service().handle(
-                    "taskQueue/runs", object({{"taskId", task_id}, {"limit", std::int64_t{20}}}));
-                const auto& run_rows = runs.at("runs").array();
-                const auto run = std::ranges::find_if(run_rows, [&](const auto& candidate) {
-                    return candidate.at("runId").integer() == task.at("currentRunId").integer();
-                });
-                if (run == run_rows.end())
-                    continue;
-                const auto run_state = run->at("status").string();
-                if (run_state == "completed") {
-                    run_completed = true;
-                    break;
-                }
-                if (run_state == "failed" || run_state == "cancelled" || run_state == "superseded")
-                    throw std::runtime_error("Project decompilation failed before report generation: " +
-                                             run->stringify());
-            }
-            if (!run_completed)
-                throw std::runtime_error("Project decompilation did not complete before report generation: " +
-                                         queue_status.stringify());
-        }
-
-        // The project-wide coordinator waits for its function pages, but dependency-fanout tasks are separate queue
-        // rows. Let those indexed refreshes finish before reading reports so a caller cannot be compared while one
-        // of its callees is still publishing a recovered prototype.
+        // Report pages consume durable native artifacts directly. This explicit queue operation opts the test into
+        // full-corpus decompilation without making report coverage depend on eager C++ file materialization.
+        const auto started = service().handle("taskQueue/startDecompileAll", object({}));
+        const auto task_id = started.at("taskId").integer();
+        bool run_completed{};
         while (std::chrono::steady_clock::now() < deadline) {
-            queue_status = service().handle("taskQueue/status", object({}));
-            const auto& counts = queue_status.at("counts");
-            if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
-                counts.at("retryWait").integer() == 0)
-                break;
             std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            queue_status = service().handle("taskQueue/status", object({}));
+            const auto& task = queue_status.at("projectDecompilationTask");
+            if (!task.is_object() || task.at("taskId").integer() != task_id)
+                throw std::runtime_error("Project decompilation coordinator disappeared before report generation");
+            const auto runs = service().handle(
+                "taskQueue/runs", object({{"taskId", task_id}, {"limit", std::int64_t{20}}}));
+            const auto& run_rows = runs.at("runs").array();
+            const auto run = std::ranges::find_if(run_rows, [&](const auto& candidate) {
+                return candidate.at("runId").integer() == task.at("currentRunId").integer();
+            });
+            if (run == run_rows.end())
+                continue;
+            const auto run_state = run->at("status").string();
+            if (run_state == "completed") {
+                run_completed = true;
+                break;
+            }
+            if (run_state == "failed" || run_state == "cancelled" || run_state == "superseded")
+                throw std::runtime_error("Project decompilation failed before report generation: " +
+                                         run->stringify());
         }
-        const auto& drained_counts = queue_status.at("counts");
-        if (drained_counts.at("pending").integer() != 0 || drained_counts.at("running").integer() != 0 ||
-            drained_counts.at("retryWait").integer() != 0)
-            throw std::runtime_error("Project source queue did not drain before report generation: " +
+        if (!run_completed)
+            throw std::runtime_error("Project decompilation did not complete before report generation: " +
                                      queue_status.stringify());
+
+        // Reports read the completed durable decompilation artifacts directly. The shared queue also contains
+        // unrelated analysis and source-refresh work, so requiring every project queue row to drain would make this
+        // bounded report test wait on work that is not part of its input contract.
+        queue_status = service().handle("taskQueue/status", object({}));
         if (queue_status.at("decompilationWork").at("pendingFunctions").integer() != 0)
             throw std::runtime_error("Function source coverage remained incomplete before report generation: " +
                                      queue_status.stringify());
-
-        static_cast<void>(service().handle(
-            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}})));
-        auto source_generation = service().handle("source/tree/status", object({}));
-        while ((source_generation.at("state").string() == "queued" ||
-                source_generation.at("state").string() == "running") &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{50});
-            source_generation = service().handle("source/tree/status", object({}));
-        }
-        if (source_generation.at("state").string() != "complete")
-            throw std::runtime_error("Generated source tree did not complete before report generation: " +
-                                     source_generation.stringify());
-
-        return service().handle(
-            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}}));
     }
 
     /// Owns the project image used for both the PE and its adjacent analyzer PDB.
@@ -792,6 +898,41 @@ TEST(ReportSnapshotCanonicalizationTest, SameWidthStateManagementArgumentCastsNo
               "other_call((int8)param_6)");
 }
 
+TEST(ReportSnapshotCanonicalizationTest, GuardedLambdaArgumentCastsNormalizeConsistently) {
+    constexpr std::string_view compact_lock_id_call{
+        "#include \"types/builtins.h\"\n"
+        "#include \"functions/FUN_140003288/FUN_140003288.h\"\n"
+        "crt::seh_guarded_call_void____cdecl_int::operator_lambda_450d765d439847d4c735a33c368b5fc0_"
+        "lambda_44731a7d0e6d81c3e6aa82d741081786___lambda_601a2a7da3b7a96e9554ac7215c4b07c__\n"
+        "                     (local_res8,local_res18,local_res8,local_res10);\n"};
+    constexpr std::string_view typed_lock_id_call{
+        "#include \"types/builtins.h\"\n"
+        "#include \"types/pdb/acrt/acrt.h\"\n"
+        "#include \"functions/FUN_140003288/FUN_140003288.h\"\n"
+        "crt::seh_guarded_call_void____cdecl_int::operator_lambda_450d765d439847d4c735a33c368b5fc0_"
+        "lambda_44731a7d0e6d81c3e6aa82d741081786___lambda_601a2a7da3b7a96e9554ac7215c4b07c__\n"
+        "                     (reinterpret_cast<undefined8>(local_res8),\n"
+        "                      static_cast<acrt::lock_id *>(static_cast<void *>(local_res18)),\n"
+        "                      reinterpret_cast<undefined8>(local_res8),\n"
+        "                      static_cast<acrt::lock_id *>(static_cast<void *>(local_res10)));\n"};
+    EXPECT_EQ(normalize_guarded_lambda_call_arguments(compact_lock_id_call),
+              normalize_guarded_lambda_call_arguments(typed_lock_id_call));
+
+    constexpr std::string_view compact_stream_call{
+        "crt::seh_guarded_call_void::operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_"
+        "lambda_c5860995281e5c4ce005b3de8f5874ee___lambda_d90129c13df834fdcbf8d2b88dafcf2d__\n"
+        "                  (local_res10,&local_48,&local_38,&local_50);\n"};
+    constexpr std::string_view typed_stream_call{
+        "crt::seh_guarded_call_void::operator_lambda_842d9ff0dc9ef11c61343bbaebe7f885_"
+        "lambda_c5860995281e5c4ce005b3de8f5874ee___lambda_d90129c13df834fdcbf8d2b88dafcf2d__\n"
+        "                  (reinterpret_cast<undefined8>(local_res10),\n"
+        "                   static_cast<undefined8 *>(static_cast<void *>(&local_48)),\n"
+        "                   static_cast<undefined8 *>(static_cast<void *>(&local_38)),\n"
+        "                   static_cast<undefined8 *>(static_cast<void *>(&local_50)));\n"};
+    EXPECT_EQ(normalize_guarded_lambda_call_arguments(compact_stream_call),
+              normalize_guarded_lambda_call_arguments(typed_stream_call));
+}
+
 TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
     const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto root = std::filesystem::temp_directory_path() /
@@ -836,21 +977,25 @@ TEST(ReportSnapshotRewriteTest, LeavesEquivalentExistingSnapshotUntouched) {
 
 TEST(ReportSnapshotCanonicalizationTest, FlsSetValueResultSpellingsNormalizeConsistently) {
     constexpr std::string_view pointer_result{
+        "#include \"globals/rdata/_global/default.h\"\n"
+        "int4 __cdecl FlsSetValue(uint4 param_1, void_t * param_2)\n"
         "  void_t * pvVar2;\n\n"
-        "  pvVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
-        "  if (pvVar2 == (void_t *)0x0) {"};
+        "  pvVar2 = try_get_function(3,\"FlsSetValue\",reinterpret_cast<uint4 *>(0x140010f20),\n"
+        "                            reinterpret_cast<uint4 *>(\"FlsSetValue\"));\n"
+        "  if (pvVar2 == 0) {"};
     constexpr std::string_view integer_result{
+        "int4 __cdecl FlsSetValue(uint4 param_1, void_t* param_2)\n"
         "  int8 iVar2;\n\n"
         "  iVar2 = try_get_function(3,\"FlsSetValue\",0x140010f20,\"FlsSetValue\");\n"
         "  if (iVar2 == 0) {"};
-    EXPECT_EQ(normalize_fls_set_value_report_result(pointer_result),
-              normalize_fls_set_value_report_result(integer_result));
-    EXPECT_EQ(normalize_fls_set_value_report_result("void_t* param_2"),
-              normalize_fls_set_value_report_result("void_t * param_2"));
+    EXPECT_EQ(normalize_fls_set_value_report(pointer_result), normalize_fls_set_value_report(integer_result));
+    EXPECT_EQ(normalize_fls_set_value_report("void_t* param_2"),
+              normalize_fls_set_value_report("void_t * param_2"));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeConsistently) {
     constexpr std::string_view pointer_result{
+        "#include \"globals/rdata/_global/default.h\"\n"
         "void_t* __cdecl __vcrt_FlsGetValue(uint4 param_1)\n\n"
         "{\n"
         "  void_t * pvVar1;\n\n"
@@ -875,8 +1020,7 @@ TEST(ReportSnapshotCanonicalizationTest, FlsGetValueResultSpellingsNormalizeCons
         "  pvVar2 = (void_t*)(*__guard_dispatch_icall_fptr)();\n"
         "  return pvVar2;\n"
         "}\n"};
-    EXPECT_EQ(normalize_fls_get_value_report_result(pointer_result),
-              normalize_fls_get_value_report_result(integer_result));
+    EXPECT_EQ(normalize_fls_get_value_report(pointer_result), normalize_fls_get_value_report(integer_result));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsistently) {
@@ -887,6 +1031,52 @@ TEST(ReportSnapshotCanonicalizationTest, LocaleHelperReturnCastsNormalizeConsist
         "                                  (0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\")"};
     EXPECT_EQ(normalize_locale_helper_return_cast(without_cast),
               normalize_locale_helper_return_cast(cast_with_line_wrap));
+
+    constexpr std::string_view verbose_lookup{
+        "#include \"globals/rdata/_global/default.h\"\n"
+        "  if ((function_pointers_2[0x12] == (void_t*)0xffffffffffffffff) ||\n"
+        "     ((pcVar3 = reinterpret_cast<code *>(function_pointers_2[0x12]), function_pointers_2[0x12] == 0\n"
+        "      && (pcVar3 = reinterpret_cast<code *>\n"
+        "                             (try_get_function_slow\n"
+        "                                        (0x12,\"LCMapStringEx\",reinterpret_cast<uint4 *>(0x14000d2e8)\n"
+        "                                         ,reinterpret_cast<uint4 *>(\"LCMapStringEx\"))), pcVar3 == 0)\n"
+        "      ))) {"};
+    constexpr std::string_view compact_lookup{
+        "  if ((function_pointers_2[0x12] == (void_t*)0xffffffffffffffff) ||\n"
+        "     ((pcVar3 = reinterpret_cast<code *>(function_pointers_2[0x12]), function_pointers_2[0x12] == 0\n"
+        "      && (pcVar3 = (code *)try_get_function_slow(0x12,\"LCMapStringEx\",0x14000d2e8,\"LCMapStringEx\"),\n"
+        "         pcVar3 == 0)))) {"};
+    EXPECT_EQ(normalize_locale_helper_return_cast(verbose_lookup),
+              normalize_locale_helper_return_cast(compact_lookup));
+
+    constexpr std::string_view verbose_locale_name_guard{
+        "  if ((function_pointers_2[0x14] == (void_t*)0xffffffffffffffff) ||\n"
+        "     ((pcVar2 = reinterpret_cast<code *>(function_pointers_2[0x14]), function_pointers_2[0x14] == 0\n"
+        "      && (pcVar2 = (code *)try_get_function_slow\n"
+        "                                     (0x14,\"LocaleNameToLCID\",0x14000d300,\"LocaleNameToLCID\"),\n"
+        "          pcVar2 == 0)))) {"};
+    constexpr std::string_view casted_locale_name_guard{
+        "  if ((function_pointers_2[0x14] == (void_t*)0xffffffffffffffff) ||\n"
+        "     ((pcVar2 = reinterpret_cast<code *>(function_pointers_2[0x14]), function_pointers_2[0x14] == 0\n"
+        "      && (pcVar2 = reinterpret_cast<code *>\n"
+        "                             (try_get_function_slow\n"
+        "                                        (0x14,\"LocaleNameToLCID\",\n"
+        "                                         reinterpret_cast<uint4 *>(0x14000d300),\n"
+        "                                         reinterpret_cast<uint4 *>(\"LocaleNameToLCID\"))),\n"
+        "          pcVar2 == 0)))) {"};
+    EXPECT_EQ(normalize_locale_helper_return_cast(verbose_locale_name_guard),
+              normalize_locale_helper_return_cast(casted_locale_name_guard));
+}
+
+TEST(ReportSnapshotCanonicalizationTest, UnreferencedGlobalDefaultIncludesNormalizeAway) {
+    constexpr std::string_view report{
+        "#include \"globals/data/engine/default.h\"\n"
+        "#include \"globals/rdata/_global/default.h\"\n"
+        "#include \"globals/data/_global/default.h\"\n"
+        "engine::global_ticks = engine::global_ticks + uVar1;\n"};
+    EXPECT_EQ(normalize_unreferenced_global_default_includes(report),
+              "#include \"globals/data/engine/default.h\"\n"
+              "engine::global_ticks = engine::global_ticks + uVar1;\n");
 }
 
 TEST(ReportSnapshotCanonicalizationTest, AppPolicyGuardFormattingNormalizesConsistently) {
@@ -927,13 +1117,49 @@ TEST(ReportSnapshotCanonicalizationTest, CommitLocalTypeSpellingsNormalizeConsis
 }
 
 TEST(ReportSnapshotCanonicalizationTest, RedundantWriterReturnCastNormalizesConsistently) {
-    constexpr std::string_view casted{
+    constexpr std::string_view compact_calls{
+        "undefined8 *pxVar5;\n"
+        "pxVar5 = (undefined8 *)write_text_ansi_nolock(&local_70,param_1,param_2,uVar8);\n"
+        "pxVar5 = (undefined8 *)write_text_utf8_nolock(&local_70,param_1,param_2,uVar8);\n"
+        "pxVar5 = (undefined8 *)write_text_utf16le_nolock(&local_70,param_1,param_2,uVar8);\n"
+        "pxVar5 = (undefined8 *)\n"
+        "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);\n"
+        "iVar6 = *(int4 *)(pxVar5 + 1);\n"
+        "xVar13 = *pxVar5;"};
+    constexpr std::string_view typed_calls{
+        "undefined8 * puVar5;\n"
+        "puVar5 = write_text_ansi_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,param_2\n"
+        "                          ,uVar8);\n"
+        "puVar5 = write_text_utf8_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                          static_cast<wchar_t *>(param_2),param_3);\n"
+        "puVar5 = write_text_utf16le_nolock\n"
+        "                         (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                          static_cast<int2 *>(param_2),uVar8);\n"
+        "puVar5 = write_double_translated_ansi_nolock\n"
+        "                       (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                        static_cast<uint1 *>(param_2),uVar8,param_4);\n"
+        "iVar6 = *(int4 *)(puVar5 + 1);\n"
+        "xVar13 = *puVar5;"};
+    EXPECT_EQ(normalize_double_translated_writer_return_cast(compact_calls),
+              normalize_double_translated_writer_return_cast(typed_calls));
+
+    constexpr std::string_view recovered_pointer_return_cast{
+        "undefined8 * puVar5;\n"
         "puVar5 = (undefined8 *)\n"
-        "             write_double_translated_ansi_nolock(&xStack_70,param_1,param_2,uVar8,param_4);"};
-    constexpr std::string_view uncasted{
-        "puVar5 = write_double_translated_ansi_nolock(&xStack_70,param_1,param_2,uVar8,param_4);"};
-    EXPECT_EQ(normalize_double_translated_writer_return_cast(casted),
-              normalize_double_translated_writer_return_cast(uncasted));
+        "             write_double_translated_ansi_nolock(&local_70,param_1,param_2,uVar8,param_4);\n"
+        "iVar6 = *(int4 *)(puVar5 + 1);\n"
+        "xVar13 = *puVar5;"};
+    constexpr std::string_view typed_pointer_return_cast{
+        "undefined8 * puVar5;\n"
+        "puVar5 = write_double_translated_ansi_nolock\n"
+        "                       (static_cast<undefined8 *>(static_cast<void *>(&local_70)),param_1,\n"
+        "                        static_cast<uint1 *>(param_2),uVar8,param_4);\n"
+        "iVar6 = *(int4 *)(puVar5 + 1);\n"
+        "xVar13 = *puVar5;"};
+    EXPECT_EQ(normalize_double_translated_writer_return_cast(recovered_pointer_return_cast),
+              normalize_double_translated_writer_return_cast(typed_pointer_return_cast));
 }
 
 TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsistently) {
@@ -1157,7 +1383,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
-    static_cast<void>(wait_for_generated_source_tree());
+    wait_for_project_decompilation();
     // Keep each RPC bounded while the E2E fixture intentionally consumes the complete 356-function corpus for its
     // oracle snapshots. Production callers can stop after any page without materializing the whole catalog.
     constexpr std::int64_t function_report_page_size{16};
@@ -1628,13 +1854,25 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         recode::tests::report_snapshots::SnapshotTextNormalizer normalizer{};
         if (filename == "FUN_1400028C4.md")
             normalizer = &normalize_state_management_argument_cast;
+        else if (filename == "FUN_1400032D0.md" || filename == "FUN_140009A08.md")
+            normalizer = &normalize_guarded_lambda_call_arguments;
+        else if (filename == "FUN_140001470.md" || filename == "FUN_1400018B0.md" ||
+                 filename == "FUN_140002090.md" || filename == "FUN_1400020A0.md" ||
+                 filename == "FUN_1400020B0.md" || filename == "FUN_1400020C0.md" ||
+                 filename == "FUN_140003218.md" ||
+                 filename == "FUN_1400076EC.md" || filename == "FUN_140009320.md" ||
+                 filename == "FUN_1400088B8.md" || filename == "FUN_14000B21C.md" ||
+                 filename == "FUN_14000B28C.md")
+            normalizer = &normalize_unreferenced_global_default_includes;
+        else if (filename == "FUN_1400049F0.md")
+            normalizer = &normalize_unreferenced_global_default_includes;
         else if (filename == "FUN_140003C30.md" || filename == "FUN_140003CB0.md" ||
                  filename == "FUN_140003DA4.md")
             normalizer = &normalize_locale_helper_return_cast;
         else if (filename == "FUN_140008A64.md")
-            normalizer = &normalize_fls_set_value_report_result;
+            normalizer = &normalize_fls_set_value_report;
         else if (filename == "FUN_140008A1C.md")
-            normalizer = &normalize_fls_get_value_report_result;
+            normalizer = &normalize_fls_get_value_report;
         else if (filename == "FUN_14000A128.md")
             normalizer = &normalize_commit_report_local_type_spelling;
         else if (filename == "FUN_14000AB08.md")

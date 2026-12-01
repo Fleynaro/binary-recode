@@ -1087,6 +1087,118 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesGlobalIdentifiersByStableI
     EXPECT_TRUE(first.starts_with("ExceptionTemplate__"));
 }
 
+/// Keeps a recovered image cookie separate from MSVC's compiler-known CRT security-cookie symbol.
+TEST(SourceMaterializationTypeRendering, RenamesCompilerReservedSecurityCookieGlobal) {
+    EXPECT_EQ(source::TypeRendering::source_global_identifier("__security_cookie", "global.security-cookie"),
+              "recode_global___security_cookie");
+    EXPECT_EQ(source::TypeRendering::source_global_qualified_name("__security_cookie", "",
+                                                                  "global.security-cookie"),
+              "recode_global___security_cookie");
+}
+
+/// Keeps linker identities tied to emitted type facts for GZF's unknown pointees and multidimensional arrays.
+TEST(SourceMaterializationTypeRendering, ResolvesMsvcGlobalLinkageFromTypedDeclaratorFacts) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor byte;
+    byte.id = "type.uint1";
+    byte.name = "uint1";
+    byte.kind = core::DataTypeKind::unsigned_integer;
+    byte.size = 1U;
+    types.emplace(byte.id, byte);
+
+    core::DataTypeDescriptor inner_array;
+    inner_array.id = "type.byte_table_row";
+    inner_array.name = "byte_table_row";
+    inner_array.kind = core::DataTypeKind::array;
+    inner_array.size = 257U;
+    inner_array.element_count = 257U;
+    inner_array.element_type = byte.id;
+    inner_array.source_archive = "ghidra.gzf";
+    types.emplace(inner_array.id, inner_array);
+
+    core::DataTypeDescriptor table;
+    table.id = "type.byte_table";
+    table.name = "byte_table";
+    table.kind = core::DataTypeKind::array;
+    table.size = 257U;
+    table.element_count = 1U;
+    table.element_type = inner_array.id;
+    table.source_archive = "ghidra.gzf";
+    types.emplace(table.id, table);
+
+    core::DataTypeDescriptor callback_pointer;
+    callback_pointer.id = "type.engine_callbacks";
+    callback_pointer.name = "engine_callbacks";
+    callback_pointer.kind = core::DataTypeKind::pointer;
+    callback_pointer.size = 8U;
+    callback_pointer.element_type = "ghidra.type.0";
+    callback_pointer.source_archive = "ghidra.gzf";
+    types.emplace(callback_pointer.id, callback_pointer);
+
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    std::map<std::string, core::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("Symbols:935", core::GeneratedGlobalSymbol{
+        .id = "Symbols:935", .name = "_mbctypes", .type_id = table.id, .space = "ram", .address = 0x1000U,
+        .size = 257U});
+    symbols.emplace("Symbols:282", core::GeneratedGlobalSymbol{
+        .id = "Symbols:282", .name = "engine_callbacks", .type_id = callback_pointer.id, .space = "ram",
+        .address = 0x2000U, .size = 8U});
+    std::vector<core::SourceMaterializationGlobalLinkageRequest> linkage_requests;
+
+    const auto generated = source::GeneratedSourceTextBuilder::render_global_file(
+        symbols, context, {}, {}, {}, nullptr, {}, {}, false, {}, true, {}, &linkage_requests);
+
+    EXPECT_NE(generated.find("uint1 _mbctypes[1][257]{};"), std::string::npos) << generated;
+    EXPECT_NE(generated.find("void_t* engine_callbacks{};"), std::string::npos) << generated;
+    ASSERT_EQ(linkage_requests.size(), 2U);
+    const auto table_linkage = std::ranges::find(linkage_requests, "Symbols:935",
+                                                  &core::SourceMaterializationGlobalLinkageRequest::global_id);
+    ASSERT_NE(table_linkage, linkage_requests.end());
+    EXPECT_EQ(table_linkage->emitted_base_type, "uint1");
+    EXPECT_EQ(table_linkage->array_extents, (std::vector<std::uint64_t>{1U, 257U}));
+    EXPECT_EQ(table_linkage->pointer_depth, 0U);
+
+    const auto pointer_linkage = std::ranges::find(linkage_requests, "Symbols:282",
+                                                    &core::SourceMaterializationGlobalLinkageRequest::global_id);
+    ASSERT_NE(pointer_linkage, linkage_requests.end());
+    EXPECT_EQ(pointer_linkage->emitted_base_type, "void_t");
+    EXPECT_TRUE(pointer_linkage->array_extents.empty());
+    EXPECT_EQ(pointer_linkage->pointer_depth, 1U);
+
+    std::vector<core::DataTypeDescriptor> descriptors;
+    for (const auto& [unused, descriptor] : types) {
+        static_cast<void>(unused);
+        descriptors.push_back(descriptor);
+    }
+    const auto table_name = source::SourceMaterializationService{}.resolve_global_linkage(*table_linkage, descriptors);
+    ASSERT_TRUE(table_name) << table_name.error().message;
+    EXPECT_EQ(table_name->link_name, "?_mbctypes@@3PAY0BAB@EA");
+    const auto pointer_name = source::SourceMaterializationService{}.resolve_global_linkage(*pointer_linkage, descriptors);
+    ASSERT_TRUE(pointer_name) << pointer_name.error().message;
+    EXPECT_EQ(pointer_name->link_name, "?engine_callbacks@@3PEAXEA");
+
+    const auto three_dimensional = source::SourceMaterializationService{}.resolve_global_linkage(
+        core::SourceMaterializationGlobalLinkageRequest{.global_id = "global.rank3",
+                                                        .qualified_name = "three_dimensional",
+                                                        .emitted_base_type = "uint1",
+                                                        .array_extents = {2U, 3U, 4U}},
+        descriptors);
+    ASSERT_TRUE(three_dimensional) << three_dimensional.error().message;
+    EXPECT_EQ(three_dimensional->link_name, "?three_dimensional@@3PAY123EA");
+}
+
 /// Verifies project declarations keep canonical namespace paths instead of acquiring materialization suffixes.
 TEST(SourceMaterializationTypeRendering, PreservesProjectNamespaceNamesWithoutDeclarationLookups) {
     EXPECT_EQ(source::TypeRendering::source_namespace_name("DName"), "DName");

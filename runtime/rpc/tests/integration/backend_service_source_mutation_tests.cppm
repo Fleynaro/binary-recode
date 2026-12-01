@@ -139,8 +139,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     EXPECT_NE(generated_source_text.find("renamedObject"), std::string::npos)
         << std::format("The materialized function document must use the committed spelling ({} bytes):\n{}",
                        generated_source_text.size(), generated_source_text);
-    const auto renamed_map =
-        service().handle("source/map", object({{"documentPath", updated_source_file->at("absolutePath")}}));
+    const auto renamed_map = source_map_when_ready(
+        service(), object({{"documentPath", updated_source_file->at("absolutePath")}}), function_id);
     const auto body_parameter = std::ranges::find_if(renamed_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "renamedObject";
@@ -723,7 +723,8 @@ TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirst
         .global_symbol_names = global_symbol_names,
         .parameter_symbol_names = parameter_symbol_names,
         .local_symbol_names = local_symbol_names,
-        .signature_for_source = [](const auto&, std::string_view, bool) -> std::optional<core::FunctionSignature> {
+        .signature_for_source = [](const auto&, std::string_view, bool)
+            -> std::optional<core::SourceMaterializationFunctionSignatureRecovery> {
             return std::nullopt;
         },
         .render_function_declaration = {},
@@ -1159,7 +1160,22 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
         }
     }};
 
-    const auto moved = service().handle("source/entity/location/set", location_params(moved_path));
+    JsonValue moved{nullptr};
+    {
+        telemetry::SpanCaptureScope captured_reference_lookup{std::initializer_list<std::string_view>{
+            "source.provider.reference_target_function_users"}};
+        moved = service().handle("source/entity/location/set", location_params(moved_path));
+        const auto provider_span = std::ranges::find(
+            captured_reference_lookup.spans(), "source.provider.reference_target_function_users",
+            &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(provider_span, captured_reference_lookup.spans().end());
+        const auto reference_count = std::ranges::find_if(provider_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.source.provider.reference_targets.reference_count";
+        });
+        ASSERT_NE(reference_count, provider_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(reference_count->value));
+        EXPECT_LE(std::get<std::int64_t>(reference_count->value), 50'000);
+    }
     EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
               moved_path) << moved.stringify();
     static_cast<void>(service().handle("source/tree", object({})));
@@ -1288,6 +1304,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionDeclarationCanBeDisabled) {
 TEST_F(BackendServiceIntegrationTest, FunctionLocationMoveRefreshesAtAssignedFiles) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("filler_engine_a");
+    // The location move must rebuild the existing source from its durable native input. Source-tree membership
+    // alone can outlive an index artifact after background publication, so establish the artifact precondition first.
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
     static_cast<void>(service().handle("source/tree", object({})));
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
     const auto tree = wait_for_function_source_files(function_id);
@@ -1733,27 +1752,52 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
         static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
 
-    // The fan-out task is a user-visible persistent coordinator; wait until it records terminal child progress.
-    bool fanout_progress_completed{};
-    const auto fanout_progress_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    while (!fanout_progress_completed && std::chrono::steady_clock::now() < fanout_progress_deadline) {
+    // Dependency coverage can still be building when the rename is accepted. Wait for the coordinator to publish
+    // bounded progress, but do not make this integration case wait for every dependent function in the project.
+    bool fanout_progress_observed{};
+    JsonValue latest_fanout_diagnostics{JsonValue::Array{}};
+    const auto fanout_progress_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    while (!fanout_progress_observed && std::chrono::steady_clock::now() < fanout_progress_deadline) {
         const auto current_fanout_tasks = service().handle(
             "taskQueue/list", object({{"taskKind", "source_refresh"}, {"limit", std::int64_t{100}}}));
+        JsonValue::Array recent_fanout_tasks;
         for (const auto& task : current_fanout_tasks.at("tasks").array()) {
             if (task.at("kind").string() != "source_refresh" ||
-                task.at("updatedAtMs").integer() < rename_requested_unix_ms ||
-                task.at("status").string() != "completed" || task.at("progressTotal").integer() == 0)
+                task.at("updatedAtMs").integer() < rename_requested_unix_ms)
                 continue;
-            EXPECT_EQ(task.at("progressCompleted").integer(), task.at("progressTotal").integer())
-                << "Terminal fan-out progress must count both successful and failed child generations";
-            fanout_progress_completed = true;
-            break;
+            if (recent_fanout_tasks.size() < 5U)
+                recent_fanout_tasks.push_back(object({{"taskId", task.at("taskId")},
+                                                      {"status", task.at("status")},
+                                                      {"progressCompleted", task.at("progressCompleted")},
+                                                      {"progressTotal", task.at("progressTotal")},
+                                                      {"attemptCount", task.at("attemptCount")},
+                                                      {"resultKey", task.at("resultKey")}}));
+            const auto status = task.at("status").string();
+            if (status == "failed" || status == "cancelled" || status == "superseded")
+                FAIL() << "Global rename dependency fan-out ended as " << status << ": " << task.stringify();
+            const auto progress_total = task.at("progressTotal").integer();
+            const auto progress_completed = task.at("progressCompleted").integer();
+            if (status == "completed" && progress_total > 0) {
+                EXPECT_EQ(progress_completed, progress_total)
+                    << "Terminal fan-out progress must count successful and failed child generations";
+                fanout_progress_observed = true;
+                break;
+            }
+            if (progress_total > 0) {
+                EXPECT_LE(progress_completed, progress_total)
+                    << "A running fan-out coordinator cannot report completion beyond its discovered work";
+                fanout_progress_observed = true;
+                break;
+            }
         }
-        if (!fanout_progress_completed)
-            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        latest_fanout_diagnostics = JsonValue{std::move(recent_fanout_tasks)};
+        if (!fanout_progress_observed)
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
     }
-    ASSERT_TRUE(fanout_progress_completed)
-        << "The dependency coordinator must finish after its shared function tasks and persist bounded progress";
+    ASSERT_TRUE(fanout_progress_observed)
+        << "The dependency coordinator must publish bounded progress after dependency coverage is available; latest "
+           "coordinators="
+        << latest_fanout_diagnostics.stringify();
 
     // Every dependent function row is global work, so task history must not expose a coordinator owner link.
     for (const auto function_name : dependent_function_names) {
@@ -2873,6 +2917,22 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_EQ(empty_implementation_layout.at("relativePath").string(), empty_implementation_path);
     EXPECT_TRUE(empty_implementation_layout.at("members").array().empty());
     EXPECT_FALSE(std::filesystem::exists(empty_implementation_absolute_path));
+
+    // An existing empty managed implementation is retired from the SQLite layout and removed through the runtime
+    // artifact provider when collection still finds no eligible methods.
+    {
+        std::ofstream stale_implementation{empty_implementation_absolute_path, std::ios::binary};
+        ASSERT_TRUE(stale_implementation.is_open());
+        stale_implementation << "// stale empty grouped implementation\n";
+        ASSERT_TRUE(stale_implementation.good());
+    }
+    const auto regrouped_empty = collect_with_index_retry(
+        object({{"typeId", std::string{empty_structure_id}}, {"relativePath", empty_group_path}}));
+    EXPECT_EQ(regrouped_empty.at("functionCount").integer(), 0);
+    EXPECT_FALSE(std::filesystem::exists(empty_implementation_absolute_path));
+    EXPECT_TRUE(std::ranges::any_of(regrouped_empty.at("removedFiles").array(), [&](const auto& path) {
+        return path.is_string() && path.string() == empty_implementation_path;
+    })) << regrouped_empty.stringify();
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

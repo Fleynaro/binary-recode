@@ -42,6 +42,175 @@ namespace {
     return input;
 }
 
+TEST(MasmMaterialization, ConvertsCapturedListingRowsAndIndexesInstructions) {
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address local_target{entry.space, entry.offset + 2U};
+    const core::Address outside_target{entry.space, entry.offset + 0x100U};
+    core::FunctionSnapshot selected;
+    selected.key = core::FunctionKey{core::EntityId{"fn.capture"}, entry};
+    selected.body.add({entry, local_target});
+
+    masm::Input input;
+    input.implementation_relative_path = "functions/capture.cpp";
+    masm::Function function;
+    function.entity_id = "fn.capture";
+    input.functions.push_back(std::move(function));
+    masm::InstructionLocationIndex locations;
+    std::vector<core::Address> reference_addresses;
+    const masm::MaterializationService service;
+
+    core::contracts::ListingQueryRecord prefixed;
+    prefixed.instruction.key.address = entry;
+    prefixed.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    prefixed.instruction.mnemonic = "MOV";
+    prefixed.instruction.assembly = "EAX, 1";
+    prefixed.instruction.flow.target = local_target;
+    const auto first = service.append_listing_instruction(
+        input, std::array{selected}, 0U, prefixed, locations, reference_addresses);
+    ASSERT_TRUE(first) << first.error().message;
+
+    core::contracts::ListingQueryRecord already_prefixed;
+    already_prefixed.instruction.key.address = local_target;
+    already_prefixed.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    already_prefixed.instruction.mnemonic = "MOV";
+    already_prefixed.instruction.assembly = "mov ECX, 2";
+    already_prefixed.instruction.flow.target = outside_target;
+    const auto second = service.append_listing_instruction(
+        input, std::array{selected}, 0U, already_prefixed, locations, reference_addresses);
+    ASSERT_TRUE(second) << second.error().message;
+
+    ASSERT_EQ(input.functions.front().instructions.size(), 2U);
+    EXPECT_EQ(input.functions.front().instructions[0].assembly, "MOV EAX, 1");
+    EXPECT_EQ(input.functions.front().instructions[0].branch_target, local_target);
+    EXPECT_EQ(input.functions.front().instructions[1].assembly, "mov ECX, 2");
+    EXPECT_FALSE(input.functions.front().instructions[1].branch_target.has_value());
+    ASSERT_EQ(locations.size(), 2U);
+    EXPECT_EQ(locations.at(entry), (std::vector<std::pair<std::size_t, std::size_t>>{{0U, 0U}}));
+    EXPECT_EQ(reference_addresses, (std::vector<core::Address>{entry, local_target}));
+}
+
+TEST(MasmMaterialization, AppliesPersistedFunctionLinkageByStableIdentity) {
+    auto input = mixed_input();
+    input.functions.front().msvc_link_name.clear();
+    core::SourceMaterializationFunctionLinkage linkage;
+    linkage.function_id = "fn.alpha";
+    linkage.qualified_name = "alpha";
+    linkage.link_name = "?alpha@@YAHXZ";
+    const std::array linkages{linkage};
+
+    const auto applied = masm::MaterializationService{}.apply_function_linkages(input, linkages);
+
+    ASSERT_TRUE(applied) << applied.error().message;
+    EXPECT_EQ(input.functions.front().msvc_link_name, "?alpha@@YAHXZ");
+}
+
+TEST(MasmMaterialization, RejectsMissingPersistedFunctionLinkage) {
+    auto input = mixed_input();
+    input.functions.front().msvc_link_name.clear();
+    const std::vector<core::SourceMaterializationFunctionLinkage> linkages;
+
+    const auto applied = masm::MaterializationService{}.apply_function_linkages(input, linkages);
+
+    ASSERT_FALSE(applied);
+    EXPECT_NE(applied.error().message.find("no linker metadata for function fn.alpha"), std::string::npos);
+}
+
+TEST(MasmMaterialization, RejectsEmptyOrDuplicatePersistedFunctionLinkages) {
+    auto input = mixed_input();
+    input.functions.front().msvc_link_name.clear();
+    core::SourceMaterializationFunctionLinkage unresolved;
+    unresolved.function_id = "fn.alpha";
+    unresolved.diagnostic = "unsupported ABI signature";
+    const std::array unresolved_linkages{unresolved};
+    const auto unresolved_result =
+        masm::MaterializationService{}.apply_function_linkages(input, unresolved_linkages);
+    ASSERT_FALSE(unresolved_result);
+    EXPECT_NE(unresolved_result.error().message.find("unsupported ABI signature"), std::string::npos);
+
+    const std::array duplicate_linkages{unresolved, unresolved};
+    const auto duplicate_result =
+        masm::MaterializationService{}.apply_function_linkages(input, duplicate_linkages);
+    ASSERT_FALSE(duplicate_result);
+    EXPECT_NE(duplicate_result.error().message.find("duplicate function identity"), std::string::npos);
+}
+
+TEST(MasmMaterializationService, AttachesResolvedReferencesAndCreatesPrivateFunctionStubs) {
+    const core::AddressSpaceId ram{"ram"};
+    const core::Address source{ram, 0x140001000U};
+    const core::Address local_target{ram, 0x140001008U};
+    const core::Address missing_target{ram, 0x140002000U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/references.cpp";
+    masm::Function function;
+    function.entity_id = "fn.references";
+    function.instructions = {
+        {source, {0xE8U}, "CALL 140002000h", {}, {}},
+        {{ram, 0x140001010U}, {0xEBU}, "JMP 140001008h", local_target, {}},
+        {local_target, {0xC3U}, "RET", {}, {}},
+    };
+    input.functions.push_back(std::move(function));
+    masm::InstructionLocationIndex locations;
+    locations[source].emplace_back(0U, 0U);
+    locations[{ram, 0x140001010U}].emplace_back(0U, 1U);
+    locations[local_target].emplace_back(0U, 2U);
+
+    const std::array bindings{
+        masm::InstructionReferenceBinding{
+            .source_address = source,
+            .reference = {missing_target, masm::ReferenceKind::function, "missing::function", {}},
+            .unresolved_function_name = "missing::function",
+            .function_reference = true,
+        },
+        masm::InstructionReferenceBinding{
+            .source_address = {ram, 0x140001010U},
+            .reference = {local_target, masm::ReferenceKind::function, "fn.references", {}},
+            .function_reference = true,
+            .local_branch = true,
+        },
+    };
+
+    const auto result = masm::MaterializationService{}.attach_instruction_references(input, locations, bindings, true);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->attached_reference_count, 2U);
+    EXPECT_EQ(result->local_function_stub_count, 1U);
+    EXPECT_EQ(result->local_branch_count, 1U);
+    ASSERT_EQ(input.functions.size(), 2U);
+    const auto& captured = input.functions.front();
+    ASSERT_EQ(captured.instructions.size(), 3U);
+    EXPECT_EQ(captured.instructions[0].address, source);
+    EXPECT_EQ(captured.instructions[1].address, local_target);
+    EXPECT_EQ(captured.instructions[2].address.offset, 0x140001010U);
+    ASSERT_EQ(captured.instructions[0].references.size(), 1U);
+    EXPECT_EQ(captured.instructions[0].references.front().link_name,
+              masm::local_function_link_name(missing_target, "missing::function"));
+    ASSERT_EQ(captured.instructions[2].references.size(), 1U);
+    EXPECT_EQ(captured.instructions[2].references.front().kind, masm::ReferenceKind::local_label);
+    EXPECT_FALSE(input.functions.back().public_definition);
+    EXPECT_EQ(input.functions.back().instructions.front().assembly, "RET");
+}
+
+TEST(MasmMaterializationService, RejectsStaleInstructionReferenceLocations) {
+    const core::Address source{core::AddressSpaceId{"ram"}, 0x140001000U};
+    masm::Input input;
+    input.implementation_relative_path = "functions/references.cpp";
+    masm::Function function;
+    function.entity_id = "fn.references";
+    function.instructions.push_back({source, {0xC3U}, "RET", {}, {}});
+    input.functions.push_back(std::move(function));
+    masm::InstructionLocationIndex locations;
+    locations[source].emplace_back(0U, 1U);
+    const std::array bindings{masm::InstructionReferenceBinding{
+        .source_address = source,
+        .reference = {source, masm::ReferenceKind::global, "global", "?global@@3HA"},
+    }};
+
+    const auto result = masm::MaterializationService{}.attach_instruction_references(input, locations, bindings, false);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::conflict);
+}
+
 TEST(MasmMaterialization, EmitsFunctionAndReferencesCppGlobalWithoutDefiningIt) {
     const auto output = masm::MaterializationService{}.materialize(mixed_input());
 
@@ -780,6 +949,67 @@ TEST(MsvcNameMangler, MatchesTheMSVCX64FreeFunctionPointerMethodAndGlobalSpellin
     EXPECT_FALSE(masm::MsvcNameMangler{}.function("n::unknown", nullptr, types));
 }
 
+TEST(MsvcNameMangler, ResolvesRecoveredBuiltinAliasesAndPdbVoidPointerForFunctionParameters) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    const auto opaque_alias = [](std::string name) {
+        core::DataTypeDescriptor type;
+        type.id = "type.analysis.signature.opaque." + name;
+        type.name = std::move(name);
+        type.source_name = type.name;
+        type.kind = core::DataTypeKind::unknown;
+        return type;
+    };
+    const std::array types{void_type, opaque_alias("int8_"), opaque_alias("uint1_"),
+                           opaque_alias("uint4_")};
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    signature.parameters.push_back({"value", core::DataTypeId{types[1].id}});
+    auto name = masm::MsvcNameMangler{}.function("consume_int64", &signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?consume_int64@@YAX_J@Z");
+
+    signature.parameters.front().type = core::DataTypeId{types[2].id};
+    name = masm::MsvcNameMangler{}.function("consume_uint8", &signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?consume_uint8@@YAXE@Z");
+
+    signature.parameters.front().type = core::DataTypeId{types[3].id};
+    name = masm::MsvcNameMangler{}.function("consume_uint32", &signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?consume_uint32@@YAXI@Z");
+
+    signature.parameters.front().type = core::DataTypeId{"type.pdb.primitive.void_pointer"};
+    name = masm::MsvcNameMangler{}.function("consume_pvoid", &signature, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?consume_pvoid@@YAXPEAX@Z");
+}
+
+TEST(MsvcNameMangler, EncodesFixedAndEmptyVariadicParameterLists) {
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void";
+    void_type.kind = core::DataTypeKind::void_type;
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    signature.parameters.push_back({"value", core::DataTypeId{"type.pdb.primitive.void_pointer"}});
+    signature.variadic = true;
+    const std::array types{void_type};
+
+    const auto fixed_and_variadic = masm::MsvcNameMangler{}.function("vArgs", &signature, types);
+    ASSERT_TRUE(fixed_and_variadic) << fixed_and_variadic.error().message;
+    EXPECT_EQ(*fixed_and_variadic, "?vArgs@@YAXPEAXZZ");
+
+    signature.parameters.clear();
+    const auto variadic_only = masm::MsvcNameMangler{}.function("vArgsOnly", &signature, types);
+    ASSERT_TRUE(variadic_only) << variadic_only.error().message;
+    EXPECT_EQ(*variadic_only, "?vArgsOnly@@YAXZZ");
+}
+
 TEST(MsvcNameMangler, PreservesGhidraWindowsUnsignedLongForCxxGlobalLinkage) {
     core::DataTypeDescriptor type;
     type.id = "ghidra:uint4:ulong";
@@ -872,14 +1102,15 @@ TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) 
     const auto name = masm::MsvcNameMangler{}.global("acrt::wide_c_locale_string", array_type.id, types);
     ASSERT_TRUE(name) << name.error().message;
     EXPECT_EQ(*name, "?wide_c_locale_string@acrt@@3PA_WA");
+    const std::array<std::uint64_t, 1U> one_element{1U};
+    const masm::MsvcGlobalDeclarator wchar_array{"wchar_t", one_element, false, 0U};
     const auto declaration_name = masm::MsvcNameMangler{}.global(
-        "acrt::wide_c_locale_string", "missing-type", types,
-        "extern wchar_t wide_c_locale_string[1];\n");
+        "acrt::wide_c_locale_string", "missing-type", types, wchar_array);
     ASSERT_TRUE(declaration_name) << declaration_name.error().message;
     EXPECT_EQ(*declaration_name, "?wide_c_locale_string@acrt@@3PA_WA");
 
     const auto declaration_overrides_recovered_width = masm::MsvcNameMangler{}.global(
-        "wide_c_locale_string", array_type.id, types, "extern wchar_t wide_c_locale_string[1];\n");
+        "wide_c_locale_string", array_type.id, types, wchar_array);
     ASSERT_TRUE(declaration_overrides_recovered_width) << declaration_overrides_recovered_width.error().message;
     EXPECT_EQ(*declaration_overrides_recovered_width, "?wide_c_locale_string@@3PA_WA");
 
@@ -892,15 +1123,42 @@ TEST(MsvcNameMangler, UsesWindowsWcharSpellingPreservedByGhidraForGlobalArrays) 
     incorrectly_recovered_array.element_type = incorrectly_recovered_wchar.id;
     const std::array inaccurate_types{incorrectly_recovered_wchar, incorrectly_recovered_array};
     const auto declaration_overrides_inaccurate_type = masm::MsvcNameMangler{}.global(
-        "wide_c_locale_string", incorrectly_recovered_array.id, inaccurate_types,
-        "extern wchar_t wide_c_locale_string[1];\n");
+        "wide_c_locale_string", incorrectly_recovered_array.id, inaccurate_types, wchar_array);
     ASSERT_TRUE(declaration_overrides_inaccurate_type) << declaration_overrides_inaccurate_type.error().message;
     EXPECT_EQ(*declaration_overrides_inaccurate_type, "?wide_c_locale_string@@3PA_WA");
 }
 
+TEST(MsvcNameMangler, UsesWindowsWcharAbiForUnknownTypeWithRecoveredWcharSpelling) {
+    core::DataTypeDescriptor wchar_type;
+    wchar_type.id = "ghidra:unknown-wchar";
+    wchar_type.name = "uint2";
+    wchar_type.source_name = "wchar_t";
+    wchar_type.kind = core::DataTypeKind::unknown;
+    wchar_type.size = 2U;
+
+    core::DataTypeDescriptor pointer_type;
+    pointer_type.id = "ghidra:unknown-wchar-pointer";
+    pointer_type.name = "uint2_pointer";
+    pointer_type.kind = core::DataTypeKind::pointer;
+    pointer_type.size = 8U;
+    pointer_type.element_type = wchar_type.id;
+
+    core::DataTypeDescriptor array_type;
+    array_type.id = "ghidra:unknown-wchar-pointer-array";
+    array_type.name = "uint2_pointer_array";
+    array_type.kind = core::DataTypeKind::array;
+    array_type.size = 8U;
+    array_type.element_type = pointer_type.id;
+
+    const std::array types{wchar_type, pointer_type, array_type};
+    const auto name = masm::MsvcNameMangler{}.global("module_names_", array_type.id, types);
+    ASSERT_TRUE(name) << name.error().message;
+    EXPECT_EQ(*name, "?module_names_@@3PAPEA_WA");
+}
+
 /// The emitted definition and annotation both contain the variable's short name. The ABI must be derived
 /// from the declarator only, and the new namespace fragment must be spelled out rather than self-referenced.
-TEST(MsvcNameMangler, ParsesNamespacedEnumGlobalWhenTypeAndVariableNamesMatch) {
+TEST(MsvcNameMangler, EncodesNamespacedEnumGlobalFromTypedDeclaratorFacts) {
     core::DataTypeDescriptor enum_type;
     enum_type.id = "crt.app_type";
     enum_type.name = "app_type";
@@ -909,8 +1167,8 @@ TEST(MsvcNameMangler, ParsesNamespacedEnumGlobalWhenTypeAndVariableNamesMatch) {
     enum_type.size = 4U;
 
     const std::array types{enum_type};
-    const auto name = masm::MsvcNameMangler{}.global(
-        "acrt::app_type", enum_type.id, types, "::crt::app_type app_type; // acrt::app_type\n");
+    const masm::MsvcGlobalDeclarator emitted_enum{"crt::app_type", {}, false, 0U};
+    const auto name = masm::MsvcNameMangler{}.global("acrt::app_type", enum_type.id, types, emitted_enum);
     ASSERT_TRUE(name) << name.error().message;
     EXPECT_EQ(*name, "?app_type@acrt@@3W40crt@@A");
 }
@@ -1055,30 +1313,35 @@ TEST(MsvcNameMangler, MatchesMSVCNestedFunctionPointerAndGlobalArrayDecorations)
     ASSERT_TRUE(handler_name) << handler_name.error().message;
     EXPECT_EQ(*handler_name, "?_query_new_handler@@YAP6AH_K@ZXZ");
 
+    const std::array<std::uint64_t, 1U> single_element{1U};
+    const masm::MsvcGlobalDeclarator byte_array_declarator{"uint1", single_element, false, 0U};
     const auto byte_array = masm::MsvcNameMangler{}.global(
-        "Rsrc_Menu_12d_409", "unknown", types, "uint1 Rsrc_Menu_12d_409[1] = {};\n");
+        "Rsrc_Menu_12d_409", "unknown", types, byte_array_declarator);
     ASSERT_TRUE(byte_array) << byte_array.error().message;
     EXPECT_EQ(*byte_array, "?Rsrc_Menu_12d_409@@3PAEA");
 
-    const auto integer_pointer = masm::MsvcNameMangler{}.global(
-        "n::p", "unknown", types, "int* p = nullptr;\n");
+    const masm::MsvcGlobalDeclarator integer_pointer_declarator{"int", {}, false, 1U};
+    const auto integer_pointer = masm::MsvcNameMangler{}.global("n::p", "unknown", types,
+                                                                integer_pointer_declarator);
     ASSERT_TRUE(integer_pointer) << integer_pointer.error().message;
     EXPECT_EQ(*integer_pointer, "?p@n@@3PEAHEA");
 
+    const masm::MsvcGlobalDeclarator standard_byte_pointer_declarator{"std::uint8_t", {}, false, 1U};
     const auto standard_byte_pointer = masm::MsvcNameMangler{}.global(
-        "engine_callbacks", "unknown", types,
-        "std::uint8_t *engine_callbacks = reinterpret_cast<std::uint8_t*>(0);\n");
+        "engine_callbacks", "unknown", types, standard_byte_pointer_declarator);
     ASSERT_TRUE(standard_byte_pointer) << standard_byte_pointer.error().message;
     EXPECT_EQ(*standard_byte_pointer, "?engine_callbacks@@3PEAEEA");
 
+    const masm::MsvcGlobalDeclarator empty_string_declarator{"char", single_element, true, 0U};
     const auto empty_string = masm::MsvcNameMangler{}.global(
-        "Rsrc_StringTable_7_409", "unknown", types,
-        "const char Rsrc_StringTable_7_409[] = \"\";\n");
+        "Rsrc_StringTable_7_409", "unknown", types, empty_string_declarator);
     ASSERT_TRUE(empty_string) << empty_string.error().message;
     EXPECT_EQ(*empty_string, "?Rsrc_StringTable_7_409@@3QBDB");
 
+    const std::array<std::uint64_t, 2U> large_array_extents{1U, 257U};
+    const masm::MsvcGlobalDeclarator large_byte_array_declarator{"uint1", large_array_extents, false, 0U};
     const auto large_byte_array = masm::MsvcNameMangler{}.global(
-        "_mbctypes", "unknown", types, "uint1 _mbctypes[1][257] = {};\n");
+        "_mbctypes", "unknown", types, large_byte_array_declarator);
     ASSERT_TRUE(large_byte_array) << large_byte_array.error().message;
     EXPECT_EQ(*large_byte_array, "?_mbctypes@@3PAY0BAB@EA");
 }
@@ -1171,8 +1434,8 @@ TEST(MsvcNameMangler, SharesParameterBackReferencesWithNestedFunctionPointerArgu
     EXPECT_EQ(*name, "?nested@@YAXPEAUS@@PEAUT@@P6AH00@Z@Z");
 }
 
-// The declaration is the compiler-facing spelling for this definition, while the canonical descriptor remains
-// authoritative for its aggregate kind; preferring the archive's shorter name would identify a different symbol.
+// The emitted type identity comes from the same typed declarator facts as the generated source, while the
+// canonical descriptor remains authoritative for aggregate kind; the archive's shorter name is a different ABI.
 TEST(MsvcNameMangler, UsesEmittedAggregateSpellingForGlobalsWithoutChangingCanonicalTag) {
     core::DataTypeDescriptor state_type;
     state_type.id = "crt.mbstatet";
@@ -1181,10 +1444,475 @@ TEST(MsvcNameMangler, UsesEmittedAggregateSpellingForGlobalsWithoutChangingCanon
     state_type.size = 16U;
     const std::array types{state_type};
 
-    const auto name = masm::MsvcNameMangler{}.global(
-        "internal_pst", state_type.id, types, "extern struct _Mbstatet_ internal_pst;\n");
+    const masm::MsvcGlobalDeclarator state_declarator{"_Mbstatet_", {}, false, 0U};
+    const auto name = masm::MsvcNameMangler{}.global("internal_pst", state_type.id, types, state_declarator);
     ASSERT_TRUE(name) << name.error().message;
     EXPECT_EQ(*name, "?internal_pst@@3U_Mbstatet_@@A");
+}
+
+TEST(MasmCapturePolicy, RecognizesOnlyProvenX64ImageRelativeSwitchTableSequence) {
+    const core::Address load_address{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const masm::Instruction load{load_address,
+        {0x8BU, 0x04U, 0x8DU, 0x00U, 0x30U, 0x00U, 0x00U},
+        "MOV EAX, DWORD PTR [R10+RCX*4+3000h]", {}, {}};
+    const masm::Instruction add{{load_address.space, load_address.offset + load.bytes.size()},
+        {0x4CU, 0x01U, 0xD0U}, "ADD RAX, R10", {}, {}};
+    const masm::Instruction jump{{add.address.space, add.address.offset + add.bytes.size()},
+        {0x41U, 0xFFU, 0xE2U}, "JMPRAX", {}, {}};
+
+    const auto selected = masm::resolve_switch_table_base(load, add, jump, 0x140000000U);
+    ASSERT_TRUE(selected);
+    EXPECT_EQ(selected->address, (core::Address{load_address.space, 0x140003000U}));
+    EXPECT_EQ(selected->image_base_register, "R10");
+
+    auto wrong_register = add;
+    wrong_register.assembly = "ADD RAX, R11";
+    EXPECT_FALSE(masm::resolve_switch_table_base(load, wrong_register, jump, 0x140000000U));
+
+    auto absolute_table = load;
+    absolute_table.assembly = "MOV EAX, DWORD PTR [R10+RCX*4+140003000h]";
+    EXPECT_FALSE(masm::resolve_switch_table_base(absolute_table, add, jump, 0x140000000U));
+}
+
+TEST(MasmMaterializationService, SelectsSwitchDispatchesFromCapturedInstructionAndReferenceIndexes) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/switches.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function function;
+    function.entity_id = "fn.switch";
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    function.instructions = {
+        {entry, {0x4CU, 0x8DU, 0x15U, 0U, 0U, 0U, 0U}, "LEA R10, [140000000h]", {}, {}},
+        {{entry.space, 0x140001007U}, {0x8BU, 0x04U, 0x8DU, 0x00U, 0x30U, 0x00U, 0x00U},
+         "MOV EAX, DWORD PTR [R10+RCX*4+3000h]", {}, {}},
+        {{entry.space, 0x14000100EU}, {0x4CU, 0x01U, 0xD0U}, "ADD RAX, R10", {}, {}},
+        {{entry.space, 0x140001011U}, {0x41U, 0xFFU, 0xE2U}, "JMPRAX", {}, {}},
+    };
+    input.functions.push_back(function);
+    ASSERT_TRUE(masm::memory_operand(input.functions.front().instructions.front().assembly,
+                                     input.preferred_image_base, 0U));
+    ASSERT_TRUE(masm::resolve_switch_table_base(input.functions.front().instructions[1U],
+                                                input.functions.front().instructions[2U],
+                                                input.functions.front().instructions[3U],
+                                                input.preferred_image_base));
+
+    masm::InstructionLocationIndex locations;
+    for (std::size_t index{}; index < function.instructions.size(); ++index)
+        locations[function.instructions[index].address].emplace_back(0U, index);
+    masm::ReferenceAddressIndex references;
+    core::Reference dispatch;
+    dispatch.source = function.instructions.back().address;
+    dispatch.target = core::Address{entry.space, 0x140004000U};
+    dispatch.kind = core::ReferenceKind::computed_jump;
+    references[dispatch.source].push_back(dispatch);
+
+    const auto selected = masm::MaterializationService{}.detect_switch_table_dispatches(
+        input, locations, references);
+    ASSERT_EQ(selected.size(), 1U);
+    EXPECT_EQ(selected.front().function_index, 0U);
+    EXPECT_EQ(selected.front().load, function.instructions[1U].address);
+    EXPECT_EQ(selected.front().table, (core::Address{entry.space, 0x140003000U}));
+    EXPECT_EQ(selected.front().allowed, (std::set<core::Address>{*dispatch.target}));
+
+    function.instructions[2U].assembly = "ADD RAX, R11";
+    input.functions.front() = std::move(function);
+    EXPECT_TRUE(masm::MaterializationService{}.detect_switch_table_dispatches(
+                    input, locations, references).empty());
+}
+
+TEST(MasmMaterializationService, ResolvesOnlyCompleteAllowedSwitchTableRvaSlots) {
+    masm::Input input;
+    input.implementation_relative_path = "functions/switches.cpp";
+    input.preferred_image_base = 0x140000000U;
+    masm::Function materialized_function;
+    materialized_function.entity_id = "fn.switch";
+    input.functions.push_back(std::move(materialized_function));
+
+    const core::Address entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::FunctionSnapshot selected_function;
+    selected_function.key = core::FunctionKey{core::EntityId{"fn.switch"}, entry};
+    const auto first_target = core::Address{entry.space, 0x140000010U};
+    const auto second_target = core::Address{entry.space, 0x140000020U};
+    const masm::SwitchTableDispatchCandidate candidate{
+        0U, {entry.space, 0x140001010U}, {entry.space, 0x140003000U}, {first_target, second_target}};
+    const std::array<std::uint8_t, 8U> encoded_rvas{0x10U, 0U, 0U, 0U, 0x20U, 0U, 0U, 0U};
+    masm::InstructionLocationIndex locations;
+    locations[first_target].emplace_back(0U, 0U);
+    const std::array selected_functions{selected_function};
+    const masm::MaterializationService service;
+
+    const auto resolved = service.resolve_switch_table_slots(input, selected_functions, candidate, encoded_rvas,
+                                                              locations);
+    ASSERT_TRUE(resolved) << resolved.error().message;
+    ASSERT_TRUE(resolved->has_value());
+    EXPECT_EQ(resolved->value().slots, (std::vector<core::Address>{first_target, second_target}));
+    EXPECT_EQ(resolved->value().missing_function_instructions, (std::vector<core::Address>{second_target}));
+
+    const std::array<std::uint8_t, 4U> incomplete_rvas{0x10U, 0U, 0U, 0U};
+    const auto incomplete = service.resolve_switch_table_slots(input, selected_functions, candidate,
+                                                                incomplete_rvas, locations);
+    ASSERT_TRUE(incomplete) << incomplete.error().message;
+    EXPECT_FALSE(incomplete->has_value());
+
+    auto invalid_candidate = candidate;
+    invalid_candidate.function_index = 1U;
+    const auto invalid = service.resolve_switch_table_slots(input, selected_functions, invalid_candidate,
+                                                             encoded_rvas, locations);
+    EXPECT_FALSE(invalid);
+}
+
+TEST(MasmMaterializationService, PlansBoundedMemoryCopyRelocationsAndConservativelyMergesFields) {
+    constexpr std::uint64_t image_base{0x140000000U};
+    const core::Address source{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{source.space, 0x140002000U};
+    const masm::MaterializationService service;
+    masm::InstructionLocationIndex locations;
+
+    const auto write_qword = [](std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint64_t value) {
+        for (std::size_t index{}; index < sizeof(value); ++index)
+            bytes[offset + index] = static_cast<std::uint8_t>(value >> (index * 8U));
+    };
+    std::vector<std::uint8_t> pointer_bytes(8U);
+    write_qword(pointer_bytes, 0U, target.offset);
+    masm::ReadOnlyData pointer_copy{source, "L_copy", pointer_bytes};
+    core::Reference pointer_reference;
+    pointer_reference.source = source;
+    pointer_reference.target = target;
+    pointer_reference.target_entity = core::EntityId{"global.target"};
+    pointer_reference.kind = core::ReferenceKind::read;
+    const std::array pointer_references{pointer_reference};
+    const auto pointer_plan = service.plan_memory_copy_relocations(
+        pointer_copy, source, 0U, pointer_bytes, pointer_references, {}, image_base, locations);
+    ASSERT_TRUE(pointer_plan) << pointer_plan.error().message;
+    ASSERT_EQ(pointer_plan->relocations.size(), 1U);
+    EXPECT_EQ(pointer_plan->relocations.front().width, 8U);
+    EXPECT_EQ(pointer_plan->relocations.front().target.link_name, "global.target");
+    EXPECT_EQ(pointer_plan->target_addresses, (std::vector<core::Address>{target}));
+    EXPECT_EQ(pointer_plan->target_entity_ids, (std::vector<std::string>{"global.target"}));
+
+    const core::Address halo_source{source.space, source.offset + 1U};
+    masm::ReadOnlyData clipped_copy{halo_source, "L_clipped",
+                                    {pointer_bytes.begin() + 1, pointer_bytes.begin() + 5}};
+    pointer_reference.source = source;
+    const auto clipped_plan = service.plan_memory_copy_relocations(
+        clipped_copy, source, 1U, pointer_bytes, pointer_references, {}, image_base, locations);
+    ASSERT_TRUE(clipped_plan) << clipped_plan.error().message;
+    ASSERT_EQ(clipped_plan->relocations.size(), 1U);
+    EXPECT_EQ(clipped_plan->relocations.front().width, 4U);
+    EXPECT_EQ(clipped_plan->relocations.front().target.kind, masm::ReferenceKind::local_data);
+    EXPECT_TRUE(clipped_plan->target_addresses.empty());
+
+    std::vector<std::uint8_t> overlapping_bytes(16U);
+    const auto rva_target = core::Address{source.space, image_base + 0x20000000U};
+    for (std::size_t index{}; index < sizeof(std::uint32_t); ++index)
+        overlapping_bytes[index] = static_cast<std::uint8_t>(0x20000000U >> (index * 8U));
+    write_qword(overlapping_bytes, 2U, target.offset);
+    masm::ReadOnlyData overlapping_copy{source, "L_overlapping", overlapping_bytes};
+    core::Reference rva_reference;
+    rva_reference.source = source;
+    rva_reference.target = rva_target;
+    rva_reference.kind = core::ReferenceKind::read;
+    core::Reference second_reference;
+    second_reference.source = {source.space, source.offset + 2U};
+    second_reference.target = target;
+    second_reference.kind = core::ReferenceKind::read;
+    const std::array overlapping_references{rva_reference, second_reference};
+    const auto overlapping_plan = service.plan_memory_copy_relocations(
+        overlapping_copy, source, 0U, overlapping_bytes, overlapping_references, {}, image_base, locations);
+    ASSERT_TRUE(overlapping_plan) << overlapping_plan.error().message;
+    ASSERT_EQ(overlapping_plan->relocations.size(), 1U);
+    EXPECT_EQ(overlapping_plan->relocations.front().offset, 0U);
+    EXPECT_EQ(overlapping_plan->relocations.front().width, 10U);
+    EXPECT_EQ(overlapping_plan->relocations.front().target.kind, masm::ReferenceKind::local_data);
+    EXPECT_EQ(overlapping_plan->overlapping_field_count, 1U);
+
+    masm::ReadOnlyData switch_copy{source, "L_switch", {0x10U, 0U, 0U, 0U, 0x20U, 0U, 0U, 0U}};
+    switch_copy.switch_table = true;
+    const std::array switch_targets{core::Address{source.space, image_base + 0x10U},
+                                    core::Address{source.space, image_base + 0x20U}};
+    locations[switch_targets.front()].emplace_back(0U, 0U);
+    const auto switch_plan = service.plan_memory_copy_relocations(
+        switch_copy, source, 0U, switch_copy.bytes, {}, switch_targets, image_base, locations);
+    ASSERT_TRUE(switch_plan) << switch_plan.error().message;
+    ASSERT_EQ(switch_plan->relocations.size(), 2U);
+    EXPECT_EQ(switch_plan->relocations.front().encoding, masm::MemoryRelocationEncoding::image_relative);
+    EXPECT_EQ(switch_plan->relocations.front().target.kind, masm::ReferenceKind::local_label);
+    EXPECT_EQ(switch_plan->relocations.back().target.kind, masm::ReferenceKind::external);
+}
+
+TEST(MasmMaterializationService, CapturesOnlyContiguousStraightLineSwitchCaseTails) {
+    const core::Address first{core::AddressSpaceId{"ram"}, 0x140001000U};
+    core::contracts::ListingQueryRecord nop;
+    nop.instruction.key.address = first;
+    nop.instruction.length = 1U;
+    nop.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    nop.instruction.mnemonic = "NOP";
+    nop.instruction.assembly = "NOP";
+    core::contracts::ListingQueryRecord ret;
+    ret.instruction.key.address = {first.space, first.offset + 1U};
+    ret.instruction.length = 1U;
+    ret.instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+    ret.instruction.mnemonic = "RET";
+    ret.instruction.assembly = "RET";
+    ret.instruction.flow.kind = core::FlowKind::return_op;
+    const std::array contiguous{nop, ret};
+    const masm::MaterializationService service;
+
+    const auto complete = service.capture_switch_table_case_tail(contiguous, first);
+    ASSERT_TRUE(complete) << complete.error().message;
+    EXPECT_TRUE(complete->ends_in_return);
+    EXPECT_EQ(complete->addresses, (std::vector<core::Address>{first, {first.space, first.offset + 1U}}));
+    ASSERT_EQ(complete->instructions.size(), 2U);
+    EXPECT_EQ(complete->instructions.back().assembly, "RET");
+
+    auto gap = ret;
+    gap.instruction.key.address.offset += 1U;
+    const std::array discontinuous{nop, gap};
+    const auto partial = service.capture_switch_table_case_tail(discontinuous, first);
+    ASSERT_TRUE(partial) << partial.error().message;
+    EXPECT_FALSE(partial->ends_in_return);
+    EXPECT_EQ(partial->addresses, (std::vector<core::Address>{first}));
+
+    auto branch = ret;
+    branch.instruction.key.address = {first.space, first.offset + 1U};
+    branch.instruction.flow.kind = core::FlowKind::branch;
+    const std::array branched{nop, branch};
+    const auto rejected_branch = service.capture_switch_table_case_tail(branched, first);
+    ASSERT_TRUE(rejected_branch) << rejected_branch.error().message;
+    EXPECT_FALSE(rejected_branch->ends_in_return);
+    EXPECT_EQ(rejected_branch->addresses, (std::vector<core::Address>{first}));
+}
+
+TEST(MasmCapturePolicy, OwnsLinkerIdentityAndReferenceClassificationRules) {
+    const core::Address address{core::AddressSpaceId{"ram-space"}, 0x140001234U};
+    const auto stub = masm::local_function_link_name(address, "database-name");
+    EXPECT_TRUE(masm::valid_msvc_link_name(stub));
+    EXPECT_EQ(stub, "?__recode_local_function_database_name_ram_space_140001234@@YAXXZ");
+    EXPECT_FALSE(masm::valid_msvc_link_name("not_a_decorated_name"));
+    EXPECT_EQ(masm::local_read_only_data_label(address), "L_rdata_ram_space_140001234");
+    EXPECT_TRUE(masm::is_function_reference(core::ReferenceKind::unconditional_call));
+    EXPECT_FALSE(masm::is_function_reference(core::ReferenceKind::read));
+}
+
+TEST(MasmCapturePolicy, PublishesExplicitBoundedCaptureBudgets) {
+    EXPECT_EQ(masm::capture_limits.functions, 9'000U);
+    EXPECT_EQ(masm::capture_limits.instructions, 25'000U);
+    EXPECT_EQ(masm::capture_limits.instruction_bytes, 2U * 1024U * 1024U);
+    EXPECT_EQ(masm::capture_limits.references, 8'192U);
+    EXPECT_EQ(masm::capture_limits.types, 16'384U);
+    EXPECT_EQ(masm::capture_limits.read_only_data_bytes, 16U * 1024U * 1024U);
+    EXPECT_EQ(masm::capture_limits.read_only_data_range_bytes, 64U * 1024U);
+    EXPECT_EQ(masm::capture_limits.diagnostic_events, 16U);
+    EXPECT_EQ(masm::capture_limits.diagnostic_bytes, 512U);
+}
+
+TEST(MasmCapturePolicy, CopiesOnlyTypedReadsFromInitializedReadOnlyData) {
+    const core::Address source{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{source.space, 0x140003000U};
+    const masm::Instruction instruction{source, {0x8BU, 0x0DU, 0U, 0U, 0U, 0U},
+        "MOV ECX, DWORD PTR [140003000h]", {}, {}};
+    core::Reference reference;
+    reference.source = source;
+    reference.target = target;
+    reference.kind = core::ReferenceKind::read;
+    core::MemoryRegion region;
+    region.initialized = true;
+    region.permissions.readable = true;
+
+    const auto selected = masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U);
+    ASSERT_TRUE(selected);
+    EXPECT_EQ(selected->width, 4U);
+    EXPECT_FALSE(selected->indexed);
+
+    reference.kind = core::ReferenceKind::write;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+    reference.kind = core::ReferenceKind::read;
+
+    auto writable = region;
+    writable.permissions.writable = true;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, writable, 0x140000000U));
+    auto executable = region;
+    executable.permissions.executable = true;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, executable, 0x140000000U));
+
+    auto address_only = instruction;
+    address_only.assembly = "LEA RAX, [140003000h]";
+    EXPECT_FALSE(masm::classify_read_only_memory_read(address_only, reference, region, 0x140000000U));
+
+    reference.operand_index = 2U;
+    EXPECT_FALSE(masm::classify_read_only_memory_read(instruction, reference, region, 0x140000000U));
+}
+
+TEST(MasmCapturePolicy, ResolvesExactAndInteriorGeneratedGlobalOwnersWithinStorage) {
+    const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{owner.space, 0x140001018U};
+    const masm::DataGlobalOwnerResolver resolver{{{"global.rdata", "?global@@3HA", "global::rdata", owner,
+                                                    0x40U}}};
+
+    const auto match = resolver.resolve(target);
+    ASSERT_TRUE(match.owner);
+    EXPECT_EQ(match.owner->entity_id, "global.rdata");
+    EXPECT_EQ(match.owner->link_name, "?global@@3HA");
+    EXPECT_EQ(match.owner->display_name, "global::rdata");
+    EXPECT_EQ(match.addend, 0x18U);
+    EXPECT_EQ(match.kind, masm::DataGlobalOwnerMatchKind::interior);
+
+    const auto exact = resolver.resolve(owner);
+    ASSERT_TRUE(exact.owner);
+    EXPECT_EQ(exact.addend, 0U);
+    EXPECT_EQ(exact.kind, masm::DataGlobalOwnerMatchKind::exact);
+}
+
+TEST(MasmCapturePolicy, RejectsOutOfExtentInteriorAndKeepsExactAddressAliasesDeterministic) {
+    const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const masm::DataGlobalOwnerResolver aliases{{{"global.alpha", "?alpha@@3HA", "global::alpha", owner, 0x40U},
+                                                 {"global.beta", "?beta@@3HA", "global::beta", owner, 0x40U}}};
+    const auto exact = aliases.resolve(owner);
+    ASSERT_TRUE(exact.owner);
+    EXPECT_EQ(exact.owner->entity_id, "global.beta");
+    EXPECT_EQ(exact.owner->link_name, "?beta@@3HA");
+    EXPECT_EQ(exact.kind, masm::DataGlobalOwnerMatchKind::exact);
+
+    const core::Address target{owner.space, 0x140001010U};
+    const masm::DataGlobalOwnerResolver bounded{{{"global.rdata", "?rdata@@3HA", "global::rdata", owner,
+                                                   0x10U}}};
+    const auto outside = bounded.resolve(target);
+    EXPECT_FALSE(outside.owner);
+    EXPECT_EQ(outside.kind, masm::DataGlobalOwnerMatchKind::outside_storage);
+
+    const core::Address other_space{core::AddressSpaceId{"other"}, target.offset};
+    EXPECT_FALSE(bounded.resolve(other_space).owner);
+}
+
+TEST(MasmCapturePolicy, UsesAStorageCoveringAliasForInteriorGlobalRelocations) {
+    const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{owner.space, 0x140001018U};
+    const masm::DataGlobalOwnerResolver aliases{{{"global.alpha", "?alpha@@3HA", "global::alpha", owner, 0x40U},
+                                                 {"global.beta", "?beta@@3HA", "global::beta", owner, 0x10U}}};
+
+    const auto match = aliases.resolve(target);
+    ASSERT_TRUE(match.owner);
+    EXPECT_EQ(match.owner->entity_id, "global.alpha");
+    EXPECT_EQ(match.owner->link_name, "?alpha@@3HA");
+    EXPECT_EQ(match.addend, 0x18U);
+    EXPECT_EQ(match.kind, masm::DataGlobalOwnerMatchKind::interior);
+}
+
+TEST(MasmCapturePolicy, PlansDataSectionRelocationsImportsAndUnresolvedFieldsFromBoundedFacts) {
+    constexpr std::uint64_t image_base{0x140000000U};
+    const core::Address function_entry{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address unresolved_function_entry{function_entry.space, 0x140001100U};
+    const core::Address global_target{function_entry.space, 0x140002010U};
+    const core::Address external_function_entry{function_entry.space, 0x140004000U};
+    std::vector<std::uint8_t> section_bytes(64U);
+    const auto write_little_endian = [&section_bytes](std::size_t offset, std::uint64_t value, std::size_t width) {
+        for (std::size_t byte{}; byte < width; ++byte)
+            section_bytes[offset + byte] = static_cast<std::uint8_t>((value >> (byte * 8U)) & 0xFFU);
+    };
+    write_little_endian(0U, function_entry.offset, 8U);
+    write_little_endian(8U, global_target.offset - image_base, 4U);
+    write_little_endian(32U, unresolved_function_entry.offset, 8U);
+
+    const std::vector<masm::DataSectionReferenceCandidate> references{
+        {0U, function_entry, {}, {}, false},
+        {8U, global_target, {}, {}, false},
+        {16U, std::nullopt, "symbol.import", "GetProcAddress", true},
+        {24U, function_entry, {}, {}, false},
+        {24U, global_target, {}, {}, false},
+        {32U, unresolved_function_entry, {}, {}, false},
+        {40U, external_function_entry, {}, {}, false},
+    };
+    const std::vector<masm::DataSectionFunctionTarget> functions{
+        {function_entry, false, {}, "?mapped@@YAXXZ", "mapped"},
+        {unresolved_function_entry, false, {}, {}, "unmapped::target"},
+        {external_function_entry, true, "ucrt", {}, "ucrt::external_call"},
+    };
+    const std::vector<masm::DataSectionExternalTarget> external_targets{
+        {"symbol.import", true, "kernel32", "GetProcAddress", "kernelbase!GetProcAddress"},
+    };
+    std::vector<masm::DataGlobalOwnerCandidate> globals{
+        {"global.owner", "?owner@@3HA", "owner", core::Address{function_entry.space, 0x140002000U}, 0x40U},
+    };
+    const auto reader = [&section_bytes](std::uint64_t offset,
+                                         std::span<std::uint8_t> destination) -> core::Result<void> {
+        if (offset > section_bytes.size() || destination.size() > section_bytes.size() - offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "out of range"));
+        std::ranges::copy(std::span<const std::uint8_t>{section_bytes}.subspan(static_cast<std::size_t>(offset),
+                                                                               destination.size()),
+                          destination.begin());
+        return {};
+    };
+
+    const auto plan = masm::plan_data_section_reference_overlays(
+        references, functions, external_targets, std::move(globals), section_bytes.size(), 8U, image_base, reader);
+    ASSERT_TRUE(plan) << plan.error().message;
+    ASSERT_EQ(plan->relocations.size(), 2U);
+    EXPECT_EQ(plan->relocations[0].offset, 0U);
+    EXPECT_EQ(plan->relocations[0].target_link_name, "?mapped@@YAXXZ");
+    EXPECT_EQ(plan->relocations[1].offset, 8U);
+    EXPECT_EQ(plan->relocations[1].encoding, recode::source_materialization::masm::data_sections::RelocationEncoding::image_relative);
+    EXPECT_EQ(plan->relocations[1].target_link_name, "?owner@@3HA");
+    EXPECT_EQ(plan->relocations[1].addend, 0x10);
+    ASSERT_EQ(plan->import_slots.size(), 2U);
+    EXPECT_EQ(plan->import_slots[0].offset, 16U);
+    EXPECT_EQ(plan->import_slots[0].library_name, "kernelbase");
+    EXPECT_EQ(plan->import_slots[0].api_name, "GetProcAddress");
+    EXPECT_EQ(plan->import_slots[1].offset, 40U);
+    EXPECT_EQ(plan->import_slots[1].library_name, "ucrt");
+    EXPECT_EQ(plan->import_slots[1].api_name, "ucrt::external_call");
+    ASSERT_EQ(plan->unresolved_fields.size(), 1U);
+    EXPECT_EQ(plan->unresolved_fields.front().offset, 32U);
+    EXPECT_NE(plan->unresolved_fields.front().description.find("unmapped::target"), std::string::npos);
+    EXPECT_EQ(plan->interior_global_owner_matches, 1U);
+}
+
+TEST(MasmCapturePolicy, ResolvesFunctionGlobalOwnersAcrossAdjacentSectionRegions) {
+    const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{owner.space, 0x140001018U};
+    const auto make_region = [&](std::string id, std::string name, std::uint64_t start, std::uint64_t end) {
+        core::MemoryRegion region;
+        region.id = core::EntityId{std::move(id)};
+        region.range = {{owner.space, start}, {owner.space, end}};
+        region.name = std::move(name);
+        region.initialized = true;
+        region.permissions.readable = true;
+        return region;
+    };
+    const auto first = make_region("region.first", ".rdata", 0x140001000U, 0x140001007U);
+    const auto second = make_region("region.second", ".rdata", 0x140001008U, 0x14000103FU);
+    std::map<core::Address, core::MemoryRegion> address_regions{{owner, first}, {target, second}};
+    const std::array regions{first, second};
+    const masm::GlobalOwnerResolver resolver{{{"global.rdata", owner}}};
+
+    const auto match = resolver.resolve(target, address_regions, regions);
+    ASSERT_TRUE(match.owner);
+    EXPECT_EQ(match.owner->first, "global.rdata");
+    EXPECT_EQ(match.owner->second, 0x18U);
+    EXPECT_EQ(match.kind, masm::GlobalOwnerMatchKind::interior);
+    EXPECT_TRUE(match.crosses_split_regions);
+}
+
+TEST(MasmCapturePolicy, RejectsFunctionGlobalOwnerAcrossDifferentPeSections) {
+    const core::Address owner{core::AddressSpaceId{"ram"}, 0x140001000U};
+    const core::Address target{owner.space, 0x140002010U};
+    const auto make_region = [&](std::string id, std::string name, std::uint64_t start, std::uint64_t end) {
+        core::MemoryRegion region;
+        region.id = core::EntityId{std::move(id)};
+        region.range = {{owner.space, start}, {owner.space, end}};
+        region.name = std::move(name);
+        region.initialized = true;
+        region.permissions.readable = true;
+        return region;
+    };
+    const auto owner_region = make_region("region.rdata", ".rdata", 0x140001000U, 0x1400010FFU);
+    const auto target_region = make_region("region.pdata", ".pdata", 0x140002000U, 0x1400020FFU);
+    std::map<core::Address, core::MemoryRegion> address_regions{{owner, owner_region}, {target, target_region}};
+    const std::array regions{owner_region, target_region};
+    const masm::GlobalOwnerResolver resolver{{{"global.rdata", owner}}};
+
+    const auto match = resolver.resolve(target, address_regions, regions);
+    EXPECT_FALSE(match.owner);
+    EXPECT_EQ(match.kind, masm::GlobalOwnerMatchKind::cross_section);
 }
 
 } // namespace

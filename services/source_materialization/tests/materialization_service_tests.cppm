@@ -15,6 +15,740 @@ namespace service = recode::services::source_materialization;
 
 namespace {
 
+class FailingMaterializationInputProvider final : public core::contracts::ISourceMaterializationInputProvider {
+public:
+    [[nodiscard]] core::Result<void> populate(core::SourceMaterializationInput&, std::stop_token) const override {
+        ++calls;
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "provider test failure"));
+    }
+
+    mutable std::size_t calls{};
+};
+
+template <typename T> [[nodiscard]] core::Result<T> unused_source_runtime_access() {
+    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                             "Unexpected source-map runtime access call"));
+}
+
+class SourceMapCursorRuntimeAccess final : public core::contracts::ISourceMaterializationRuntimeAccess {
+public:
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_project_revision() const override {
+        return unused_source_runtime_access<std::uint64_t>();
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map(const core::SourceFileIdentity&) const override {
+        return unused_source_runtime_access<std::optional<core::SourceMaterializationSourceMapSnapshot>>();
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapPage>>
+    source_file_source_map_page(const core::SourceFileIdentity&,
+                                std::span<const core::SourceMaterializationSourceMapEntity> entity_filter,
+                                std::optional<std::uint64_t> after_ordinal, std::size_t limit) const override {
+        page_filters.emplace_back(entity_filter.begin(), entity_filter.end());
+        page_cursors.push_back(after_ordinal);
+        page_limits.push_back(limit);
+        const auto page_index = page_reads++;
+        if (page_index < page_results.size())
+            return std::optional<core::SourceMaterializationSourceMapPage>{page_results[page_index]};
+        return std::optional<core::SourceMaterializationSourceMapPage>{};
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_candidates(const core::SourceFileIdentity&, std::uint32_t,
+                                      std::uint32_t) const override {
+        ++candidate_reads;
+        return std::optional<core::SourceMaterializationSourceMapSnapshot>{snapshot};
+    }
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_entries_for_lines(const core::SourceFileIdentity&,
+                                             std::span<const std::uint32_t> lines,
+                                             std::size_t limit) const override {
+        ++line_candidate_reads;
+        line_candidate_lines.assign(lines.begin(), lines.end());
+        line_candidate_limit = limit;
+        return line_snapshot;
+    }
+    [[nodiscard]] core::Result<core::SourceMaterializationTypeRefreshContext>
+    source_data_type_refresh_context(std::string_view) const override {
+        ++type_refresh_context_reads;
+        return type_refresh_context;
+    }
+    [[nodiscard]] core::Result<core::SourceMaterializationNamespaceRefreshContext>
+    source_namespace_refresh_context(const core::NamespaceId& namespace_id, std::string_view current_path,
+                                     std::size_t maximum_namespaces) const override {
+        ++namespace_refresh_context_reads;
+        namespace_refresh_request_id = namespace_id;
+        namespace_refresh_request_path = current_path;
+        namespace_refresh_limit = maximum_namespaces;
+        return namespace_refresh_context;
+    }
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_file_function_linkages(const core::SourceFileIdentity&) const override {
+        return unused_source_runtime_access<std::vector<core::SourceMaterializationFunctionLinkage>>();
+    }
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_function_linkages(std::span<const std::string>) const override {
+        return unused_source_runtime_access<std::vector<core::SourceMaterializationFunctionLinkage>>();
+    }
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationGlobalLinkage>>
+    source_global_linkages(std::span<const std::string>) const override {
+        return unused_source_runtime_access<std::vector<core::SourceMaterializationGlobalLinkage>>();
+    }
+    [[nodiscard]] core::Result<core::SourceMaterializationDependentFunctionPage>
+    source_dependent_functions(const core::SourceEntityDependency&, std::string_view,
+                               std::uint32_t) const override {
+        return unused_source_runtime_access<core::SourceMaterializationDependentFunctionPage>();
+    }
+    [[nodiscard]] core::Result<std::optional<std::string>>
+    source_durable_artifact_json(std::string_view) const override {
+        return unused_source_runtime_access<std::optional<std::string>>();
+    }
+    [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address, std::size_t) const override {
+        return unused_source_runtime_access<core::Bytes>();
+    }
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode_instruction(const core::contracts::DecodeRequest&) const override {
+        return unused_source_runtime_access<core::DecodedInstruction>();
+    }
+
+    core::SourceMaterializationSourceMapSnapshot snapshot;
+    std::optional<core::SourceMaterializationSourceMapSnapshot> line_snapshot;
+    core::SourceMaterializationTypeRefreshContext type_refresh_context;
+    core::SourceMaterializationNamespaceRefreshContext namespace_refresh_context;
+    std::vector<core::SourceMaterializationSourceMapPage> page_results;
+    mutable std::vector<std::vector<core::SourceMaterializationSourceMapEntity>> page_filters;
+    mutable std::vector<std::optional<std::uint64_t>> page_cursors;
+    mutable std::vector<std::size_t> page_limits;
+    mutable std::size_t candidate_reads{};
+    mutable std::size_t line_candidate_reads{};
+    mutable std::vector<std::uint32_t> line_candidate_lines;
+    mutable std::size_t line_candidate_limit{};
+    mutable std::size_t page_reads{};
+    mutable std::size_t type_refresh_context_reads{};
+    mutable std::size_t namespace_refresh_context_reads{};
+    mutable core::NamespaceId namespace_refresh_request_id;
+    mutable std::string namespace_refresh_request_path;
+    mutable std::size_t namespace_refresh_limit{};
+};
+
+TEST(SourceMaterializationService, ResolvesFunctionOwnersFromPersistedDefinitionRanges) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.line_snapshot.emplace();
+    runtime.line_snapshot->relative_path = "functions/example.cpp";
+    runtime.line_snapshot->file_generation = 12U;
+    runtime.line_snapshot->project_revision = 45U;
+    runtime.line_snapshot->content_digest = "sha256:line-owner-map";
+    runtime.line_snapshot->entries = {
+        {.file_id = "generated-source:functions/example.cpp",
+         .relative_path = "functions/example.cpp",
+         .entity_id = "function:alpha",
+         .entity_kind = core::SourceMaterializationEntityKind::function,
+         .role = core::SourceMaterializationRangeRole::definition,
+         .start_line = 10U,
+         .end_line = 20U,
+         .file_generation = 12U},
+        {.file_id = "generated-source:functions/example.cpp",
+         .relative_path = "functions/example.cpp",
+         .entity_id = "function:alpha",
+         .entity_kind = core::SourceMaterializationEntityKind::function,
+         .role = core::SourceMaterializationRangeRole::declaration,
+         .start_line = 11U,
+         .end_line = 12U,
+         .file_generation = 12U},
+        {.file_id = "generated-source:functions/example.cpp",
+         .relative_path = "functions/example.cpp",
+         .entity_id = "function:beta",
+         .entity_kind = core::SourceMaterializationEntityKind::function,
+         .role = core::SourceMaterializationRangeRole::definition,
+         .start_line = 20U,
+         .end_line = 30U,
+         .file_generation = 12U},
+    };
+    const std::array lines{21U, 11U};
+
+    const auto owners = renderer.source_map_function_owners_for_lines(
+        runtime, core::SourceFileIdentity{"generated-source:functions/example.cpp"}, lines, 8U);
+
+    ASSERT_TRUE(owners) << (owners ? "" : owners.error().message);
+    ASSERT_TRUE(owners->has_value());
+    EXPECT_EQ(**owners, (std::vector<std::string>{"function:alpha", "function:beta"}));
+    EXPECT_EQ(runtime.line_candidate_reads, 1U);
+    EXPECT_EQ(runtime.line_candidate_lines, (std::vector<std::uint32_t>{11U, 21U}));
+    EXPECT_EQ(runtime.line_candidate_limit,
+              core::contracts::maximum_source_materialization_line_function_candidates);
+
+    const std::array duplicate_lines{11U, 11U};
+    const auto rejected = renderer.source_map_function_owners_for_lines(
+        runtime, core::SourceFileIdentity{"generated-source:functions/example.cpp"}, duplicate_lines, 8U);
+    EXPECT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(runtime.line_candidate_reads, 1U);
+}
+
+TEST(SourceMaterializationService, PlansTypeRefreshFromIndexedOwnerContext) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.type_refresh_context = {true, core::SourceFileIdentity{"generated-source:types.hpp"},
+                                    core::SourceDependencyCoverage::complete};
+
+    const auto result = renderer.plan_data_type_refresh(runtime, "type:Widget");
+
+    ASSERT_TRUE(result);
+    ASSERT_EQ(runtime.type_refresh_context_reads, 1U);
+    ASSERT_EQ(result->dependency_seeds.size(), 1U);
+    EXPECT_EQ(result->dependency_seeds.front().entity_kind, core::SourceDependencyEntityKind::data_type);
+    EXPECT_EQ(result->dependency_seeds.front().entity_id, "type:Widget");
+    ASSERT_EQ(result->physical_file_seeds.size(), 1U);
+    EXPECT_EQ(result->physical_file_seeds.front().id, "generated-source:types.hpp");
+    EXPECT_EQ(result->coverage, core::SourceDependencyCoverage::complete);
+}
+
+TEST(SourceMaterializationService, PlansOneDirectFunctionRefresh) {
+    const service::SourceMaterializationService renderer;
+    const auto plan = renderer.plan_function_refresh(
+        core::SourceMaterializationFunctionRefreshRequest{.function_id = "function-42"});
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->function_seeds.size(), 1U);
+    EXPECT_EQ(plan->function_seeds.front(), "function-42");
+    EXPECT_TRUE(plan->dependency_seeds.empty());
+    EXPECT_TRUE(plan->physical_file_seeds.empty());
+    EXPECT_EQ(plan->coverage, core::SourceDependencyCoverage::complete);
+}
+
+TEST(SourceMaterializationService, RejectsInvalidDirectFunctionRefreshIdentity) {
+    const service::SourceMaterializationService renderer;
+    EXPECT_FALSE(renderer.plan_function_refresh(core::SourceMaterializationFunctionRefreshRequest{}));
+    EXPECT_FALSE(renderer.plan_function_refresh(core::SourceMaterializationFunctionRefreshRequest{
+        .function_id = std::string(513U, 'f')}));
+}
+
+TEST(SourceMaterializationService, MissingTypeStillProducesDependencyRefreshSeed) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+
+    const auto result = renderer.plan_data_type_refresh(runtime, "type:missing");
+
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->dependency_seeds.size(), 1U);
+    EXPECT_EQ(result->dependency_seeds.front().entity_id, "type:missing");
+    EXPECT_TRUE(result->physical_file_seeds.empty());
+}
+
+TEST(SourceMaterializationService, PreservesRefreshSeedsForDeletedTypeWithPriorHeaderOwner) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.type_refresh_context = {false, core::SourceFileIdentity{"generated-source:old-types.hpp"}};
+
+    const auto result = renderer.plan_data_type_refresh(runtime, "type:deleted");
+
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->dependency_seeds.size(), 1U);
+    EXPECT_EQ(result->dependency_seeds.front().entity_id, "type:deleted");
+    ASSERT_EQ(result->physical_file_seeds.size(), 1U);
+    EXPECT_EQ(result->physical_file_seeds.front().id, "generated-source:old-types.hpp");
+}
+
+TEST(SourceMaterializationService, CarriesPartialDependencyCoverageIntoRefreshPlan) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.type_refresh_context.dependency_coverage = core::SourceDependencyCoverage::partial;
+
+    const auto result = renderer.plan_data_type_refresh(runtime, "type:partially-indexed");
+
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->coverage, core::SourceDependencyCoverage::partial);
+}
+
+TEST(SourceMaterializationService, RejectsInvalidTypeRefreshIdentityBeforeRuntimeRead) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+
+    const auto result = renderer.plan_data_type_refresh(runtime, "");
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(runtime.type_refresh_context_reads, 0U);
+}
+
+TEST(SourceMaterializationService, PlansGlobalRefreshForRequestedAndCanonicalAliases) {
+    const service::SourceMaterializationService renderer;
+    const core::SourceMaterializationGlobalRefreshRequest request{
+        .requested_global_id = "global.alias",
+        .canonical_global_id = "global.canonical",
+        .declaration_file = core::SourceFileIdentity{"generated-source:globals.hpp"},
+        .dependency_coverage = core::SourceDependencyCoverage::partial};
+
+    const auto result = renderer.plan_global_symbol_refresh(request);
+
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->dependency_seeds.size(), 2U);
+    EXPECT_EQ(result->dependency_seeds[0].entity_kind, core::SourceDependencyEntityKind::global_symbol);
+    EXPECT_EQ(result->dependency_seeds[0].entity_id, "global.alias");
+    EXPECT_EQ(result->dependency_seeds[1].entity_id, "global.canonical");
+    ASSERT_EQ(result->physical_file_seeds.size(), 1U);
+    EXPECT_EQ(result->physical_file_seeds[0].id, "generated-source:globals.hpp");
+    EXPECT_EQ(result->coverage, core::SourceDependencyCoverage::partial);
+}
+
+TEST(SourceMaterializationService, PlansDeletedGlobalUsersWithoutADeclarationOwner) {
+    const service::SourceMaterializationService renderer;
+    const core::SourceMaterializationGlobalRefreshRequest request{
+        .requested_global_id = "global.deleted",
+        .dependency_coverage = core::SourceDependencyCoverage::unknown};
+
+    const auto result = renderer.plan_global_symbol_refresh(request);
+
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->dependency_seeds.size(), 1U);
+    EXPECT_EQ(result->dependency_seeds.front().entity_id, "global.deleted");
+    EXPECT_TRUE(result->physical_file_seeds.empty());
+}
+
+TEST(SourceMaterializationService, RejectsInvalidGlobalRefreshIdentity) {
+    const service::SourceMaterializationService renderer;
+    const core::SourceMaterializationGlobalRefreshRequest request{};
+
+    const auto result = renderer.plan_global_symbol_refresh(request);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationService, ResolvesSyntheticGlobalIdentityThroughBoundedRuntimeFacts) {
+    const service::SourceMaterializationService renderer;
+    const core::GeneratedGlobalSymbol artifact{"global.ram.0x1000", "state", "type.u32", "ram", 0x1000U,
+                                                4U, "engine"};
+    const auto make_symbol = [](std::string id, core::SymbolKind kind, bool typed, bool primary,
+                                std::int32_t priority) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{std::move(id)};
+        symbol.address = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
+        symbol.name = "state";
+        symbol.namespace_name = "engine";
+        symbol.kind = kind;
+        symbol.primary = primary;
+        symbol.source_priority = priority;
+        if (typed)
+            symbol.data_type = core::DataTypeId{"type.u32"};
+        return symbol;
+    };
+    std::size_t address_lookups{};
+    std::string selected_owner;
+    const core::SourceMaterializationGlobalCanonicalIdentityRequest request{
+        .requested_id = "global.ram.0x1000",
+        .artifact_symbol = artifact,
+        .lookup_by_identity = [](std::string_view) -> core::Result<std::optional<core::Symbol>> {
+            return std::optional<core::Symbol>{};
+        },
+        .lookup_at_address = [&](core::SymbolKind kind, const core::AddressRange& range)
+            -> core::Result<std::vector<core::Symbol>> {
+            ++address_lookups;
+            EXPECT_EQ(range.start, range.end);
+            EXPECT_EQ(range.start.space.name(), "ram");
+            EXPECT_EQ(range.start.offset, 0x1000U);
+            if (kind == core::SymbolKind::data)
+                return std::vector<core::Symbol>{make_symbol("symbol.z", kind, true, true, 20),
+                                                 make_symbol("symbol.a", kind, true, true, 20),
+                                                 make_symbol("symbol.no_type", kind, false, true, 100)};
+                return std::vector<core::Symbol>{make_symbol("symbol.label", kind, false, true, 100)};
+        },
+        .has_declaration_owner = [&](std::string_view id) -> core::Result<bool> {
+            selected_owner = id;
+            return true;
+        },
+    };
+
+    const auto result = renderer.resolve_global_symbol_identity(request);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(*result, "symbol.a");
+    EXPECT_EQ(selected_owner, "symbol.a");
+    EXPECT_EQ(address_lookups, 2U);
+}
+
+TEST(SourceMaterializationService, ReusesAStillValidRuntimeAliasWithoutAddressResolution) {
+    const service::SourceMaterializationService renderer;
+    std::size_t address_lookups{};
+    const core::SourceMaterializationGlobalCanonicalIdentityRequest request{
+        .requested_id = "global.ram.0x1000",
+        .known_canonical_id = "symbol.canonical",
+        .lookup_by_identity = [](std::string_view id) -> core::Result<std::optional<core::Symbol>> {
+            core::Symbol symbol;
+            symbol.id = core::EntityId{std::string{id}};
+            symbol.kind = core::SymbolKind::data;
+            return std::optional<core::Symbol>{std::move(symbol)};
+        },
+        .lookup_at_address = [&](core::SymbolKind, const core::AddressRange&)
+            -> core::Result<std::vector<core::Symbol>> {
+            ++address_lookups;
+            return std::vector<core::Symbol>{};
+        },
+        .has_declaration_owner = [](std::string_view) -> core::Result<bool> { return false; },
+    };
+
+    const auto result = renderer.resolve_global_symbol_identity(request);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(*result, "symbol.canonical");
+    EXPECT_EQ(address_lookups, 0U);
+}
+
+TEST(SourceMaterializationService, KeepsKnownIdentityWhenSyntheticGlobalHasNoPublishedOwner) {
+    const service::SourceMaterializationService renderer;
+    const core::SourceMaterializationGlobalCanonicalIdentityRequest request{
+        .requested_id = "global.ram.0x1000",
+        .known_canonical_id = "global.ram.0x1000",
+        .lookup_by_identity = [](std::string_view) -> core::Result<std::optional<core::Symbol>> {
+            return std::optional<core::Symbol>{};
+        },
+        .lookup_at_address = [](core::SymbolKind kind, const core::AddressRange&)
+            -> core::Result<std::vector<core::Symbol>> {
+            if (kind != core::SymbolKind::data)
+                return std::vector<core::Symbol>{};
+            core::Symbol symbol;
+            symbol.id = core::EntityId{"symbol.no_owner"};
+            symbol.address = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
+            symbol.kind = kind;
+            return std::vector<core::Symbol>{std::move(symbol)};
+        },
+        .has_declaration_owner = [](std::string_view) -> core::Result<bool> { return false; },
+    };
+
+    const auto result = renderer.resolve_global_symbol_identity(request);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(*result, "global.ram.0x1000");
+}
+
+TEST(SourceMaterializationService, PropagatesCanonicalGlobalProviderFailures) {
+    const service::SourceMaterializationService renderer;
+    const core::SourceMaterializationGlobalCanonicalIdentityRequest request{
+        .requested_id = "global.ram.0x1000",
+        .lookup_by_identity = [](std::string_view) -> core::Result<std::optional<core::Symbol>> {
+            return std::optional<core::Symbol>{};
+        },
+        .lookup_at_address = [](core::SymbolKind, const core::AddressRange&)
+            -> core::Result<std::vector<core::Symbol>> {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "indexed-address-read-failed"));
+        },
+        .has_declaration_owner = [](std::string_view) -> core::Result<bool> { return false; },
+    };
+
+    const auto result = renderer.resolve_global_symbol_identity(request);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::resource_unavailable);
+    EXPECT_EQ(result.error().message, "indexed-address-read-failed");
+}
+
+TEST(SourceMaterializationService, ComputesStablePairedFunctionPathsWithBoundedAddressSharding) {
+    const service::SourceMaterializationService renderer;
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0xABCDU};
+    function.namespace_name = "engine::physics";
+    function.namespace_id = core::NamespaceId{"namespace.engine.physics"};
+
+    const auto unsharded = renderer.function_source_paths(function, 1000U);
+    ASSERT_TRUE(unsharded);
+    EXPECT_EQ(unsharded->implementation_relative_path,
+              "functions/engine/physics/FUN_ABCD/FUN_ABCD.cpp");
+    EXPECT_EQ(unsharded->declaration_relative_path,
+              "functions/engine/physics/FUN_ABCD/FUN_ABCD.h");
+
+    const auto sharded = renderer.function_source_paths(function, 1001U);
+    ASSERT_TRUE(sharded);
+    EXPECT_EQ(sharded->implementation_relative_path,
+              "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
+    EXPECT_EQ(sharded->declaration_relative_path,
+              "functions/engine/physics/FUN_AB/FUN_ABCD/FUN_ABCD.h");
+}
+
+TEST(SourceMaterializationService, RejectsOversizedSourceMapPageBeforeRuntimeRead) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+
+    const auto result = renderer.source_map_page(
+        runtime, {"file"}, {}, std::nullopt,
+        core::contracts::maximum_source_materialization_map_page_size + 1U);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(runtime.page_reads, 0U);
+}
+
+TEST(SourceMaterializationService, RejectsOversizedSourceMapEntityFilterBeforeRuntimeRead) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    std::vector<core::SourceMaterializationSourceMapEntity> filter(
+        core::contracts::maximum_source_materialization_map_filter_size + 1U,
+        {core::SourceMaterializationEntityKind::function, "function:test"});
+
+    const auto result = renderer.source_map_page(runtime, {"file"}, filter, std::nullopt, 16U);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(runtime.page_reads, 0U);
+}
+
+TEST(SourceMaterializationService, RejectsEmptySourceMapEntityIdentityBeforeRuntimeRead) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    const std::array filter{core::SourceMaterializationSourceMapEntity{
+        core::SourceMaterializationEntityKind::function, ""}};
+
+    const auto result = renderer.source_map_page(runtime, {"file"}, filter, std::nullopt, 16U);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_EQ(runtime.page_reads, 0U);
+}
+
+TEST(SourceMaterializationService, CollectsOwnerSourceMapRangesAcrossOneStableGeneration) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    core::SourceMaterializationSourceMapPage first_page;
+    first_page.relative_path = "functions/player.cpp";
+    first_page.file_generation = 12U;
+    first_page.project_revision = 18U;
+    first_page.content_digest = "sha256:player";
+    first_page.total_entries = 900U;
+    first_page.entries.push_back({.file_id = "file.player",
+                                  .relative_path = first_page.relative_path,
+                                  .entity_id = "field.player.health",
+                                  .entity_kind = core::SourceMaterializationEntityKind::field,
+                                  .owner_id = "function.player.update",
+                                  .file_generation = first_page.file_generation});
+    first_page.next_cursor = 255U;
+    auto second_page = first_page;
+    second_page.entries.front().entity_id = "field.player.armor";
+    second_page.next_cursor.reset();
+    runtime.page_results = {first_page, second_page};
+
+    const auto result = renderer.source_map_entries_for_owner(
+        runtime, {"file.player"}, core::SourceMaterializationEntityKind::field,
+        "function.player.update", 10U);
+
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->has_value());
+    const auto& selection = **result;
+    EXPECT_EQ(selection.snapshot.relative_path, "functions/player.cpp");
+    EXPECT_EQ(selection.snapshot.file_generation, 12U);
+    EXPECT_EQ(selection.snapshot.project_revision, 18U);
+    EXPECT_EQ(selection.snapshot.content_digest, "sha256:player");
+    EXPECT_EQ(selection.total_file_entries, 900U);
+    EXPECT_EQ(selection.page_count, 2U);
+    ASSERT_EQ(selection.snapshot.entries.size(), 2U);
+    EXPECT_EQ(selection.snapshot.entries[0].entity_id, "field.player.health");
+    EXPECT_EQ(selection.snapshot.entries[1].entity_id, "field.player.armor");
+    ASSERT_EQ(runtime.page_filters.size(), 2U);
+    EXPECT_EQ(runtime.page_filters.front().front().entity_kind, core::SourceMaterializationEntityKind::field);
+    EXPECT_EQ(runtime.page_filters.front().front().owner_id, "function.player.update");
+    ASSERT_EQ(runtime.page_cursors.size(), 2U);
+    EXPECT_FALSE(runtime.page_cursors.front().has_value());
+    ASSERT_TRUE(runtime.page_cursors.back().has_value());
+    EXPECT_EQ(*runtime.page_cursors.back(), 255U);
+    EXPECT_TRUE(std::ranges::all_of(runtime.page_limits, [](std::size_t limit) {
+        return limit == core::contracts::maximum_source_materialization_map_page_size;
+    }));
+}
+
+TEST(SourceMaterializationService, RejectsOwnerSourceMapPagesThatCrossGenerations) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    core::SourceMaterializationSourceMapPage first_page;
+    first_page.relative_path = "functions/player.cpp";
+    first_page.file_generation = 12U;
+    first_page.project_revision = 18U;
+    first_page.content_digest = "sha256:player";
+    first_page.total_entries = 2U;
+    first_page.entries.push_back({.relative_path = first_page.relative_path,
+                                  .entity_id = "field.player.health",
+                                  .entity_kind = core::SourceMaterializationEntityKind::field,
+                                  .owner_id = "function.player.update",
+                                  .file_generation = 12U});
+    first_page.next_cursor = 3U;
+    auto second_page = first_page;
+    second_page.file_generation = 13U;
+    second_page.entries.front().file_generation = 13U;
+    second_page.next_cursor.reset();
+    runtime.page_results = {first_page, second_page};
+
+    const auto result = renderer.source_map_entries_for_owner(
+        runtime, {"file.player"}, core::SourceMaterializationEntityKind::field,
+        "function.player.update", 10U);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::conflict);
+    EXPECT_EQ(runtime.page_reads, 2U);
+}
+
+TEST(SourceMaterializationService, ResolvesPersistedCursorThroughRuntimeCandidates) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.snapshot.relative_path = "types/player.h";
+    runtime.snapshot.file_generation = 9U;
+    runtime.snapshot.project_revision = 17U;
+    runtime.snapshot.content_digest = "sha256:test";
+    runtime.snapshot.entries = {
+        {.file_id = "file", .relative_path = "types/player.h", .entity_id = "type.player",
+         .entity_kind = core::SourceMaterializationEntityKind::data_type, .start_line = 0U, .start_column = 0U,
+         .end_line = 0U, .end_column = 80U, .file_generation = 9U},
+        {.file_id = "file", .relative_path = "types/player.h", .entity_id = "field.player.health",
+         .entity_kind = core::SourceMaterializationEntityKind::field, .start_line = 0U, .start_column = 20U,
+         .end_line = 0U, .end_column = 30U, .file_generation = 9U}};
+
+    const auto result = renderer.source_map_cursor(runtime, {"file"}, 0U, 24U);
+
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->has_value());
+    EXPECT_EQ(result->value().relative_path, "types/player.h");
+    EXPECT_EQ(result->value().file_generation, 9U);
+    EXPECT_EQ(result->value().project_revision, 17U);
+    EXPECT_EQ(result->value().content_digest, "sha256:test");
+    ASSERT_TRUE(result->value().entry.has_value());
+    EXPECT_EQ(result->value().entry->entity_id, "field.player.health");
+    EXPECT_EQ(runtime.candidate_reads, 1U);
+}
+
+TEST(SourceMaterializationService, SelectsMostSpecificRangesForAnEditorSelectionAndCapsResults) {
+    const service::SourceMaterializationService renderer;
+    const std::array candidates{
+        core::SourceMaterializationRangeCandidate{{1U, 0U, 3U, 0U}, true},
+        core::SourceMaterializationRangeCandidate{{1U, 4U, 1U, 10U}, false},
+        core::SourceMaterializationRangeCandidate{{1U, 5U, 1U, 9U}, false},
+        core::SourceMaterializationRangeCandidate{{1U, 5U, 1U, 9U}, true},
+        core::SourceMaterializationRangeCandidate{{1U, 8U, 1U, 12U}, true},
+        core::SourceMaterializationRangeCandidate{{4U, 0U, 2U, 0U}, true},
+    };
+
+    const auto result = renderer.select_source_map_ranges(candidates, {1U, 6U, 1U, 7U}, 3U);
+
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->matching_count, 4U);
+    EXPECT_TRUE(result->truncated);
+    ASSERT_EQ(result->candidate_indexes.size(), 3U);
+    EXPECT_EQ(result->candidate_indexes[0], 3U);
+    EXPECT_EQ(result->candidate_indexes[1], 2U);
+    EXPECT_EQ(result->candidate_indexes[2], 1U);
+}
+
+TEST(SourceMaterializationService, RejectsInvalidEditorSelectionBudgets) {
+    const service::SourceMaterializationService renderer;
+    const std::array candidates{core::SourceMaterializationRangeCandidate{{0U, 0U, 0U, 1U}, true}};
+
+    const auto invalid_range = renderer.select_source_map_ranges(candidates, {1U, 0U, 0U, 0U}, 1U);
+    EXPECT_FALSE(invalid_range);
+    EXPECT_EQ(invalid_range.error().code, core::DiagnosticCode::invalid_argument);
+
+    const auto invalid_limit = renderer.select_source_map_ranges(
+        candidates, {0U, 0U, 0U, 0U}, core::contracts::maximum_source_materialization_selection_results + 1U);
+    EXPECT_FALSE(invalid_limit);
+    EXPECT_EQ(invalid_limit.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationService, SelectsOnlySourceMapRangesIntersectingBoundedDocumentLines) {
+    const service::SourceMaterializationService renderer;
+    const std::array candidates{
+        core::SourceMaterializationRangeCandidate{{2U, 2U, 2U, 8U}, true},
+        core::SourceMaterializationRangeCandidate{{4U, 0U, 6U, 0U}, false},
+        core::SourceMaterializationRangeCandidate{{8U, 0U, 7U, 0U}, false},
+    };
+    const std::array lines{2U, 5U};
+
+    const auto selected = renderer.select_source_map_lines(candidates, lines, 4U);
+
+    ASSERT_TRUE(selected);
+    EXPECT_EQ(selected->matching_count, 2U);
+    EXPECT_FALSE(selected->truncated);
+    EXPECT_EQ(selected->candidate_indexes, (std::vector<std::size_t>{0U, 1U}));
+    const std::array duplicate_lines{2U, 2U};
+    const auto invalid = renderer.select_source_map_lines(candidates, duplicate_lines, 4U);
+    EXPECT_FALSE(invalid);
+    EXPECT_EQ(invalid.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationService, UsesRuntimeInputProviderAndPropagatesItsFailure) {
+    const service::SourceMaterializationService renderer;
+    FailingMaterializationInputProvider provider;
+    core::SourceMaterializationInput input;
+
+    const auto result = renderer.materialize(input, provider, {});
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().message, "provider test failure");
+    EXPECT_EQ(provider.calls, 1U);
+}
+
+TEST(SourceMaterializationService, ComposesFunctionAndGlobalOutputsUnderOneFileGeneration) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationImplementationCompositionRequest request;
+    auto& functions = request.function_output;
+    functions.file_id = "generated-source:functions/mixed.cpp";
+    functions.source_identity = {functions.file_id};
+    functions.relative_path = "functions/mixed.cpp";
+    functions.file_kind = core::GeneratedSourceFileKind::implementation;
+    functions.generation = 7U;
+    functions.project_revision = 11U;
+    functions.content = "// Generated by ReCode C++23 source projection.\n"
+                        "#include <z.h>\n\nint run() {\n return 1;\n}\n";
+    functions.dependencies.push_back({core::SourceDependencyEntityKind::function, "function.1", {}});
+    functions.included_source_files.push_back({"generated-source:headers/z.h"});
+    functions.function_linkages.push_back({"function.1", "ns::run", "?run@ns@@YAXXZ", false, {}});
+    functions.source_map.push_back({.file_id = functions.file_id,
+                                    .relative_path = functions.relative_path,
+                                    .entity_id = "function.1",
+                                    .entity_kind = core::SourceMaterializationEntityKind::function,
+                                    .start_line = 3U,
+                                    .end_line = 6U,
+                                    .file_generation = functions.generation});
+
+    auto& globals = request.global_output;
+    globals.file_id = functions.file_id;
+    globals.source_identity = functions.source_identity;
+    globals.relative_path = functions.relative_path;
+    globals.file_kind = core::GeneratedSourceFileKind::implementation;
+    globals.generation = 3U;
+    globals.project_revision = functions.project_revision;
+    globals.content = "// Generated by ReCode C++23 source projection.\n"
+                      "#include <a.h>\n\nint state = 2;\n";
+    globals.dependencies.push_back({core::SourceDependencyEntityKind::global_symbol, "global.1", {}});
+    globals.included_source_files.push_back({"generated-source:headers/a.h"});
+    globals.global_linkages.push_back({"global.1", "ns::state", "?state@ns@@3HA", {}});
+    globals.source_map.push_back({.file_id = globals.file_id,
+                                  .relative_path = globals.relative_path,
+                                  .entity_id = "global.1",
+                                  .entity_kind = core::SourceMaterializationEntityKind::global,
+                                  .start_line = 3U,
+                                  .end_line = 4U,
+                                  .file_generation = globals.generation});
+
+    const auto result = renderer.compose_implementation_with_global_definitions(std::move(request), {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->content,
+              "// Generated by ReCode C++23 source projection.\n"
+              "#include <a.h>\n#include <z.h>\n\n"
+              "int run() {\n return 1;\n}\nint state = 2;\n");
+    EXPECT_EQ(result->content_digest, "sha256:" + core::sha256_digest_hex(result->content));
+    ASSERT_EQ(result->source_map.size(), 2U);
+    EXPECT_EQ(result->source_map[1].start_line, 7U);
+    EXPECT_EQ(result->source_map[1].end_line, 8U);
+    EXPECT_EQ(result->source_map[1].file_generation, 7U);
+    EXPECT_EQ(result->source_map[1].relative_path, "functions/mixed.cpp");
+    EXPECT_EQ(result->function_linkages.size(), 1U);
+    EXPECT_EQ(result->global_linkages.size(), 1U);
+    EXPECT_EQ(result->dependencies.size(), 2U);
+    EXPECT_EQ(result->included_source_files.size(), 2U);
+
+    auto stale = core::SourceMaterializationImplementationCompositionRequest{
+        .function_output = *result, .global_output = *result};
+    ++stale.global_output.project_revision;
+    const auto mismatched_revision = renderer.compose_implementation_with_global_definitions(std::move(stale), {});
+    EXPECT_FALSE(mismatched_revision);
+    EXPECT_EQ(mismatched_revision.error().code, core::DiagnosticCode::conflict);
+}
+
 TEST(SourceMaterializationService, NamespacePathPrefixesIncludeEveryAncestorAndRejectMalformedPaths) {
     EXPECT_EQ(core::namespace_path_prefixes("engine::types::detail"),
               (std::vector<std::string>{"engine", "engine::types", "engine::types::detail"}));
@@ -28,6 +762,80 @@ TEST(SourceMaterializationService, QualifiedNamesResolveTheRenderedNamespacePath
     EXPECT_EQ(core::namespace_path_for_qualified_name("engine::Node", "engine::types"), "engine");
     EXPECT_EQ(core::namespace_path_for_qualified_name("core::Node", "engine::types"), "engine::types");
     EXPECT_EQ(core::namespace_path_for_qualified_name("global_function", "engine"), "engine");
+}
+
+TEST(SourceMaterializationService, ResolvesFunctionLinkageFromTypedEmittedAbi) {
+    const service::SourceMaterializationService renderer;
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.parameters.push_back({"value", core::DataTypeId{integer.id}});
+    const std::array types{integer};
+
+    const auto cpp_linkage = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{"function.1", "n::run", false, &signature}, types);
+    ASSERT_TRUE(cpp_linkage) << cpp_linkage.error().message;
+    EXPECT_EQ(cpp_linkage->link_name, "?run@n@@YAHH@Z");
+    EXPECT_FALSE(cpp_linkage->c_linkage);
+
+    const auto c_linkage = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{"function.2", "n::run", true, nullptr}, types);
+    ASSERT_TRUE(c_linkage) << c_linkage.error().message;
+    EXPECT_EQ(c_linkage->link_name, "run");
+    EXPECT_TRUE(c_linkage->c_linkage);
+
+    signature.variadic = true;
+    const auto variadic_linkage = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{"function.3", "n::run", false, &signature}, types);
+    ASSERT_TRUE(variadic_linkage) << variadic_linkage.error().message;
+    EXPECT_EQ(variadic_linkage->link_name, "?run@n@@YAHHZZ");
+    EXPECT_FALSE(variadic_linkage->c_linkage);
+
+    core::FunctionSignature unknown_parameter_signature;
+    unknown_parameter_signature.return_type = core::DataTypeId{integer.id};
+    unknown_parameter_signature.parameters.push_back(
+        {"param_1", core::DataTypeId{"ghidra.type.unknown-abi"}});
+    core::DataTypeDescriptor unknown_parameter_type;
+    unknown_parameter_type.id = "ghidra.type.unknown-abi";
+    unknown_parameter_type.name = "unresolved ABI value";
+    unknown_parameter_type.kind = core::DataTypeKind::unknown;
+    const std::array diagnostic_types{integer, unknown_parameter_type};
+    const auto unsupported_parameter = renderer.resolve_function_linkage(
+        core::SourceMaterializationFunctionLinkageRequest{"function.4", "n::run", false,
+                                                          &unknown_parameter_signature},
+        diagnostic_types);
+    ASSERT_FALSE(unsupported_parameter);
+    EXPECT_NE(unsupported_parameter.error().message.find("ghidra.type.unknown-abi"), std::string::npos);
+    EXPECT_NE(unsupported_parameter.error().message.find("unresolved ABI value"), std::string::npos);
+}
+
+TEST(SourceMaterializationService, ResolvesGlobalLinkageFromTypedEmittedDeclarator) {
+    const service::SourceMaterializationService renderer;
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    const std::array types{integer};
+
+    const auto typed_global = renderer.resolve_global_linkage(
+        core::SourceMaterializationGlobalLinkageRequest{"global.1", "n::state", integer.id}, types);
+    ASSERT_TRUE(typed_global) << typed_global.error().message;
+    EXPECT_EQ(typed_global->link_name, "?state@n@@3HA");
+
+    const auto string_array = renderer.resolve_global_linkage(
+        core::SourceMaterializationGlobalLinkageRequest{"global.2", "n::text", {}, "char", {1U}, true}, types);
+    ASSERT_TRUE(string_array) << string_array.error().message;
+    EXPECT_EQ(string_array->link_name, "?text@n@@3QBDB");
+
+    const auto fallback_array = renderer.resolve_global_linkage(
+        core::SourceMaterializationGlobalLinkageRequest{"global.3", "bytes", {}, "uint1", {64U}, false}, types);
+    ASSERT_TRUE(fallback_array) << fallback_array.error().message;
+    EXPECT_EQ(fallback_array->link_name, "?bytes@@3PAEA");
 }
 
 [[nodiscard]] core::GeneratedSourceFile type_source_file(std::string id, std::string relative_path,
@@ -230,6 +1038,63 @@ TEST(SourceMaterializationService, RepairsFlattenedMemberPathsInExistingFunction
         << output->files.front().content;
     EXPECT_EQ(output->files.front().content.find("param_3->HasAlignment"), std::string::npos)
         << output->files.front().content;
+}
+
+TEST(SourceMaterializationService, MapsFieldTokensFromFinalFunctionImplementationBytes) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto& function = input.functions.front();
+
+    core::DataTypeDescriptor structure{
+        .id = "type.map-structure",
+        .name = "Ped_",
+        .namespace_name = "engine",
+        .kind = core::DataTypeKind::structure,
+        .size = 4U,
+        .alignment = 4U,
+        .fields = {core::DataTypeField{.id = "field.map-structure.value",
+                                       .name = "value",
+                                       .type_id = "type.u32",
+                                       .offset = 0U,
+                                       .length = 4U}}};
+    core::DataTypeDescriptor pointer{
+        .id = "type.map-structure.pointer",
+        .name = "MapStructurePointer",
+        .namespace_name = "engine",
+        .kind = core::DataTypeKind::pointer,
+        .size = 8U,
+        .alignment = 8U,
+        .element_type = structure.id};
+    core::DataTypeDescriptor u32{
+        .id = "type.u32", .name = "uint32_t", .kind = core::DataTypeKind::unsigned_integer, .size = 4U,
+        .alignment = 4U};
+    input.types = {structure, pointer, u32};
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{u32.id};
+    signature.parameters = {core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{pointer.id}}};
+    auto snapshot_signature = signature;
+    snapshot_signature.parameters.front().type = core::DataTypeId{"Ped_*"};
+    function.signature = snapshot_signature;
+    const std::string source =
+        "uint32_t __cdecl update(MapStructurePointer param_1) {\n"
+        "  return param_1->value;\n"
+        "}\n";
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        .function_id = function.key.entity.value(), .source = source, .signature = signature}};
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output) << output.error().message;
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& file = output->files.front();
+    const auto field = std::ranges::find_if(file.source_map, [](const auto& entry) {
+        return entry.entity_id == "field.map-structure.value";
+    });
+    ASSERT_NE(field, file.source_map.end()) << file.content;
+    EXPECT_EQ(field->owner_id, function.key.entity.value());
+    EXPECT_EQ(field->name, "value");
+    EXPECT_EQ(field->end_column - field->start_column, std::string_view{"value"}.size());
 }
 
 TEST(SourceMaterializationService, SelectsCollisionResolvedNativeTypeAliasFromFunctionNamespace) {
@@ -1400,6 +2265,105 @@ TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThrough
     EXPECT_EQ(collision_scoped.find("engine::Asset::vftable"), std::string::npos);
 }
 
+TEST(SourceMaterializationService, PlansNamespaceRenameWithinTheExistingParent) {
+    const service::SourceMaterializationService renderer;
+
+    const auto nested = renderer.plan_namespace_rename("engine::assets", "rendering");
+    ASSERT_TRUE(nested.has_value());
+    EXPECT_EQ(nested->current_path, "engine::assets");
+    EXPECT_EQ(nested->updated_path, "engine::rendering");
+    EXPECT_FALSE(nested->unchanged);
+
+    const auto top_level = renderer.plan_namespace_rename("engine", "rendering");
+    ASSERT_TRUE(top_level.has_value());
+    EXPECT_EQ(top_level->updated_path, "rendering");
+
+    const auto unchanged = renderer.plan_namespace_rename("engine::assets", "assets");
+    ASSERT_TRUE(unchanged.has_value());
+    EXPECT_TRUE(unchanged->unchanged);
+    EXPECT_EQ(unchanged->updated_path, "engine::assets");
+}
+
+TEST(SourceMaterializationService, RejectsInvalidNamespaceRenameIdentifiers) {
+    const service::SourceMaterializationService renderer;
+
+    for (const auto invalid_name : {std::string_view{}, std::string_view{"class"}, std::string_view{"bad-name"}}) {
+        const auto plan = renderer.plan_namespace_rename("engine::assets", invalid_name);
+        ASSERT_FALSE(plan.has_value());
+        EXPECT_EQ(plan.error().code, core::DiagnosticCode::invalid_argument);
+    }
+    const auto missing_path = renderer.plan_namespace_rename({}, "rendering");
+    ASSERT_FALSE(missing_path.has_value());
+    EXPECT_EQ(missing_path.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationService, PlansNamespaceRenameRefreshFromPinnedSubtreeContext) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.namespace_refresh_context = {
+        true,
+        "engine::assets",
+        {core::NamespaceId{"namespace.assets"}, core::NamespaceId{"namespace.assets.textures"}},
+        731U,
+        core::SourceDependencyCoverage::partial,
+    };
+    const core::SourceMaterializationNamespaceRenameRequest request{
+        .namespace_id = core::NamespaceId{"namespace.assets"},
+        .current_path = "engine::assets",
+        .requested_name = "rendering",
+        .selected_header = core::SourceFileIdentity{"generated-source:assets.hpp"},
+    };
+
+    const auto result = renderer.plan_namespace_rename_refresh(runtime, request);
+
+    ASSERT_TRUE(result);
+    EXPECT_EQ(runtime.namespace_refresh_context_reads, 1U);
+    EXPECT_EQ(runtime.namespace_refresh_request_id, request.namespace_id);
+    EXPECT_EQ(runtime.namespace_refresh_request_path, request.current_path);
+    EXPECT_EQ(runtime.namespace_refresh_limit, 4096U);
+    EXPECT_EQ(result->rename.updated_path, "engine::rendering");
+    EXPECT_EQ(result->project_revision, 731U);
+    EXPECT_EQ(result->refresh.coverage, core::SourceDependencyCoverage::partial);
+    ASSERT_EQ(result->refresh.dependency_seeds.size(), 2U);
+    EXPECT_EQ(result->refresh.dependency_seeds[0].entity_id, "namespace.assets");
+    EXPECT_EQ(result->refresh.dependency_seeds[1].entity_id, "namespace.assets.textures");
+    ASSERT_EQ(result->refresh.physical_file_seeds.size(), 1U);
+    EXPECT_EQ(result->refresh.physical_file_seeds[0].id, "generated-source:assets.hpp");
+}
+
+TEST(SourceMaterializationService, RejectsNamespaceRefreshWithoutTheRenamedIdentityInSubtree) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    runtime.namespace_refresh_context = {true, "engine::assets", {core::NamespaceId{"namespace.other"}}, 731U,
+                                         core::SourceDependencyCoverage::complete};
+    const core::SourceMaterializationNamespaceRenameRequest request{
+        .namespace_id = core::NamespaceId{"namespace.assets"},
+        .current_path = "engine::assets",
+        .requested_name = "rendering",
+    };
+
+    const auto result = renderer.plan_namespace_rename_refresh(runtime, request);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::event_corrupt);
+}
+
+TEST(SourceMaterializationService, SkipsRuntimeRefreshReadForUnchangedNamespaceRename) {
+    const service::SourceMaterializationService renderer;
+    SourceMapCursorRuntimeAccess runtime;
+    const core::SourceMaterializationNamespaceRenameRequest request{
+        .namespace_id = core::NamespaceId{"namespace.assets"},
+        .current_path = "engine::assets",
+        .requested_name = "assets",
+    };
+
+    const auto result = renderer.plan_namespace_rename_refresh(runtime, request);
+
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->rename.unchanged);
+    EXPECT_EQ(runtime.namespace_refresh_context_reads, 0U);
+}
+
 TEST(SourceMaterializationService, SkipsSourceMapWorkWhenTheCallerOnlyPublishesHeaderBytes) {
     const service::SourceMaterializationService renderer;
     auto input = make_type_materialization_input();
@@ -1435,8 +2399,11 @@ TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSa
     ASSERT_EQ(header->files.front().source_map.size(), 1U);
     EXPECT_EQ(header->files.front().source_map.front().entity_id, "function.main");
     EXPECT_EQ(header->files.front().source_map.front().edit_target, "prototype");
-    ASSERT_EQ(implementation->files.front().source_map.size(), 1U);
+    ASSERT_EQ(implementation->files.front().source_map.size(), 2U);
     EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
+    EXPECT_EQ(implementation->files.front().source_map.back().entity_id, "function.main");
+    EXPECT_EQ(implementation->files.front().source_map.back().role,
+              core::SourceMaterializationRangeRole::definition);
 }
 
 /// Resolves indexed members of global arrays so integral OS-handle storage is adapted only at pointer uses.
@@ -2558,6 +3525,245 @@ TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArti
     EXPECT_TRUE(output->files.front().source_map.empty());
 }
 
+TEST(SourceMaterializationService, RebuildsFunctionFileBlocksInRequestedOrderWithReplacements) {
+    const service::SourceMaterializationService materializer;
+    core::GeneratedSourceFile file;
+    file.id = "functions.group.implementation";
+    file.relative_path = "functions/group.cpp";
+    file.kind = core::GeneratedSourceFileKind::implementation;
+    file.order_mode = core::GeneratedSourceOrderMode::manual;
+    file.members = {
+        {core::GeneratedSourceEntityKind::function, "function.first", core::GeneratedSourceEntityRole::definition},
+        {core::GeneratedSourceEntityKind::function, "function.second", core::GeneratedSourceEntityRole::definition},
+    };
+    const std::string existing =
+        "// <recode-function id=\"function.second\">\nvoid second_old() {}\n// </recode-function>\n\n"
+        "// <recode-function id=\"function.first\">\nvoid first_old() {}\n// </recode-function>\n\n";
+    const std::map<std::string, std::string, std::less<>> replacements{
+        {"function.first", "void first_new() {}"},
+        {"function.stale", "void ignored() {}"},
+    };
+
+    const auto composed = materializer.compose_function_file_blocks(file, existing, file.members, replacements);
+
+    ASSERT_TRUE(composed.has_value()) << (composed ? "" : composed.error().message);
+    EXPECT_LT(composed->find("function.first\">"), composed->find("function.second\">")) << *composed;
+    EXPECT_NE(composed->find("void first_new() {}"), std::string::npos) << *composed;
+    EXPECT_NE(composed->find("void second_old() {}"), std::string::npos) << *composed;
+    EXPECT_EQ(composed->find("first_old"), std::string::npos) << *composed;
+    EXPECT_EQ(composed->find("ignored"), std::string::npos) << *composed;
+}
+
+TEST(SourceMaterializationService, RejectsMalformedOrIncompleteFunctionFileBlocks) {
+    const service::SourceMaterializationService materializer;
+    core::GeneratedSourceFile file;
+    file.id = "functions.single.implementation";
+    file.relative_path = "functions/single.cpp";
+    file.kind = core::GeneratedSourceFileKind::implementation;
+    file.members = {{core::GeneratedSourceEntityKind::function, "function.single",
+                     core::GeneratedSourceEntityRole::definition}};
+    const auto compose = [&](std::string_view source) {
+        return materializer.compose_function_file_blocks(file, source, file.members, {});
+    };
+
+    const auto malformed = compose("// <recode-function id=\"function.single\nbody\n");
+    ASSERT_FALSE(malformed.has_value());
+    EXPECT_EQ(malformed.error().code, core::DiagnosticCode::conflict);
+
+    const auto duplicate = compose(
+        "// <recode-function id=\"function.single\">\nfirst\n// </recode-function>\n"
+        "// <recode-function id=\"function.single\">\nsecond\n// </recode-function>\n");
+    ASSERT_FALSE(duplicate.has_value());
+    EXPECT_EQ(duplicate.error().code, core::DiagnosticCode::conflict);
+
+    const auto missing_member = compose("// <recode-function id=\"function.other\">\nbody\n"
+                                        "// </recode-function>\n");
+    ASSERT_FALSE(missing_member.has_value());
+    EXPECT_EQ(missing_member.error().code, core::DiagnosticCode::conflict);
+}
+
+TEST(SourceMaterializationService, ExtractsSelectedGlobalDefinitionFragmentsAndMetadata) {
+    const service::SourceMaterializationService materializer;
+    core::SourceMaterializedFile companion;
+    companion.file_id = "generated-source:globals/owner.cpp";
+    companion.relative_path = "globals/owner.cpp";
+    companion.file_kind = core::GeneratedSourceFileKind::implementation;
+    companion.generation = 3U;
+    companion.project_revision = 17U;
+    companion.content =
+        "#include <cstdint>\n#include <cstdint>\nnamespace outer {\nnamespace inner {\n"
+        "// <recode-global id=\"global.selected\">\nint selected_value = 3;\n// </recode-global>\n"
+        "} // namespace inner\n} // namespace outer\n"
+        "// <recode-global id=\"global.unselected\">\nint other_value = 4;\n// </recode-global>\n";
+    companion.readiness = core::SourceMaterializationReadiness::current;
+    companion.dependency_coverage = core::SourceDependencyCoverage::complete;
+    companion.dependencies = {{core::SourceDependencyEntityKind::data_type, "type.integer", ""}};
+    companion.included_source_files = {{"generated-source:types/integer.h"}};
+    companion.global_linkages = {{"global.selected", "outer::inner::selected_value", "?selected@@3HA", ""},
+                                 {"global.unselected", "other_value", "?other@@3HA", ""}};
+    core::SourceMapEntry mapping;
+    mapping.file_id = companion.file_id;
+    mapping.relative_path = companion.relative_path;
+    mapping.entity_id = "global.selected";
+    mapping.entity_kind = core::SourceMaterializationEntityKind::global;
+    mapping.role = core::SourceMaterializationRangeRole::definition;
+    mapping.start_line = 5U;
+    mapping.end_line = 6U;
+    mapping.file_generation = companion.generation;
+    companion.source_map.push_back(mapping);
+    auto unrelated_mapping = mapping;
+    unrelated_mapping.entity_id = "global.unselected";
+    companion.source_map.push_back(unrelated_mapping);
+
+    const std::array selected{std::string{"global.selected"}};
+    const std::map<std::string, std::string, std::less<>> fallback{{"global.selected", "fallback"}};
+    const auto extracted = materializer.extract_global_definition_fragments(
+        companion, selected, fallback, core::SourceFileIdentity{"generated-source:globals/owner.h"});
+
+    ASSERT_TRUE(extracted.has_value()) << (extracted ? "" : extracted.error().message);
+    ASSERT_EQ(extracted->blocks.size(), 1U);
+    const auto& block = extracted->blocks.front();
+    EXPECT_EQ(block.global_id, "global.selected");
+    EXPECT_EQ(block.namespace_path, "outer::inner");
+    EXPECT_EQ(block.source_start_line, 4U);
+    EXPECT_NE(block.source.find("int selected_value = 3;"), std::string::npos);
+    ASSERT_EQ(block.source_map.size(), 1U);
+    EXPECT_EQ(block.source_map.front().entity_id, "global.selected");
+    ASSERT_EQ(extracted->include_directives.size(), 1U);
+    EXPECT_EQ(extracted->include_directives.front(), "#include <cstdint>");
+    ASSERT_EQ(extracted->global_linkages.size(), 1U);
+    EXPECT_EQ(extracted->global_linkages.front().link_name, "?selected@@3HA");
+    EXPECT_EQ(extracted->dependencies, companion.dependencies);
+    ASSERT_EQ(extracted->included_source_files.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(extracted->included_source_files, [](const auto& identity) {
+        return identity.id == "generated-source:globals/owner.h";
+    }));
+    EXPECT_EQ(extracted->project_revision, 17U);
+}
+
+TEST(SourceMaterializationService, ComposesGlobalDefinitionsWithOrderingMapsAndAbiFacts) {
+    const service::SourceMaterializationService materializer;
+    core::GeneratedSourceFile file;
+    file.id = "generated-source:globals/shared.cpp";
+    file.relative_path = "globals/shared.cpp";
+    file.kind = core::GeneratedSourceFileKind::implementation;
+    file.order_mode = core::GeneratedSourceOrderMode::automatic;
+    file.members = {{core::GeneratedSourceEntityKind::global, "global.zeta",
+                     core::GeneratedSourceEntityRole::definition},
+                    {core::GeneratedSourceEntityKind::global, "global.alpha",
+                     core::GeneratedSourceEntityRole::definition}};
+
+    core::SourceMaterializationGlobalDefinitionFragments first;
+    first.declaration_file = {"generated-source:globals/first.h"};
+    first.project_revision = 22U;
+    first.readiness = core::SourceMaterializationReadiness::current;
+    first.dependency_coverage = core::SourceDependencyCoverage::complete;
+    first.include_directives = {"#include <cstdint>"};
+    first.dependencies = {{core::SourceDependencyEntityKind::data_type, "type.integer", ""}};
+    first.included_source_files = {{"generated-source:globals/first.h"}};
+    first.global_linkages = {{"global.zeta", "zeta", "?zeta@@3HA", ""}};
+    core::SourceMaterializationGlobalDefinitionBlock zeta;
+    zeta.global_id = "global.zeta";
+    zeta.source = "// <recode-global id=\"global.zeta\">\nint zeta = 7;\n// </recode-global>\n";
+    zeta.source_start_line = 4U;
+    core::SourceMapEntry zeta_mapping;
+    zeta_mapping.file_id = "generated-source:globals/first.cpp";
+    zeta_mapping.relative_path = "globals/first.cpp";
+    zeta_mapping.entity_id = "global.zeta";
+    zeta_mapping.entity_kind = core::SourceMaterializationEntityKind::global;
+    zeta_mapping.role = core::SourceMaterializationRangeRole::definition;
+    zeta_mapping.start_line = 5U;
+    zeta_mapping.end_line = 6U;
+    zeta_mapping.file_generation = 2U;
+    zeta.source_map.push_back(zeta_mapping);
+    first.blocks.push_back(std::move(zeta));
+
+    core::SourceMaterializationGlobalDefinitionFragments second;
+    second.declaration_file = {"generated-source:globals/second.h"};
+    second.project_revision = 22U;
+    second.readiness = core::SourceMaterializationReadiness::partial;
+    second.dependency_coverage = core::SourceDependencyCoverage::partial;
+    second.include_directives = {"#include <cstdint>"};
+    second.dependencies = first.dependencies;
+    second.included_source_files = {{"generated-source:globals/second.h"}};
+    second.global_linkages = {{"global.alpha", "alpha", "?alpha@@3HA", ""}};
+    core::SourceMaterializationGlobalDefinitionBlock alpha;
+    alpha.global_id = "global.alpha";
+    alpha.source = "// <recode-global id=\"global.alpha\">\nint alpha = 1;\n// </recode-global>\n";
+    alpha.source_start_line = 0U;
+    second.blocks.push_back(std::move(alpha));
+
+    core::SourceMaterializationGlobalDefinitionCompositionRequest request;
+    request.file = file;
+    request.fragments = {std::move(first), std::move(second)};
+    request.symbol_names = {{"global.zeta", "Zeta"}, {"global.alpha", "Alpha"}};
+    request.file_generation = 9U;
+    request.project_revision = 22U;
+    const auto composed = materializer.compose_global_definition_file(std::move(request));
+
+    ASSERT_TRUE(composed.has_value()) << (composed ? "" : composed.error().message);
+    EXPECT_LT(composed->content.find("global.alpha\">"), composed->content.find("global.zeta\">"));
+    EXPECT_EQ(composed->content.find("#include <cstdint>"), composed->content.rfind("#include <cstdint>"));
+    EXPECT_EQ(composed->readiness, core::SourceMaterializationReadiness::partial);
+    EXPECT_EQ(composed->dependency_coverage, core::SourceDependencyCoverage::partial);
+    EXPECT_EQ(composed->project_revision, 22U);
+    EXPECT_EQ(composed->generation, 9U);
+    EXPECT_TRUE(composed->content_digest.starts_with("sha256:"));
+    ASSERT_EQ(composed->global_linkages.size(), 2U);
+    EXPECT_EQ(composed->global_linkages[0].global_id, "global.alpha");
+    EXPECT_EQ(composed->global_linkages[1].link_name, "?zeta@@3HA");
+    ASSERT_EQ(composed->source_map.size(), 1U);
+    EXPECT_EQ(composed->source_map.front().file_id, file.id);
+    EXPECT_EQ(composed->source_map.front().relative_path, file.relative_path);
+    EXPECT_EQ(composed->source_map.front().file_generation, 9U);
+    EXPECT_EQ(composed->source_map.front().start_line, 7U);
+    EXPECT_EQ(composed->source_map.front().end_line, 8U);
+    ASSERT_EQ(composed->dependencies.size(), 1U);
+    ASSERT_EQ(composed->included_source_files.size(), 2U);
+}
+
+TEST(SourceMaterializationService, RejectsMalformedOrMissingGlobalDefinitionFragments) {
+    const service::SourceMaterializationService materializer;
+    core::SourceMaterializedFile companion;
+    companion.file_id = "generated-source:globals/owner.cpp";
+    companion.relative_path = "globals/owner.cpp";
+    companion.file_kind = core::GeneratedSourceFileKind::implementation;
+    companion.generation = 2U;
+    companion.project_revision = 5U;
+    const std::array selected{std::string{"global.one"}};
+    const std::map<std::string, std::string, std::less<>> fallbacks;
+    const core::SourceFileIdentity declaration{"generated-source:globals/owner.h"};
+
+    companion.content = "// <recode-global id=\"global.one\">\nint one;\n";
+    const auto unclosed = materializer.extract_global_definition_fragments(companion, selected, fallbacks, declaration);
+    ASSERT_FALSE(unclosed.has_value());
+    EXPECT_EQ(unclosed.error().code, core::DiagnosticCode::conflict);
+
+    companion.content = "// <recode-global id=\"global.one\">\none\n// </recode-global>\n"
+                        "// <recode-global id=\"global.one\">\ntwo\n// </recode-global>\n";
+    const auto duplicate = materializer.extract_global_definition_fragments(companion, selected, fallbacks, declaration);
+    ASSERT_FALSE(duplicate.has_value());
+    EXPECT_EQ(duplicate.error().code, core::DiagnosticCode::conflict);
+
+    core::GeneratedSourceFile file;
+    file.id = "generated-source:globals/shared.cpp";
+    file.relative_path = "globals/shared.cpp";
+    file.kind = core::GeneratedSourceFileKind::implementation;
+    file.members = {{core::GeneratedSourceEntityKind::global, "global.one",
+                     core::GeneratedSourceEntityRole::definition}};
+    core::SourceMaterializationGlobalDefinitionFragments empty_fragment;
+    empty_fragment.declaration_file = declaration;
+    empty_fragment.project_revision = 5U;
+    core::SourceMaterializationGlobalDefinitionCompositionRequest request;
+    request.file = file;
+    request.fragments.push_back(std::move(empty_fragment));
+    request.file_generation = 1U;
+    request.project_revision = 5U;
+    const auto missing = materializer.compose_global_definition_file(std::move(request));
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_EQ(missing.error().code, core::DiagnosticCode::conflict);
+}
+
 TEST(SourceMaterializationService, ReportsMissingNativeInputsAndHonorsCancellationAndInputBudgets) {
     const service::SourceMaterializationService renderer;
     auto missing_input = make_function_input(core::GeneratedSourceFileKind::header);
@@ -2712,6 +3918,12 @@ TEST(SourceMaterializationService, EmitsExternGlobalHeaderAndTypedDefinitionComp
     EXPECT_EQ(definition->file_kind, core::GeneratedSourceFileKind::implementation);
     EXPECT_EQ(definition->source_identity,
               core::generated_source_file_identity("globals/default.cpp"));
+    ASSERT_EQ(definition->global_linkages.size(), 1U)
+        << "The emitted definition must carry its linker identity in the same generation";
+    EXPECT_EQ(definition->global_linkages.front().global_id, "global.sum_coefficient");
+    EXPECT_EQ(definition->global_linkages.front().qualified_name,
+              "std_::exception::RTTI::sum_coefficient");
+    EXPECT_FALSE(definition->global_linkages.front().link_name.empty());
 }
 
 TEST(SourceMaterializationService, GlobalPointerInitializersIncludeMaterializedTargetsAndCommentMissingOnes) {
@@ -2910,9 +4122,8 @@ TEST(SourceMaterializationService, ImageRelativeGlobalPointerUsesTheResolvedGene
     ASSERT_NE(definition, result->files.end());
     EXPECT_NE(definition->content.find("#include \"globals/game.h\""), std::string::npos)
         << definition->content;
-    EXPECT_NE(definition->content.find(
-                  "{{::std::byte{0x0}, ::std::byte{0x20}, ::std::byte{0x0}, ::std::byte{0x0}}}"),
-              std::string::npos)
+    EXPECT_NE(definition->content.find("static_cast<uint4>(8192)"), std::string::npos)
+        << "A 32-bit image-relative value must initialize its emitted integer alias, not a byte aggregate:\n"
         << definition->content;
     EXPECT_EQ(definition->content.find("Pointer bytes and reference destination disagree"), std::string::npos)
         << definition->content;

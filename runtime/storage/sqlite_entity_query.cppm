@@ -3253,7 +3253,8 @@ public:
         if (relative_paths.empty())
             return std::vector<contracts::GeneratedSourceFileSummary>{};
         std::set<std::string, std::less<>> unique_paths;
-        std::string sql{"SELECT event_id,file_id FROM generated_source_files WHERE project_id=? AND relative_path IN ("};
+        std::string sql{
+            "SELECT file_id,relative_path,kind,group_by_namespace FROM generated_source_files WHERE project_id=? AND relative_path IN ("};
         std::vector<std::string> parameters{project_.value()};
         parameters.reserve(relative_paths.size() + 1U);
         for (std::size_t index{}; index < relative_paths.size(); ++index) {
@@ -3274,22 +3275,26 @@ public:
         if (rows->size() > relative_paths.size())
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "Generated-source path batch exceeded its request bound"));
-        auto events = read_verified_events(*rows, "generated_source_file", "GeneratedSourceFileStateChanged");
-        if (!events)
-            return std::unexpected(events.error());
         std::vector<contracts::GeneratedSourceFileSummary> summaries;
-        summaries.reserve(events->size());
-        for (std::size_t index{}; index < events->size(); ++index) {
-            const auto& event = (*events)[index];
-            auto file = core::events::decode_generated_source_file_fields(core::events::decode_fields(event.payload));
-            if (!file)
-                return std::unexpected(file.error());
-            if (file->id != (*rows)[index][1] || event.aggregate_id != file->id ||
-                !unique_paths.contains(file->relative_path))
+        summaries.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 4U || row[0].empty() || row[1].empty() || !unique_paths.contains(row[1]) ||
+                (row[2] != "header" && row[2] != "implementation"))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt,
                     "Generated-source path index does not match its selected event"));
-            summaries.push_back({file->id, file->relative_path, file->kind});
+            int group_by_namespace{};
+            const auto [end, error] =
+                std::from_chars(row[3].data(), row[3].data() + row[3].size(), group_by_namespace);
+            if (error != std::errc{} || end != row[3].data() + row[3].size() ||
+                (group_by_namespace != 0 && group_by_namespace != 1))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Generated-source summary has an invalid namespace-grouping flag"));
+            summaries.push_back({row[0], row[1],
+                                 row[2] == "header" ? core::GeneratedSourceFileKind::header
+                                                     : core::GeneratedSourceFileKind::implementation,
+                                 group_by_namespace != 0});
         }
         return summaries;
     }

@@ -33,6 +33,8 @@ set(RECODE_RUNTIME_MODULES
     task_queue/dispatcher.cppm
     decompilation_index/dependency_index.cppm
     decompilation_index/decompilation_snapshot.cppm
+    source_materialization/file_publisher.cppm
+    source_materialization/providers.cppm
     projections/software_model/query.cppm
     projections/software_model/model_fingerprint.cppm
     projections/software_model_projection.cppm

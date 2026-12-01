@@ -1925,9 +1925,11 @@ TEST(RuntimeTaskQueue, IndependentProcessesClaimEachDurableTaskAtMostOnce) {
     ASSERT_TRUE(executable) << "Unable to resolve the runtime test executable; Win32 error=" << executable.error();
     std::array<std::filesystem::path, 2U> manifest_paths;
     std::array<std::filesystem::path, 2U> result_paths;
+    std::array<std::filesystem::path, 2U> diagnostic_paths;
     for (std::size_t worker = 0U; worker < manifest_paths.size(); ++worker) {
         manifest_paths[worker] = directory.path() / ("worker-" + std::to_string(worker) + ".manifest");
         result_paths[worker] = directory.path() / ("worker-" + std::to_string(worker) + ".claims");
+        diagnostic_paths[worker] = directory.path() / ("worker-" + std::to_string(worker) + ".xml");
         std::ofstream manifest{manifest_paths[worker], std::ios::binary | std::ios::trunc};
         ASSERT_TRUE(manifest.is_open()) << "Unable to create a queue worker manifest";
         manifest << database_path.filename().string() << '\n' << result_paths[worker].filename().string() << '\n'
@@ -1941,7 +1943,9 @@ TEST(RuntimeTaskQueue, IndependentProcessesClaimEachDurableTaskAtMostOnce) {
     for (std::size_t worker = 0U; worker < launchers.size(); ++worker) {
         launchers[worker] = std::jthread{[&, worker] {
             const auto arguments = std::wstring{L"--gtest_filter=RuntimeTaskQueueProcessClaim.ChildDrainsQueue "
-                                                 L"--task-queue-worker-manifest=\""} +
+                                                 L"--gtest_output=xml:\""} +
+                                   diagnostic_paths[worker].wstring() + L"\" "
+                                   L"--task-queue-worker-manifest=\"" +
                                    manifest_paths[worker].wstring() + L"\"";
             start_together.arrive_and_wait();
             outcomes[worker] = run_runtime_test_child(*executable, arguments, directory.path(),
@@ -1958,8 +1962,16 @@ TEST(RuntimeTaskQueue, IndependentProcessesClaimEachDurableTaskAtMostOnce) {
         ASSERT_TRUE(outcomes[worker].launched) << "Unable to launch queue worker process " << worker
                                                << "; Win32 error=" << outcomes[worker].win32_error;
         ASSERT_FALSE(outcomes[worker].timed_out) << "Queue worker process " << worker << " exceeded its time bound";
+        std::ifstream diagnostic_file{diagnostic_paths[worker], std::ios::binary};
+        std::string diagnostic_report;
+        if (diagnostic_file) {
+            std::ostringstream content;
+            content << diagnostic_file.rdbuf();
+            diagnostic_report = content.str();
+        }
         ASSERT_EQ(outcomes[worker].exit_code, 0U) << "Queue worker process " << worker
-                                                  << " failed; Win32 error=" << outcomes[worker].win32_error;
+                                                  << " failed; Win32 error=" << outcomes[worker].win32_error
+                                                  << "; GoogleTest XML=" << diagnostic_report;
         std::ifstream claims{result_paths[worker], std::ios::binary};
         ASSERT_TRUE(claims.is_open()) << "Queue worker process did not create its claim record";
         std::int64_t task_id{};

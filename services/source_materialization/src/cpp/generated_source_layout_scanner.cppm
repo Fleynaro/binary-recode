@@ -27,6 +27,14 @@ struct GeneratedSourceFunctionMember final {
     std::string source;
 };
 
+/// Function members intersecting a bounded set of zero-based source lines in one generated implementation.
+struct GeneratedSourceFunctionLineSelection final {
+    /// Selected function identities in physical file order.
+    std::vector<std::string> function_ids;
+    /// Number of requested lines that fall inside a function member.
+    std::size_t matched_line_count{};
+};
+
 /// Scans generated header markers without retaining the document or walking unrelated project entities.
 class GeneratedSourceLayoutScanner final {
 public:
@@ -271,6 +279,85 @@ public:
             ++line_number;
         }
         return 0U;
+    }
+
+    /// Finds only the marker-delimited function members containing requested zero-based document lines.
+    /// The document is streamed once; retained identities are bounded by the number of requested lines.
+    [[nodiscard]] static core::Result<GeneratedSourceFunctionLineSelection> functions_covering_source_lines(
+        std::istream& input, std::span<const std::uint32_t> requested_lines, std::uintmax_t maximum_bytes,
+        std::size_t maximum_lines, std::size_t maximum_functions) {
+        constexpr std::uintmax_t hard_maximum_bytes{64U * 1024U * 1024U};
+        constexpr std::size_t hard_maximum_lines{64U * 1024U * 1024U};
+        constexpr std::size_t hard_maximum_requested_lines{128U};
+        constexpr std::size_t hard_maximum_identity_bytes{4096U};
+        constexpr std::string_view function_marker_prefix{"// <recode-function id=\""};
+        constexpr std::string_view function_end_marker{"// </recode-function>"};
+        if (requested_lines.empty() || requested_lines.size() > hard_maximum_requested_lines || maximum_bytes == 0U ||
+            maximum_bytes > hard_maximum_bytes || maximum_lines == 0U || maximum_lines > hard_maximum_lines ||
+            maximum_functions == 0U || maximum_functions > hard_maximum_requested_lines)
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Generated source line-owner scan exceeds its configured bounds", {}});
+
+        std::vector<std::uint32_t> ordered_lines{requested_lines.begin(), requested_lines.end()};
+        std::ranges::sort(ordered_lines);
+        if (std::ranges::adjacent_find(ordered_lines) != ordered_lines.end())
+            return std::unexpected(core::Error{core::DiagnosticCode::invalid_argument,
+                                               "Generated source line-owner request contains duplicate lines", {}});
+
+        GeneratedSourceFunctionLineSelection result;
+        result.function_ids.reserve(std::min(requested_lines.size(), maximum_functions));
+        std::unordered_set<std::string> selected_ids;
+        selected_ids.reserve(std::min(requested_lines.size(), maximum_functions));
+        std::string line;
+        std::uintmax_t scanned_bytes{};
+        std::size_t line_number{};
+        std::optional<std::string> active_function_id;
+        std::size_t active_start_line{};
+        while (std::getline(input, line)) {
+            const auto line_bytes = static_cast<std::uintmax_t>(line.size()) + (input.eof() ? 0U : 1U);
+            if (line_number >= maximum_lines || scanned_bytes > maximum_bytes ||
+                line_bytes > maximum_bytes - scanned_bytes)
+                return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                                   "Generated source line-owner scan exceeded its byte or line budget", {}});
+            scanned_bytes += line_bytes;
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+
+            if (line.starts_with(function_marker_prefix)) {
+                if (active_function_id)
+                    return std::unexpected(core::Error{core::DiagnosticCode::parse_failure,
+                                                       "Generated source contains nested function markers", {}});
+                const auto identity_end = line.find("\">", function_marker_prefix.size());
+                if (identity_end == std::string::npos || identity_end + 2U != line.size())
+                    return std::unexpected(core::Error{core::DiagnosticCode::parse_failure,
+                                                       "Generated source contains a malformed function marker", {}});
+                const auto identity_size = identity_end - function_marker_prefix.size();
+                if (identity_size == 0U || identity_size > hard_maximum_identity_bytes)
+                    return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                                       "Generated source contains an invalid function identity marker", {}});
+                active_function_id.emplace(line.substr(function_marker_prefix.size(), identity_size));
+                active_start_line = line_number + 1U;
+            } else if (line == function_end_marker && active_function_id) {
+                const auto first_line = std::ranges::lower_bound(ordered_lines, active_start_line);
+                const auto after_last_line = std::ranges::lower_bound(ordered_lines, line_number);
+                if (first_line != after_last_line) {
+                    if (!selected_ids.emplace(*active_function_id).second)
+                        return std::unexpected(core::Error{core::DiagnosticCode::parse_failure,
+                                                           "Generated source repeats a function identity marker", {}});
+                    if (result.function_ids.size() >= maximum_functions)
+                        return std::unexpected(core::Error{core::DiagnosticCode::resource_unavailable,
+                                                           "Generated source line-owner selection exceeded its function budget", {}});
+                    result.function_ids.push_back(std::move(*active_function_id));
+                    result.matched_line_count += static_cast<std::size_t>(std::distance(first_line, after_last_line));
+                }
+                active_function_id.reset();
+            }
+            ++line_number;
+        }
+        if (active_function_id)
+            return std::unexpected(core::Error{core::DiagnosticCode::parse_failure,
+                                               "Generated source ends inside a function marker", {}});
+        return result;
     }
 
     /// Locates a real function definition inside one source block, skipping calls and prototypes.

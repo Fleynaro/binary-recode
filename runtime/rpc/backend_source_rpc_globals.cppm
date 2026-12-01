@@ -1,6 +1,7 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
+import recode.runtime.source_materialization.providers;
 
 namespace recode::runtime::rpc::service {
 
@@ -10,6 +11,7 @@ BackendSourceRpcService::generated_source_files_by_identity(
     if (!query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Project query is required to resolve generated source files"));
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     std::vector<core::GeneratedSourceFile> files;
     files.reserve(file_ids.size());
     std::unordered_set<std::string> unique_ids;
@@ -18,7 +20,7 @@ BackendSourceRpcService::generated_source_files_by_identity(
     constexpr std::string_view member_hydration_limit_message{
         "Generated-source file batch exceeds the 50000-member hydration bound"};
     const auto append_file_batch = [&](auto&& self, std::span<const std::string> batch) -> core::Result<void> {
-        const auto loaded = query->generated_source_files_by_identity(batch);
+        const auto loaded = project_provider.generated_source_files_by_identity(batch);
         if (!loaded) {
             const auto& error = loaded.error();
             if (batch.size() <= 1U || error.code != core::DiagnosticCode::invalid_argument ||
@@ -58,6 +60,7 @@ BackendSourceRpcService::source_files_for_type_dependencies(
     if (!query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "Project query is required to resolve type source files"));
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     std::set<std::string, std::less<>> file_ids;
     if (own_file != nullptr && !own_file->id.empty())
         file_ids.emplace(own_file->id);
@@ -95,7 +98,7 @@ BackendSourceRpcService::source_files_for_type_dependencies(
                                    core::GeneratedSourceEntityRole::declaration});
         if (members.empty())
             continue;
-        const auto owners = query->generated_source_member_owners(members);
+        const auto owners = project_provider.generated_source_member_owners(members);
         if (!owners)
             return std::unexpected(owners.error());
         for (const auto& owner : *owners)
@@ -145,6 +148,9 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
         if (!namespace_query)
             namespace_query = live_query;
     }
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider namespace_provider{
+        namespace_query};
     const auto namespace_index_result = namespace_path_mapping_index(live_query);
     if (!namespace_index_result)
         throw RpcError{-32001, "Unable to load namespace rename mappings: " + namespace_index_result.error().message};
@@ -154,7 +160,8 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
         type_cache = std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
         type_cache->reserve(64U);
     }
-    const auto find_type = [query, type_cache, metadata](std::string_view id) -> const core::DataTypeDescriptor* {
+    const auto find_type = [project_provider, type_cache, metadata](std::string_view id)
+        -> const core::DataTypeDescriptor* {
         if (metadata) {
             const auto found = metadata->type_indices.find(id);
             return found == metadata->type_indices.end() ? nullptr
@@ -163,7 +170,7 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
         const auto key = std::string{id};
         if (const auto found = type_cache->find(key); found != type_cache->end())
             return found->second ? std::addressof(*found->second) : nullptr;
-        auto descriptor = query ? query->data_type(id) : std::optional<core::DataTypeDescriptor>{};
+        auto descriptor = project_provider.data_type(id);
         const auto [inserted, unused] = type_cache->emplace(key, std::move(descriptor));
         static_cast<void>(unused);
         return inserted->second ? std::addressof(*inserted->second) : nullptr;
@@ -210,17 +217,17 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
                 return TypeRendering::source_declaration(id, std::move(declarator), find_type, render_namespace,
                                                          render_type_name);
             },
-        .find_type_source_path = [query](std::string_view id) -> std::optional<std::string> {
+        .find_type_source_path = [project_provider, query](std::string_view id) -> std::optional<std::string> {
             if (!query)
                 return std::nullopt;
-            const auto owner = query->generated_source_file_for_member(
+            const auto owner = project_provider.generated_source_file_for_member(
                 core::GeneratedSourceEntityKind::data_type, id, core::GeneratedSourceEntityRole::declaration);
             if (!owner)
                 throw RpcError{-32001, "Unable to resolve generated source file for type declaration: " +
                                            owner.error().message};
             return owner->has_value() ? std::optional<std::string>{owner->value().relative_path} : std::nullopt;
         },
-        .find_type_source_path_by_source_name = [namespace_query](std::string_view spelling)
+        .find_type_source_path_by_source_name = [namespace_provider, namespace_query](std::string_view spelling)
             -> std::optional<std::string> {
             if (!namespace_query || spelling.empty())
                 return std::nullopt;
@@ -231,7 +238,7 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
             const auto name = namespace_separator == std::string_view::npos
                                   ? spelling
                                   : spelling.substr(namespace_separator + 2U);
-            auto descriptor = namespace_query->data_type_by_name(name_space, name);
+            auto descriptor = namespace_provider.data_type_by_name(name_space, name);
             if (!descriptor) {
                 if (descriptor.error().code == core::DiagnosticCode::unsupported)
                     return std::nullopt;
@@ -240,7 +247,7 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
                                    descriptor.error().message};
             }
             if (!descriptor->has_value() && name_space.empty()) {
-                descriptor = namespace_query->data_type_by_unqualified_name(name);
+                descriptor = namespace_provider.data_type_by_unqualified_name(name);
                 if (!descriptor) {
                     if (descriptor.error().code == core::DiagnosticCode::unsupported)
                         return std::nullopt;
@@ -251,7 +258,7 @@ BackendSourceRpcService::generated_source_text_context(std::shared_ptr<const cor
             }
             if (!descriptor->has_value())
                 return std::nullopt;
-            const auto owner = namespace_query->generated_source_file_for_member(
+            const auto owner = namespace_provider.generated_source_file_for_member(
                 core::GeneratedSourceEntityKind::data_type, (**descriptor).id,
                 core::GeneratedSourceEntityRole::declaration);
             if (!owner) {
@@ -278,6 +285,7 @@ void BackendSourceRpcService::prefetch_type_descriptor_closure(
     const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies) {
     if (!query || pending_type_ids.empty())
         return;
+    recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     std::unordered_set<std::string> expanded_aggregate_type_ids;
     if (metadata != nullptr && metadata->all_data_types_loaded && !owner_relative_path.empty()) {
         const auto owner_path = std::filesystem::path{owner_relative_path}.generic_string();
@@ -327,9 +335,9 @@ void BackendSourceRpcService::prefetch_type_descriptor_closure(
                    static_cast<std::int64_t>(expanded_aggregate_type_ids.size()));
     const auto result = TypeDependencyClosure::resolve(
         owner_type_ids, std::move(pending_type_ids), cache,
-        [query, metadata](std::span<const std::string> ids) {
+        [&project_provider, metadata](std::span<const std::string> ids) {
             if (metadata == nullptr)
-                return query->data_types_by_identity_checked(ids);
+                return project_provider.load_type_descriptor_batch(ids);
             std::vector<core::DataTypeDescriptor> descriptors;
             descriptors.reserve(ids.size());
             for (const auto& id : ids) {
@@ -339,9 +347,9 @@ void BackendSourceRpcService::prefetch_type_descriptor_closure(
             }
             return core::Result<std::vector<core::DataTypeDescriptor>>{std::move(descriptors)};
         },
-        [query, metadata](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+        [&project_provider, metadata](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
             if (metadata == nullptr)
-                return query->data_type(type_id);
+                return project_provider.load_type_descriptor(type_id);
             const auto found = metadata->type_indices.find(type_id);
             if (found == metadata->type_indices.end() || found->second >= metadata->data_types.size())
                 return std::nullopt;
@@ -372,9 +380,10 @@ BackendSourceRpcService::generated_source_header_content(
     const core::GeneratedSourceFile* file_layout, core::SourceMaterializedFile* materialized_output) const {
     if (!query)
         throw RpcError{-32001, "A pinned project query is required to render a generated source header."};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     std::optional<core::GeneratedSourceFile> queried_file;
     if (file_layout == nullptr) {
-        const auto selected_file = query->generated_source_file_by_path(relative_path);
+        const auto selected_file = project_provider.generated_source_file_by_path(relative_path);
         if (!selected_file)
             throw RpcError{-32001, "Unable to resolve the selected generated source file: " +
                                        selected_file.error().message};
@@ -399,6 +408,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     const auto query = pinned_query ? pinned_query : context_.project_state.facade->query();
     if (!query)
         throw RpcError{-32001, "Unable to query current generated global ownership."};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
 
     using GlobalGroupKey = std::pair<std::string, std::string>;
     struct GlobalGroup final {
@@ -413,10 +423,10 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     std::vector<core::GeneratedSourceFile> existing_headers;
     std::optional<std::string> after_path;
     do {
-        const auto page = query->generated_source_file_page({.path_prefix = "globals/",
-                                                             .after_path = after_path,
-                                                             .limit = 100U,
-                                                             .kind = core::GeneratedSourceFileKind::header});
+        const auto page = project_provider.generated_source_file_page({.path_prefix = "globals/",
+                                                                       .after_path = after_path,
+                                                                       .limit = 100U,
+                                                                       .kind = core::GeneratedSourceFileKind::header});
         if (!page)
             throw RpcError{-32001, "Unable to page generated global headers: " + page.error().message};
         std::vector<std::string> ids;
@@ -426,7 +436,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         constexpr auto file_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
         for (std::size_t offset{}; offset < ids.size(); offset += file_batch_size) {
             const auto count = std::min(file_batch_size, ids.size() - offset);
-            const auto layouts = query->generated_source_files_by_identity(
+            const auto layouts = project_provider.generated_source_files_by_identity(
                 std::span<const std::string>{ids}.subspan(offset, count));
             if (!layouts)
                 throw RpcError{-32001, "Unable to read generated global header layouts: " + layouts.error().message};
@@ -463,9 +473,41 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         recovered_global_symbols.insert(recovered.begin(), recovered.end());
     }
 
-    std::vector<core::MemoryRegion> memory_regions = query->memory_regions();
     std::map<std::string, std::vector<const core::MemoryRegion*>, std::less<>> regions_by_space;
-    for (const auto& region : memory_regions)
+    std::vector<core::MemoryRegion> selected_memory_regions;
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>, std::less<>> selected_address_bounds;
+    const auto include_symbol_address = [&selected_address_bounds](const GeneratedGlobalSymbol& symbol) {
+        if (symbol.space.empty())
+            return;
+        const auto [found, inserted] = selected_address_bounds.try_emplace(
+            symbol.space, std::pair{symbol.address, symbol.address});
+        if (!inserted) {
+            found->second.first = std::min(found->second.first, symbol.address);
+            found->second.second = std::max(found->second.second, symbol.address);
+        }
+    };
+    for (const auto& [id, symbol] : symbols)
+        if (!global_aliases.contains(id) && !symbol.name.starts_with("__imp_"))
+            include_symbol_address(symbol);
+    for (const auto& [id, symbol] : recovered_global_symbols)
+        if (!symbols.contains(id) && !global_aliases.contains(id) && !symbol.name.starts_with("__imp_"))
+            include_symbol_address(symbol);
+    constexpr std::size_t maximum_selected_memory_regions{
+        core::contracts::maximum_project_model_enumeration_page_size - 1U};
+    for (const auto& [space, bounds] : selected_address_bounds) {
+        const core::AddressRange range{
+            core::Address{core::AddressSpaceId{space}, bounds.first},
+            core::Address{core::AddressSpaceId{space}, bounds.second}};
+        const auto selected = project_provider.memory_regions_in_range(range, maximum_selected_memory_regions + 1U);
+        if (!selected)
+            throw RpcError{-32001, "Unable to resolve memory sections for selected generated globals: " +
+                                       selected.error().message};
+        if (selected->size() > maximum_selected_memory_regions ||
+            selected_memory_regions.size() > maximum_selected_memory_regions - selected->size())
+            throw RpcError{-32001, "Selected generated globals exceed the memory-region working-set budget."};
+        selected_memory_regions.insert(selected_memory_regions.end(), selected->begin(), selected->end());
+    }
+    for (const auto& region : selected_memory_regions)
         if (region.range.start.space == region.range.end.space)
             regions_by_space[region.range.start.space.name()].push_back(std::addressof(region));
     for (auto& [space, regions] : regions_by_space) {
@@ -524,7 +566,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     };
     std::map<std::size_t, core::GeneratedSourceFile> normalization_input;
     for (const auto& file : existing_headers)
-        if (GeneratedSourceRepository::global_shard_index_from_path(
+        if (context_.materialization_service->global_shard_index_from_path(
                 file.relative_path, context_.project_state.descriptor.rootPath)) {
             const auto synthetic_index = normalization_input.size();
             normalization_input.emplace(synthetic_index, file);
@@ -545,7 +587,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     std::vector<std::string> stale_layout_removals;
     for (const auto& [synthetic_index, original_file] : ownership->files_by_shard) {
         static_cast<void>(synthetic_index);
-        const auto shard_index = GeneratedSourceRepository::global_shard_index_from_path(
+        const auto shard_index = context_.materialization_service->global_shard_index_from_path(
             original_file.relative_path, context_.project_state.descriptor.rootPath);
         if (!shard_index)
             continue;
@@ -627,7 +669,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     const auto record_indexed_layout_owners = [&](std::span<const core::GeneratedSourceFileMember> members) {
         if (members.empty())
             return;
-        const auto owners = query->generated_source_member_owners(members);
+        const auto owners = project_provider.generated_source_member_owners(members);
         if (!owners)
             throw RpcError{-32001, "Unable to resolve indexed global shard owners: " + owners.error().message};
         for (const auto& owner : *owners)
@@ -654,12 +696,12 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     const auto preserve_external_owners = [&](std::span<const core::GeneratedSourceFileMember> members) {
         if (members.empty())
             return;
-        const auto owners = query->generated_source_member_owners(
+        const auto owners = project_provider.generated_source_member_owners(
             members);
         if (!owners)
             throw RpcError{-32001, "Unable to preserve moved global file owners: " + owners.error().message};
         for (const auto& owner : *owners)
-            if (!GeneratedSourceRepository::global_shard_index_from_path(
+            if (!context_.materialization_service->global_shard_index_from_path(
                     owner.relative_path, context_.project_state.descriptor.rootPath))
                 externally_owned_global_ids.emplace(owner.member.entity_id);
     };
@@ -737,10 +779,11 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
     std::vector<std::string> stale_definition_removals;
     std::optional<std::string> implementation_after_path;
     do {
-        const auto page = query->generated_source_file_page({.path_prefix = "globals/",
-                                                             .after_path = implementation_after_path,
-                                                             .limit = 100U,
-                                                             .kind = core::GeneratedSourceFileKind::implementation});
+        const auto page = project_provider.generated_source_file_page(
+            {.path_prefix = "globals/",
+             .after_path = implementation_after_path,
+             .limit = 100U,
+             .kind = core::GeneratedSourceFileKind::implementation});
         if (!page)
             throw RpcError{-32001, "Unable to page generated global implementation layouts: " +
                                        page.error().message};
@@ -751,7 +794,7 @@ BackendSourceRpcService::prepare_default_global_sources(const std::map<std::stri
         constexpr auto file_batch_size = core::contracts::maximum_generated_source_file_identity_batch_size;
         for (std::size_t offset{}; offset < ids.size(); offset += file_batch_size) {
             const auto count = std::min(file_batch_size, ids.size() - offset);
-            const auto layouts = query->generated_source_files_by_identity(
+            const auto layouts = project_provider.generated_source_files_by_identity(
                 std::span<const std::string>{ids}.subspan(offset, count));
             if (!layouts)
                 throw RpcError{-32001, "Unable to read generated global implementation layouts: " +
@@ -856,7 +899,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(
     std::string_view replacement_text, bool write_file, core::SourceMaterializedFile* materialized_output,
     bool queue_missing_function_artifacts, const SourceProjectMetadata* metadata,
     const std::unordered_map<std::string, std::unordered_set<std::string>>* omitted_header_dependencies,
-    std::vector<core::SourceMaterializedFile>* companion_outputs) const {
+    std::vector<core::SourceMaterializedFile>* companion_outputs,
+    std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) const {
         telemetry::Span prepare_span{"source.header_file.prepare", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
         prepare_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
@@ -865,9 +909,14 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         if (!context_.project_state.facade)
             throw RpcError{-32001, "A project must be open before publishing a generated header."};
         const auto live_query = context_.project_state.facade->query();
-        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        const auto query = pinned_query ? std::move(pinned_query)
+                                        : (live_query ? live_query->pinned_snapshot() : nullptr);
         if (!query)
             throw RpcError{-32001, "Unable to pin the generated header's project query."};
+        const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+            query, context_.project_state.facade};
+        prepare_span.attribute("recode.source.file.project_revision",
+                               static_cast<std::int64_t>(project_provider.current_revision().value));
 
         std::vector<std::string> type_ids;
         std::vector<std::string> function_ids;
@@ -886,7 +935,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
 
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
-        input.project_revision = query->current_revision().value;
+        input.project_revision = project_provider.current_revision().value;
         input.target_pointer_size = target_pointer_size();
         input.target_wchar_size = target_wchar_size();
         const auto overlay_revision = source_version();
@@ -896,8 +945,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         input.file = file;
         input.source_identity = {file.id};
         input.overlay_revision = overlay_revision;
-        input.include_source_map =
-            false; // Publication is write-only; navigation builds a generation-pinned map on demand.
+        input.include_source_map = true; // Persist typed entity ranges with the exact generated file generation.
         input.replacement_member = replacement_member;
         input.replacement_source = std::string{replacement_text};
         if (metadata != nullptr && metadata->all_data_types_loaded) {
@@ -922,7 +970,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         } else {
             for (std::size_t offset{}; offset < type_ids.size(); offset += descriptor_batch_size) {
                 const auto count = std::min(descriptor_batch_size, type_ids.size() - offset);
-                const auto descriptors = query->data_types_by_identity_checked(
+                const auto descriptors = project_provider.data_types_by_identity_checked(
                     std::span<const std::string>{type_ids}.subspan(offset, count));
                 if (!descriptors)
                     throw RpcError{-32001,
@@ -999,7 +1047,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                                "source"};
         for (std::size_t offset{}; offset < function_ids.size(); offset += function_batch_size) {
             const auto count = std::min(function_batch_size, function_ids.size() - offset);
-            const auto selected = query->function_snapshots_by_identity(
+            const auto selected = project_provider.function_snapshots_by_identity(
                 std::span<const std::string>{function_ids}.subspan(offset, count));
             if (!selected)
                 throw RpcError{-32001,
@@ -1073,7 +1121,6 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         telemetry::Span function_dependency_span{"source.header_file.function_dependencies",
                                                  telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                                  "source"};
-        populate_function_dependency_snapshots(input, query);
         function_dependency_span.attribute("recode.source.file.function_count",
                                            static_cast<std::int64_t>(input.function_dependencies.size()));
         function_dependency_span.result("skipped_declaration_file");
@@ -1108,7 +1155,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         constexpr auto pointee_batch_size = core::contracts::maximum_project_model_type_name_owner_lookup_count;
         for (std::size_t offset{}; offset < native_pointees.size(); offset += pointee_batch_size) {
             const auto count = std::min(pointee_batch_size, native_pointees.size() - offset);
-            const auto owners = query->data_type_name_owners_checked(
+            const auto owners = project_provider.data_type_name_owners_checked(
                 std::span<const core::contracts::ProjectModelDataTypeNameOwnerCandidate>{native_pointees}
                     .subspan(offset, count));
             if (!owners)
@@ -1156,7 +1203,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         if (!source_files)
             throw RpcError{-32001, "Unable to resolve generated type dependencies for the shared header: " +
                                        source_files.error().message};
-        const auto primitive = query->generated_source_file("generated-source:types/builtins.h");
+        const auto primitive = project_provider.generated_source_file("generated-source:types/builtins.h");
         if (!primitive)
             throw RpcError{-32001, "Unable to resolve the primitive generated source file: " +
                                        primitive.error().message};
@@ -1237,7 +1284,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 continue;
             }
             const core::Address address{core::AddressSpaceId{global.space}, global.address};
-            const auto region_result = query->memory_region_at(address);
+            const auto region_result = project_provider.memory_region_at(address);
             if (!region_result) {
                 snapshot.diagnostics.push_back("Unable to classify the global's mapped memory: " +
                                                region_result.error().message);
@@ -1282,7 +1329,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 for (std::size_t offset{}; offset < read_limit;) {
                     const auto count = std::min(string_read_chunk_bytes, read_limit - offset);
                     const core::Address chunk_address{address.space, address.offset + offset};
-                    const auto bytes = context_.project_state.facade->read_project_memory(chunk_address, count);
+                    const auto bytes = project_provider.read_project_memory(chunk_address, count);
                     if (!bytes) {
                         snapshot.diagnostics.push_back("Unable to read initialized string bytes: " +
                                                        bytes.error().message);
@@ -1328,7 +1375,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 input.global_initializers.push_back(std::move(snapshot));
                 continue;
             }
-            const auto bytes = context_.project_state.facade->read_project_memory(address, global.size);
+            const auto bytes = project_provider.read_project_memory(address, global.size);
             if (!bytes) {
                 snapshot.diagnostics.push_back("Unable to read initialized global bytes: " + bytes.error().message);
                 input.global_initializers.push_back(std::move(snapshot));
@@ -1391,7 +1438,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             const auto addresses = std::span<const core::Address>{pointer_slot_addresses}.subspan(batch_offset,
                                                                                                   batch_count);
             for (std::size_t page_offset{}; page_offset < maximum_pointer_reference_pages * 64U; page_offset += 64U) {
-                const auto pages = query->references_from_pages(addresses, page_offset, 64U);
+                const auto pages = project_provider.references_from_pages(addresses, page_offset, 64U);
                 if (!pages) {
                     for (std::size_t local{}; local < batch_count; ++local)
                         input.global_initializers[pointer_slot_bindings[batch_offset + local].initializer_index]
@@ -1498,7 +1545,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
             for (std::size_t offset{}; offset < addresses.size(); offset += import_function_address_batch_size) {
                 const auto count = std::min(import_function_address_batch_size, addresses.size() - offset);
-                const auto prototypes = query->function_prototypes_at(
+                const auto prototypes = project_provider.function_prototypes_at(
                     std::span<const core::Address>{addresses}.subspan(offset, count));
                 if (!prototypes)
                     continue;
@@ -1530,7 +1577,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             core::contracts::maximum_function_snapshot_identity_batch_size;
         for (std::size_t offset{}; offset < referenced_entity_ids.size(); offset += function_identity_batch_size) {
             const auto count = std::min(function_identity_batch_size, referenced_entity_ids.size() - offset);
-            const auto functions = query->function_snapshots_by_identity(
+            const auto functions = project_provider.function_snapshots_by_identity(
                 std::span<const std::string>{referenced_entity_ids}.subspan(offset, count));
             if (!functions)
                 continue;
@@ -1541,7 +1588,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
         for (std::size_t offset{}; offset < referenced_entity_ids.size(); offset += symbol_identity_batch_size) {
             const auto count = std::min(symbol_identity_batch_size, referenced_entity_ids.size() - offset);
-            const auto symbols_by_identity = query->symbols_by_identity_checked(
+            const auto symbols_by_identity = project_provider.symbols_by_identity_checked(
                 std::span<const std::string>{referenced_entity_ids}.subspan(offset, count));
             if (!symbols_by_identity)
                 continue;
@@ -1562,7 +1609,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
             static_cast<void>(space);
             for (std::size_t offset{}; offset < addresses.size(); offset += function_address_batch_size) {
                 const auto count = std::min(function_address_batch_size, addresses.size() - offset);
-                const auto prototypes = query->function_prototypes_at(
+                const auto prototypes = project_provider.function_prototypes_at(
                     std::span<const core::Address>{addresses}.subspan(offset, count));
                 if (!prototypes)
                     continue;
@@ -1576,7 +1623,8 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                 ranges.reserve(count);
                 for (const auto& address : std::span<const core::Address>{addresses}.subspan(offset, count))
                     ranges.push_back({address, address});
-                const auto symbols_in_ranges = query->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
+                const auto symbols_in_ranges = project_provider.symbols_of_kind_in_address_ranges(
+                    core::SymbolKind::data, ranges);
                 if (!symbols_in_ranges)
                     continue;
                 for (const auto& symbol : *symbols_in_ranges) {
@@ -1595,7 +1643,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
                                    address_function_ids.end());
         for (std::size_t offset{}; offset < address_function_ids.size(); offset += function_identity_batch_size) {
             const auto count = std::min(function_identity_batch_size, address_function_ids.size() - offset);
-            const auto functions = query->function_snapshots_by_identity(
+            const auto functions = project_provider.function_snapshots_by_identity(
                 std::span<const std::string>{address_function_ids}.subspan(offset, count));
             if (!functions)
                 continue;
@@ -1689,7 +1737,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         constexpr auto function_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
         for (std::size_t offset{}; offset < target_function_declarations.size(); offset += function_owner_batch_size) {
             const auto count = std::min(function_owner_batch_size, target_function_declarations.size() - offset);
-            const auto owners = query->generated_source_member_owners(
+            const auto owners = project_provider.generated_source_member_owners(
                 std::span<const core::GeneratedSourceFileMember>{target_function_declarations}.subspan(offset,
                                                                                                          count));
             if (!owners)
@@ -1711,7 +1759,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         constexpr auto global_owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
         for (std::size_t offset{}; offset < target_global_members.size(); offset += global_owner_batch_size) {
             const auto count = std::min(global_owner_batch_size, target_global_members.size() - offset);
-            const auto owners = query->generated_source_member_owners(
+            const auto owners = project_provider.generated_source_member_owners(
                 std::span<const core::GeneratedSourceFileMember>{target_global_members}.subspan(offset, count));
             if (!owners)
                 continue;
@@ -2057,7 +2105,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         for (std::size_t offset{}; offset < pointer_declaration_path_batch.size();
              offset += declaration_path_batch_size) {
             const auto count = std::min(declaration_path_batch_size, pointer_declaration_path_batch.size() - offset);
-            const auto summaries = query->generated_source_file_summaries_by_path(
+            const auto summaries = project_provider.generated_source_file_summaries_by_path(
                 std::span<const std::string>{pointer_declaration_path_batch}.subspan(offset, count));
             if (!summaries) {
                 for (auto& initializer : input.global_initializers)
@@ -2127,6 +2175,14 @@ BackendSourceRpcService::materialize_generated_source_header_file(
         materialize_span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(file.members.size()));
         materialize_span.attribute("recode.source.file.type_descriptor_count",
                                    static_cast<std::int64_t>(input.types.size()));
+        materialize_span.attribute("recode.source.map.generation_enabled", input.include_source_map);
+        if (output) {
+            const auto mapped_file = std::ranges::find(output->files, file.relative_path,
+                                                       &core::SourceMaterializedFile::relative_path);
+            if (mapped_file != output->files.end())
+                materialize_span.attribute("recode.source.map.generated_entry_count",
+                                           static_cast<std::int64_t>(mapped_file->source_map.size()));
+        }
         materialize_span.result(output ? "materialized" : "failed");
         materialize_span.end();
         if (!output)
@@ -2180,6 +2236,7 @@ BackendSourceRpcService::materialize_generated_source_header_file(
 void BackendSourceRpcService::append_generated_file_namespace_source_map_entries(JsonValue::Array& entries, std::string_view source, const std::map<std::string, GeneratedGlobalSymbol>& symbols, const std::shared_ptr<const core::contracts::IProjectQuery>& query, const core::GeneratedSourceFile* file_layout) const {
     if (!query || !file_layout || symbols.empty())
         return;
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
 
     constexpr std::size_t maximum_namespace_prefixes{4096U};
     std::vector<std::string> namespace_paths;
@@ -2221,7 +2278,7 @@ void BackendSourceRpcService::append_generated_file_namespace_source_map_entries
     if (namespace_paths.empty())
         return;
 
-    const auto namespace_mappings = query->namespace_ids_by_current_paths_checked(namespace_paths);
+    const auto namespace_mappings = project_provider.namespace_ids_by_current_paths_checked(namespace_paths);
     if (!namespace_mappings)
         throw RpcError{-32001, "Unable to resolve generated global namespace identities: " +
                                    namespace_mappings.error().message};
@@ -2283,6 +2340,8 @@ BackendSourceRpcService::merge_project_global_symbols(std::map<std::string, Gene
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32001, "Unable to pin the project query while filtering generated code labels."};
+        const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+            query, context_.project_state.facade};
         std::vector<std::string> identities;
         identities.reserve(symbols.size());
         for (const auto& [id, symbol] : symbols) {
@@ -2294,7 +2353,7 @@ BackendSourceRpcService::merge_project_global_symbols(std::map<std::string, Gene
             core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
         for (std::size_t offset{}; offset < identities.size(); offset += identity_batch_size) {
             const auto count = std::min(identity_batch_size, identities.size() - offset);
-            const auto selected = query->symbols_by_identity_checked(
+            const auto selected = project_provider.symbols_by_identity_checked(
                 std::span<const std::string>{identities}.subspan(offset, count));
             if (!selected)
                 throw RpcError{-32001, "Unable to resolve cached generated-global identities: " +
@@ -2315,7 +2374,7 @@ BackendSourceRpcService::merge_project_global_symbols(std::map<std::string, Gene
         constexpr std::size_t function_entry_batch_size{64U};
         for (std::size_t offset{}; offset < addresses.size(); offset += function_entry_batch_size) {
             const auto count = std::min(function_entry_batch_size, addresses.size() - offset);
-            const auto functions = query->function_prototypes_at(
+            const auto functions = project_provider.function_prototypes_at(
                 std::span<const core::Address>{addresses}.subspan(offset, count));
             if (!functions)
                 throw RpcError{-32001, "Unable to resolve generated-global code labels: " +
@@ -2408,7 +2467,8 @@ void BackendSourceRpcService::apply_global_symbol_overlays(std::map<std::string,
 
 [[nodiscard]] std::optional<GeneratedGlobalSymbol>
 BackendSourceRpcService::project_global_symbol(const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view symbol_id) const {
-    const auto symbol = query ? query->symbol_by_identity(symbol_id) : std::nullopt;
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
+    const auto symbol = project_provider.symbol_by_identity(symbol_id);
     if (!symbol || (symbol->kind != core::SymbolKind::data && symbol->kind != core::SymbolKind::label) ||
         !symbol->address || symbol->name.empty())
         return std::nullopt;
@@ -2416,7 +2476,7 @@ BackendSourceRpcService::project_global_symbol(const std::shared_ptr<const core:
     std::string type_id;
     if (symbol->data_type) {
         type_id = symbol->data_type->value();
-        if (const auto type = query->data_type(type_id); type)
+        if (const auto type = project_provider.data_type(type_id); type)
             size = type->size;
     }
     return GeneratedGlobalSymbol{
@@ -2443,75 +2503,43 @@ BackendSourceRpcService::canonical_global_symbol_id(const std::shared_ptr<const 
     const auto known_alias = canonical_global_symbol_id(symbol_id);
     if (!query)
         return known_alias;
-    if (known_alias != symbol_id) {
-        const auto canonical_symbol = query->symbol_by_identity(known_alias);
-        if (canonical_symbol &&
-            (canonical_symbol->kind == core::SymbolKind::data || canonical_symbol->kind == core::SymbolKind::label))
-            return known_alias;
-    }
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     const auto artifact_symbol = known_generated_global_symbol(query, symbol_id);
-    std::string address_space;
-    std::uint64_t address_offset{};
-    if (artifact_symbol && !artifact_symbol->space.empty() && !artifact_symbol->name.empty()) {
-        address_space = artifact_symbol->space;
-        address_offset = artifact_symbol->address;
-    } else {
-        // Generated address identities can outlive the bounded artifact cache. Recover their canonical symbol
-        // from the exact SQLite address index so moving a global file does not make its editor identity stale.
-        constexpr std::string_view identity_prefix{"global."};
-        const auto address_marker = symbol_id.rfind(".0x");
-        if (!symbol_id.starts_with(identity_prefix) || address_marker == std::string_view::npos ||
-            address_marker <= identity_prefix.size() || address_marker + 3U >= symbol_id.size())
-            return known_alias;
-        address_space =
-            std::string{symbol_id.substr(identity_prefix.size(), address_marker - identity_prefix.size())};
-        const auto hexadecimal = symbol_id.substr(address_marker + 3U);
-        const auto [end, error] =
-            std::from_chars(hexadecimal.data(), hexadecimal.data() + hexadecimal.size(), address_offset, 16);
-        if (address_space.empty() || error != std::errc{} || end != hexadecimal.data() + hexadecimal.size())
-            return known_alias;
+    telemetry::Span span{"source.global.identity.resolve", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "source"};
+    span.attribute("recode.source.global.requested_id_bytes", static_cast<std::int64_t>(symbol_id.size()));
+    span.attribute("recode.source.global.known_alias", known_alias != symbol_id);
+    const auto resolved = context_.materialization_service->resolve_global_symbol_identity(
+        core::SourceMaterializationGlobalCanonicalIdentityRequest{
+            .requested_id = symbol_id,
+            .known_canonical_id = known_alias,
+            .artifact_symbol = artifact_symbol,
+            .lookup_by_identity = [project_provider](std::string_view identity)
+                -> core::Result<std::optional<core::Symbol>> {
+                return project_provider.symbol_by_identity(identity);
+            },
+            .lookup_at_address = [project_provider](core::SymbolKind kind, const core::AddressRange& range) {
+                return project_provider.symbols_of_kind_in_address_ranges(
+                    kind, std::span<const core::AddressRange>{std::addressof(range), 1U});
+            },
+            .has_declaration_owner = [project_provider](std::string_view identity) -> core::Result<bool> {
+                const auto owner = project_provider.generated_source_file_for_member(
+                    core::GeneratedSourceEntityKind::global, identity,
+                    core::GeneratedSourceEntityRole::declaration);
+                if (!owner)
+                    return std::unexpected(owner.error());
+                return owner->has_value();
+            },
+        });
+    if (!resolved) {
+        span.fail(resolved.error(), "canonical_identity_resolution_failed");
+        throw RpcError{-32001, "Unable to resolve address-backed global identity: " + resolved.error().message};
     }
-    const core::Address address{core::AddressSpaceId{address_space}, address_offset};
-    const std::array<core::AddressRange, 1U> range{core::AddressRange{address, address}};
-    std::optional<core::Symbol> selected;
-    for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
-        const auto related = query->symbols_of_kind_in_address_ranges(kind, range);
-        if (!related)
-            throw RpcError{-32001, "Unable to resolve address-backed global identity: " + related.error().message};
-        for (const auto& candidate : *related) {
-            if (!candidate.address || candidate.address->space.name() != address_space ||
-                candidate.address->offset != address_offset ||
-                (artifact_symbol && (candidate.name != artifact_symbol->name ||
-                                     candidate.namespace_name != artifact_symbol->namespace_name)) ||
-                candidate.id.value() == symbol_id)
-                continue;
-            const auto better = [&] {
-                if (!selected)
-                    return true;
-                const auto candidate_rank =
-                    std::tuple{candidate.data_type.has_value(), candidate.primary, candidate.source_priority};
-                const auto selected_rank =
-                    std::tuple{selected->data_type.has_value(), selected->primary, selected->source_priority};
-                return candidate_rank > selected_rank ||
-                       (candidate_rank == selected_rank && candidate.id.value() < selected->id.value());
-            };
-            if (better())
-                selected = candidate;
-        }
-    }
-    if (!selected || selected->address->space.name() != address_space)
-        return known_alias;
-
-    const auto selected_owner =
-        query->generated_source_file_for_member(core::GeneratedSourceEntityKind::global, selected->id.value(),
-                                                core::GeneratedSourceEntityRole::declaration);
-    if (!selected_owner)
-        throw RpcError{-32001,
-                       "Unable to resolve the project global's generated file: " + selected_owner.error().message};
-    if (!selected_owner->has_value())
-        return known_alias;
-
-    const auto canonical = selected->id.value();
+    const auto& canonical = *resolved;
+    span.attribute("recode.source.global.canonical_id_bytes", static_cast<std::int64_t>(canonical.size()));
+    span.result(canonical == symbol_id ? "identity_unchanged" : "canonical_owner_selected");
+    if (canonical == symbol_id || canonical == known_alias)
+        return canonical;
     {
         std::unique_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
         context_.source_state.global_symbol_aliases.insert_or_assign(std::string{symbol_id}, canonical);
@@ -2527,41 +2555,31 @@ BackendSourceRpcService::generated_global_file_owner(const std::shared_ptr<const
     owner_member_id = std::string{requested_id};
     if (!query)
         return std::nullopt;
-    const auto requested = query->generated_source_file_for_member(
-        core::GeneratedSourceEntityKind::global, requested_id, core::GeneratedSourceEntityRole::declaration);
-    if (!requested)
-        throw RpcError{-32001, "Unable to resolve global file assignment: " + requested.error().message};
-    if (requested->has_value())
-        return requested->value();
-    if (canonical_id == requested_id)
-        return std::nullopt;
-    const auto canonical = query->generated_source_file_for_member(
-        core::GeneratedSourceEntityKind::global, canonical_id, core::GeneratedSourceEntityRole::declaration);
-    if (!canonical)
-        throw RpcError{-32001, "Unable to resolve canonical global file assignment: " + canonical.error().message};
-    if (!canonical->has_value())
-        return std::nullopt;
-    owner_member_id = std::string{canonical_id};
-    return canonical->value();
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
+    const auto selection = project_provider.generated_global_file_owner(requested_id, canonical_id);
+    if (!selection)
+        throw RpcError{-32001, "Unable to resolve global file assignment: " + selection.error().message};
+    owner_member_id = selection->owner_member_id;
+    return selection->owner;
 }
 
 [[nodiscard]] std::optional<std::string>
 BackendSourceRpcService::generated_global_file_path(const std::shared_ptr<const core::contracts::IProjectQuery>& query, const GeneratedGlobalSymbol& global) const {
     if (!query)
         return std::nullopt;
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     const auto lookup_owner = [&](std::string_view identity) -> std::optional<std::string> {
-        const auto owner = query->generated_source_file_for_member(
-            core::GeneratedSourceEntityKind::global, identity, core::GeneratedSourceEntityRole::declaration);
+        const auto owner = project_provider.generated_global_file_owner(identity, identity);
         if (!owner)
             throw RpcError{-32001, "Unable to resolve generated global file assignment: " + owner.error().message};
-        return owner->has_value() ? std::optional<std::string>{owner->value().relative_path} : std::nullopt;
+        return owner->owner ? std::optional<std::string>{owner->owner->relative_path} : std::nullopt;
     };
     if (const auto requested_owner = lookup_owner(global.id); requested_owner)
         return requested_owner;
 
     const auto known_alias = canonical_global_symbol_id(global.id);
     if (known_alias != global.id) {
-        const auto canonical_symbol = query->symbol_by_identity(known_alias);
+        const auto canonical_symbol = project_provider.symbol_by_identity(known_alias);
         if (canonical_symbol &&
             (canonical_symbol->kind == core::SymbolKind::data || canonical_symbol->kind == core::SymbolKind::label))
             if (const auto canonical_owner = lookup_owner(known_alias); canonical_owner)
@@ -2574,7 +2592,7 @@ BackendSourceRpcService::generated_global_file_path(const std::shared_ptr<const 
     const std::array<core::AddressRange, 1U> range{core::AddressRange{address, address}};
     std::optional<core::Symbol> selected;
     for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
-        const auto related = query->symbols_of_kind_in_address_ranges(kind, range);
+        const auto related = project_provider.symbols_of_kind_in_address_ranges(kind, range);
         if (!related)
             throw RpcError{-32001, "Unable to resolve generated global address aliases: " + related.error().message};
         for (const auto& candidate : *related) {
@@ -2639,99 +2657,14 @@ BackendSourceRpcService::known_generated_global_symbol(const std::shared_ptr<con
 
 [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
 BackendSourceRpcService::recover_global_symbols_from_durable_artifacts(const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::span<const std::string> symbol_ids) const {
-    std::map<std::string, GeneratedGlobalSymbol> recovered;
     if (!query || !context_.project_state.facade || symbol_ids.empty())
-        return recovered;
-
-    constexpr std::uint32_t dependency_page_size{16U};
-    constexpr std::size_t maximum_owner_artifact_reads{32U};
-    std::size_t owner_artifact_reads{};
-
-    const auto parse_global = [](const JsonValue& value) -> std::optional<GeneratedGlobalSymbol> {
-        if (!value.is_object())
-            return std::nullopt;
-        const auto* id = value.find("id");
-        const auto* name = value.find("name");
-        const auto* type_id = value.find("typeId");
-        const auto* space = value.find("space");
-        const auto* address_value = value.find("address");
-        const auto* size_value = value.find("size");
-        if (id == nullptr || !id->is_string() || id->string().empty() || name == nullptr || !name->is_string() ||
-            name->string().empty() || type_id == nullptr || !type_id->is_string() || space == nullptr ||
-            !space->is_string() || space->string().empty() || address_value == nullptr ||
-            !address_value->is_string() || size_value == nullptr || !size_value->is_integer() ||
-            size_value->integer() < 0 ||
-            static_cast<std::uint64_t>(size_value->integer()) > std::numeric_limits<std::uint32_t>::max())
-            return std::nullopt;
-        std::uint64_t address{};
-        const auto& address_text = address_value->string();
-        const auto [end, error] =
-            std::from_chars(address_text.data(), address_text.data() + address_text.size(), address);
-        if (error != std::errc{} || end != address_text.data() + address_text.size())
-            return std::nullopt;
-        std::string namespace_name;
-        if (const auto* namespace_value = value.find("namespaceName");
-            namespace_value != nullptr && namespace_value->is_string())
-            namespace_name = namespace_value->string();
-        return GeneratedGlobalSymbol{id->string(),
-                                     name->string(),
-                                     type_id->string(),
-                                     space->string(),
-                                     address,
-                                     static_cast<std::uint32_t>(size_value->integer()),
-                                     std::move(namespace_name)};
-    };
-
-    for (const auto& symbol_id : symbol_ids) {
-        if (recovered.contains(symbol_id) || !symbol_id.starts_with("global."))
-            continue;
-        const auto address_marker = symbol_id.rfind(".0x");
-        if (address_marker == std::string::npos || address_marker <= std::string_view{"global."}.size())
-            continue;
-        auto after_function_id = std::optional<std::string>{};
-        do {
-            const auto page = context_.project_state.facade->dependent_functions(
-                {decompilation_index::DependencyEntityKind::global_symbol, symbol_id, {}},
-                after_function_id.value_or(std::string{}), dependency_page_size);
-            if (!page)
-                throw RpcError{-32001, "Unable to recover an evicted generated global from indexed users: " +
-                                           page.error().message};
-            // The reverse index is a candidate locator here, not the authority for the declaration. An older
-            // page may still name a function whose durable artifact has the current input fingerprint; verify
-            // the exact global identity in that artifact below before accepting its descriptor.
-            for (const auto& function_id : page->function_identities) {
-                if (owner_artifact_reads >= maximum_owner_artifact_reads)
-                    return recovered;
-                ++owner_artifact_reads;
-                const auto durable = context_.project_state.facade->durable_artifact(function_id);
-                if (!durable)
-                    throw RpcError{-32001, "Unable to read a durable generated-global owner artifact: " +
-                                               durable.error().message};
-                if (!durable->has_value())
-                    continue;
-                JsonValue envelope;
-                try {
-                    envelope = JsonValue::parse(durable->value().artifact_json);
-                } catch (const std::exception&) {
-                    throw RpcError{-32001, "A durable generated-global owner artifact is malformed."};
-                }
-                const auto* presentation = envelope.find("rpcArtifact");
-                const auto* globals =
-                    presentation != nullptr && presentation->is_object() ? presentation->find("globals") : nullptr;
-                if (globals == nullptr || !globals->is_array())
-                    continue;
-                for (const auto& value : globals->array())
-                    if (const auto global = parse_global(value); global)
-                        recovered.try_emplace(global->id, *global);
-                if (recovered.contains(symbol_id))
-                    break;
-            }
-            if (recovered.contains(symbol_id))
-                break;
-            after_function_id = page->next_cursor;
-        } while (after_function_id.has_value());
-    }
-    return recovered;
+        return {};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, context_.project_state.facade};
+    const auto recovered = project_provider.recover_global_symbols_from_durable_artifacts(symbol_ids);
+    if (!recovered)
+        throw RpcError{-32001, "Unable to recover evicted generated globals: " + recovered.error().message};
+    return std::move(*recovered);
 }
 
 [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
@@ -2740,18 +2673,19 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
         throw RpcError{-32001, "Unable to resolve generated globals without a pinned project query."};
     if (symbol_ids.size() > core::contracts::maximum_project_model_symbol_descriptor_lookup_count)
         throw RpcError{-32602, "Generated-global identity recovery exceeds its bounded lookup size."};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     auto resolved = context_.materialization_service->resolve_global_symbol_identities(
         core::SourceMaterializationGlobalSymbolIdentityResolutionRequest{
             .requested_ids = symbol_ids,
-            .lookup_by_identity = [query](std::span<const std::string> identities) {
-                return query->symbols_by_identity_checked(identities);
+            .lookup_by_identity = [project_provider](std::span<const std::string> identities) {
+                return project_provider.symbols_by_identity_checked(identities);
             },
-            .lookup_by_address = [query](core::SymbolKind kind, std::span<const core::AddressRange> ranges) {
-                return query->symbols_of_kind_in_address_ranges(kind, ranges);
+            .lookup_by_address = [project_provider](core::SymbolKind kind, std::span<const core::AddressRange> ranges) {
+                return project_provider.symbols_of_kind_in_address_ranges(kind, ranges);
             },
-            .lookup_type_sizes = [query](std::span<const std::string> type_ids)
+            .lookup_type_sizes = [project_provider](std::span<const std::string> type_ids)
                 -> core::Result<std::vector<std::pair<std::string, std::uint64_t>>> {
-                const auto sizes = query->data_type_sizes_checked(type_ids);
+                const auto sizes = project_provider.data_type_sizes_checked(type_ids);
                 if (!sizes)
                     return std::unexpected(sizes.error());
                 std::vector<std::pair<std::string, std::uint64_t>> result;
@@ -2760,8 +2694,8 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                     result.emplace_back(size.type_id, size.size);
                 return result;
             },
-            .lookup_function_entries = [query](std::span<const core::Address> addresses) {
-                const auto functions = query->function_prototypes_at(addresses);
+            .lookup_function_entries = [project_provider](std::span<const core::Address> addresses) {
+                const auto functions = project_provider.function_prototypes_at(addresses);
                 if (!functions)
                     return core::Result<std::vector<core::Address>>{std::unexpected(functions.error())};
                 std::vector<core::Address> entries;
@@ -2810,7 +2744,6 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin the generated source header's project query."};
-
     const auto cached_metadata = metadata != nullptr ? nullptr : cached_source_project_metadata(query);
     const auto* effective_metadata = metadata != nullptr ? metadata : cached_metadata.get();
     core::SourceMaterializedFile materialized;
@@ -2843,11 +2776,13 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                                         static_cast<std::int64_t>(companion_outputs.size())}});
     if (!definition_members.empty()) {
         auto current_query = context_.project_state.facade->query();
+        auto current_provider = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
+            current_query, context_.project_state.facade};
         std::map<core::GeneratedSourceFileMember, std::string> owners_by_member;
         constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
         for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
             const auto count = std::min(owner_batch_size, definition_members.size() - offset);
-            const auto owners = current_query->generated_source_member_owners(
+            const auto owners = current_provider.generated_source_member_owners(
                 std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
             if (!owners)
                 throw RpcError{-32001, "Unable to resolve global definition ownership: " + owners.error().message};
@@ -2862,7 +2797,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
             auto default_path = core::generated_global_definition_relative_path(file.relative_path).generic_string();
             if (default_path.empty())
                 default_path = "globals/default.cpp";
-            const auto existing = current_query->generated_source_file_by_path(default_path);
+            const auto existing = current_provider.generated_source_file_by_path(default_path);
             if (!existing)
                 throw RpcError{-32001, "Unable to inspect the default global definition layout: " +
                                            existing.error().message};
@@ -2878,16 +2813,18 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                 if (std::ranges::find(layout.members, member) == layout.members.end())
                     layout.members.push_back(member);
             const auto committed = context_.project_state.facade->mutate_generated_source_files(
-                {layout}, {}, current_query->current_revision());
+                {layout}, {}, current_provider.current_revision());
             if (!committed)
                 throw RpcError{-32001, "Unable to persist the default global definition layout: " +
                                            committed.error().message};
             current_query = context_.project_state.facade->query();
+            current_provider = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
+                current_query, context_.project_state.facade};
         }
         std::set<std::string, std::less<>> definition_file_ids;
         for (std::size_t offset{}; offset < definition_members.size(); offset += owner_batch_size) {
             const auto count = std::min(owner_batch_size, definition_members.size() - offset);
-            const auto owners = current_query->generated_source_member_owners(
+            const auto owners = current_provider.generated_source_member_owners(
                 std::span<const core::GeneratedSourceFileMember>{definition_members}.subspan(offset, count));
             if (!owners)
                 throw RpcError{-32001, "Unable to reload global definition owners: " + owners.error().message};
@@ -2895,7 +2832,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                 definition_file_ids.emplace(owner.file_id);
         }
         const std::vector<std::string> ids{definition_file_ids.begin(), definition_file_ids.end()};
-        const auto layouts = current_query->generated_source_files_by_identity(ids);
+        const auto layouts = current_provider.generated_source_files_by_identity(ids);
         if (!layouts)
             throw RpcError{-32001, "Unable to read current global definition layouts: " + layouts.error().message};
         for (const auto& definition_layout : *layouts) {
@@ -2926,11 +2863,13 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                 original_definition_member_count - publish_layout.members.size();
             if (removed_import_definition_count != 0U) {
                 const auto committed = context_.project_state.facade->mutate_generated_source_files(
-                    {publish_layout}, {}, current_query->current_revision());
+                    {publish_layout}, {}, current_provider.current_revision());
                 if (!committed)
                     throw RpcError{-32001, "Unable to prune import-address cells from the global definition layout: " +
                                                committed.error().message};
                 current_query = context_.project_state.facade->query();
+                current_provider = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{
+                    current_query, context_.project_state.facade};
                 if (!current_query)
                     throw RpcError{-32001, "Unable to reload the global definition layout after pruning imports."};
                 if (global_definition_span)
@@ -2954,13 +2893,16 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                 throw;
             }
             if (global_definition_span) {
-                std::error_code publication_error;
-                const auto published_path = std::filesystem::path{context_.project_state.descriptor.rootPath} /
-                                            "recode" / publish_layout.relative_path;
-                const bool published = std::filesystem::is_regular_file(published_path, publication_error);
-                const auto byte_count = published && !publication_error
-                                            ? std::filesystem::file_size(published_path, publication_error)
-                                            : 0U;
+                const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+                    context_.project_state.descriptor.rootPath};
+                const auto publication = artifact_provider.inspect_bounded(
+                    publish_layout.relative_path, std::numeric_limits<std::uintmax_t>::max());
+                const bool published = publication && publication->has_value();
+                const auto byte_count = published ? publication->value() : 0U;
+                if (!publication)
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                              "Unable to inspect published generated global definition",
+                                              publication.error());
                 telemetry::log(
                      telemetry::Severity::info, "source", "Published generated global definition source",
                     std::array{telemetry::Field{"recode.source.global_definition.path",
@@ -2968,7 +2910,7 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
                                telemetry::Field{"recode.source.global_definition.member_count",
                                                 static_cast<std::int64_t>(publish_layout.members.size())},
                                telemetry::Field{"recode.source.global_definition.published",
-                                                published && !publication_error},
+                                                published},
                                telemetry::Field{"recode.source.global_definition.bytes",
                                                 static_cast<std::int64_t>(
                                                     std::min<std::uintmax_t>(
@@ -3011,6 +2953,10 @@ BackendSourceRpcService::project_global_symbols_by_identity(const std::shared_pt
 /// Rebuilds global definition blocks into the generic `.cpp` layout that owns their definition roles.
 core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definition_file_layout(
     const core::GeneratedSourceFile& file) const {
+    telemetry::Span materialize_span{"source.global_definition.materialize", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "source"};
+    materialize_span.attribute("recode.source.global_definition.member_count",
+                               static_cast<std::int64_t>(file.members.size()));
     if (file.kind != core::GeneratedSourceFileKind::implementation)
         throw RpcError{-32602, "Global definitions require a generated .cpp file."};
     if (!context_.project_state.facade)
@@ -3019,6 +2965,11 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin the global definition layout snapshot."};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, context_.project_state.facade};
+    const auto project_revision = project_provider.current_revision();
+    materialize_span.attribute("recode.source.global_definition.project_revision",
+                               static_cast<std::int64_t>(project_revision.value));
 
     std::vector<core::GeneratedSourceFileMember> declaration_members;
     for (const auto& member : file.members)
@@ -3027,14 +2978,16 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
             declaration_members.push_back(
                 {core::GeneratedSourceEntityKind::global, member.entity_id,
                  core::GeneratedSourceEntityRole::declaration});
-    if (declaration_members.empty())
+    if (declaration_members.empty()) {
+        materialize_span.result("no_global_definitions");
         return {};
+    }
 
     std::map<std::string, std::string, std::less<>> declaration_paths_by_id;
     constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
     for (std::size_t offset{}; offset < declaration_members.size(); offset += owner_batch_size) {
         const auto count = std::min(owner_batch_size, declaration_members.size() - offset);
-        const auto owners = query->generated_source_member_owners(
+        const auto owners = project_provider.generated_source_member_owners(
             std::span<const core::GeneratedSourceFileMember>{declaration_members}.subspan(offset, count));
         if (!owners)
             throw RpcError{-32001, "Unable to resolve global declaration owners: " + owners.error().message};
@@ -3047,7 +3000,7 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
         static_cast<void>(unused_path);
         declaration_file_ids.push_back(id);
     }
-    const auto declaration_files = query->generated_source_files_by_identity(declaration_file_ids);
+    const auto declaration_files = project_provider.generated_source_files_by_identity(declaration_file_ids);
     if (!declaration_files)
         throw RpcError{-32001, "Unable to read global declaration layouts: " + declaration_files.error().message};
 
@@ -3065,35 +3018,23 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
         resolved_definition_globals.insert(batch.begin(), batch.end());
     }
 
-    struct Block final {
-        std::string bytes;
-        std::string namespace_name;
-        std::uint32_t original_line{};
-        std::vector<core::SourceMapEntry> mappings;
-    };
-    std::map<std::string, Block, std::less<>> blocks_by_global;
-    std::set<std::string, std::less<>> includes;
-    core::SourceMaterializedFile output;
-    output.file_id = file.id;
-    output.source_identity = {file.id};
-    output.relative_path = file.relative_path;
-    output.file_kind = core::GeneratedSourceFileKind::implementation;
-    output.generation = std::max<std::uint64_t>(1U, source_version());
-    output.project_revision = query->current_revision().value;
-    output.readiness = core::SourceMaterializationReadiness::current;
-    output.dependency_coverage = core::SourceDependencyCoverage::complete;
+    std::map<std::string, std::string, std::less<>> namespace_fallbacks;
+    for (const auto& [global_id, global] : resolved_definition_globals)
+        if (!global.namespace_name.empty())
+            namespace_fallbacks.emplace(global_id, TypeRendering::source_namespace_name(global.namespace_name));
 
-    // The block markers enclose only each declaration, not its surrounding namespace. Preserve the exact emitted
-    // scope when available, with the indexed symbol namespace as a fallback for source files whose declaration
-    // renderer did not leave namespace wrappers in the companion text.
-    std::map<std::string, std::string, std::less<>> namespace_by_global;
-
+    std::vector<core::SourceMaterializationGlobalDefinitionFragments> fragments;
+    fragments.reserve(declaration_files->size());
+    std::size_t captured_block_count{};
+    std::size_t captured_source_bytes{};
+    std::size_t captured_map_entry_count{};
     for (const auto& declaration : *declaration_files) {
         if (declaration.kind != core::GeneratedSourceFileKind::header)
             throw RpcError{-32001, "A global declaration owner is not a generated header."};
         std::vector<core::SourceMaterializedFile> companions;
         static_cast<void>(materialize_generated_source_header_file(
-            declaration, std::nullopt, {}, false, nullptr, true, nullptr, nullptr, std::addressof(companions)));
+            declaration, std::nullopt, {}, false, nullptr, true, nullptr, nullptr,
+            std::addressof(companions), query));
         const auto definition_path = core::generated_global_definition_relative_path(declaration.relative_path);
         const auto companion = std::ranges::find(companions,
                                                   core::generated_source_file_identity(
@@ -3102,157 +3043,61 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
         if (companion == companions.end())
             throw RpcError{-32001, "Unable to materialize definitions for global declaration file " +
                                        declaration.relative_path};
-        std::vector<std::string> namespace_components;
-        std::size_t namespace_scan{};
-        while (namespace_scan < companion->content.size()) {
-            const auto line_end = companion->content.find('\n', namespace_scan);
-            const auto line_size = line_end == std::string::npos ? companion->content.size() - namespace_scan
-                                                                 : line_end - namespace_scan;
-            auto line = std::string_view{companion->content}.substr(namespace_scan, line_size);
-            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
-                line.remove_prefix(1U);
-            constexpr std::string_view marker_prefix{"// <recode-global id=\""};
-            if (line.starts_with(marker_prefix)) {
-                const auto id_end = line.find("\">");
-                if (id_end != std::string_view::npos && id_end > marker_prefix.size()) {
-                    std::string namespace_name;
-                    for (const auto& component : namespace_components) {
-                        if (!namespace_name.empty())
-                            namespace_name += "::";
-                        namespace_name += component;
-                    }
-                    namespace_by_global.insert_or_assign(
-                        std::string{line.substr(marker_prefix.size(), id_end - marker_prefix.size())},
-                        std::move(namespace_name));
-                }
-            } else if (line.starts_with("namespace ") && line.ends_with(" {")) {
-                namespace_components.emplace_back(line.substr(10U, line.size() - 12U));
-            } else if (line.starts_with("} // namespace ")) {
-                const auto component = line.substr(std::string_view{"} // namespace "}.size());
-                if (const auto open = std::ranges::find(namespace_components, component);
-                    open != namespace_components.end())
-                    namespace_components.erase(open, namespace_components.end());
-            }
-            namespace_scan = line_end == std::string::npos ? companion->content.size() : line_end + 1U;
+        const auto extracted = context_.materialization_service->extract_global_definition_fragments(
+            *companion, definition_global_ids, namespace_fallbacks, core::SourceFileIdentity{declaration.id});
+        if (!extracted)
+            throw RpcError{-32001, "Unable to capture global definition fragments: " + extracted.error().message};
+        materialize_span.attribute("recode.source.global_definition.fragment_project_revision",
+                                   static_cast<std::int64_t>(extracted->project_revision));
+        captured_block_count += extracted->blocks.size();
+        for (const auto& block : extracted->blocks) {
+            captured_source_bytes += block.source.size();
+            captured_map_entry_count += block.source_map.size();
         }
-        std::size_t cursor{};
-        while (cursor < companion->content.size()) {
-            const auto line_end = companion->content.find('\n', cursor);
-            const auto end = line_end == std::string::npos ? companion->content.size() : line_end;
-            auto line = std::string_view{companion->content}.substr(cursor, end - cursor);
-            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
-                line.remove_prefix(1U);
-            if (line.starts_with("#include "))
-                includes.emplace(line);
-            cursor = line_end == std::string::npos ? companion->content.size() : line_end + 1U;
-        }
-        for (const auto& member : file.members) {
-            if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
-                member.role != core::GeneratedSourceEntityRole::definition)
-                continue;
-            const std::string marker = "// <recode-global id=\"" + member.entity_id + "\">";
-            const auto marker_position = companion->content.find(marker);
-            if (marker_position == std::string::npos)
-                continue;
-            const auto previous_newline = companion->content.rfind('\n', marker_position);
-            const auto start = previous_newline == std::string::npos ? 0U : previous_newline + 1U;
-            constexpr std::string_view end_marker{"// </recode-global>"};
-            const auto close = companion->content.find(end_marker, marker_position + marker.size());
-            if (close == std::string::npos)
-                throw RpcError{-32001, "A generated global definition has an unclosed marker: " + member.entity_id};
-            const auto close_line_end = companion->content.find('\n', close);
-            const auto block_end = close_line_end == std::string::npos ? companion->content.size() : close_line_end + 1U;
-            Block block;
-            block.bytes = companion->content.substr(start, block_end - start);
-            if (const auto name_space = namespace_by_global.find(member.entity_id);
-                name_space != namespace_by_global.end())
-                block.namespace_name = name_space->second;
-            if (block.namespace_name.empty())
-                if (const auto global = resolved_definition_globals.find(member.entity_id);
-                    global != resolved_definition_globals.end() && !global->second.namespace_name.empty())
-                    block.namespace_name = TypeRendering::source_namespace_name(global->second.namespace_name);
-            block.original_line = static_cast<std::uint32_t>(
-                std::ranges::count(std::string_view{companion->content}.substr(0U, start), '\n'));
-            for (const auto& mapping : companion->source_map)
-                if (mapping.entity_kind == core::SourceMaterializationEntityKind::global &&
-                    mapping.entity_id == member.entity_id)
-                    block.mappings.push_back(mapping);
-            blocks_by_global.insert_or_assign(member.entity_id, std::move(block));
-        }
-        if (companion->readiness != core::SourceMaterializationReadiness::current)
-            output.readiness = core::SourceMaterializationReadiness::partial;
-        if (companion->dependency_coverage != core::SourceDependencyCoverage::complete)
-            output.dependency_coverage = core::SourceDependencyCoverage::partial;
-        for (const auto& dependency : companion->dependencies)
-            if (std::ranges::find(output.dependencies, dependency) == output.dependencies.end())
-                output.dependencies.push_back(dependency);
-        for (auto included : companion->included_source_files)
-            if (std::ranges::find(output.included_source_files, included) == output.included_source_files.end())
-                output.included_source_files.push_back(std::move(included));
-        const core::SourceFileIdentity declaration_identity{declaration.id};
-        if (std::ranges::find(output.included_source_files, declaration_identity) ==
-            output.included_source_files.end())
-            output.included_source_files.push_back(declaration_identity);
+        fragments.push_back(std::move(*extracted));
     }
 
-    std::vector<core::GeneratedSourceFileMember> ordered_members;
-    for (const auto& member : file.members)
-        if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
-            member.role == core::GeneratedSourceEntityRole::definition)
-            ordered_members.push_back(member);
-    if (file.order_mode == core::GeneratedSourceOrderMode::automatic && ordered_members.size() > 1U) {
-        std::vector<std::string> ids;
-        ids.reserve(ordered_members.size());
-        for (const auto& member : ordered_members)
-            ids.push_back(member.entity_id);
-        std::map<std::string, std::string, std::less<>> names;
+    std::map<std::string, std::string, std::less<>> symbol_names;
+    if (file.order_mode == core::GeneratedSourceOrderMode::automatic && definition_global_ids.size() > 1U) {
         constexpr auto name_batch_size = core::contracts::maximum_project_model_symbol_name_lookup_count;
-        for (std::size_t offset{}; offset < ids.size(); offset += name_batch_size) {
-            const auto count = std::min(name_batch_size, ids.size() - offset);
-            const auto page = query->symbol_names_checked(std::span<const std::string>{ids}.subspan(offset, count));
+        for (std::size_t offset{}; offset < definition_global_ids.size(); offset += name_batch_size) {
+            const auto count = std::min(name_batch_size, definition_global_ids.size() - offset);
+            const auto page = project_provider.symbol_names_checked(
+                std::span<const std::string>{definition_global_ids}.subspan(offset, count));
             if (!page)
                 throw RpcError{-32001, "Unable to sort generated global definitions: " + page.error().message};
             for (const auto& item : *page)
-                names.emplace(item.symbol_id, item.name);
-        }
-        std::ranges::stable_sort(ordered_members, [&](const auto& left, const auto& right) {
-            const auto left_name = names.find(left.entity_id);
-            const auto right_name = names.find(right.entity_id);
-            const auto left_key = left_name == names.end() ? std::string_view{left.entity_id}
-                                                            : std::string_view{left_name->second};
-            const auto right_key = right_name == names.end() ? std::string_view{right.entity_id}
-                                                              : std::string_view{right_name->second};
-            return std::tie(left_key, left.entity_id) < std::tie(right_key, right.entity_id);
-        });
-    }
-    output.content = "// Generated by ReCode C++23 source projection.\n";
-    for (const auto& include : includes)
-        output.content += include + "\n";
-    if (!includes.empty())
-        output.content.push_back('\n');
-    for (const auto& member : ordered_members) {
-        const auto block = blocks_by_global.find(member.entity_id);
-        if (block == blocks_by_global.end())
-            throw RpcError{-32001, "Generated global definition file is missing member " + member.entity_id};
-        output.content += TypeRendering::open_source_namespace(block->second.namespace_name);
-        const auto block_start_line = static_cast<std::uint32_t>(std::ranges::count(output.content, '\n'));
-        output.content += block->second.bytes;
-        output.content += TypeRendering::close_source_namespace(block->second.namespace_name);
-        const auto line_delta = static_cast<std::int64_t>(block_start_line) - block->second.original_line;
-        for (auto mapping : block->second.mappings) {
-            mapping.file_id = file.id;
-            mapping.relative_path = file.relative_path;
-            mapping.file_generation = output.generation;
-            const auto shift = [line_delta](std::uint32_t line) {
-                return static_cast<std::uint32_t>(std::max<std::int64_t>(
-                    0, static_cast<std::int64_t>(line) + line_delta));
-            };
-            mapping.start_line = shift(mapping.start_line);
-            mapping.end_line = shift(mapping.end_line);
-            output.source_map.push_back(std::move(mapping));
+                symbol_names.emplace(item.symbol_id, item.name);
         }
     }
-    output.content_digest = "sha256:" + core::sha256_digest_hex(output.content);
+
+    core::GeneratedSourceFile composition_file = file;
+    std::erase_if(composition_file.members, [](const auto& member) {
+        return member.entity_kind != core::GeneratedSourceEntityKind::global ||
+               member.role != core::GeneratedSourceEntityRole::definition;
+    });
+    core::SourceMaterializationGlobalDefinitionCompositionRequest composition_request{
+        .file = std::move(composition_file),
+        .fragments = std::move(fragments),
+        .symbol_names = std::move(symbol_names),
+        .file_generation = std::max<std::uint64_t>(1U, source_version()),
+        .project_revision = project_revision.value,
+    };
+    const auto composed = context_.materialization_service->compose_global_definition_file(std::move(composition_request));
+    if (!composed)
+        throw RpcError{-32001, "Unable to compose global definition file: " + composed.error().message};
+    auto output = std::move(*composed);
+    materialize_span.attribute("recode.source.global_definition.emitted_member_count",
+                               static_cast<std::int64_t>(captured_block_count));
+    materialize_span.attribute("recode.source.global_definition.captured_source_bytes",
+                               static_cast<std::int64_t>(captured_source_bytes));
+    materialize_span.attribute("recode.source.global_definition.captured_source_map_entry_count",
+                               static_cast<std::int64_t>(captured_map_entry_count));
+    materialize_span.attribute("recode.source.global_definition.linkage_count",
+                               static_cast<std::int64_t>(output.global_linkages.size()));
+    materialize_span.attribute("recode.source.global_definition.source_map_entry_count",
+                               static_cast<std::int64_t>(output.source_map.size()));
+    materialize_span.result("global_implementation_composed");
     return output;
 }
 
@@ -3272,13 +3117,22 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     if (!owner)
         throw RpcError{-32001, "The selected global has no registered generated source file."};
 
-    const std::vector<decompilation_index::DependencyKey> no_dependencies;
-    const std::vector<std::string> no_function_seeds;
-    const std::vector<core::SourceFileIdentity> no_include_seeds;
-    const std::vector<core::SourceFileIdentity> source_file_seeds{core::SourceFileIdentity{owner->id}};
-    const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
-        no_dependencies, no_function_seeds, false, 0, {}, true, context_.source_state.source_revision,
-        no_include_seeds, source_file_seeds);
+    core::SourceMaterializationGlobalRefreshRequest refresh_request{
+        .requested_global_id = std::string{symbol_id},
+        .canonical_global_id = canonical_id,
+        .declaration_file = core::SourceFileIdentity{owner->id},
+    };
+    const auto refresh_plan = context_.materialization_service->plan_global_symbol_refresh(refresh_request);
+    if (!refresh_plan)
+        throw RpcError{-32001, "Unable to plan the global source refresh: " + refresh_plan.error().message};
+    const auto queued = context_.project_state.facade->enqueue_source_materialization_refresh_plan(
+        *refresh_plan, false, 0,
+        [this](std::span<const std::string> function_ids) {
+            // Presentation edits do not change native input fingerprints; evict only indexed users.
+            for (const auto& function_id : function_ids)
+                context_.invalidate_function_source_artifacts(function_id);
+        },
+        true, context_.source_state.source_revision);
     if (!queued)
         throw RpcError{-32001, "The global's generated header could not be queued: " + queued.error().message};
     JsonValue::Array changed_files;
@@ -3292,6 +3146,10 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
                       .object();
     result.emplace("entityId", std::string{symbol_id});
     span.attribute("recode.source.file.member_count", static_cast<std::int64_t>(owner->members.size()));
+    span.attribute("recode.source.refresh.dependency_seed_count",
+                   static_cast<std::int64_t>(refresh_plan->dependency_seeds.size()));
+    span.attribute("recode.source.refresh.physical_file_seed_count",
+                   static_cast<std::int64_t>(refresh_plan->physical_file_seeds.size()));
     span.attribute("recode.source.file.relative_path", owner->relative_path);
     span.result("queued");
     return JsonValue{std::move(result)};
@@ -3329,8 +3187,10 @@ core::SourceMaterializedFile BackendSourceRpcService::materialize_global_definit
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
     if (!query)
         throw RpcError{-32001, "Unable to pin project metadata for the generated source file."};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{
+        query, context_.project_state.facade};
 
-    const auto selected = query->generated_source_file(file_id);
+    const auto selected = project_provider.generated_source_file(file_id);
     if (!selected)
         throw RpcError{-32001, "Unable to resolve generated source file: " + selected.error().message};
     if (!selected->has_value()) {
@@ -3364,6 +3224,7 @@ JsonValue::Array BackendSourceRpcService::generated_global_source_entries(
     span.attribute("recode.source.global_header.entry_map.symbol_count", static_cast<std::int64_t>(symbols.size()));
     if (!query || file_layout == nullptr)
         throw RpcError{-32001, "A current generated source-file record is required for global source mapping."};
+    const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query};
     std::string composed_source;
     if (source_override.empty()) {
         if (file_layout->kind == core::GeneratedSourceFileKind::header) {
@@ -3373,18 +3234,15 @@ JsonValue::Array BackendSourceRpcService::generated_global_source_entries(
             composed_source = std::move(composed.content);
         } else {
             constexpr std::uintmax_t maximum_global_map_source_bytes{64U * 1024U * 1024U};
-            const auto target = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                                std::filesystem::path{file_layout->relative_path};
-            std::error_code error;
-            const auto size = std::filesystem::file_size(target, error);
-            if (error || size > maximum_global_map_source_bytes)
-                throw RpcError{-32001, "Unable to read the bounded generated global-definition source."};
-            std::ifstream input{target, std::ios::binary};
-            if (!input)
-                throw RpcError{-32001, "Unable to open the generated global-definition source for mapping."};
-            composed_source.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
-            if (composed_source.size() != size)
-                throw RpcError{-32001, "Generated global-definition source changed while being mapped."};
+            const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+                context_.project_state.descriptor.rootPath};
+            const auto source_text = artifact_provider.read_bounded(
+                file_layout->relative_path, maximum_global_map_source_bytes);
+            if (!source_text || !source_text->has_value())
+                throw RpcError{-32001, "Unable to read the bounded generated global-definition source: " +
+                                           (source_text ? std::string{"file is missing"}
+                                                        : source_text.error().message)};
+            composed_source = std::move(source_text->value());
         }
     }
     const auto source = source_override.empty() ? std::string_view{composed_source} : source_override;
@@ -3403,7 +3261,7 @@ JsonValue::Array BackendSourceRpcService::generated_global_source_entries(
         if (!query)
             return nullptr;
         ++fallback_type_lookup_count;
-        fallback_type = query->data_type(id);
+        fallback_type = project_provider.data_type(id);
         return fallback_type ? std::addressof(*fallback_type) : nullptr;
     };
     const auto global_by_id = [&symbols](std::string_view id) -> const core::GeneratedGlobalSymbol* {

@@ -77,10 +77,10 @@ struct SourceTreeContext final {
     std::span<const SourceTreeFile> source_files;
     /// Canonical functions whose span remains valid for this publication call.
     std::span<const core::FunctionSnapshot> functions;
-    /// Whole-project function count used to keep default folder-depth decisions consistent across bounded pages.
-    std::size_t function_layout_count{};
     /// Resolves one function's current definition/header paths by indexed role ownership.
     std::function<std::pair<std::string, std::string>(const core::FunctionSnapshot&)> function_source_paths;
+    /// Applies the materialization service's reserved global-shard path grammar during stale-file reconciliation.
+    std::function<std::optional<std::size_t>(std::string_view)> global_shard_index_from_path;
     /// Resolves the generic physical file identity for one function role when it has an explicit owner.
     std::function<std::string(const core::FunctionSnapshot&, core::GeneratedSourceEntityRole)>
         function_source_file_id;
@@ -107,6 +107,20 @@ struct SourceTreeContext final {
     std::function<void(const core::GeneratedSourceFile&)> render_implementation_file;
     /// Writes one materialized file and commits its dependency snapshot around the exact output bytes.
     std::function<void(const core::SourceMaterializedFile&)> publish_source_file;
+    /// Creates validated directories below the managed `recode/` root.
+    std::function<void(std::span<const std::string_view>)> ensure_generated_directories;
+    /// Checks one generated artifact through the project-scoped runtime provider.
+    std::function<bool(std::string_view)> generated_file_exists;
+    /// Publishes one generated metadata file through the runtime-owned atomic writer.
+    std::function<void(std::string_view, std::string_view)> publish_generated_file;
+    /// Removes one generated file through the runtime-owned permission and serialization policy.
+    std::function<bool(std::string_view)> remove_generated_file;
+    /// Reconciles one bounded generated directory through the runtime-owned filesystem provider.
+    std::function<std::vector<std::string>(std::string_view, std::span<const std::string_view>,
+                                           const std::set<std::string>&, bool,
+                                           std::span<const std::string_view>,
+                                           std::function<bool(std::string_view)>)>
+        remove_stale_files;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
     std::function<bool(const core::FunctionSnapshot&)> function_artifact_available;
     /// Reports whether the function source and header pair was already published to disk.
@@ -127,13 +141,15 @@ public:
     [[nodiscard]] static JsonValue publish(const SourceTreeContext& context) {
         telemetry::Span span{"source.tree.publish", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "rpc"};
+        if (!context.function_source_paths)
+            throw RpcError{-32001, "The source tree requires the materialization service's function path policy."};
         const auto started_at = std::chrono::steady_clock::now();
         span.attribute("recode.source_tree.source_version", static_cast<std::int64_t>(context.source_version));
         span.attribute("recode.source_tree.source_file_count", static_cast<std::int64_t>(context.source_files.size()));
         span.attribute("recode.source_tree.source_files_reused", context.source_files_are_current);
         span.attribute("recode.source_tree.function_count", static_cast<std::int64_t>(context.functions.size()));
         const auto source_generatable_count = std::ranges::count_if(
-            context.functions, &GeneratedSourceRepository::is_source_generatable);
+            context.functions, [](const auto& function) { return !function.body.empty(); });
         span.attribute("recode.source_tree.source_generatable_function_count",
                        static_cast<std::int64_t>(source_generatable_count));
         span.attribute("recode.source_tree.generation_state", context.function_generation.state);
@@ -164,22 +180,16 @@ public:
             }
         } outcome_guard{span, failure_stage};
         if (!context.render_header_file || !context.render_implementation_file || !context.publish_source_file ||
+            !context.ensure_generated_directories || !context.generated_file_exists ||
+            !context.publish_generated_file || !context.remove_generated_file || !context.remove_stale_files ||
             !context.function_artifact_available || !context.function_files_materialized ||
             !context.prepare_global_sources || !context.global_sources_published)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
         const auto root = context.project_root / "recode";
-        std::error_code error;
-        std::filesystem::create_directories(root, error);
-        if (error)
-            throw RpcError{-32001, "Unable to create generated source root: " + error.message()};
         // Stable empty roots let the editor open every project area before a background artifact has been written.
-        std::filesystem::create_directories(root / "types", error);
-        if (error)
-            throw RpcError{-32001, "Unable to create generated data type directory: " + error.message()};
-        std::filesystem::create_directories(root / "functions", error);
-        if (error)
-            throw RpcError{-32001, "Unable to create generated function directory: " + error.message()};
+        constexpr std::array<std::string_view, 2U> initial_directories{"types", "functions"};
+        context.ensure_generated_directories(initial_directories);
 
         JsonValue::Array files;
         JsonValue::Array removed_files;
@@ -265,7 +275,7 @@ public:
         for (const auto& source_file : context.source_files) {
             const auto& file = source_file.file;
             if (file.members.empty()) {
-                if (GeneratedSourceRepository::remove_generated_file(root / file.relative_path))
+                if (context.remove_generated_file(file.relative_path))
                     removed_files.emplace_back(file.relative_path);
                 continue;
             }
@@ -402,12 +412,10 @@ public:
         span.attribute("recode.source_tree.source_file_stage_duration_ms",
                        static_cast<double>(source_file_stage_elapsed_us) / 1000.0);
 
-        const auto globals_root = root / "globals";
         const auto global_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "global_header";
-        std::filesystem::create_directories(globals_root, error);
-        if (error)
-            throw RpcError{-32001, "Unable to create generated global source directory: " + error.message()};
+        constexpr std::array<std::string_view, 1U> global_directories{"globals"};
+        context.ensure_generated_directories(global_directories);
         auto global_files = context.prepare_global_sources();
         std::set<std::string> active_global_paths;
         std::set<std::string> active_global_definition_paths;
@@ -432,43 +440,28 @@ public:
             }
         }
         // Reconcile only reserved generated default-shard names. Other custom headers in `globals/` remain owned by
-        // generic source-file layouts and may share declarations with types/functions.
-        std::filesystem::recursive_directory_iterator global_iterator{globals_root, error};
-        if (error)
-            throw RpcError{-32001, "Unable to scan generated global shard directory: " + error.message()};
-        for (const std::filesystem::recursive_directory_iterator end; global_iterator != end;
-             global_iterator.increment(error)) {
-            if (error)
-                throw RpcError{-32001, "Unable to scan generated global shard directory: " + error.message()};
-            const auto path = global_iterator->path();
-            const bool regular_file = global_iterator->is_regular_file(error);
-            if (error)
-                throw RpcError{-32001, "Unable to inspect generated global source: " + path.string()};
-            if (!regular_file || (path.extension() != ".h" && path.extension() != ".cpp"))
-                continue;
-            const auto relative_path = std::filesystem::relative(path, root, error).generic_string();
-            if (error)
-                throw RpcError{-32001, "Unable to resolve generated global source path: " + path.string()};
-            auto header_relative_path = relative_path;
-            const bool is_definition = path.extension() == ".cpp";
-            if (is_definition)
-                header_relative_path.replace(header_relative_path.size() - 4U, 4U, ".h");
-            if (!GeneratedSourceRepository::global_shard_index_from_path(header_relative_path, {}) ||
-                (is_definition ? active_global_definition_paths.contains(relative_path)
-                               : active_global_paths.contains(relative_path)))
-                continue;
-            if (GeneratedSourceRepository::remove_generated_file(path))
-                removed_files.emplace_back(relative_path);
-        }
+        // generic source-file layouts and may share declarations with types/functions. Runtime owns the traversal;
+        // this predicate applies the generated-global naming policy without exposing absolute paths to the caller.
+        auto active_generated_global_paths = active_global_paths;
+        active_generated_global_paths.insert(active_global_definition_paths.begin(),
+                                             active_global_definition_paths.end());
+        constexpr std::array<std::string_view, 2U> global_extensions{".h", ".cpp"};
+        append_removed(removed_files, context.remove_stale_files(
+                                         "globals", global_extensions, active_generated_global_paths, true, {},
+                                         [&context](std::string_view relative_path) {
+                                             auto header_relative_path = std::string{relative_path};
+                                             if (header_relative_path.ends_with(".cpp"))
+                                                 header_relative_path.replace(header_relative_path.size() - 4U, 4U,
+                                                                              ".h");
+                                             return context.global_shard_index_from_path &&
+                                                    context.global_shard_index_from_path(header_relative_path)
+                                                        .has_value();
+                                         }));
         for (std::size_t index = 0U; index < global_files.size(); ++index) {
             const auto& file = global_files[index];
             const auto& record = file.file;
             const auto global_path = root / record.relative_path;
-            const bool existed = std::filesystem::is_regular_file(global_path, error);
-            if (error == std::errc::no_such_file_or_directory)
-                error.clear();
-            if (error)
-                throw RpcError{-32001, "Unable to inspect generated global source: " + error.message()};
+            const bool existed = context.generated_file_exists(record.relative_path);
             if (!context.global_files_are_current || !existed) {
                 if (!file.materialized)
                     throw RpcError{-32001, "Global source preparation omitted materialization dependencies for " +
@@ -517,7 +510,8 @@ public:
                                         {"absolutePath", absolute_definition_path.generic_string()},
                                         {"kind", "implementation"},
                                         {"generateMasm", true},
-                                        {"materialized", std::filesystem::is_regular_file(absolute_definition_path)},
+                                        {"materialized", context.generated_file_exists(
+                                                             definition_path.generic_string())},
                                         {"fileId", definition_identity.id},
                                         {"members", serialize_members(definition_members)},
                                         {"language", "cpp"}}));
@@ -536,14 +530,9 @@ public:
         std::size_t function_artifacts_materialized{};
         std::size_t function_artifacts_pending{};
         for (const auto& function : context.functions) {
-            if (!GeneratedSourceRepository::is_source_generatable(function))
+            if (function.body.empty())
                 continue;
-            const auto paths = context.function_source_paths
-                                   ? context.function_source_paths(function)
-                                   : std::pair{GeneratedSourceRepository::function_source_relative_path(
-                                                   function, ".cpp", context.function_layout_count).generic_string(),
-                                               GeneratedSourceRepository::function_source_relative_path(
-                                                   function, ".h", context.function_layout_count).generic_string()};
+            const auto paths = context.function_source_paths(function);
             if (!paths.first.empty())
                 active_function_paths.insert(paths.first);
             if (!paths.second.empty())
@@ -567,36 +556,28 @@ public:
                 }
             }
             if (can_reconcile_stale_function_files)
-                append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
-                                                  root, root / "functions", function_extensions,
-                                                  active_function_paths, true, user_owned_function_directories));
+                append_removed(removed_files, context.remove_stale_files(
+                                                  "functions", function_extensions, active_function_paths, true,
+                                                  user_owned_function_directories, {}));
         }
 
         for (const auto& function : context.functions) {
             // Empty-body PE placeholders remain visible as functions, but have no decompilable source artifact.
-            if (!GeneratedSourceRepository::is_source_generatable(function))
+            if (function.body.empty())
                 continue;
-            const auto paths = context.function_source_paths
-                                   ? context.function_source_paths(function)
-                                   : std::pair{GeneratedSourceRepository::function_source_relative_path(
-                                                   function, ".cpp", context.function_layout_count).generic_string(),
-                                               GeneratedSourceRepository::function_source_relative_path(
-                                                   function, ".h", context.function_layout_count).generic_string()};
+            const auto paths = context.function_source_paths(function);
             const std::filesystem::path relative_source{paths.first};
             const std::filesystem::path relative_header{paths.second};
             const auto source_path = root / relative_source;
             const auto header_path = relative_header.empty() ? std::filesystem::path{} : root / relative_header;
-            std::error_code source_status_error;
-            std::error_code header_status_error;
-            const bool source_file_exists = std::filesystem::is_regular_file(source_path, source_status_error);
+            const bool source_file_exists = context.generated_file_exists(paths.first);
             const bool header_file_exists = relative_header.empty() ||
-                                            std::filesystem::is_regular_file(header_path, header_status_error);
+                                            context.generated_file_exists(paths.second);
             // A declaration-less function is complete with its published implementation alone. Otherwise, a
             // manifest or cache marker cannot make a missing/partial filesystem pair appear complete.
             const bool files_materialized = (context.function_files_are_current ||
                                              context.function_files_materialized(function)) &&
-                                            source_file_exists && header_file_exists && !source_status_error &&
-                                            !header_status_error;
+                                            source_file_exists && header_file_exists;
             function_files_reused += files_materialized;
             if (files_materialized) {
                 ++function_artifacts_materialized;
@@ -654,8 +635,24 @@ public:
         if (context.function_inventory_complete && !context.function_materialization_pending &&
             context.function_generation.errors.empty()) {
             failure_stage = "manifest";
-            GeneratedSourceRepository::write_function_manifest(root, context.source_version, context.functions,
-                                                               context.function_layout_count);
+            JsonValue::Array manifest_entries;
+            manifest_entries.reserve(static_cast<std::size_t>(std::ranges::count_if(
+                context.functions, [](const auto& function) { return !function.body.empty(); })));
+            for (const auto& function : context.functions) {
+                if (function.body.empty())
+                    continue;
+                const auto paths = context.function_source_paths(function);
+                manifest_entries.push_back(object(
+                    {{"functionId", function.key.entity.value()},
+                     {"sourcePath", paths.first},
+                     {"headerPath", paths.second}}));
+            }
+            const auto manifest = object({{"schemaVersion", std::int64_t{1}},
+                                          {"sourceVersion", static_cast<std::int64_t>(context.source_version)},
+                                          {"functions", std::move(manifest_entries)}});
+            context.publish_generated_file(
+                GeneratedSourceRepository::function_manifest_relative_path().generic_string(),
+                                           manifest.stringify());
         }
         const auto manifest_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                    std::chrono::steady_clock::now() - manifest_stage_started_at)

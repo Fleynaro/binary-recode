@@ -2,8 +2,12 @@ module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
 import recode.services.source_materialization.import_definition_files;
+import recode.runtime.source_materialization.providers;
 
 namespace recode::runtime::rpc::service {
+
+using recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider;
+using recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider;
 
 namespace detail {
 [[nodiscard]] std::vector<core::Address>
@@ -50,12 +54,12 @@ BackendSourceRpcService::cached_source_project_metadata(const std::shared_ptr<co
 }
 
 [[nodiscard]] std::shared_ptr<const SourceProjectMetadata>
-BackendSourceRpcService::source_project_metadata(const std::shared_ptr<const core::contracts::IProjectQuery>& query, bool build_global_symbol_intervals, bool build_source_type_spellings, std::string_view project_id_override, std::string_view project_root_override, bool load_global_data_symbols, bool load_all_data_types) const {
+BackendSourceRpcService::source_project_metadata(const std::shared_ptr<const core::contracts::IProjectQuery>& query, bool build_source_type_spellings, std::string_view project_id_override, std::string_view project_root_override, bool load_global_data_symbols, bool load_all_data_types) const {
     return source_project_metadata_repository_.load(
         query, context_.project_state.descriptor.id, context_.project_state.descriptor.rootPath,
         context_.source_state.project_metadata_epoch.load(std::memory_order_acquire),
-        build_global_symbol_intervals, build_source_type_spellings, project_id_override, project_root_override,
-        load_global_data_symbols, load_all_data_types);
+        build_source_type_spellings, project_id_override, project_root_override, load_global_data_symbols,
+        load_all_data_types);
 }
 
 [[nodiscard]] std::vector<core::FunctionSnapshot>
@@ -65,6 +69,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
     span.attribute("recode.function.id", function.key.entity.value());
     const auto live_query = query_override ? std::move(query_override) : context_.query_state.project_query;
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+    const ProjectSourceMaterializationQueryProvider project_provider{query};
     if (query) {
         if (decompiler_call_targets.empty()) {
             if (const auto indexed_identities = source_callee_identities_from_index(function)) {
@@ -123,7 +128,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
         for (const auto& instruction : instruction_snapshot)
             add_callee(instruction);
     } else if (query) {
-        const auto owned_instructions = query->instructions_in(function.body);
+        const auto owned_instructions = project_provider.instructions_in(function.body);
         span.attribute("recode.function.instruction_source", "indexed_body_range");
         span.attribute("recode.function.body_instruction_count",
                        static_cast<std::int64_t>(owned_instructions.size()));
@@ -177,7 +182,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
                 const auto batch_count = std::min(reference_address_batch_size, addresses.size() - batch_offset);
                 const auto batch = std::span<const core::Address>{addresses}.subspan(batch_offset, batch_count);
                 for (std::size_t reference_offset{};; reference_offset += reference_page_size) {
-                    const auto pages = query->control_flow_references_from_pages(
+                    const auto pages = project_provider.control_flow_references_from_pages(
                         batch, reference_offset, reference_page_size);
                     if (!pages)
                         throw RpcError{-32000, "Unable to resolve imported call references: " +
@@ -210,7 +215,7 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
                 const auto batch = std::span<const core::Address>{addresses}.subspan(
                     start, std::min(reference_address_batch_size, addresses.size() - start));
                 for (std::size_t offset{};; offset += reference_page_size) {
-                    const auto pages = query->references_from_pages(batch, offset, reference_page_size);
+                    const auto pages = project_provider.references_from_pages(batch, offset, reference_page_size);
                     if (!pages)
                         throw RpcError{-32000, "Unable to resolve migrated import links: " + pages.error().message};
                     const auto targets = detail::external_call_targets_from_callsite_pages(*pages, true);
@@ -271,8 +276,8 @@ BackendSourceRpcService::called_functions(const core::FunctionSnapshot& function
             }
             for (std::size_t offset{}; offset < addresses.size(); offset += batch_size) {
                 const auto count = std::min(batch_size, addresses.size() - offset);
-                const auto prototypes =
-                    query->function_prototypes_at(std::span<const core::Address>{addresses}.subspan(offset, count));
+                const auto prototypes = project_provider.function_prototypes_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
                 if (!prototypes)
                     throw RpcError{-32000,
                                    "Unable to resolve direct callee prototypes: " + prototypes.error().message};
@@ -323,12 +328,17 @@ BackendSourceRpcService::source_callee_identities_from_index(const core::Functio
     telemetry::Span span{"source.function.callee_index_lookup", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "source"};
     const auto facade = context_.project_state.facade;
-    const auto dependency_index = facade ? facade->dependency_index() : nullptr;
-    if (!dependency_index) {
+    if (!facade) {
         span.result("dependency_index_unavailable");
         return std::nullopt;
     }
-    const auto snapshot = dependency_index->query_direct_source_callee_snapshot(function.key.entity.value());
+    const ProjectSourceMaterializationFileIndexProvider file_index_provider{
+        facade->source_materialization_file_index_provider()};
+    if (!file_index_provider.available()) {
+        span.result("dependency_index_unavailable");
+        return std::nullopt;
+    }
+    const auto snapshot = file_index_provider.query_direct_source_callee_snapshot(function.key.entity.value());
     if (!snapshot)
         throw RpcError{-32000, "Unable to read indexed source callees: " + snapshot.error().message};
     if (!snapshot->has_value()) {
@@ -357,6 +367,7 @@ BackendSourceRpcService::source_callee_function_snapshots_from_identities(const 
         span.result("project_query_unavailable");
         return {};
     }
+    const ProjectSourceMaterializationQueryProvider project_provider{query};
 
     std::vector<std::string> identities;
     identities.reserve(callee_identities.size());
@@ -375,7 +386,7 @@ BackendSourceRpcService::source_callee_function_snapshots_from_identities(const 
     std::size_t query_batches{};
     for (std::size_t offset{}; offset < identities.size(); offset += batch_size) {
         const auto count = std::min(batch_size, identities.size() - offset);
-        const auto selected = query->function_snapshots_by_identity(
+        const auto selected = project_provider.function_snapshots_by_identity(
             std::span<const std::string>{identities}.subspan(offset, count));
         if (!selected)
             throw RpcError{-32000, "Unable to refresh indexed callee snapshots: " + selected.error().message};
@@ -400,6 +411,7 @@ BackendSourceRpcService::current_callee_source_dependencies(const core::Function
     auto query = project_query ? project_query->pinned_snapshot() : nullptr;
     if (!query)
         return {};
+    const ProjectSourceMaterializationQueryProvider project_provider{query};
     const auto callees = called_functions(function, {}, project_query, decompiler_call_targets);
     const auto header_paths = assigned_function_source_relative_paths(query, callees);
     std::vector<source::GeneratedFunctionCalleeDependency> result;
@@ -536,10 +548,11 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         // then let interactive workspace/search RPCs acquire the backend state lock during that indexed scan.
         if (owns_state_lock)
             state_lock.unlock();
-        const auto dependency_index = context_.project_state.facade->dependency_index();
-        if (dependency_index) {
-            const auto file_index_summary = dependency_index->source_file_index_summary();
-            const auto latest_file_revision = dependency_index->latest_source_file_project_revision();
+        const ProjectSourceMaterializationFileIndexProvider file_index_provider{
+            context_.project_state.facade->source_materialization_file_index_provider()};
+        if (file_index_provider.available()) {
+            const auto file_index_summary = file_index_provider.source_file_index_summary();
+            const auto latest_file_revision = file_index_provider.latest_source_file_project_revision();
             // Dependency-edge completeness is unrelated to whether the bytes and manifests were published; only
             // a pending physical publication makes the header reuse decision unsafe.
             if (file_index_summary && latest_file_revision && file_index_summary->pending_files == 0U) {
@@ -615,8 +628,10 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         span.attribute("recode.source.headers.global_header_reused", reusable_global_count.has_value());
         const bool selective_global_repair = reusable_type_headers.has_value() && !reusable_global_count;
         const auto metadata =
-            source_project_metadata(query, false, false, project_id, project_root, true, !selective_global_repair);
+            source_project_metadata(query, false, project_id, project_root, true, !selective_global_repair);
         const auto root = std::filesystem::path{project_root} / "recode";
+        const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+            project_root};
 
         // Reuse only a manifest produced by this renderer version and target ABI. If a previous process completed
         // file writes but did not persist that manifest, regenerate once because the existing bytes' layout policy
@@ -666,29 +681,27 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 }
             }
             constexpr std::array<std::string_view, 1> global_extensions{".h"};
-            static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
-                root, root / "globals", global_extensions, active_global_paths, true));
-            std::error_code global_error;
-            for (const auto& file : global_files) {
-                const auto global_path = root / file.file.relative_path;
-                std::filesystem::create_directories(global_path.parent_path(), global_error);
-                if (!global_error) {
-                    if (!file.materialized)
-                        throw RpcError{-32001, "Global header repair omitted source dependencies for " +
-                                                   file.file.relative_path};
-                    publish_materialized_source_file(*file.materialized);
-                    for (const auto& companion : file.companion_materialized)
-                        publish_materialized_source_file(companion);
-                }
-                if (global_error)
-                    break;
+            const auto stale_globals = artifact_provider.remove_stale_files(
+                "globals", global_extensions, active_global_paths, true);
+            if (!stale_globals) {
+                span.fail(stale_globals.error(), "global_header_repair_stale_cleanup");
+                return std::unexpected(stale_globals.error());
             }
-            if (global_error) {
-                const auto diagnostic =
-                    core::Error::make(core::DiagnosticCode::io_failure,
-                                      "Unable to repair the generated global header", global_error.message());
-                span.fail(diagnostic, "global_header_repair_write");
-                return std::unexpected(diagnostic);
+            for (const auto& file : global_files) {
+                const auto parent = std::filesystem::path{file.file.relative_path}.parent_path().generic_string();
+                if (!parent.empty()) {
+                    const auto ensured = artifact_provider.ensure_directory(parent);
+                    if (!ensured) {
+                        span.fail(ensured.error(), "global_header_repair_directory");
+                        return std::unexpected(ensured.error());
+                    }
+                }
+                if (!file.materialized)
+                    throw RpcError{-32001, "Global header repair omitted source dependencies for " +
+                                               file.file.relative_path};
+                publish_materialized_source_file(*file.materialized);
+                for (const auto& companion : file.companion_materialized)
+                    publish_materialized_source_file(companion);
             }
             const bool global_manifest_persisted =
                 source::GeneratedHeaderManifest::persist_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
@@ -761,10 +774,11 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
         query = project_query->pinned_snapshot();
         if (!query)
             throw RpcError{-32001, "Unable to pin generated source layouts after global-shard assignment."};
+        const ProjectSourceMaterializationQueryProvider project_provider{query};
         const auto current_type_revision =
-            query->project_model_family_revision(core::contracts::ProjectModelFamily::types);
+            project_provider.project_model_family_revision(core::contracts::ProjectModelFamily::types);
         const auto current_symbol_revision =
-            query->project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
+            project_provider.project_model_family_revision(core::contracts::ProjectModelFamily::symbols);
         if (!current_type_revision || !current_symbol_revision ||
             *current_type_revision != metadata->type_family_revision ||
             *current_symbol_revision != metadata->symbol_family_revision)
@@ -823,16 +837,16 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 });
                 if (bound_types.empty() && !has_other_members)
                     continue;
-                const auto target = root / file.relative_path;
-                std::error_code error;
                 const auto directory_started_at = std::chrono::steady_clock::now();
-                std::filesystem::create_directories(target.parent_path(), error);
+                const auto parent = std::filesystem::path{file.relative_path}.parent_path().generic_string();
+                const auto ensured = parent.empty() ? core::Result<void>{}
+                                                    : artifact_provider.ensure_directory(parent);
                 directory_prepare_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - directory_started_at);
-                if (error) {
+                if (!ensured) {
                     const auto diagnostic =
                         core::Error::make(core::DiagnosticCode::io_failure,
-                                          "Unable to create a generated-source directory", error.message());
+                                          "Unable to create a generated-source directory", ensured.error().message);
                     span.fail(diagnostic, "generated_source_directory");
                     return std::unexpected(diagnostic);
                 }
@@ -849,13 +863,6 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
                 publish_materialized_source_file(materialized);
                 type_write_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - type_write_started_at);
-                if (error) {
-                    const auto diagnostic =
-                        core::Error::make(core::DiagnosticCode::io_failure,
-                                          "Unable to publish an initial generated type header", error.message());
-                    span.fail(diagnostic, "generated_source_write");
-                    return std::unexpected(diagnostic);
-                }
                 rendered_type_count += bound_types.size();
                 ++written_generated_file_count;
                 generated_file_bytes += source_text.size();
@@ -904,29 +911,23 @@ BackendSourceRpcService::durable_callee_source_dependencies(const JsonValue& pre
             }
         }
         constexpr std::array<std::string_view, 1> global_extensions{".h"};
-        static_cast<void>(source::GeneratedSourceRepository::remove_stale_files(
-            root, root / "globals", global_extensions, active_global_paths, true));
-        std::error_code error;
+        const auto stale_globals = artifact_provider.remove_stale_files(
+            "globals", global_extensions, active_global_paths, true);
+        if (!stale_globals)
+            return std::unexpected(stale_globals.error());
         for (const auto& file : global_files) {
-            const auto global_path = root / file.file.relative_path;
-            std::filesystem::create_directories(global_path.parent_path(), error);
-            if (!error) {
-                if (!file.materialized)
-                    throw RpcError{-32001, "Initial global-header publication omitted source dependencies for " +
-                                               file.file.relative_path};
-                publish_materialized_source_file(*file.materialized);
-                for (const auto& companion : file.companion_materialized)
-                    publish_materialized_source_file(companion);
+            const auto parent = std::filesystem::path{file.file.relative_path}.parent_path().generic_string();
+            if (!parent.empty()) {
+                const auto ensured = artifact_provider.ensure_directory(parent);
+                if (!ensured)
+                    return std::unexpected(ensured.error());
             }
-            if (error)
-                break;
-        }
-        if (error) {
-            const auto diagnostic =
-                core::Error::make(core::DiagnosticCode::io_failure,
-                                  "Unable to publish the initial generated global shard", error.message());
-            span.fail(diagnostic, "global_write");
-            return std::unexpected(diagnostic);
+            if (!file.materialized)
+                throw RpcError{-32001, "Initial global-header publication omitted source dependencies for " +
+                                           file.file.relative_path};
+            publish_materialized_source_file(*file.materialized);
+            for (const auto& companion : file.companion_materialized)
+                publish_materialized_source_file(companion);
         }
         const bool global_manifest_persisted =
             source::GeneratedHeaderManifest::persist_global_header_manifest(std::filesystem::path{project_root}, project_id, source_revision,
@@ -1014,6 +1015,7 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
     const auto facade = context_.project_state.facade;
     const auto project_id = context_.project_state.descriptor.id;
     const auto project_root = context_.project_state.descriptor.rootPath;
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{project_root};
     std::unique_lock publication_lock{context_.source_publication_mutex};
     const auto project_query = facade->query();
     if (!project_query)
@@ -1023,8 +1025,9 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
     if (!query)
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "The project snapshot is unavailable for shared-header layout preparation"));
+    const ProjectSourceMaterializationQueryProvider query_provider{query};
     try {
-        const auto metadata = source_project_metadata(query, false, false, project_id, project_root, true, true);
+        const auto metadata = source_project_metadata(query, false, project_id, project_root, true, true);
         auto globals = collect_generated_global_symbols();
         const auto global_aliases = merge_project_global_symbols(globals, *metadata);
         context_.source_state.repository.set_generated_global_symbols(globals);
@@ -1056,7 +1059,8 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
             const core::contracts::ProjectModelFunctionCursorPageRequest request{
                 .cursor = function_cursor,
                 .limit = core::contracts::maximum_project_model_enumeration_page_size};
-            const auto function_page = page_snapshot->project_model_function_cursor_page(request);
+            const ProjectSourceMaterializationQueryProvider page_provider{page_snapshot};
+            const auto function_page = page_provider.project_model_function_cursor_page(request);
             if (!function_page)
                 return std::unexpected(function_page.error());
             if (const auto valid = core::contracts::validate_project_model_function_cursor_page(*function_page,
@@ -1094,26 +1098,14 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Unable to generate imported DLL definition files: " +
                                                          definition_files.error()));
-        const auto library_root = std::filesystem::path{project_root} / "recode" / "libs";
-        std::error_code filesystem_error;
-        std::filesystem::create_directories(library_root, filesystem_error);
-        if (filesystem_error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Unable to create the generated DLL library directory: " +
-                                                         filesystem_error.message()));
+        const auto ensured_library_directory = artifact_provider.ensure_directory("libs");
+        if (!ensured_library_directory)
+            return std::unexpected(ensured_library_directory.error());
         for (const auto& definition : *definition_files) {
-            const auto destination = std::filesystem::path{project_root} / "recode" / definition.relative_path;
-            std::ofstream output{destination, std::ios::binary | std::ios::trunc};
-            if (!output)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Unable to write generated DLL definition file: " +
-                                                             destination.string()));
-            output.write(definition.content.data(), static_cast<std::streamsize>(definition.content.size()));
-            output.close();
-            if (!output)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Unable to finish generated DLL definition file: " +
-                                                             destination.string()));
+            const auto published = artifact_provider.publish(definition.relative_path.generic_string(),
+                                                              definition.content);
+            if (!published)
+                return std::unexpected(published.error());
         }
 
         if (!imported_members_by_path.empty()) {
@@ -1137,7 +1129,8 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
                         core::DiagnosticCode::resource_unavailable,
                         "Unable to query generated-source ownership for imported functions"));
                 const auto count = std::min(owner_batch_size, all_imported_members.size() - offset);
-                const auto owners = current_snapshot->generated_source_member_owners(
+                const ProjectSourceMaterializationQueryProvider current_provider{current_snapshot};
+                const auto owners = current_provider.generated_source_member_owners(
                     std::span<const core::GeneratedSourceFileMember>{all_imported_members}.subspan(offset, count));
                 if (!owners)
                     return std::unexpected(owners.error());
@@ -1162,7 +1155,8 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
                         core::DiagnosticCode::resource_unavailable,
                         "Unable to query generated library header paths"));
                 const auto count = std::min(path_batch_size, library_paths.size() - offset);
-                const auto summaries = current_snapshot->generated_source_file_summaries_by_path(
+                const ProjectSourceMaterializationQueryProvider current_provider{current_snapshot};
+                const auto summaries = current_provider.generated_source_file_summaries_by_path(
                     std::span<const std::string>{library_paths}.subspan(offset, count));
                 if (!summaries)
                     return std::unexpected(summaries.error());
@@ -1185,7 +1179,8 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
                         core::DiagnosticCode::resource_unavailable,
                         "Unable to load existing generated library headers"));
                 const auto count = std::min(path_batch_size, existing_file_ids.size() - offset);
-                const auto files = current_snapshot->generated_source_files_by_identity(
+                const ProjectSourceMaterializationQueryProvider current_provider{current_snapshot};
+                const auto files = current_provider.generated_source_files_by_identity(
                     std::span<const std::string>{existing_file_ids}.subspan(offset, count));
                 if (!files)
                     return std::unexpected(files.error());
@@ -1235,13 +1230,14 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_unavailable,
                         "Unable to query the active project before imported-header layout mutation"));
+                const ProjectSourceMaterializationQueryProvider current_provider{current_query};
                 const auto count = std::min(layout_mutation_batch_size, pending_upserts.size() - offset);
                 std::vector<core::GeneratedSourceFile> batch;
                 batch.reserve(count);
                 for (std::size_t index{}; index < count; ++index)
                     batch.push_back(std::move(pending_upserts[offset + index]));
                 const auto updated = facade->mutate_generated_source_files(
-                    std::move(batch), {}, current_query->current_revision(), false);
+                    std::move(batch), {}, current_provider.current_revision(), false);
                 if (!updated)
                     return std::unexpected(updated.error());
             }
@@ -1252,8 +1248,8 @@ BackendSourceRpcService::prepare_project_header_layouts_for_queue(std::stop_toke
         if (!refreshed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Unable to refresh the project snapshot after global layout setup"));
-        const auto refreshed_metadata = source_project_metadata(refreshed, false, false, project_id, project_root,
-                                                               true, true);
+        const auto refreshed_metadata = source_project_metadata(refreshed, false, project_id, project_root, true,
+                                                                 true);
         if (!refreshed_metadata)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Unable to refresh generated-source metadata after layout setup"));
@@ -1285,21 +1281,23 @@ BackendSourceRpcService::finalize_queued_project_headers(std::uint64_t expected_
     const auto facade = context_.project_state.facade;
     const auto project_id = context_.project_state.descriptor.id;
     const auto project_root = std::filesystem::path{context_.project_state.descriptor.rootPath};
+    const recode::runtime::source_materialization::ProjectGeneratedArtifactProvider artifact_provider{project_root};
     std::unique_lock publication_lock{context_.source_publication_mutex};
     const auto expected_source_version = source_version();
     try {
         const auto query = facade->query()->pinned_snapshot();
-        if (!query || query->current_revision().value != expected_project_revision)
+        const ProjectSourceMaterializationQueryProvider query_provider{query};
+        if (!query || query_provider.current_revision().value != expected_project_revision)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
                 "The project changed before queued shared-header generation could be finalized"));
-        const auto metadata = source_project_metadata(query, false, false, project_id, project_root.generic_string(),
-                                                      true, true);
+        const auto metadata = source_project_metadata(query, false, project_id, project_root.generic_string(), true,
+                                                      true);
         const auto generated_root = project_root / "recode";
         std::size_t imported_library_header_count{};
         std::optional<std::string> after_library_header_path;
         do {
-            const auto library_page = query->generated_source_file_page(
+            const auto library_page = query_provider.generated_source_file_page(
                 {.path_prefix = "libs/", .after_path = after_library_header_path, .limit = 100U,
                  .kind = core::GeneratedSourceFileKind::header});
             if (!library_page)
@@ -1311,7 +1309,7 @@ BackendSourceRpcService::finalize_queued_project_headers(std::uint64_t expected_
             for (const auto& summary : library_page->files)
                 library_file_ids.push_back(summary.id);
             if (!library_file_ids.empty()) {
-                const auto library_files = query->generated_source_files_by_identity(library_file_ids);
+                const auto library_files = query_provider.generated_source_files_by_identity(library_file_ids);
                 if (!library_files)
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure,
@@ -1341,7 +1339,8 @@ BackendSourceRpcService::finalize_queued_project_headers(std::uint64_t expected_
                 "Unable to inspect the queued generated-header inventory"));
         auto globals = collect_generated_global_symbols();
         const auto global_aliases = merge_project_global_symbols(globals, *metadata);
-        if (query->current_revision().value != expected_project_revision || source_version() != expected_source_version)
+        if (query_provider.current_revision().value != expected_project_revision ||
+            source_version() != expected_source_version)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
                 "The project changed while queued shared-header manifests were being prepared"));

@@ -11,6 +11,7 @@ The contract modules define service, provider, operation, command, persistence, 
 - [`debugger.cppm`](debugger.cppm), [`debugger_execution.cppm`](debugger_execution.cppm), and [`trace_recorder.cppm`](trace_recorder.cppm) define portable live/replay debugging and recording interfaces.
 - [`runtime_library_loader.cppm`](runtime_library_loader.cppm) and [`test_snapshot_recorder.cppm`](test_snapshot_recorder.cppm) provide provider-neutral runtime-library and test-snapshot entrypoints.
 - [`trace_analysis.cppm`](trace_analysis.cppm) separates the format-neutral analyzer from trace providers that stream bounded batches of executed instruction addresses.
+- [`source_materialization.cppm`](source_materialization.cppm) defines service-facing materialization input and runtime-access ports, including bounded persisted-map reads and stable-generation owner-page selection, generated ABI linkage lookup, native memory/decode access, indexed reverse-dependency pages used by structure-method planning, and a revision-pinned namespace-subtree context used to plan namespace-rename refresh seeds.
 - [`migration.cppm`](migration.cppm) defines a format-neutral source path, format validation result, normalized entity envelope, progress snapshot, and streaming migration-provider interface for files and folders.
 
 Implementations live under [`../../services`](../../services) and [`../../runtime`](../../runtime); this layer remains independent of those concrete components.

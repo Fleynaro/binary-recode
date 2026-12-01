@@ -1298,6 +1298,8 @@ struct SourceRefreshImpactTask final {
     DurableTaskOptions options;
     std::int32_t priority{20};
     bool restart_existing_tasks{};
+    /// When false, publish current C++ link identities without scheduling dependent MASM companions again.
+    bool regenerate_masm_companions{true};
     std::uint64_t project_revision{};
     std::uint64_t worklist_run_id{};
     std::string function_discovery_cursor;
@@ -1347,6 +1349,8 @@ struct RegenerateSourceFileTask final {
 struct RegenerateMasmCompanionTask final {
     recode::core::SourceFileIdentity identity;
     std::uint32_t estimated_work_units{1U};
+    /// Persists that missing referenced C++ link identities already have a source-only refresh in flight.
+    bool source_dependencies_refresh_requested{};
 };
 
 /// Carries one immutable mapped-section identity to the standalone MASM data-section publisher.
@@ -1853,13 +1857,15 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         return result;
     };
     const auto state = nlohmann::json{
-        {"schemaVersion", 3}, {"keys", std::move(keys)}, {"directFunctions", std::move(functions)},
+        {"schemaVersion", 4}, {"keys", std::move(keys)}, {"directFunctions", std::move(functions)},
         {"includeFiles", serialize_files(task.include_file_seeds)},
         {"sourceFiles", serialize_files(task.source_file_seeds)},
         {"sourceFileSeedsEnqueued", task.source_file_seeds_enqueued},
         {"forceNativeDecompilation", task.options.force_native_decompilation},
         {"sourceOverlayRevision", task.options.source_overlay_revision}, {"priority", task.priority},
-        {"restartExistingTasks", task.restart_existing_tasks}, {"projectRevision", task.project_revision},
+        {"restartExistingTasks", task.restart_existing_tasks},
+        {"regenerateMasmCompanions", task.regenerate_masm_companions},
+        {"projectRevision", task.project_revision},
         {"worklistRunId", task.worklist_run_id},
         {"functionDiscoveryCursor", task.function_discovery_cursor},
         {"functionWorkCursor", task.function_work_cursor}, {"pageFunctions", task.page_functions},
@@ -1885,13 +1891,13 @@ decompile_function_task_names(Query& query, std::span<const std::string> functio
         {"completedSourceFiles", task.completed_source_files},
         {"sourceFileErrorCount", task.source_file_error_count},
         {"sourceFileCoverageIncomplete", task.source_file_coverage_incomplete}};
-    return "source-refresh-impact-v3;" + state.dump();
+    return "source-refresh-impact-v4;" + state.dump();
 }
 
 /// Parses a bounded impact-scope coordinator state without accepting unbounded persisted pages or seed lists.
 [[nodiscard]] std::optional<SourceRefreshImpactTask>
 parse_source_refresh_impact_task(std::string_view payload) {
-    constexpr std::string_view prefix{"source-refresh-impact-v3;"};
+    constexpr std::string_view prefix{"source-refresh-impact-v4;"};
     constexpr std::size_t maximum_seeds{256U};
     constexpr std::size_t maximum_page_size{500U};
     constexpr std::size_t maximum_identity_bytes{4096U};
@@ -1899,7 +1905,7 @@ parse_source_refresh_impact_task(std::string_view payload) {
         return std::nullopt;
     const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 3)
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 4)
         return std::nullopt;
     const auto is_u64 = [&json](std::string_view name) {
         return json.contains(name) && json[std::string{name}].is_number_unsigned();
@@ -1921,7 +1927,8 @@ parse_source_refresh_impact_task(std::string_view payload) {
         !is_u64("sourceOverlayRevision") || !json.contains("priority") || !json["priority"].is_number_integer() ||
         json["priority"].get<std::int64_t>() < std::numeric_limits<std::int32_t>::min() ||
         json["priority"].get<std::int64_t>() > std::numeric_limits<std::int32_t>::max() ||
-        !is_bool("restartExistingTasks") || !is_u64("projectRevision") || !is_u64("worklistRunId") ||
+        !is_bool("restartExistingTasks") || !is_bool("regenerateMasmCompanions") ||
+        !is_u64("projectRevision") || !is_u64("worklistRunId") ||
         !is_cursor("functionDiscoveryCursor") || !is_cursor("functionWorkCursor") ||
         !is_bool("functionSeedsStaged") || !is_bool("functionDiscoveryComplete") ||
         !is_bool("functionsComplete") || !is_bool("functionPageEnqueued") ||
@@ -1943,6 +1950,7 @@ parse_source_refresh_impact_task(std::string_view payload) {
     task.options.source_overlay_revision = json["sourceOverlayRevision"].get<std::uint64_t>();
     task.priority = json["priority"].get<std::int32_t>();
     task.restart_existing_tasks = json["restartExistingTasks"].get<bool>();
+    task.regenerate_masm_companions = json["regenerateMasmCompanions"].get<bool>();
     task.project_revision = json["projectRevision"].get<std::uint64_t>();
     task.worklist_run_id = json["worklistRunId"].get<std::uint64_t>();
     task.function_discovery_cursor = json["functionDiscoveryCursor"].get<std::string>();
@@ -2059,7 +2067,7 @@ parse_source_refresh_impact_task(std::string_view payload) {
                      "discoveredSourceFiles", "completedSourceFiles", "sourceFileErrorCount",
                      "sourceFileCoverageIncomplete"})
         json.erase(key);
-    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v2;" + json.dump());
+    return recode::core::sha256_digest_hex("source-refresh-impact-generation-v3;" + json.dump());
 }
 
 /// Builds a compact stable key for one physical file in all durable source-task lookups.
@@ -2131,7 +2139,10 @@ parse_regenerate_source_file_task(std::string_view payload) {
 
 /// Serializes one stable source identity for post-publication MASM generation.
 [[nodiscard]] std::string serialize_regenerate_masm_companion_task(const RegenerateMasmCompanionTask& task) {
-    return nlohmann::json{{"schemaVersion", 1}, {"fileId", task.identity.id}}.dump();
+    return nlohmann::json{{"schemaVersion", 2},
+                          {"fileId", task.identity.id},
+                          {"sourceDependenciesRefreshRequested", task.source_dependencies_refresh_requested}}
+        .dump();
 }
 
 /// Parses one bounded source identity for post-publication MASM generation.
@@ -2139,12 +2150,22 @@ parse_regenerate_source_file_task(std::string_view payload) {
 parse_regenerate_masm_companion_task(std::string_view payload) {
     const auto json = nlohmann::json::parse(payload, nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json["schemaVersion"].is_number_integer() ||
+        (json["schemaVersion"].get<int>() != 1 && json["schemaVersion"].get<int>() != 2) ||
         !json.contains("fileId") || !json["fileId"].is_string() ||
         json["fileId"].get_ref<const std::string&>().empty() ||
         json["fileId"].get_ref<const std::string&>().size() > 4096U)
         return std::nullopt;
-    return RegenerateMasmCompanionTask{{json["fileId"].get<std::string>()}};
+    const bool source_dependencies_refresh_requested =
+        json["schemaVersion"].get<int>() == 2 && json.contains("sourceDependenciesRefreshRequested") &&
+        json["sourceDependenciesRefreshRequested"].is_boolean() &&
+        json["sourceDependenciesRefreshRequested"].get<bool>();
+    if (json["schemaVersion"].get<int>() == 2 &&
+        (!json.contains("sourceDependenciesRefreshRequested") ||
+         !json["sourceDependenciesRefreshRequested"].is_boolean()))
+        return std::nullopt;
+    return RegenerateMasmCompanionTask{{json["fileId"].get<std::string>()}, 1U,
+                                       source_dependencies_refresh_requested};
 }
 
 /// Serializes only the bounded mapped-section identity; image bytes remain in the immutable object store.
@@ -2798,8 +2819,9 @@ using GeneratedSourceFileTaskPublisher = std::function<core::Result<void>(
     const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::uint64_t, bool, std::stop_token)>;
 
 /// Rebuilds one current `.cpp` file's MASM sidecar after a coordinator has completed its C++ publication phase.
-using GeneratedMasmCompanionTaskPublisher = std::function<core::Result<void>(
-    const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::stop_token)>;
+/// `false` reports that referenced C++ link identities are still being published; the durable task yields and retries.
+using GeneratedMasmCompanionTaskPublisher = std::function<core::Result<bool>(
+    const core::SourceFileIdentity&, std::uint64_t, std::string_view, bool, std::stop_token)>;
 
 /// Publishes one standalone data-section MASM object from a bounded immutable region/task snapshot.
 using GeneratedMasmDataSectionTaskPublisher = std::function<core::Result<void>(
@@ -3696,6 +3718,87 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project source dependency index is unavailable"));
         return dependency_index_->source_file_records_if_present(identities);
+    }
+
+    /// Reads the indexed maximum revision of any published generated-source file.
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_project_revision() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->latest_source_file_project_revision();
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map(const core::SourceFileIdentity& identity) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_source_map(identity);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapPage>>
+    source_file_source_map_page(const core::SourceFileIdentity& identity,
+                                std::span<const core::SourceMaterializationSourceMapEntity> entity_filter,
+                                std::optional<std::uint64_t> after_ordinal, std::size_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_source_map_page(identity, entity_filter, after_ordinal, limit);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationFunctionMapPage>>
+    source_function_map_page(std::string_view function_identity,
+                             core::SourceMaterializationFunctionMapKind map_kind,
+                             std::optional<std::uint64_t> after_ordinal, std::size_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_function_map_page(function_identity, map_kind, after_ordinal, limit);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_candidates(const core::SourceFileIdentity& identity, std::uint32_t line,
+                                      std::uint32_t column) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_source_map_candidates(identity, line, column);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_entries_for_lines(const core::SourceFileIdentity& identity,
+                                             std::span<const std::uint32_t> lines, std::size_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_source_map_entries_for_lines(identity, lines, limit);
+    }
+
+    /// Reads linker identities committed with one published generated-source generation.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_file_function_linkages(const core::SourceFileIdentity& identity) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_file_function_linkages(identity);
+    }
+
+    /// Resolves current generated linker identities for one bounded function batch.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_function_linkages(std::span<const std::string> function_ids) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_function_linkages(function_ids);
+    }
+
+    /// Resolves exact global linker identities committed with current source generations.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationGlobalLinkage>>
+    source_global_linkages(std::span<const std::string> global_ids) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->source_global_linkages(global_ids);
     }
 
     /// Returns aggregate state for the project's durable decompilation queue.
@@ -6252,14 +6355,27 @@ private:
     /// Stages current owner files for a bounded set of function identities using the indexed member-owner query.
     [[nodiscard]] core::Result<void> stage_function_source_files(
         std::uint64_t task_id, std::uint64_t worklist_run_id, std::span<const std::string> function_ids) {
-        if (function_ids.empty())
+        telemetry::Span span{"source.refresh.function_file_owners", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.refresh.function_count", static_cast<std::int64_t>(function_ids.size()));
+        if (function_ids.empty()) {
+            span.attribute("recode.source.refresh.owner_count", std::int64_t{0});
+            span.attribute("recode.source.refresh.staged_file_count", std::int64_t{0});
+            span.result("no_functions");
             return {};
+        }
         constexpr auto member_limit = core::contracts::maximum_generated_source_member_owner_batch_size;
         constexpr auto function_limit = member_limit / 2U;
         const auto query = projection_->pinned_snapshot();
-        if (!query)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Project query is unavailable while staging function output files"));
+        if (!query) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Project query is unavailable while staging function output files");
+            span.fail(error, "query_unavailable");
+            return std::unexpected(error);
+        }
+        std::size_t owner_count{};
+        std::size_t staged_file_count{};
         for (std::size_t offset{}; offset < function_ids.size(); offset += function_limit) {
             const auto count = std::min(function_limit, function_ids.size() - offset);
             std::vector<core::GeneratedSourceFileMember> members;
@@ -6271,17 +6387,26 @@ private:
                                    core::GeneratedSourceEntityRole::declaration});
             }
             const auto owners = query->generated_source_member_owners(members);
-            if (!owners)
+            if (!owners) {
+                span.fail(owners.error(), "member_owner_lookup");
                 return std::unexpected(owners.error());
+            }
+            owner_count += owners->size();
             std::vector<core::SourceFileIdentity> identities;
             identities.reserve(owners->size());
             for (const auto& owner : *owners)
                 identities.push_back({owner.file_id});
             if (const auto staged = dependency_index_->stage_source_refresh_files(task_id, worklist_run_id,
                                                                                    identities);
-                !staged)
+                !staged) {
+                span.fail(staged.error(), "stage_file_worklist");
                 return std::unexpected(staged.error());
+            }
+            staged_file_count += identities.size();
         }
+        span.attribute("recode.source.refresh.owner_count", static_cast<std::int64_t>(owner_count));
+        span.attribute("recode.source.refresh.staged_file_count", static_cast<std::int64_t>(staged_file_count));
+        span.result(owner_count == 0U ? "no_current_file_owners" : "file_owners_staged");
         return {};
     }
 
@@ -6406,7 +6531,7 @@ private:
             if (page->source_files.empty()) {
                 if (!state.source_files_complete) {
                     state.source_files_complete = true;
-                    if (!masm_companion_regeneration_enabled()) {
+                    if (!masm_companion_regeneration_enabled() || !state.regenerate_masm_companions) {
                         state.masm_companions_complete = true;
                         const bool incomplete = state.source_file_coverage_incomplete ||
                                                 state.source_file_error_count != 0U ||
@@ -6417,7 +6542,8 @@ private:
                                     task.task_id, state.worklist_run_id);
                                 !cleared)
                                 return std::unexpected(cleared.error());
-                        queue_masm_data_section_inventory_refresh_after_source_publication();
+                        if (state.regenerate_masm_companions)
+                            queue_masm_data_section_inventory_refresh_after_source_publication();
                         return task_queue::TaskHandlerResult{
                             incomplete ? "source_refresh_partial" : "source_refresh_complete", false};
                     }
@@ -6432,7 +6558,8 @@ private:
                                                                                            state.worklist_run_id);
                         !cleared)
                         return std::unexpected(cleared.error());
-                queue_masm_data_section_inventory_refresh_after_source_publication();
+                if (state.regenerate_masm_companions)
+                    queue_masm_data_section_inventory_refresh_after_source_publication();
                 return task_queue::TaskHandlerResult{
                     incomplete ? "source_refresh_partial" : "source_refresh_complete", false};
             }
@@ -7056,8 +7183,21 @@ private:
         span.attribute("recode.source_refresh.impact.function_errors",
                        static_cast<std::int64_t>(state.function_error_count));
         const auto result = execute_source_refresh_impact_files(task, state, stop);
-        if (!result)
+        span.attribute("recode.source_refresh.impact.discovered_source_files",
+                       static_cast<std::int64_t>(state.discovered_source_files));
+        span.attribute("recode.source_refresh.impact.completed_source_files",
+                       static_cast<std::int64_t>(state.completed_source_files));
+        span.attribute("recode.source_refresh.impact.source_file_errors",
+                       static_cast<std::int64_t>(state.source_file_error_count));
+        span.attribute("recode.source_refresh.impact.regenerate_masm_companions",
+                       state.regenerate_masm_companions);
+        span.attribute("recode.source_refresh.impact.source_files_complete", state.source_files_complete);
+        span.attribute("recode.source_refresh.impact.masm_companions_complete", state.masm_companions_complete);
+        if (!result) {
+            span.fail(result.error(), "source_file_phase");
             return std::unexpected(result.error());
+        }
+        span.result(result->result_key);
         return *result;
     }
 
@@ -7139,10 +7279,28 @@ private:
                 "Generated MASM companion publisher is not registered for this project",
                 "Open the project through the backend source service before dispatching MASM companion work."));
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
-        const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint, stop);
+        const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint,
+                                      parsed->source_dependencies_refresh_requested, stop);
         if (!output) {
             span.fail(output.error(), "masm_companion_publication");
             return std::unexpected(output.error());
+        }
+        if (!*output) {
+            constexpr auto dependency_retry_delay = std::chrono::seconds{2};
+            auto next_payload = *parsed;
+            next_payload.source_dependencies_refresh_requested = true;
+            const auto yielded = task_queue_->yield_task(
+                task.task_id, task.active_run_id, task.lease_owner,
+                project_session_detail::serialize_regenerate_masm_companion_task(next_payload),
+                task.progress_completed, task.progress_total, dependency_retry_delay);
+            if (!yielded) {
+                span.fail(yielded.error(), "yield_for_referenced_source_materialization");
+                return std::unexpected(yielded.error());
+            }
+            span.attribute("recode.source.masm.dependency_retry_delay_ms",
+                           static_cast<std::int64_t>(dependency_retry_delay.count()));
+            span.result("yielded_for_referenced_source_materialization");
+            return task_queue::TaskHandlerResult{"waiting_for_referenced_source_materialization", true, true};
         }
         span.result("published");
         return task_queue::TaskHandlerResult{"masm_companion_regenerated", false};
@@ -7888,12 +8046,14 @@ public:
 
     /// Renames a namespace by stable ID while enforcing exact current-path uniqueness.
     [[nodiscard]] core::Result<core::Revision> rename_namespace(
-        const core::NamespaceId& namespace_id, std::string current_path, std::string new_path,
-        std::optional<core::Revision> expected = std::nullopt,
-        std::optional<core::SourceFileIdentity> source_file_seed = std::nullopt) {
+        const core::SourceMaterializationNamespaceRenameRefreshPlan& plan,
+        std::optional<core::Revision> expected = std::nullopt) {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        const auto& namespace_id = plan.namespace_id;
+        const auto& current_path = plan.rename.current_path;
+        auto new_path = plan.rename.updated_path;
         if (namespace_id.empty() || namespace_id.value().size() > 256U || current_path.empty() || new_path.empty() ||
             current_path.size() > 4096U || new_path.size() > 4096U || current_path == new_path ||
             core::namespace_path_prefixes(current_path).empty() || core::namespace_path_prefixes(new_path).empty() ||
@@ -7917,26 +8077,47 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                      "A different namespace already owns this current path"));
 
-        const auto correlation = core::CorrelationId{core::make_identifier("namespace-rename", next_operation_++)};
-        const auto current_namespace_path = current_path;
-        const auto event = core::events::namespace_renamed(config_.id, namespace_id, std::move(current_path),
-                                                           std::move(new_path), correlation);
-        const auto affected_namespace_ids =
-            projection_->namespace_ids_in_current_subtree_checked(current_namespace_path, 4096U);
-        if (!affected_namespace_ids)
-            return std::unexpected(affected_namespace_ids.error());
+        constexpr std::size_t maximum_namespace_refresh_seeds{4096U};
+        const auto expected_revision = expected.value_or(state_.revision);
+        if (plan.project_revision != expected_revision.value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Namespace refresh plan was computed against a different project revision"));
+        if (plan.refresh.dependency_seeds.empty() ||
+            plan.refresh.dependency_seeds.size() > maximum_namespace_refresh_seeds ||
+            plan.refresh.physical_file_seeds.size() > 1U || !plan.refresh.function_seeds.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace refresh plan contains invalid seed counts"));
         std::vector<decompilation_index::DependencyKey> namespace_dependencies;
-        namespace_dependencies.reserve(affected_namespace_ids->size());
-        for (const auto& affected_namespace_id : *affected_namespace_ids)
+        namespace_dependencies.reserve(plan.refresh.dependency_seeds.size());
+        bool contains_renamed_namespace{};
+        std::unordered_set<std::string> unique_namespace_ids;
+        unique_namespace_ids.reserve(plan.refresh.dependency_seeds.size());
+        for (const auto& dependency : plan.refresh.dependency_seeds) {
+            if (dependency.entity_kind != core::SourceDependencyEntityKind::namespace_id ||
+                dependency.entity_id.empty() || dependency.entity_id.size() > 256U || !dependency.facet.empty() ||
+                !unique_namespace_ids.emplace(dependency.entity_id).second)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Namespace refresh plan contains an invalid dependency seed"));
+            contains_renamed_namespace = contains_renamed_namespace || dependency.entity_id == namespace_id.value();
             namespace_dependencies.push_back(
-                {decompilation_index::DependencyEntityKind::namespace_id, affected_namespace_id.value(), {}});
+                {decompilation_index::DependencyEntityKind::namespace_id, dependency.entity_id, {}});
+        }
+        if (!contains_renamed_namespace)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Namespace refresh plan omits the renamed namespace identity"));
+
+        const auto correlation = core::CorrelationId{core::make_identifier("namespace-rename", next_operation_++)};
+        const auto event = core::events::namespace_renamed(config_.id, namespace_id, current_path, new_path,
+                                                           correlation);
         std::vector<core::SourceFileIdentity> source_file_seeds;
-        if (source_file_seed)
-            source_file_seeds.push_back(std::move(*source_file_seed));
-        const auto committed = commit(std::span{&event, 1U}, expected.value_or(state_.revision),
+        source_file_seeds = plan.refresh.physical_file_seeds;
+        // A namespace rename changes C++ presentation only. Reuse the current native analysis artifact and keep
+        // the refresh scoped to generated source files; there is no need to rerun native decompilation or MASM.
+        constexpr bool regenerate_masm_companions = false;
+        const auto committed = commit(std::span{&event, 1U}, expected_revision,
                                       std::move(namespace_dependencies), {}, {}, std::move(source_file_seeds),
-                                      project_session_detail::DurableTaskOptions{
-                                          .force_native_decompilation = true});
+                                      project_session_detail::DurableTaskOptions{},
+                                      regenerate_masm_companions);
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
@@ -9145,7 +9326,8 @@ private:
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
         bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
         const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
-        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {}) {
+        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
+        bool regenerate_masm_companions = true) {
         telemetry::Span span{"project.mutation_refresh.enqueue", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.project.id", config_.id.value());
@@ -9155,6 +9337,7 @@ private:
                        static_cast<std::int64_t>(include_file_seeds.size()));
         span.attribute("recode.mutation.refresh.source_file_regeneration_seed_count",
                        static_cast<std::int64_t>(source_file_regeneration_seeds.size()));
+        span.attribute("recode.mutation.refresh.regenerate_masm_companions", regenerate_masm_companions);
         span.attribute("recode.task_queue.activation_requested",
                        decompilation_activation_requested_.load(std::memory_order_acquire));
         span.attribute("recode.task_queue.initial_backfill_ready",
@@ -9247,6 +9430,7 @@ private:
         impact.options = task_options;
         impact.priority = priority;
         impact.restart_existing_tasks = restart_existing_tasks;
+        impact.regenerate_masm_companions = regenerate_masm_companions;
         impact.project_revision = target_revision;
         impact.keys = refresh_keys;
         std::ranges::sort(impact.keys, [](const auto& left, const auto& right) {
@@ -9393,7 +9577,8 @@ public:
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
         bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
         const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
-        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {}) {
+        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
+        bool regenerate_masm_companions = true) {
         if (refresh_keys.empty() && direct_refresh_functions.empty() && include_file_seeds.empty() &&
             source_file_regeneration_seeds.empty())
             return {};
@@ -9408,7 +9593,7 @@ public:
             query->current_revision(), {}, refresh_keys, direct_refresh_functions, gate_batch_id,
             project_session_detail::DurableTaskOptions{force_native_decompilation}, priority,
             false, on_functions_queued, restart_existing_tasks, source_overlay_revision, include_file_seeds,
-            source_file_regeneration_seeds);
+            source_file_regeneration_seeds, regenerate_masm_companions);
         if (!prepared)
             return std::unexpected(prepared.error());
         if (*gate_batch_id) {
@@ -10816,6 +11001,7 @@ private:
     /// @param expected Expected current project revision for optimistic concurrency.
     /// @param refresh_keys Stable dependencies whose indexed users must be refreshed for this mutation.
     /// @param direct_refresh_functions Functions changed directly by the mutation even if they have no inbound edge.
+    /// @param regenerate_masm_companions Whether the refresh should settle MASM companions after publishing C++.
     [[nodiscard]] core::Result<core::contracts::AppendResult> commit(std::span<const core::events::EventDraft> drafts,
                                                                      std::optional<core::Revision> expected,
                                                                      std::vector<decompilation_index::DependencyKey> refresh_keys = {},
@@ -10824,7 +11010,8 @@ private:
                                                                      std::vector<core::SourceFileIdentity>
                                                                          source_file_regeneration_seeds = {},
                                                                      project_session_detail::DurableTaskOptions
-                                                                         task_options = {}) {
+                                                                         task_options = {},
+                                                                     bool regenerate_masm_companions = true) {
         telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "event_bus"};
         span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
@@ -10885,7 +11072,8 @@ private:
             [this, gate_batch_id, name_refresh, refresh_keys = std::move(refresh_keys),
              direct_refresh_functions = std::move(direct_refresh_functions),
              include_file_seeds = std::move(include_file_seeds),
-             source_file_regeneration_seeds = std::move(source_file_regeneration_seeds), task_options](
+             source_file_regeneration_seeds = std::move(source_file_regeneration_seeds), task_options,
+             regenerate_masm_companions](
                 core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
                 name_refresh->function_registry_unchanged =
                     project_session_detail::preserves_function_registry_revision(current_drafts);
@@ -10922,7 +11110,8 @@ private:
                         first_page ? combined_keys : std::vector<decompilation_index::DependencyKey>{},
                         first_page ? combined_functions : std::vector<std::string>{}, gate_batch_id, task_options, 20,
                         true, {}, false, task_options.source_overlay_revision,
-                        first_page ? include_file_seeds : std::vector<core::SourceFileIdentity>{}, source_page);
+                        first_page ? include_file_seeds : std::vector<core::SourceFileIdentity>{}, source_page,
+                        regenerate_masm_companions);
                     if (!prepared)
                         return prepared;
                 }

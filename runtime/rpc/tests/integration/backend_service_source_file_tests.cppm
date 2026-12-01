@@ -25,11 +25,13 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
 import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+namespace telemetry = recode::observability::telemetry;
 
 TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlobalMembers) {
     JsonValue::Array analyzer_ids;
@@ -40,7 +42,14 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
     }
     static_cast<void>(
         start_analysis_when_idle(object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}})));
-    static_cast<void>(wait_for_generated_source_tree());
+
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto secondary_function_id = function_id_for_export("filler_engine_a");
+    ASSERT_NE(secondary_function_id, function_id);
+    // Only these two function artifacts are inputs to this shared-file case. Request them directly rather than
+    // materializing every function in the analyzed project.
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(decompiler_get_when_ready(service(), secondary_function_id));
 
     constexpr std::string_view shared_path{"classes/RpcShared/RpcShared.h"};
     const auto created = service().handle(
@@ -61,40 +70,28 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
     const auto assigned_type = set_location("type", "type.rpc.shared-header", "declaration", shared_path);
     EXPECT_EQ(assigned_type.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
 
-    const auto function_id = function_id_for_export("update_entity_pointer");
     SCOPED_TRACE("assigning the existing function to the shared header");
     const auto assigned_function = set_location("function", function_id, "declaration", shared_path);
     EXPECT_EQ(assigned_function.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
+    SCOPED_TRACE("assigning a second function to the shared header");
+    const auto assigned_secondary_function =
+        set_location("function", secondary_function_id, "declaration", shared_path);
+    EXPECT_EQ(assigned_secondary_function.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
 
-    std::string global_id;
-    std::optional<std::string> after_path;
-    do {
-        auto search_params = object({{"pathPrefix", "globals/"}, {"kind", "header"},
-                                     {"limit", std::int64_t{100}}});
-        if (after_path)
-            search_params.object().emplace("afterPath", *after_path);
-        const auto page = service().handle("source/file/search", search_params);
-        for (const auto& summary : page.at("files").array()) {
-            const auto layout = service().handle("source/file/get", object({{"fileId", summary.at("fileId")}}));
-            const auto member = std::ranges::find_if(layout.at("members").array(), [](const auto& candidate) {
-                return candidate.at("entityKind").string() == "global" &&
-                       candidate.at("role").string() == "declaration";
-            });
-            if (member != layout.at("members").array().end()) {
-                global_id = member->at("entityId").string();
-                break;
-            }
-        }
-        if (!global_id.empty() || !page.at("hasMore").boolean())
-            break;
-        after_path = page.at("nextAfterPath").string();
-    } while (after_path.has_value());
-    ASSERT_FALSE(global_id.empty()) << "The analyzed fixture has no indexed global declaration";
+    // This test needs one analyzed global identity, not project-wide source generation and a scan of every global
+    // header. Use the same bounded symbol search used by other integration tests; selected file generation is tested
+    // below when the global is placed into the shared source units.
+    const auto global_id = global_id_for_export("engine_state");
+    ASSERT_FALSE(global_id.empty());
 
     const auto assigned_global = set_location("global", global_id, "declaration", shared_path);
     EXPECT_EQ(assigned_global.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
+    constexpr std::string_view shared_definition_path{"classes/RpcShared/RpcShared.cpp"};
+    const auto assigned_global_definition = set_location("global", global_id, "definition", shared_definition_path);
+    EXPECT_EQ(assigned_global_definition.at("fileId").string(),
+              "generated-source:classes/RpcShared/RpcShared.cpp");
 
-    const auto shared_file = service().handle(
+    auto shared_file = service().handle(
         "source/file/get", object({{"relativePath", std::string{shared_path}}}));
     EXPECT_EQ(shared_file.at("fileId").string(), "generated-source:classes/RpcShared/RpcShared.h");
     EXPECT_EQ(shared_file.at("kind").string(), "header");
@@ -103,8 +100,66 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
         << shared_file.stringify();
     EXPECT_TRUE(source_file_has_member(shared_file, "function", function_id, "declaration"))
         << shared_file.stringify();
+    EXPECT_TRUE(source_file_has_member(shared_file, "function", secondary_function_id, "declaration"))
+        << shared_file.stringify();
     EXPECT_TRUE(source_file_has_member(shared_file, "global", global_id, "declaration"))
         << shared_file.stringify();
+
+    // Force a function-member order opposite the SQLite identity query's ascending order. The runtime provider
+    // must restore persisted layout order after its bounded batch lookup before the source map is composed.
+    std::vector<JsonValue> ordered_function_members;
+    JsonValue::Array manual_member_order;
+    for (const auto& member : shared_file.at("members").array()) {
+        if (member.at("entityKind").string() == "function" &&
+            member.at("role").string() == "declaration")
+            ordered_function_members.push_back(member);
+        else
+            manual_member_order.push_back(member);
+    }
+    ASSERT_EQ(ordered_function_members.size(), 2U);
+    std::ranges::sort(ordered_function_members, [](const JsonValue& left, const JsonValue& right) {
+        return left.at("entityId").string() > right.at("entityId").string();
+    });
+    std::vector<std::string> expected_function_order;
+    for (const auto& member : ordered_function_members) {
+        expected_function_order.push_back(member.at("entityId").string());
+        manual_member_order.push_back(member);
+    }
+    auto ascending_function_order = expected_function_order;
+    std::ranges::sort(ascending_function_order);
+    ASSERT_NE(expected_function_order, ascending_function_order);
+    static_cast<void>(service().handle(
+        "source/file/layout/set",
+        object({{"fileId", shared_file.at("fileId")}, {"orderMode", "manual"},
+                {"memberOrder", JsonValue{std::move(manual_member_order)}}})));
+    shared_file = service().handle("source/file/get", object({{"fileId", shared_file.at("fileId")}}));
+    telemetry::SpanCaptureScope captured_shared_header_map;
+    const auto shared_header_map = source_map_when_ready(
+        service(), object({{"documentPath", (project_root_ / "recode" / shared_path).string()},
+                           {"generatedFileRelativePath", std::string{shared_path}}}),
+        secondary_function_id);
+    std::vector<std::string> mapped_function_order;
+    // Each function intentionally contributes a narrow name range and a full declaration range. Compare the
+    // ordered function identities while retaining both navigation ranges in the actual map.
+    for (const auto& entry : shared_header_map.at("entries").array())
+        if (entry.at("entityType").string() == "function" &&
+            entry.at("editTarget").string() == "prototype") {
+            const auto& function_id = entry.at("entityId").string();
+            if (mapped_function_order.empty() || mapped_function_order.back() != function_id)
+                mapped_function_order.push_back(function_id);
+        }
+    EXPECT_EQ(mapped_function_order, expected_function_order) << shared_header_map.stringify();
+    const auto shared_header_provider = std::ranges::find(captured_shared_header_map.spans(),
+                                                          "source.provider.source_map_function_selection",
+                                                          &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(shared_header_provider, captured_shared_header_map.spans().end());
+    const auto selected_shared_function_count = std::ranges::find(shared_header_provider->attributes,
+                                                                  "recode.source.provider.function_count",
+                                                                  &telemetry::Field::key);
+    ASSERT_NE(selected_shared_function_count, shared_header_provider->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(selected_shared_function_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(selected_shared_function_count->value), 2)
+        << "The shared header map must query only its two function members";
 
     const auto type_detail = service().handle("type/get", object({{"typeId", "type.rpc.shared-header"}}));
     EXPECT_EQ(type_detail.at("sourceFile").at("fileId").string(), shared_file.at("fileId").string());
@@ -113,7 +168,7 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
     const auto global_detail = service().handle("global/get", object({{"globalId", global_id}}));
     const auto definition_path = global_detail.at("definitionPath").string();
     ASSERT_FALSE(definition_path.empty()) << global_detail.stringify();
-    EXPECT_EQ(definition_path, "classes/RpcShared/RpcShared.cpp");
+    EXPECT_EQ(definition_path, std::string{shared_definition_path});
     const auto default_definition = service().handle(
         "source/file/get", object({{"relativePath", definition_path}}));
     EXPECT_EQ(default_definition.at("fileId").string(), "generated-source:" + definition_path);
@@ -169,12 +224,29 @@ TEST_F(BackendServiceIntegrationTest, GenericSourceFileSharesTypeFunctionAndGlob
         << mixed_text;
     EXPECT_NE(mixed_text.find("// <recode-function id=\"" + function_id + "\">"), std::string::npos)
         << mixed_text;
+    telemetry::SpanCaptureScope captured_mixed_map;
     const auto mapped_definition = service().handle(
         "source/map", object({{"documentPath", (project_root_ / "recode" / mixed_path).string()},
                                {"generatedFileRelativePath", mixed_path}}));
     EXPECT_TRUE(std::ranges::any_of(mapped_definition.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
     })) << mapped_definition.stringify();
+    EXPECT_TRUE(std::ranges::any_of(mapped_definition.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id &&
+               entry.at("editTarget").string() == "prototype";
+    })) << mapped_definition.stringify();
+    const auto source_map_provider = std::ranges::find(captured_mixed_map.spans(),
+                                                       "source.provider.source_map_function_selection",
+                                                       &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(source_map_provider, captured_mixed_map.spans().end())
+        << "Grouped documents must resolve functions through runtime file membership";
+    const auto selected_function_count = std::ranges::find(source_map_provider->attributes,
+                                                           "recode.source.provider.function_count",
+                                                           &telemetry::Field::key);
+    ASSERT_NE(selected_function_count, source_map_provider->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(selected_function_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(selected_function_count->value), 1)
+        << "The mixed document map must only load its one function member";
 
 }
 
@@ -190,7 +262,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCppFileDefaultsToAndTogglesMasmCo
     ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
 
     // The native PE analysis fixture has no computed edges for these switches; the archive preserves the XREFs
-    // required to verify both ordinary dispatch and orphaned case recovery through the real publication path.
+    // required to verify both ordinary dispatch and orphaned case recovery through the real publication path. The
+    // target set mixes functions with jump-table/global entities, so MASM function snapshot loading must filter
+    // non-function identities instead of treating them as missing function definitions.
     const std::string function_id{"FUN_140005C80"};
     const auto refresh = migration_service.handle("source/refreshEntity", object({{"entityId", function_id}}));
     ASSERT_FALSE(refresh.at("invalidatedFiles").array().empty()) << refresh.stringify();

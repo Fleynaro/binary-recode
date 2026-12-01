@@ -664,6 +664,7 @@ class FunctionGetResult(WireModel):
     calling_convention: str = Field(alias='callingConvention', description='Wire value `callingConvention`.')
     end: str = Field(alias='end', description='Wire value `end`.')
     entry: str = Field(alias='entry', description='Wire value `entry`.')
+    has_hidden_return_parameter: Literal[False, True] | None = Field(default=None, alias='hasHiddenReturnParameter', description='True when the recovered native ABI adds a compiler-managed result pointer before explicit parameters.')
     id: str = Field(alias='id', description='Wire value `id`.')
     image_id: str = Field(alias='imageId', description='Wire value `imageId`.')
     listing_state_stale: Literal[False, True] | None = Field(default=None, alias='listingStateStale', description='True when an instruction overlay invalidated graph and membership data pending reanalysis.')
@@ -812,11 +813,11 @@ class GlobalGetParams(WireModel):
 
 class GlobalGetResult(WireModel):
     """Typed DTO for the `global_get_result` wire shape."""
+    definition_path: str = Field(alias='definitionPath', description='Generated definition implementation path owned by this global.')
     id: str = Field(alias='id', description='Wire value `id`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     namespace_name: str = Field(alias='namespaceName', description='Current namespace path; empty means the global namespace.')
-    relative_path: str = Field(alias='relativePath', description='Wire value `relativePath`.')
-    definition_path: str = Field(alias='definitionPath', description='Generated definition implementation path owned by this global.')
+    relative_path: str = Field(alias='relativePath', description='Generated declaration header path owned by this global.')
     type_id: str = Field(alias='typeId', description='Wire value `typeId`.')
 
 class HighPcodeGetParams(WireModel):
@@ -1218,6 +1219,7 @@ class ListingRangeResultEntriesItemVariant1Function(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_1_function` wire shape."""
     calling_convention: str = Field(alias='callingConvention', description='Wire value `callingConvention`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
+    is_import: Literal[False, True] = Field(alias='isImport', description='True when this semantic function header represents an imported external function.')
     locals: list[ListingRangeResultEntriesItemVariant1FunctionLocalsItem] = Field(alias='locals', description='Wire value `locals`.')
     name: str = Field(alias='name', description='Wire value `name`.')
     parameters: list[ListingRangeResultEntriesItemVariant1FunctionParametersItem] = Field(alias='parameters', description='Wire value `parameters`.')
@@ -1322,6 +1324,7 @@ class ListingRangeResultEntriesItemVariant4(WireModel):
     children: list[ListingRangeResultEntriesItemVariant4ChildrenItem] = Field(alias='children', description='Fields available when the current type is an aggregate.')
     children_truncated: Literal[False, True] | None = Field(default=None, alias='childrenTruncated', description='True when the bounded listing tree omitted additional fields or array elements.')
     covered_by_data_type: Literal[False, True] | None = Field(default=None, alias='coveredByDataType', description='True when this byte or symbol row is already rendered inside an expanded typed-data object.')
+    data_reference_target: ListingRangeResultEntriesItemVariant4DataReferenceTarget | None = Field(default=None, alias='dataReferenceTarget', description='Destination carried by a pointer-sized data reference inferred from memory-reference metadata.')
     data_type_element_count: int | None = Field(default=None, alias='dataTypeElementCount', description='Declared element count, present for array-typed roots.')
     data_type_id: str | None = Field(default=None, alias='dataTypeId', description='Canonical type identity when resolved; absent for untyped address-backed values.')
     data_type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] = Field(alias='dataTypeKind', description='Canonical type category, or unknown when the selected data object has no resolved type.')
@@ -1349,6 +1352,7 @@ class ListingRangeResultEntriesItemVariant4ChildrenItem(WireModel):
     children: list[ListingRangeResultEntriesItemVariant4ChildrenItem] = Field(alias='children', description='Nested fields for aggregate members.')
     children_truncated: Literal[False, True] | None = Field(default=None, alias='childrenTruncated', description='True when depth, array-element, or page budgets omitted descendants from this field.')
     comment: str | None = Field(default=None, alias='comment', description='User or analyzer comment attached to this field in its canonical type descriptor.')
+    data_reference_target: ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget | None = Field(default=None, alias='dataReferenceTarget', description='Resolved function/global destination for a pointer field, when one exists at this address.')
     id: str = Field(alias='id', description='Stable identity used by expansion and field-level selection.')
     name: str = Field(alias='name', description='Source name used to identify this field in the containing value.')
     offset: int = Field(alias='offset', description='Byte offset from the containing object start.')
@@ -1356,6 +1360,18 @@ class ListingRangeResultEntriesItemVariant4ChildrenItem(WireModel):
     type_id: str = Field(alias='typeId', description='Canonical data type assigned to the field.')
     type_name: str = Field(alias='typeName', description='Human-readable data type spelling used by the listing.')
     value: str = Field(alias='value', description='Static or last materialized field value.')
+
+class ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget(WireModel):
+    """Typed DTO for the `listing_range_result_entries_item_variant_4_children_item_data_reference_target` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
+    name: str = Field(alias='name', description='Wire value `name`.')
+
+class ListingRangeResultEntriesItemVariant4DataReferenceTarget(WireModel):
+    """Typed DTO for the `listing_range_result_entries_item_variant_4_data_reference_target` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    kind: Literal['function', 'global', 'reference'] = Field(alias='kind', description='Wire value `kind`.')
+    name: str = Field(alias='name', description='Wire value `name`.')
 
 class ListingRangeResultEntriesItemVariant5(WireModel):
     """Typed DTO for the `listing_range_result_entries_item_variant_5` wire shape."""
@@ -1805,6 +1821,7 @@ class SourceFileGetResult(WireModel):
     """Typed DTO for the `source_file_get_result` wire shape."""
     absolute_path: str = Field(alias='absolutePath', description='Wire value `absolutePath`.')
     file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    generate_masm: Literal[False, True] = Field(alias='generateMasm', description='Whether the implementation has an automatically regenerated MASM companion.')
     group_by_namespace: Literal[False, True] = Field(alias='groupByNamespace', description='Wire value `groupByNamespace`.')
     kind: Literal['header', 'implementation'] = Field(alias='kind', description='Wire value `kind`.')
     members: list[WorkspaceInitializeResultFilesItemMembersItem] = Field(alias='members', description='Wire value `members`.')
@@ -1819,6 +1836,7 @@ class SourceFileLayoutSetParams(WireModel):
     """Typed DTO for the `source_file_layout_set_params` wire shape."""
     expected_revision: int | None = Field(default=None, alias='expectedRevision', description='Wire value `expectedRevision`.')
     file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    generate_masm: Literal[False, True] | None = Field(default=None, alias='generateMasm', description='Wire value `generateMasm`.')
     group_by_namespace: Literal[False, True] | None = Field(default=None, alias='groupByNamespace', description='Wire value `groupByNamespace`.')
     member_order: list[SourceFileLayoutSetParamsMemberOrderItem] | None = Field(default=None, alias='memberOrder', description='Wire value `memberOrder`.')
     namespace_order: list[str] | None = Field(default=None, alias='namespaceOrder', description='Wire value `namespaceOrder`.')
@@ -1853,22 +1871,47 @@ class SourceFileSearchResultFilesItem(WireModel):
 class SourceMapParams(WireModel):
     """Typed DTO for the `source_map_params` wire shape."""
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
+    entry_after_ordinal: str | None = Field(default=None, alias='entryAfterOrdinal', description='Exclusive ordinal cursor returned by the previous mapPage.nextCursor.')
+    entry_entity_filter: list[SourceMapParamsEntryEntityFilterItem] | None = Field(default=None, alias='entryEntityFilter', description='Limits a current persisted map page to at most 128 typed identities selected from the generated file.')
+    entry_limit: int | None = Field(default=None, alias='entryLimit', description='Requests a bounded page of persisted typed entity ranges (1 through 256).')
+    function_entry_addresses_only: Literal[False, True] | None = Field(default=None, alias='functionEntryAddressesOnly', description='Returns entry addresses for a selected functionIds batch and skips all source-map artifact processing.')
     function_id: str | None = Field(default=None, alias='functionId', description='Limits function source mapping to one indexed function for deferred large-project source inventories.')
     function_ids: list[str] | None = Field(default=None, alias='functionIds', description='Maps at most 64 function members from one generated file with one indexed snapshot batch.')
+    function_map_after_ordinal: str | None = Field(default=None, alias='functionMapAfterOrdinal', description='Exclusive ordinal cursor returned by functionMapPage.nextCursor.')
+    function_map_kind: Literal['instruction', 'coverage', 'highPcode'] | None = Field(default=None, alias='functionMapKind', description='Selects one normalized function artifact map for bounded semantic-map paging.')
+    function_map_limit: int | None = Field(default=None, alias='functionMapLimit', description='Maximum semantic-map rows in one page (1 through 256).')
+    function_source_map_entries_only: Literal[False, True] | None = Field(default=None, alias='functionSourceMapEntriesOnly', description='Returns only entity entries and defers semantic maps to functionMapKind pages.')
     generated_file_relative_path: str | None = Field(default=None, alias='generatedFileRelativePath', description='Limits generated-source lookup to one indexed generated header when navigating a selected search result.')
     global_declaration_text: str | None = Field(default=None, alias='globalDeclarationText', description='One bounded declaration line supplied with globalId to avoid scanning a large header from byte zero.')
     global_id: str | None = Field(default=None, alias='globalId', description='Limits global source mapping to one indexed declaration for deferred large-project source inventories.')
     global_line: int | None = Field(default=None, alias='globalLine', description='Zero-based line for a selected global when the caller already has its open document.')
+    high_pcode_selection_range: SourceMapParamsHighPcodeSelectionRange | None = Field(default=None, alias='highPcodeSelectionRange', description='Returns only matching entity and High P-Code ranges for this selection, with debugger arrays omitted.')
     include_global_entries: Literal[False, True] | None = Field(default=None, alias='includeGlobalEntries', description='Omits global entries when the caller is paging function members from a shared file.')
     include_high_pcode_source_nodes: Literal[False, True] | None = Field(default=None, alias='includeHighPcodeSourceNodes', description='Includes native C markup to High P-Code links for editor selection navigation.')
+    mapping_lines: list[int] | None = Field(default=None, alias='mappingLines', description='Returns instruction, coverage and optional High-Pcode ranges intersecting these zero-based source lines.')
+
+class SourceMapParamsEntryEntityFilterItem(WireModel):
+    """Typed DTO for the `source_map_params_entry_entity_filter_item` wire shape."""
+    entity_id: str = Field(alias='entityId', description='Wire value `entityId`.')
+    entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
+
+class SourceMapParamsHighPcodeSelectionRange(WireModel):
+    """Typed DTO for the `source_map_params_high_pcode_selection_range` wire shape."""
+    end_character: int = Field(alias='endCharacter', description='Wire value `endCharacter`.')
+    end_line: int = Field(alias='endLine', description='Wire value `endLine`.')
+    start_character: int = Field(alias='startCharacter', description='Wire value `startCharacter`.')
+    start_line: int = Field(alias='startLine', description='Wire value `startLine`.')
 
 class SourceMapResult(WireModel):
     """Typed DTO for the `source_map_result` wire shape."""
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
     entries: list[SourceMapResultEntriesItem] = Field(alias='entries', description='Wire value `entries`.')
+    function_entry_addresses: list[SourceMapResultFunctionEntryAddressesItem] | None = Field(default=None, alias='functionEntryAddresses', description='Indexed function entry addresses returned when the caller does not need instruction source maps.')
+    function_map_page: SourceMapResultFunctionMapPage | None = Field(default=None, alias='functionMapPage', description='Metadata is present when a function instruction, coverage, or High-PCode map is paged.')
     high_pcode_source_nodes: list[SourceMapResultHighPcodeSourceNodesItem] | None = Field(default=None, alias='highPcodeSourceNodes', description='Native decompiler token spans used to resolve C selections to High P-Code nodes.')
     instruction_coverage_mappings: list[SourceMapResultInstructionCoverageMappingsItem] | None = Field(default=None, alias='instructionCoverageMappings', description='Debugger-only statement anchors for instructions that have no semantic source mapping.')
     instruction_mappings: list[SourceMapResultInstructionMappingsItem] = Field(alias='instructionMappings', description='Wire value `instructionMappings`.')
+    map_page: SourceMapResultMapPage | None = Field(default=None, alias='mapPage', description='Metadata is present when entries contains one persisted physical-file map page.')
     source_version: int = Field(alias='sourceVersion', description='Wire value `sourceVersion`.')
 
 class SourceMapResultEntriesItem(WireModel):
@@ -1886,17 +1929,23 @@ class SourceMapResultEntriesItem(WireModel):
     namespace_path: str | None = Field(default=None, alias='namespacePath', description='Current canonical namespace path behind an emitted namespace identifier.')
     owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Wire value `ownerTypeId`.')
     parent_type_id: str | None = Field(default=None, alias='parentTypeId', description='Wire value `parentTypeId`.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
     type_id: str | None = Field(default=None, alias='typeId', description='Wire value `typeId`.')
     type_kind: str | None = Field(default=None, alias='typeKind', description='Canonical type category used by type declaration CodeLens actions.')
     value: str | None = Field(default=None, alias='value', description='Current signed decimal enum literal for a mapped editable numeric value token.')
 
-class SourceMapResultEntriesItemRange(WireModel):
-    """Typed DTO for the `source_map_result_entries_item_range` wire shape."""
-    end_character: int = Field(alias='endCharacter', description='Wire value `endCharacter`.')
-    end_line: int = Field(alias='endLine', description='Wire value `endLine`.')
-    start_character: int = Field(alias='startCharacter', description='Wire value `startCharacter`.')
-    start_line: int = Field(alias='startLine', description='Wire value `startLine`.')
+class SourceMapResultFunctionEntryAddressesItem(WireModel):
+    """Typed DTO for the `source_map_result_function_entry_addresses_item` wire shape."""
+    address: str = Field(alias='address', description='Wire value `address`.')
+    function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
+
+class SourceMapResultFunctionMapPage(WireModel):
+    """Typed DTO for the `source_map_result_function_map_page` wire shape."""
+    input_fingerprint: str = Field(alias='inputFingerprint', description='Wire value `inputFingerprint`.')
+    map_kind: Literal['instruction', 'coverage', 'highPcode'] = Field(alias='mapKind', description='Wire value `mapKind`.')
+    next_cursor: str | None = Field(default=None, alias='nextCursor', description='Last returned ordinal; pass it as functionMapAfterOrdinal to continue.')
+    source_task_run_id: str = Field(alias='sourceTaskRunId', description='Wire value `sourceTaskRunId`.')
+    total_entries: str = Field(alias='totalEntries', description='Wire value `totalEntries`.')
 
 class SourceMapResultHighPcodeSourceNodesItem(WireModel):
     """Typed DTO for the `source_map_result_high_pcode_source_nodes_item` wire shape."""
@@ -1905,7 +1954,7 @@ class SourceMapResultHighPcodeSourceNodesItem(WireModel):
     operation_ids: list[str] = Field(alias='operationIds', description='Native operations associated with the nearest enclosing C statement.')
     parent_id: int | None = Field(default=None, alias='parentId', description='Wire value `parentId`.')
     primary_operation_id: str | None = Field(default=None, alias='primaryOperationId', description='Exact P-Code operation anchor emitted by the native decompiler, when available.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
     selectable: Literal[False, True] = Field(alias='selectable', description='Wire value `selectable`.')
     value_id: str | None = Field(default=None, alias='valueId', description='SSA value referenced by a variable/value markup token, when present.')
 
@@ -1913,13 +1962,20 @@ class SourceMapResultInstructionCoverageMappingsItem(WireModel):
     """Typed DTO for the `source_map_result_instruction_coverage_mappings_item` wire shape."""
     address: str = Field(alias='address', description='Wire value `address`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
 
 class SourceMapResultInstructionMappingsItem(WireModel):
     """Typed DTO for the `source_map_result_instruction_mappings_item` wire shape."""
     addresses: list[str] = Field(alias='addresses', description='Wire value `addresses`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
+
+class SourceMapResultMapPage(WireModel):
+    """Typed DTO for the `source_map_result_map_page` wire shape."""
+    content_digest: str = Field(alias='contentDigest', description='Wire value `contentDigest`.')
+    file_generation: str = Field(alias='fileGeneration', description='Wire value `fileGeneration`.')
+    next_cursor: str | None = Field(default=None, alias='nextCursor', description='Last returned ordinal; pass it as entryAfterOrdinal to continue.')
+    project_revision: str = Field(alias='projectRevision', description='Wire value `projectRevision`.')
 
 class SourceRefreshEntityParams(WireModel):
     """Typed DTO for the `source_refresh_entity_params` wire shape."""
@@ -1949,7 +2005,7 @@ class SourceResolveAddressResultVariant2(WireModel):
     document_path: str = Field(alias='documentPath', description='Wire value `documentPath`.')
     function_id: str = Field(alias='functionId', description='Wire value `functionId`.')
     line: int = Field(alias='line', description='Wire value `line`.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
 
 class SourceResolveSymbolParams(WireModel):
     """Typed DTO for the `source_resolve_symbol_params` wire shape."""
@@ -1975,7 +2031,7 @@ class SourceResolveSymbolResultVariant2(WireModel):
     namespace_path: str | None = Field(default=None, alias='namespacePath', description='Current canonical namespace path behind an emitted namespace identifier.')
     owner_type_id: str | None = Field(default=None, alias='ownerTypeId', description='Canonical child/type owner used when the visible token is not the entity ID.')
     parent_type_id: str | None = Field(default=None, alias='parentTypeId', description='Wire value `parentTypeId`.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
     type_id: str | None = Field(default=None, alias='typeId', description='Wire value `typeId`.')
     type_kind: Literal['string', 'unknown', 'primitive', 'struct', 'enum', 'typedef', 'pointer', 'array', 'function-signature'] | None = Field(default=None, alias='typeKind', description='Data-type family of the owning declaration, used for typedef target edits.')
     value: str | None = Field(default=None, alias='value', description='Current enum literal or comment text for edit dialogs.')
@@ -2021,7 +2077,7 @@ class SymbolReferencesResultItem(WireModel):
     entity_type: Literal['function', 'field', 'type', 'namespace', 'global', 'parameter', 'local', 'type-parameter', 'enum-value'] = Field(alias='entityType', description='Wire value `entityType`.')
     is_declaration: Literal[False, True] = Field(alias='isDeclaration', description='Marks declaration and definition locations so editor references can honor includeDeclaration.')
     name: str = Field(alias='name', description='Wire value `name`.')
-    range: SourceMapResultEntriesItemRange = Field(alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange = Field(alias='range', description='Wire value `range`.')
 
 class TaskQueueControlParams(WireModel):
     """Typed DTO for the `task_queue_control_params` wire shape."""
@@ -2485,7 +2541,7 @@ class TypeGetResultDependentsItem(WireModel):
     field_id: str | None = Field(default=None, alias='fieldId', description='Wire value `fieldId`.')
     function_id: str | None = Field(default=None, alias='functionId', description='Wire value `functionId`.')
     name: str = Field(alias='name', description='Wire value `name`.')
-    range: SourceMapResultEntriesItemRange | None = Field(default=None, alias='range', description='Wire value `range`.')
+    range: SourceMapParamsHighPcodeSelectionRange | None = Field(default=None, alias='range', description='Wire value `range`.')
     type_id: str | None = Field(default=None, alias='typeId', description='Wire value `typeId`.')
 
 class TypeGetResultEnumValuesItem(WireModel):
@@ -2648,6 +2704,7 @@ class WorkspaceInitializeResultFilesItem(WireModel):
     """Typed DTO for the `workspace_initialize_result_files_item` wire shape."""
     absolute_path: str = Field(alias='absolutePath', description='Wire value `absolutePath`.')
     file_id: str = Field(alias='fileId', description='Wire value `fileId`.')
+    generate_masm: Literal[False, True] = Field(alias='generateMasm', description='Whether this implementation file gets an automatically regenerated MASM companion.')
     kind: Literal['header', 'implementation'] = Field(alias='kind', description='Wire value `kind`.')
     language: str = Field(alias='language', description='Wire value `language`.')
     materialized: Literal[False, True] | None = Field(default=None, alias='materialized', description='False while a background source-generation job has not written this file yet.')
@@ -2889,6 +2946,8 @@ __all__ = [
     'ListingRangeResultEntriesItemVariant3',
     'ListingRangeResultEntriesItemVariant4',
     'ListingRangeResultEntriesItemVariant4ChildrenItem',
+    'ListingRangeResultEntriesItemVariant4ChildrenItemDataReferenceTarget',
+    'ListingRangeResultEntriesItemVariant4DataReferenceTarget',
     'ListingRangeResultEntriesItemVariant5',
     'ListingResolvePositionParams',
     'ListingResolvePositionResult',
@@ -2955,12 +3014,16 @@ __all__ = [
     'SourceFileSearchResult',
     'SourceFileSearchResultFilesItem',
     'SourceMapParams',
+    'SourceMapParamsEntryEntityFilterItem',
+    'SourceMapParamsHighPcodeSelectionRange',
     'SourceMapResult',
     'SourceMapResultEntriesItem',
-    'SourceMapResultEntriesItemRange',
+    'SourceMapResultFunctionEntryAddressesItem',
+    'SourceMapResultFunctionMapPage',
     'SourceMapResultHighPcodeSourceNodesItem',
     'SourceMapResultInstructionCoverageMappingsItem',
     'SourceMapResultInstructionMappingsItem',
+    'SourceMapResultMapPage',
     'SourceRefreshEntityParams',
     'SourceRenameNamespaceParams',
     'SourceRenameSymbolParams',

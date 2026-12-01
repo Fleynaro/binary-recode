@@ -271,4 +271,73 @@ TEST(TypeDependencyClosure, RejectsClosuresOverFiftyThousandUniqueTypesBeforeQue
     EXPECT_FALSE(queried);
 }
 
+TEST(TypeDependencyClosure, HonorsCallerSelectedBudgetAndDiagnosticCodeBeforeQuerying) {
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    bool queried{};
+    TypeDependencyClosureOptions options;
+    options.maximum_type_count = 1U;
+    options.limit_error_code = core::DiagnosticCode::resource_unavailable;
+
+    const auto result = TypeDependencyClosure::resolve(
+        {}, {"first", "second"}, cache,
+        [&](std::span<const std::string>) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            queried = true;
+            return std::vector<core::DataTypeDescriptor>{};
+        },
+        {}, {}, options);
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::resource_unavailable);
+    EXPECT_FALSE(queried);
+}
+
+TEST(TypeDependencyClosure, CanExpandEveryAggregateFieldForClosedRenderInputs) {
+    const std::unordered_map<std::string, core::DataTypeDescriptor> catalog{
+        {"root", core::DataTypeDescriptor{.id = "root", .kind = core::DataTypeKind::structure,
+                                           .fields = {{.id = "root.nested", .type_id = "nested"}}}},
+        {"nested", core::DataTypeDescriptor{.id = "nested", .kind = core::DataTypeKind::structure,
+                                             .fields = {{.id = "nested.value", .type_id = "scalar"}}}},
+        {"scalar", core::DataTypeDescriptor{.id = "scalar", .kind = core::DataTypeKind::unsigned_integer}},
+    };
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    TypeDependencyClosureOptions options;
+    options.expand_all_aggregate_fields = true;
+
+    const auto result = TypeDependencyClosure::resolve(
+        {}, {"root"}, cache,
+        [&](std::span<const std::string> ids) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            std::vector<core::DataTypeDescriptor> descriptors;
+            for (const auto& id : ids)
+                if (const auto found = catalog.find(id); found != catalog.end())
+                    descriptors.push_back(found->second);
+            return descriptors;
+        },
+        {}, {}, options);
+
+    ASSERT_TRUE(result.has_value());
+    for (const auto* id : {"root", "nested", "scalar"})
+        EXPECT_TRUE(cache.at(id).has_value()) << id;
+}
+
+TEST(TypeDependencyClosure, HonorsCancellationBeforeReadingTheNextBatch) {
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    TypeDependencyClosureOptions options;
+    options.stop_token = cancellation.get_token();
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> cache;
+    bool queried{};
+
+    const auto result = TypeDependencyClosure::resolve(
+        {}, {"selected"}, cache,
+        [&](std::span<const std::string>) -> core::Result<std::vector<core::DataTypeDescriptor>> {
+            queried = true;
+            return std::vector<core::DataTypeDescriptor>{};
+        },
+        {}, {}, options);
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, core::DiagnosticCode::cancelled);
+    EXPECT_FALSE(queried);
+}
+
 } // namespace recode::services::source_materialization::tests

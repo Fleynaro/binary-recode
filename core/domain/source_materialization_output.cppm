@@ -7,6 +7,7 @@ import recode.core.source_materialization;
 import recode.core.generated_source;
 import recode.core.function_signature;
 import recode.core.generated_global_symbol;
+import recode.core.identifiers;
 import std;
 
 export namespace recode::core {
@@ -158,6 +159,163 @@ struct SourceMaterializationOutput final {
     std::vector<std::string> diagnostics;
     /// Initializer plans produced from the exact bounded global byte snapshots supplied by runtime.
     std::vector<SourceMaterializationGlobalInitializerPlan> global_initializers;
+};
+
+/// One bounded page of functions using a selected materialized-source dependency.
+struct SourceMaterializationDependentFunctionPage final {
+    /// Selected stable function identities ordered after the supplied continuation.
+    std::vector<std::string> function_identities;
+    /// Exclusive function-identity continuation, absent when the page reached the end.
+    std::optional<std::string> next_cursor;
+    /// Project revision indexed by the reverse dependency rows.
+    std::uint64_t indexed_revision{};
+    /// Completeness of the dependency index at `indexed_revision`.
+    SourceDependencyCoverage coverage{SourceDependencyCoverage::unknown};
+};
+
+/// Runtime queue seeds selected by the materialization service for one semantic source change.
+/// The service chooses domain dependencies and explicit generated-file owners; runtime translates these seeds into
+/// its durable queue/index vocabulary and performs bounded admission.
+struct SourceMaterializationRefreshPlan final {
+    /// Function identities that require a direct source/decompilation task independent of dependency edges.
+    std::vector<std::string> function_seeds;
+    /// Semantic dependency keys whose generated functions may need native refresh.
+    std::vector<SourceEntityDependency> dependency_seeds;
+    /// Physical files that must be republished even when no function artifact is affected.
+    std::vector<SourceFileIdentity> physical_file_seeds;
+    /// Coverage of the plan's owner discovery; unknown/partial plans require conservative runtime handling.
+    SourceDependencyCoverage coverage{SourceDependencyCoverage::unknown};
+};
+
+/// Bounded identity for one explicitly requested function refresh.
+struct SourceMaterializationFunctionRefreshRequest final {
+    /// Stable function identity selected by the editor or a source workflow.
+    std::string function_id;
+};
+
+/// Bounded facts needed for the service to plan refresh after a global-symbol presentation change.
+/// The runtime resolves aliases and the current declaration owner through indexed providers before this request.
+struct SourceMaterializationGlobalRefreshRequest final {
+    /// Identity originally edited or surfaced by the caller.
+    std::string requested_global_id;
+    /// Current canonical identity when the requested ID is an alias; empty means no resolved alias is known.
+    std::string canonical_global_id;
+    /// Current physical declaration owner, when one is already registered.
+    std::optional<SourceFileIdentity> declaration_file;
+    /// Coverage of the runtime dependency index used to find functions that read this global.
+    SourceDependencyCoverage dependency_coverage{SourceDependencyCoverage::unknown};
+};
+
+/// Stable pair of generated function implementation and declaration paths selected for one function snapshot.
+struct SourceMaterializationFunctionSourcePaths final {
+    /// Project-relative generated `.cpp` path.
+    std::string implementation_relative_path;
+    /// Project-relative generated `.h` path sharing the same owner directory.
+    std::string declaration_relative_path;
+};
+
+/// Deterministic namespace path update selected for one rename request.
+struct SourceMaterializationNamespaceRenamePlan final {
+    /// Existing canonical namespace path.
+    std::string current_path;
+    /// New path with the same parent and the requested emitted identifier as its leaf.
+    std::string updated_path;
+    /// True when the requested identifier already names the current leaf.
+    bool unchanged{};
+};
+
+/// Inputs for one namespace rename whose indexed impact must be refreshed with the same project revision.
+struct SourceMaterializationNamespaceRenameRequest final {
+    /// Stable namespace identity selected by the editor.
+    NamespaceId namespace_id;
+    /// Current indexed path confirmed before the user edit.
+    std::string current_path;
+    /// Requested emitted C++ namespace leaf identifier.
+    std::string requested_name;
+    /// Selected generated header that should be republished after the rename.
+    std::optional<SourceFileIdentity> selected_header;
+};
+
+/// Service-owned namespace spelling and semantic refresh plan computed from one runtime query snapshot.
+struct SourceMaterializationNamespaceRenameRefreshPlan final {
+    /// Stable namespace identity being renamed.
+    NamespaceId namespace_id;
+    /// Validated parent-preserving path update.
+    SourceMaterializationNamespaceRenamePlan rename;
+    /// Runtime queue seeds derived from the indexed namespace subtree.
+    SourceMaterializationRefreshPlan refresh;
+    /// Project revision used to resolve both the namespace path and affected namespace IDs.
+    std::uint64_t project_revision{};
+};
+
+/// Bounded pure composition of a function implementation and its generated global-definition companion.
+struct SourceMaterializationImplementationCompositionRequest final {
+    /// Function implementation bytes, maps, link identities, and dependencies.
+    SourceMaterializedFile function_output;
+    /// Global definition bytes, maps, link identities, and dependencies for the same physical `.cpp` path.
+    SourceMaterializedFile global_output;
+    /// Maximum retained result bytes; defaults to the sum of two independently bounded 72 MiB renders.
+    std::size_t maximum_output_bytes{144U * 1024U * 1024U};
+    /// Maximum source-map entries retained across both inputs.
+    std::size_t maximum_map_entries{500'000U};
+    /// Maximum semantic dependency edges retained across both inputs.
+    std::size_t maximum_dependency_entries{500'000U};
+    /// Maximum direct generated-file dependencies retained across both inputs.
+    std::size_t maximum_included_file_entries{65'536U};
+    /// Maximum distinct include directives lifted into the shared file preamble.
+    std::size_t maximum_preamble_include_count{16'384U};
+    /// Maximum bytes retained by the deduplicated include directives.
+    std::size_t maximum_preamble_include_bytes{8U * 1024U * 1024U};
+};
+
+/// One selected global definition extracted from an independently rendered declaration-owner companion.
+struct SourceMaterializationGlobalDefinitionBlock final {
+    /// Stable generated global identity.
+    std::string global_id;
+    /// Complete marker-wrapped source block, including its trailing line ending when present.
+    std::string source;
+    /// Exact namespace scope surrounding the source marker, or the indexed namespace fallback.
+    std::string namespace_path;
+    /// Zero-based line of the source block in its companion file.
+    std::uint32_t source_start_line{};
+    /// Typed ranges owned by this global in the companion generation.
+    std::vector<SourceMapEntry> source_map;
+};
+
+/// Bounded fragments and physical dependencies captured from one generated global-definition companion.
+struct SourceMaterializationGlobalDefinitionFragments final {
+    /// Selected declaration blocks found in the companion.
+    std::vector<SourceMaterializationGlobalDefinitionBlock> blocks;
+    /// File-scope include directives that must be preserved by the combined implementation.
+    std::vector<std::string> include_directives;
+    /// Semantic dependency edges of the rendered companion.
+    std::vector<SourceEntityDependency> dependencies;
+    /// Generated-file owners directly included by the companion.
+    std::vector<SourceFileIdentity> included_source_files;
+    /// Exact typed global linker identities emitted with the companion's bytes.
+    std::vector<SourceMaterializationGlobalLinkage> global_linkages;
+    /// Declaration owner whose header supplied this companion.
+    SourceFileIdentity declaration_file;
+    /// Source revision represented by the companion.
+    std::uint64_t project_revision{};
+    /// Whether the companion contains all required generated facts.
+    SourceMaterializationReadiness readiness{SourceMaterializationReadiness::current};
+    /// Completeness of semantic dependency extraction for the companion.
+    SourceDependencyCoverage dependency_coverage{SourceDependencyCoverage::unknown};
+};
+
+/// Inputs for deterministic, generation-fenced composition of one shared global-definition implementation.
+struct SourceMaterializationGlobalDefinitionCompositionRequest final {
+    /// Physical file whose global definitions are being composed.
+    GeneratedSourceFile file;
+    /// Bounded per-declaration-owner fragments captured through runtime and extracted by the service.
+    std::vector<SourceMaterializationGlobalDefinitionFragments> fragments;
+    /// Runtime-resolved display names used only for automatic member ordering.
+    std::map<std::string, std::string, std::less<>> symbol_names;
+    /// Final generation assigned to the combined bytes and source map.
+    std::uint64_t file_generation{};
+    /// Pinned project revision shared by every fragment.
+    std::uint64_t project_revision{};
 };
 
 /// Stable generated-file paths chosen for one structure and its grouped methods.

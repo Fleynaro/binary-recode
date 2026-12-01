@@ -4,17 +4,33 @@ export module recode.core.contracts.source_materialization;
 
 import recode.core.source_materialization_input;
 import recode.core.source_materialization_output;
+import recode.core.source_materialized_file;
+import recode.core.source_materialization;
+import recode.core.identifiers;
+import recode.core.address;
 import recode.core.generated_source;
 import recode.core.source_materialization_high_pcode;
 import recode.core.data_type;
 import recode.core.function;
 import recode.core.function_signature;
+import recode.core.contracts.pcode_decoder;
+import recode.core.bytes;
+import recode.core.decoded_instruction;
 import recode.core.source_map_entry;
 import recode.core.generated_global_symbol;
 import recode.core.diagnostics;
 import std;
 
 export namespace recode::core::contracts {
+
+/// Maximum persisted typed source-map entries returned by one runtime ordinal-page request.
+inline constexpr std::size_t maximum_source_materialization_map_page_size{256U};
+inline constexpr std::size_t maximum_source_materialization_map_filter_size{128U};
+inline constexpr std::size_t maximum_source_materialization_mapping_line_filter_size{128U};
+inline constexpr std::size_t maximum_source_materialization_line_function_candidates{512U};
+inline constexpr std::size_t maximum_source_materialization_owner_map_entries{250000U};
+inline constexpr std::size_t maximum_source_materialization_selection_candidates{250000U};
+inline constexpr std::size_t maximum_source_materialization_selection_results{256U};
 
 /// Describes a direct-call parameter that is a one-member aggregate wrapping an object pointer.
 /// The source rewrite uses aggregate initialization only when the emitted argument already carries this exact
@@ -23,6 +39,94 @@ struct SourceMaterializationAggregatePointerArgument final {
     std::size_t parameter_index{};
     std::string aggregate_type_spelling;
     std::string member_pointer_type_spelling;
+};
+
+/// Runtime-owned provider that enriches a bounded materialization input with indexed project/native facts.
+/// Implementations must query only the entities already selected by the input and honor cancellation.
+class ISourceMaterializationInputProvider {
+public:
+    virtual ~ISourceMaterializationInputProvider() = default;
+
+    /// Loads missing revision-pinned facts needed by the selected file without changing canonical project state.
+    /// @param input Mutable bounded seed assembled for one physical source file.
+    /// @param stop Cooperative cancellation signal checked between provider batches.
+    /// @return Success with derived snapshots appended to `input`, or a typed query/resource diagnostic.
+    [[nodiscard]] virtual Result<void> populate(SourceMaterializationInput& input,
+                                                std::stop_token stop) const = 0;
+};
+
+/// Runtime port for bounded project services used by MASM/source capture outside the RPC transport.
+/// The port deliberately exposes request-scoped reads only; it does not expose a project session or SQL handle.
+class ISourceMaterializationRuntimeAccess {
+public:
+    virtual ~ISourceMaterializationRuntimeAccess() = default;
+
+    /// Reads the indexed maximum revision of any published generated-source file.
+    [[nodiscard]] virtual Result<std::uint64_t> latest_source_file_project_revision() const = 0;
+    /// Reads typed source-map ranges committed with the current physical-file generation.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map(const SourceFileIdentity& identity) const = 0;
+    /// Reads one bounded ordinal page from the current file-generation map without decoding the whole payload.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapPage>>
+    source_file_source_map_page(const SourceFileIdentity& identity,
+                                std::span<const SourceMaterializationSourceMapEntity> entity_filter,
+                                std::optional<std::uint64_t> after_ordinal, std::size_t limit) const = 0;
+    /// Reads one indexed page from a selected function artifact's instruction, coverage, or High-PCode map.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationFunctionMapPage>>
+    source_function_map_page(std::string_view function_identity, SourceMaterializationFunctionMapKind map_kind,
+                             std::optional<std::uint64_t> after_ordinal, std::size_t limit) const {
+        static_cast<void>(function_identity);
+        static_cast<void>(map_kind);
+        static_cast<void>(after_ordinal);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "Indexed function-map pages are unavailable from this runtime"));
+    }
+    /// Reads a bounded, indexed candidate set containing one cursor in the current generated-file generation.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_candidates(const SourceFileIdentity& identity, std::uint32_t line,
+                                      std::uint32_t column) const = 0;
+    /// Reads function-related ranges intersecting a bounded set of source lines from the current map generation.
+    /// The provider must return no more than `limit` entries and deduplicate entries matched by multiple lines.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_entries_for_lines(const SourceFileIdentity& identity,
+                                             std::span<const std::uint32_t> lines, std::size_t limit) const {
+        static_cast<void>(identity);
+        static_cast<void>(lines);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "Indexed source-map line selection is unavailable from this runtime"));
+    }
+    /// Resolves one type and its declaration owner through indexed project queries for refresh planning.
+    [[nodiscard]] virtual Result<SourceMaterializationTypeRefreshContext>
+    source_data_type_refresh_context(std::string_view type_id) const = 0;
+    /// Resolves one namespace and its bounded current subtree from a single pinned indexed project snapshot.
+    [[nodiscard]] virtual Result<SourceMaterializationNamespaceRefreshContext>
+    source_namespace_refresh_context(const NamespaceId& namespace_id, std::string_view current_path,
+                                     std::size_t maximum_namespaces) const {
+        static_cast<void>(namespace_id);
+        static_cast<void>(current_path);
+        static_cast<void>(maximum_namespaces);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "Namespace refresh context is unavailable from this runtime"));
+    }
+    [[nodiscard]] virtual Result<std::vector<SourceMaterializationFunctionLinkage>>
+    source_file_function_linkages(const SourceFileIdentity& identity) const = 0;
+    [[nodiscard]] virtual Result<std::vector<SourceMaterializationFunctionLinkage>>
+    source_function_linkages(std::span<const std::string> function_ids) const = 0;
+    [[nodiscard]] virtual Result<std::vector<SourceMaterializationGlobalLinkage>>
+    source_global_linkages(std::span<const std::string> global_ids) const = 0;
+    /// Reads a bounded reverse-dependency page for materialized-source planning.
+    [[nodiscard]] virtual Result<SourceMaterializationDependentFunctionPage>
+    source_dependent_functions(const SourceEntityDependency& dependency, std::string_view after_function_identity,
+                               std::uint32_t limit) const = 0;
+    /// Reads the serialized durable artifact for one indexed function identity.
+    /// Callers should use this only after bounded dependency lookup; runtime returns the current artifact or empty.
+    [[nodiscard]] virtual Result<std::optional<std::string>>
+    source_durable_artifact_json(std::string_view function_identity) const = 0;
+    [[nodiscard]] virtual Result<Bytes> read_project_memory(Address address, std::size_t size) const = 0;
+    [[nodiscard]] virtual Result<DecodedInstruction>
+    decode_instruction(const DecodeRequest& request) const = 0;
 };
 
 /// Defines the pure source-materialization boundary used by runtime RPC adapters and background workers.
@@ -38,6 +142,110 @@ public:
     /// @post The implementation performs no project-wide query, persistence, RPC serialization, or file publication.
     [[nodiscard]] virtual Result<SourceMaterializationOutput>
     materialize(const SourceMaterializationInput& input, std::stop_token stop) const = 0;
+
+    /// Runs the runtime input provider before rendering one file generation.
+    /// @param input Mutable, already bounded file input; providers may append revision-pinned derived snapshots.
+    /// @param provider Runtime implementation for indexed project and native-artifact reads.
+    /// @param stop Cooperative cancellation signal shared by provider and renderer stages.
+    /// @return Rendered files after provider enrichment, or the first provider/render diagnostic.
+    [[nodiscard]] virtual Result<SourceMaterializationOutput>
+    materialize(SourceMaterializationInput& input, const ISourceMaterializationInputProvider& provider,
+                std::stop_token stop) const = 0;
+
+    /// Reads one bounded page from the persisted map of a generated file through runtime-owned indexed access.
+    /// Keeping page policy here prevents transport handlers from becoming materialization query coordinators.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapPage>>
+    source_map_page(const ISourceMaterializationRuntimeAccess& runtime, const SourceFileIdentity& identity,
+                    std::span<const SourceMaterializationSourceMapEntity> entity_filter,
+                    std::optional<std::uint64_t> after_ordinal, std::size_t limit) const = 0;
+
+    /// Reads one bounded semantic map page through indexed runtime storage.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationFunctionMapPage>>
+    source_function_map_page(const ISourceMaterializationRuntimeAccess& runtime,
+                             std::string_view function_identity, SourceMaterializationFunctionMapKind map_kind,
+                             std::optional<std::uint64_t> after_ordinal, std::size_t limit) const = 0;
+
+    /// Collects one bounded indexed owner-filtered selection while validating that every page belongs to one map
+    /// generation. `maximum_entries` caps returned owner ranges; each provider call remains limited to one page.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapOwnerEntries>>
+    source_map_entries_for_owner(const ISourceMaterializationRuntimeAccess& runtime,
+                                 const SourceFileIdentity& identity, SourceMaterializationEntityKind entity_kind,
+                                 std::string_view owner_id, std::size_t maximum_entries) const = 0;
+
+    /// Loads indexed candidates for one cursor and applies the service's most-specific-range policy.
+    [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapCursor>>
+    source_map_cursor(const ISourceMaterializationRuntimeAccess& runtime, const SourceFileIdentity& identity,
+                      std::uint32_t line, std::uint32_t column) const = 0;
+
+    /// Resolves function owners for selected implementation lines from persisted generated-source metadata.
+    /// Runtime returns a bounded indexed range set; the service validates its generation and selects function bodies.
+    [[nodiscard]] virtual Result<std::optional<std::vector<std::string>>>
+    source_map_function_owners_for_lines(const ISourceMaterializationRuntimeAccess& runtime,
+                                         const SourceFileIdentity& identity,
+                                         std::span<const std::uint32_t> lines,
+                                         std::size_t maximum_owners) const = 0;
+
+    /// Selects candidates that contain one editor selection, ordered by narrowest range and selectable status.
+    /// The candidate list and result count are bounded independently of the project catalog.
+    [[nodiscard]] virtual Result<SourceMaterializationRangeSelection>
+    select_source_map_ranges(std::span<const SourceMaterializationRangeCandidate> candidates,
+                             SourceMaterializationSelectionRange selection, std::size_t maximum_results) const = 0;
+
+    /// Selects map candidates that intersect a bounded set of document lines, preserving source order.
+    [[nodiscard]] virtual Result<SourceMaterializationRangeSelection>
+    select_source_map_lines(std::span<const SourceMaterializationRangeCandidate> candidates,
+                            std::span<const std::uint32_t> lines, std::size_t maximum_results) const = 0;
+
+    /// Plans the indexed refresh seeds for a changed data type after runtime has resolved its current generated
+    /// declaration owner. Runtime retains queue admission and conservatively expands incomplete dependency coverage.
+    [[nodiscard]] virtual Result<SourceMaterializationRefreshPlan>
+    plan_data_type_refresh(const ISourceMaterializationRuntimeAccess& runtime,
+                           std::string_view type_id) const = 0;
+
+    /// Plans direct work for one selected function without deciding queue policy or force-native behavior.
+    [[nodiscard]] virtual Result<SourceMaterializationRefreshPlan>
+    plan_function_refresh(const SourceMaterializationFunctionRefreshRequest& request) const = 0;
+
+    /// Plans one global presentation refresh from aliases, owner and dependency coverage captured by runtime.
+    /// Both requested and canonical IDs are retained as dependency seeds when they differ.
+    [[nodiscard]] virtual Result<SourceMaterializationRefreshPlan>
+    plan_global_symbol_refresh(const SourceMaterializationGlobalRefreshRequest& request) const = 0;
+
+    /// Plans namespace rename spelling and refresh seeds from one revision-pinned runtime namespace context.
+    [[nodiscard]] virtual Result<SourceMaterializationNamespaceRenameRefreshPlan>
+    plan_namespace_rename_refresh(const ISourceMaterializationRuntimeAccess& runtime,
+                                  const SourceMaterializationNamespaceRenameRequest& request) const = 0;
+
+    /// Selects the paired source paths for one bounded function using the canonical namespace/address layout policy.
+    [[nodiscard]] virtual Result<SourceMaterializationFunctionSourcePaths>
+    function_source_paths(const FunctionSnapshot& function, std::size_t project_function_count) const = 0;
+
+    /// Parses and composes one function-only generated file from stable member blocks and selected replacements.
+    /// Marker validation, block replacement, and emitted ordering belong to materialization policy; runtime may
+    /// supply the existing bounded file contents and a database-derived member order.
+    [[nodiscard]] virtual Result<std::string> compose_function_file_blocks(
+        const GeneratedSourceFile& file, std::string_view existing_content,
+        std::span<const GeneratedSourceFileMember> ordered_members,
+        const std::map<std::string, std::string, std::less<>>& replacement_blocks) const = 0;
+
+    /// Extracts selected global blocks and generation-owned metadata from one rendered definition companion.
+    /// Runtime supplies only the bounded companion, selected IDs, indexed namespace fallback, and declaration owner.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalDefinitionFragments>
+    extract_global_definition_fragments(
+        const SourceMaterializedFile& companion, std::span<const std::string> selected_global_ids,
+        const std::map<std::string, std::string, std::less<>>& namespace_fallbacks,
+        const SourceFileIdentity& declaration_file) const = 0;
+
+    /// Composes selected global definition fragments into one physical implementation generation.
+    /// Includes, block markers, source-map line rebasing, ABI identities, and dependency merging are service policy.
+    [[nodiscard]] virtual Result<SourceMaterializedFile> compose_global_definition_file(
+        SourceMaterializationGlobalDefinitionCompositionRequest request) const = 0;
+
+    /// Combines two bounded render products into one physical implementation generation.
+    /// Includes are deduplicated at file scope, global source-map lines and generation are aligned to the final bytes,
+    /// and dependencies plus function/global ABI identities are merged without project queries or publication.
+    [[nodiscard]] virtual Result<SourceMaterializedFile> compose_implementation_with_global_definitions(
+        SourceMaterializationImplementationCompositionRequest request, std::stop_token stop) const = 0;
 
     /// Selects candidate functions whose first explicit parameter is a pointer to the requested structure.
     /// @param request Candidate functions and pointer descriptors already selected by bounded runtime queries.
@@ -59,7 +267,8 @@ public:
     [[nodiscard]] virtual Result<SourceMaterializationStructureMethodFilePlan>
     plan_structure_method_files(const SourceMaterializationStructureMethodFilePlanRequest& request) const = 0;
 
-    /// Recovers one function ABI from a bounded generated definition using caller-provided project type lookups.
+    /// Recovers one function ABI from bounded native decompiler C using caller-provided project type lookups.
+    /// Generated ReCode C++ must use the typed signature captured by its emitter and must never use this parser.
     [[nodiscard]] virtual Result<std::optional<SourceMaterializationFunctionSignatureRecovery>>
     recover_function_signature(const SourceMaterializationFunctionSignatureRecoveryRequest& request) const = 0;
 
@@ -73,6 +282,10 @@ public:
     resolve_global_symbol_identities(
         const SourceMaterializationGlobalSymbolIdentityResolutionRequest& request) const = 0;
 
+    /// Resolves one synthetic or stale global identity using bounded runtime lookups and service-owned selection rules.
+    [[nodiscard]] virtual Result<std::string> resolve_global_symbol_identity(
+        const SourceMaterializationGlobalCanonicalIdentityRequest& request) const = 0;
+
     /// Applies the shared name/type overlay precedence for one canonical global and its alias identities.
     [[nodiscard]] virtual Result<void>
     apply_global_symbol_overlay(const SourceMaterializationGlobalSymbolOverlayRequest& request) const = 0;
@@ -80,6 +293,11 @@ public:
     /// Normalizes alias and duplicate owners in selected global-header layouts without writing project state.
     [[nodiscard]] virtual Result<SourceMaterializationGlobalShardOwnership>
     normalize_global_shard_ownership(SourceMaterializationGlobalShardOwnershipRequest request) const = 0;
+
+    /// Resolves whether a relative, recode-prefixed, or project-absolute path is a reserved global shard.
+    /// Path grammar is materialization policy; callers retain filesystem containment checks in the runtime.
+    [[nodiscard]] virtual std::optional<std::size_t>
+    global_shard_index_from_path(std::string_view path, std::string_view project_root) const = 0;
 
     /// Assigns unowned canonical globals to stable, append-only generated header shards.
     [[nodiscard]] virtual Result<SourceMaterializationGlobalShardPlan>
@@ -103,6 +321,19 @@ public:
     /// @return Exact C++ bytes plus anchors used by the runtime's remaining RPC source-map adaptation.
     [[nodiscard]] virtual Result<SourceMaterializationFunctionSource>
     compose_function_source(SourceMaterializationFunctionSourceRequest request) const = 0;
+
+    /// Resolves the MSVC x64 linker identity from the exact emitted function name and ABI facts.
+    /// @param request Emitted qualified name, C-linkage state, and effective signature captured during generation.
+    /// @param types Bounded type closure captured for this generated file.
+    /// @return Linker identity or a diagnostic when the signature is unsupported; never invents a public fallback.
+    [[nodiscard]] virtual Result<SourceMaterializationFunctionLinkage>
+    resolve_function_linkage(const SourceMaterializationFunctionLinkageRequest& request,
+                             std::span<const DataTypeDescriptor> types) const = 0;
+
+    /// Resolves an emitted global declarator to its MSVC COFF linker identity without parsing C++ text.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalLinkage>
+    resolve_global_linkage(const SourceMaterializationGlobalLinkageRequest& request,
+                           std::span<const DataTypeDescriptor> types) const = 0;
 
     /// Reconciles one declaration directly when the caller needs only a prototype-level edit.
     [[nodiscard]] virtual Result<SourceMaterializationFunctionDeclarationRewrite>
@@ -176,6 +407,10 @@ public:
 
     /// Sanitizes one source identifier using the service's stable C++ keyword and punctuation policy.
     [[nodiscard]] virtual std::string source_identifier(std::string_view value) const = 0;
+
+    /// Plans one namespace rename while preserving its parent path and applying the emitted C++ identifier policy.
+    [[nodiscard]] virtual Result<SourceMaterializationNamespaceRenamePlan>
+    plan_namespace_rename(std::string_view current_path, std::string_view requested_name) const = 0;
 
     /// Sanitizes a function leaf name while preserving namespace metadata in the function snapshot.
     [[nodiscard]] virtual std::string source_function_identifier(std::string_view value) const = 0;

@@ -14,6 +14,7 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         # Isolated protocol, rendering, policy and adapter contracts with shared unit-test imports.
         unit/debugger_json_tests.cppm
         unit/debugger_pcode_tests.cppm
+        unit/backend_source_rpc_architecture_tests.cppm
         unit/function_listing_tests.cppm
         unit/generated_function_artifact_tests.cppm
         unit/generated_source_repository_tests.cppm

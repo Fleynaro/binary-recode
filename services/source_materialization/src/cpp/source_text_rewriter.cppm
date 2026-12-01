@@ -3110,7 +3110,8 @@ public:
     /// @return True when one or more offset-member expressions were rewritten.
     [[nodiscard]] static bool rewrite_raw_offset_members(
         std::string& source, std::size_t maximum_output_bytes,
-        std::span<const std::string_view> declared_member_names = {}) {
+        std::span<const std::string_view> declared_member_names = {},
+        const std::function<std::string(std::string_view, std::string_view, bool)>& resolve_renamed_member = {}) {
         struct Edit final {
             std::size_t start{};
             std::size_t end{};
@@ -3234,6 +3235,14 @@ public:
             }
             const auto base = std::string_view{source}.substr(base_start, base_end - base_start);
             const auto base_address = pointer_member ? std::string{base} : "&( " + std::string{base} + ")";
+            if (resolve_renamed_member) {
+                auto renamed_member = resolve_renamed_member(base, member_name, pointer_member);
+                if (!renamed_member.empty()) {
+                    edits.push_back({member_start, member_end, std::move(renamed_member)});
+                    cursor = member_end;
+                    continue;
+                }
+            }
             const auto replacement = "(*((::std::uint8_t*)(" + base_address + ") + " +
                                      std::to_string(offset) + "U))";
             edits.push_back({base_start, member_end, replacement});

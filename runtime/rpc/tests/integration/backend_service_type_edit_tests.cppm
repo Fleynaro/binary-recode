@@ -547,6 +547,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                          {"ownerTypeId", function_id},
                                                          {"newTypeId", "type.rpc.damage.ped.pointer"}}));
     EXPECT_EQ(assigned.at("entityId").string(), parameter_id);
+    EXPECT_EQ(canonical_parameter_type(0U), "type.rpc.damage.ped.pointer");
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto typed_source = read_source();
@@ -628,11 +629,13 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                entry.at("editTarget").string() == "type";
     }));
     const auto previous_return_type_source_run_id = latest_function_source_run_id(function_id);
+    recode::observability::telemetry::SpanCaptureScope captured_materialization;
     const auto return_type_assigned = service().handle("source/setSymbolType", object({{"symbolId", function_id},
                                                                                        {"targetKind", "return-type"},
                                                                                        {"ownerTypeId", function_id},
                                                                                        {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(return_type_assigned.at("entityId").string(), function_id);
+    EXPECT_EQ(canonical_parameter_type(0U), "type.rpc.damage.ped.pointer");
     static_cast<void>(wait_for_function_source_task_after(function_id, previous_return_type_source_run_id));
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     // Preserve the selected return type while accepting the imported calling convention in the declaration.
@@ -653,13 +656,105 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     changed_header_file.close();
     EXPECT_TRUE(has_typed_signature(changed_header)) << changed_header;
 
+    recode::observability::telemetry::SpanCaptureScope captured_member_mapping;
     const auto updated_function_map = source_map_when_ready(
         service(), object({{"documentPath", source_path.string()}}), function_id);
+    const auto member_mapping_span = std::ranges::find(captured_member_mapping.spans(),
+                                                        "source.function.member_access_map",
+                                                        &recode::observability::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(member_mapping_span, captured_member_mapping.spans().end())
+        << "member-map service diagnostic span was not emitted";
+    const auto persisted_field_map_span = std::ranges::find(
+        captured_member_mapping.spans(), "source.map.function.persisted_field_map",
+        &recode::observability::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(persisted_field_map_span, captured_member_mapping.spans().end())
+        << "persisted function field-map diagnostic span was not emitted";
+    const auto span_count = [&](std::string_view key) -> std::int64_t {
+        const auto attribute = std::ranges::find_if(member_mapping_span->attributes,
+                                                     [key](const auto& value) { return value.key == key; });
+        return attribute == member_mapping_span->attributes.end() ||
+                       !std::holds_alternative<std::int64_t>(attribute->value)
+                   ? -1
+                   : std::get<std::int64_t>(attribute->value);
+    };
+    SCOPED_TRACE(std::format("member map: variables={}, markup_fields={}, varnode_types={}, type_lookups={}, "
+                             "resolved_types={}, mapped_fields={}, source_bytes={}, search_start={}, "
+                             "variable_source_matches={}, arrows={}",
+                             span_count("recode.source.function.member_variable_count"),
+                             span_count("recode.source.function.markup_field_count"),
+                             span_count("recode.source.function.varnode_type_count"),
+                             span_count("recode.source.function.type_lookup_count"),
+                             span_count("recode.source.function.type_lookup_result_count"),
+                             span_count("recode.source.function.mapped_field_count"),
+                             span_count("recode.source.function.source_bytes"),
+                             span_count("recode.source.function.search_start"),
+                             span_count("recode.source.function.member_variable_source_match_count"),
+                             span_count("recode.source.function.member_access_operator_count")));
+    const auto persisted_field_count = std::ranges::find_if(
+        persisted_field_map_span->attributes, [](const auto& value) {
+            return value.key == "recode.source.map.persisted_field_entry_count";
+        });
+    const auto merged_field_count = std::ranges::find_if(
+        persisted_field_map_span->attributes, [](const auto& value) {
+            return value.key == "recode.source.map.merged_field_entry_count";
+        });
+    const auto persisted_total_entry_count = std::ranges::find_if(
+        persisted_field_map_span->attributes, [](const auto& value) {
+            return value.key == "recode.source.map.persisted_total_entry_count";
+        });
+    const auto persisted_file_generation = std::ranges::find_if(
+        persisted_field_map_span->attributes, [](const auto& value) {
+            return value.key == "recode.source.map.persisted_file_generation";
+        });
+    const auto int_attribute = [](const auto& attributes, const auto& selected) -> std::int64_t {
+        return selected == attributes.end() || !std::holds_alternative<std::int64_t>(selected->value)
+                   ? -1
+                   : std::get<std::int64_t>(selected->value);
+    };
+    SCOPED_TRACE(std::format("persisted field map: stored={}, merged={}, total={}, generation={}",
+                             persisted_field_count == persisted_field_map_span->attributes.end()
+                                 ? -1
+                                 : std::get<std::int64_t>(persisted_field_count->value),
+                             merged_field_count == persisted_field_map_span->attributes.end()
+                                 ? -1
+                                 : std::get<std::int64_t>(merged_field_count->value),
+                             int_attribute(persisted_field_map_span->attributes, persisted_total_entry_count),
+                             int_attribute(persisted_field_map_span->attributes, persisted_file_generation)));
+    const auto implementation_materialize_span = std::ranges::find(
+        captured_materialization.spans(), "source.function.implementation.materialize",
+        &recode::observability::telemetry::CapturedSpanRecord::name);
+    std::int64_t materialized_field_count{-1};
+    if (implementation_materialize_span != captured_materialization.spans().end()) {
+        const auto count = std::ranges::find_if(implementation_materialize_span->attributes,
+                                                [](const auto& value) {
+                                                    return value.key ==
+                                                           "recode.source.file.materialized_field_map_entry_count";
+                                                });
+        if (count != implementation_materialize_span->attributes.end() &&
+            std::holds_alternative<std::int64_t>(count->value))
+            materialized_field_count = std::get<std::int64_t>(count->value);
+    }
+    SCOPED_TRACE(implementation_materialize_span == captured_materialization.spans().end()
+                     ? "implementation materialization diagnostic span was not captured"
+                     : std::format("materialized field-map count: {}", materialized_field_count));
+    const auto mapped_field_source_offset = typed_source.find("field_0x18");
+    SCOPED_TRACE(mapped_field_source_offset == std::string::npos
+                     ? "generated source has no field_0x18 spelling"
+                     : std::format("generated field context: {}",
+                                   typed_source.substr(mapped_field_source_offset > 48U
+                                                           ? mapped_field_source_offset - 48U
+                                                           : 0U,
+                                                       std::min<std::size_t>(typed_source.size() -
+                                                                                 (mapped_field_source_offset > 48U
+                                                                                      ? mapped_field_source_offset - 48U
+                                                                                      : 0U),
+                                                                             128U))));
     const auto field_entry = std::ranges::find_if(updated_function_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.rpc.damage.ped.18";
     });
     ASSERT_NE(field_entry, updated_function_map.at("entries").array().end())
-        << "generated function source did not map its structure field occurrence";
+        << "generated function source did not map its structure field occurrence: "
+        << updated_function_map.stringify();
     const auto field_symbol = source_resolve_symbol_when_ready(
         service(), object({{"documentPath", source_path.string()},
                            {"line", field_entry->at("range").at("startLine")},
@@ -680,6 +775,21 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(renamed_source.find("index"), std::string::npos) << renamed_source;
     EXPECT_EQ(renamed_source.find("field_0x18"), std::string::npos) << renamed_source;
     EXPECT_NE(renamed_source.find("uint32_t param_2"), std::string::npos) << renamed_source;
+    const auto renamed_function_map = source_map_when_ready(
+        service(), object({{"documentPath", source_path.string()}}), function_id);
+    const auto renamed_field_entry = std::ranges::find_if(renamed_function_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.rpc.damage.ped.18";
+    });
+    ASSERT_NE(renamed_field_entry, renamed_function_map.at("entries").array().end())
+        << "renamed generated field no longer has a source-map entry: " << renamed_function_map.stringify();
+    EXPECT_EQ(renamed_field_entry->at("name").string(), "index");
+    const auto renamed_field_symbol = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path.string()},
+                           {"line", renamed_field_entry->at("range").at("startLine")},
+                           {"character", renamed_field_entry->at("range").at("startCharacter")}}),
+        function_id);
+    ASSERT_FALSE(renamed_field_symbol.is_null());
+    EXPECT_EQ(renamed_field_symbol.at("fieldId").string(), "field.rpc.damage.ped.18");
 }
 
 /// Verifies the default packet-control bitfield seed maps through RPC onto the fixture mutator and renders named
@@ -699,9 +809,8 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end())
         << "The packet-control mutator source file is not generated";
-    const auto source_path = std::filesystem::path(source_file->at("absolutePath").string());
     /// Reads the fixture function's regenerated C++ after its RPC prototype changes.
-    const auto read_source = [&source_path]() {
+    const auto read_source = [](const std::filesystem::path& source_path) {
         std::ifstream file(source_path, std::ios::binary);
         if (!file)
             throw std::runtime_error("Unable to read generated bitfield mutator source: " + source_path.string());
@@ -730,6 +839,13 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
         "source/entity/location/set",
         object({{"entityKind", "type"}, {"entityId", "type.rpc.bitfield.packet-control-pointer"},
                 {"role", "declaration"}, {"relativePath", "types/test_analyzers_integration.h"}})));
+    const auto source_refreshes_before_mutation = service().handle(
+        "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"}, {"limit", std::int64_t{100}}}));
+    std::int64_t previous_source_refresh_task_id{};
+    for (const auto& task : source_refreshes_before_mutation.at("tasks").array())
+        if (task.at("taskName").string() == "Refresh changed source dependencies" &&
+            task.at("taskId").integer() > previous_source_refresh_task_id)
+            previous_source_refresh_task_id = task.at("taskId").integer();
     const JsonValue::Array parameters{
         object({{"id", "flags"},
                 {"name", "flags"},
@@ -751,9 +867,23 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
                                                                          {"parameters", JsonValue{parameters}}})}}));
     EXPECT_EQ(assigned.at("entityId").string(), function_id);
 
+    // Prototype changes can queue decompilation and source publication independently. First wait for the updated
+    // decompiler artifact, then explicitly request the function's source refresh and wait for that exact publication
+    // before reading the current source-tree path.
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
-    static_cast<void>(wait_for_function_source_files(function_id));
-    const auto decompiled_source = read_source();
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_latest_source_refresh(service(), std::chrono::seconds{180},
+                                                     previous_source_refresh_task_id));
+    const auto refreshed_source_tree = wait_for_function_source_files(function_id);
+    const auto refreshed_source_file = std::ranges::find_if(
+        refreshed_source_tree.at("files").array(), [&](const auto& candidate) {
+            return candidate.at("kind").string() == "implementation" &&
+                   source_file_has_member(candidate, "function", function_id, "definition");
+        });
+    ASSERT_NE(refreshed_source_file, refreshed_source_tree.at("files").array().end())
+        << "The refreshed packet-control mutator implementation is not generated";
+    const auto decompiled_source =
+        read_source(std::filesystem::path{refreshed_source_file->at("absolutePath").string()});
     for (const auto field_name : {"flags->enabled", "flags->mode", "flags->retry_count", "flags->payload_class"})
         EXPECT_NE(decompiled_source.find(field_name), std::string::npos) << decompiled_source;
     EXPECT_EQ(decompiled_source.find("flags.payload_class"), std::string::npos) << decompiled_source;

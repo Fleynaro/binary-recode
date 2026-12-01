@@ -590,8 +590,8 @@ struct GeneratedFunctionArtifactBuildContext final {
     /// Stable symbol names assigned to function locals.
     std::map<std::string, std::string>& local_symbol_names;
     /// Callback that resolves the signature used to render a function declaration.
-    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view, bool)>
-        signature_for_source;
+    std::function<std::optional<core::SourceMaterializationFunctionSignatureRecovery>(
+        const core::FunctionSnapshot&, std::string_view, bool)> signature_for_source;
     /// Resolves bounded imported calls in one source buffer to exact external functions and library headers.
     std::function<std::vector<core::SourceMaterializationImportedFunctionCall>(
         const core::FunctionSnapshot&, std::string_view, std::span<const core::FunctionSnapshot>)>
@@ -708,8 +708,11 @@ public:
             initial_source_edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
                                             result->hidden_return_parameter_name,
                                             "__return_storage_ptr__", {}});
-        artifact.signature = context.signature_for_source(function, result->c_source,
-                                                           result->has_hidden_return_parameter);
+        if (auto recovered_signature = context.signature_for_source(
+                function, result->c_source, result->has_hidden_return_parameter)) {
+            artifact.signature = std::move(recovered_signature->signature);
+            artifact.c_linkage = recovered_signature->c_linkage;
+        }
         if (include_high_pcode_graph)
             artifact.high_pcode = result->high_pcode;
         // Re-key overrides from current native symbols so a size-changed HighSymbol cannot leave both its old and new
@@ -2697,6 +2700,47 @@ public:
         }
         const auto function_body_start = artifact.source.find('{', function_declaration_search_start);
         if (!member_access_variables.empty() || !markup_field_candidates.empty()) {
+            telemetry::Span member_mapping_span{"source.function.member_access_map",
+                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                "source"};
+            member_mapping_span.attribute("recode.function.id", function.key.entity.value());
+            member_mapping_span.attribute("recode.source.function.source_bytes",
+                                          static_cast<std::int64_t>(artifact.source.size()));
+            member_mapping_span.attribute("recode.source.function.search_start",
+                                          static_cast<std::int64_t>(function_body_start == std::string::npos
+                                                                        ? artifact.source.size()
+                                                                        : function_body_start + 1U));
+            member_mapping_span.attribute("recode.source.function.member_variable_count",
+                                          static_cast<std::int64_t>(member_access_variables.size()));
+            member_mapping_span.attribute("recode.source.function.member_variable_tokens",
+                                          static_cast<std::int64_t>(std::ranges::count_if(
+                                              member_access_variables, [](const auto& candidate) {
+                                                  return !candidate.token.empty();
+                                              })));
+            std::size_t member_variable_token_occurrence_count{};
+            const auto member_source_start = function_body_start == std::string::npos
+                                                 ? artifact.source.size()
+                                                 : function_body_start + 1U;
+            const auto member_source = std::string_view{artifact.source}.substr(member_source_start);
+            for (const auto& candidate : member_access_variables)
+                if (!candidate.token.empty() && member_source.find(candidate.token) != std::string_view::npos)
+                    ++member_variable_token_occurrence_count;
+            member_mapping_span.attribute("recode.source.function.member_variable_source_match_count",
+                                          static_cast<std::int64_t>(member_variable_token_occurrence_count));
+            std::size_t member_access_operator_count{};
+            for (auto position = member_source.find("->"); position != std::string_view::npos;
+                 position = member_source.find("->", position + 2U))
+                ++member_access_operator_count;
+            member_mapping_span.attribute("recode.source.function.member_access_operator_count",
+                                          static_cast<std::int64_t>(member_access_operator_count));
+            member_mapping_span.attribute("recode.source.function.markup_field_count",
+                                          static_cast<std::int64_t>(markup_field_candidates.size()));
+            member_mapping_span.attribute("recode.source.function.markup_node_count",
+                                          static_cast<std::int64_t>(result->markup_nodes.size()));
+            member_mapping_span.attribute("recode.source.function.varnode_type_count",
+                                          static_cast<std::int64_t>(markup_varnode_types.size()));
+            std::size_t member_type_lookup_count{};
+            std::size_t member_type_lookup_result_count{};
             auto mapped_member_accesses = context.materialization_service->map_function_member_accesses(
                 core::SourceMaterializationFunctionMemberAccessMapRequest{
                     .source = artifact.source,
@@ -2707,7 +2751,13 @@ public:
                     .markup_nodes = result->markup_nodes,
                     .varnode_types = markup_varnode_types,
                     .markup_fields = markup_field_candidates,
-                    .find_type = [&context](std::string_view type_id) { return type_descriptor(context, type_id); },
+                    .find_type = [&context, &member_type_lookup_count,
+                                  &member_type_lookup_result_count](std::string_view type_id) {
+                        ++member_type_lookup_count;
+                        const auto* descriptor = type_descriptor(context, type_id);
+                        member_type_lookup_result_count += descriptor != nullptr ? 1U : 0U;
+                        return descriptor;
+                    },
                     .maximum_source_bytes = 64U * 1024U * 1024U,
                     .maximum_candidates = 16384U,
                     .maximum_candidate_bytes = 64U * 1024U,
@@ -2717,9 +2767,18 @@ public:
                     .maximum_output_entries = 250000U,
                     .maximum_output_bytes = 16U * 1024U * 1024U,
                 });
-            if (!mapped_member_accesses)
+            if (!mapped_member_accesses) {
+                member_mapping_span.fail(mapped_member_accesses.error(), "member_access_mapping_failed");
                 throw RpcError{-32001, "Could not map generated function member accesses: " +
                                            mapped_member_accesses.error().message};
+            }
+            member_mapping_span.attribute("recode.source.function.mapped_field_count",
+                                          static_cast<std::int64_t>(mapped_member_accesses->size()));
+            member_mapping_span.attribute("recode.source.function.type_lookup_count",
+                                          static_cast<std::int64_t>(member_type_lookup_count));
+            member_mapping_span.attribute("recode.source.function.type_lookup_result_count",
+                                          static_cast<std::int64_t>(member_type_lookup_result_count));
+            member_mapping_span.result("member_accesses_mapped");
             for (const auto& mapping : *mapped_member_accesses) {
                 if (!mapped_field_ranges.insert(mapping.range).second)
                     continue;
@@ -2734,6 +2793,7 @@ public:
                     {"fieldId", mapping.entity_id},
                 }));
             }
+            member_mapping_span.end();
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos

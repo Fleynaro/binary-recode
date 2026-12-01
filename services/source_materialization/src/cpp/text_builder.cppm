@@ -40,6 +40,8 @@ struct GeneratedSourceTextContext final {
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
     /// Callback that resolves the source-language spelling of a data type.
     std::function<std::string(std::string_view)> source_type_spelling;
+    /// Resolves a stable type identity or an exact emitted type spelling to a descriptor identity.
+    std::function<std::string(std::string_view)> member_mapping_type_id;
     /// Callback that builds a declaration for the selected data type.
     std::function<std::string(std::string_view, std::string)> source_type_declaration;
     /// Callback that resolves one type's generated header through its stable file identity.
@@ -2322,7 +2324,8 @@ public:
         const std::map<std::string, std::string>& initializer_expressions = {},
         std::span<const std::string> initializer_header_paths = {}, bool declarations_only = false,
         std::string_view definition_header_path = {}, bool inline_definitions = true,
-        const std::map<std::string, std::vector<std::string>>& initializer_comments = {}) {
+        const std::map<std::string, std::vector<std::string>>& initializer_comments = {},
+        std::vector<core::SourceMaterializationGlobalLinkageRequest>* emitted_linkages = nullptr) {
         // Persisted string facts identify literal storage, while a user-selected current type takes precedence so
         // changing a string symbol to an array, pointer, or scalar immediately restores ordinary typed emission.
         const auto is_string_data_symbol = [&](const core::GeneratedGlobalSymbol& symbol) {
@@ -2558,6 +2561,8 @@ public:
                     // Let the initializer infer the array extent in the adjacent definition.
                     result += "[]";
                 }
+                if (!declarations_only && emitted_linkages != nullptr)
+                    emitted_linkages->push_back({symbol->id, qualified_name, std::string{type_id}, "char", {1U}, true});
                 if (declarations_only)
                     result += ";\n";
                 else
@@ -2574,13 +2579,33 @@ public:
                 type->kind != core::DataTypeKind::unknown &&
                 context.source_type_declaration) {
                 result += context.source_type_declaration(type_id, emitted_name);
+                if (!declarations_only && emitted_linkages != nullptr) {
+                    core::SourceMaterializationGlobalLinkageRequest linkage{
+                        symbol->id, qualified_name, std::string{type_id}, {}, {}, false};
+                    if (const auto declarator = global_linkage_declarator_shape(type_id, context)) {
+                        linkage.emitted_base_type = declarator->base_type;
+                        linkage.array_extents = declarator->array_extents;
+                        linkage.base_const = declarator->base_const;
+                        linkage.pointer_depth = declarator->pointer_depth;
+                    }
+                    emitted_linkages->push_back(std::move(linkage));
+                }
             } else if (symbol->size == 1 || symbol->size == 2 || symbol->size == 4 || symbol->size == 8) {
                 const auto width = symbol->size * 8U;
                 result += has_primitive_file ? "uint" + std::to_string(symbol->size) + " " + emitted_name
                                              : "std::uint" + std::to_string(width) + "_t " + emitted_name;
+                if (!declarations_only && emitted_linkages != nullptr)
+                    emitted_linkages->push_back({symbol->id, qualified_name, {},
+                                                 has_primitive_file ? "uint" + std::to_string(symbol->size)
+                                                                    : "std::uint" + std::to_string(width) + "_t",
+                                                 {}, false});
             } else {
                 const auto byte_type = has_primitive_file ? "uint1 " : "std::uint8_t ";
                 result += byte_type + emitted_name + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
+                if (!declarations_only && emitted_linkages != nullptr)
+                    emitted_linkages->push_back({symbol->id, qualified_name, {},
+                                                 has_primitive_file ? "uint1" : "std::uint8_t",
+                                                 {std::max(1U, symbol->size)}, false});
             }
             if (declarations_only) {
                 result += ";\n";
@@ -2729,14 +2754,13 @@ public:
 
     /// Resolves canonical function and declaration types to generated header dependencies.
     /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
+    /// @param source Original native decompiler C text used to recover bounded type dependencies.
     /// @param signature Effective signature used by the declaration renderer, including source-recovered signatures.
     /// @param context Generation options and project facts used to build source artifacts.
     [[nodiscard]] static std::vector<std::string>
     function_type_header_includes(const core::FunctionSnapshot& function, std::string_view source,
                                   const std::optional<core::FunctionSignature>& signature,
                                   const GeneratedSourceTextContext& context,
-                                  std::string_view rendered_declaration = {},
                                   bool has_hidden_return_parameter = false) {
         if (context.generated_source_files.empty() && context.type_source_paths_by_id.empty() &&
             !context.find_type_source_path && !context.find_type_source_path_by_source_name)
@@ -2744,7 +2768,6 @@ public:
 
         const auto source_declaration = native_function_declaration_text(source);
         std::set<std::string> referenced_types;
-        std::set<std::string> receiver_include_paths;
         const auto& effective_signature = signature ? signature : function.signature;
         if (effective_signature) {
             referenced_types.insert(effective_signature->return_type.value());
@@ -2777,31 +2800,8 @@ public:
         for (const auto& variable : function.variables)
             referenced_types.insert(variable.type.value());
 
-        // The implicit receiver is not part of FunctionSignature::parameters. Its source type is recovered while
-        // rendering the native prototype, so also resolve that exact declarator as a header dependency. This keeps
-        // generated declarations self-contained when a receiver's defining type lives outside the function body.
-        // The stored signature may encode thiscall only in its calling-convention spelling (or the native
-        // declaration may be the source of truth for legacy snapshots). The renderer can still emit an implicit
-        // receiver in either case, so inspect the rendered declaration instead of relying only on this_call.
-        const bool renders_this_call = rendered_declaration.find("__thiscall") != std::string_view::npos;
-        if (renders_this_call && context.find_type_source_path_by_source_name && !rendered_declaration.empty()) {
-            // Locate the first parameter list after the calling-convention marker. Function names such as
-            // compiler-generated operator/lambda identifiers can have a source spelling different from the
-            // canonical snapshot name, so use the already-rendered declaration instead of matching names.
-            const auto convention_position = rendered_declaration.find("__thiscall");
-            if (convention_position != std::string_view::npos) {
-                if (const auto receiver_type = native_receiver_type_spelling(
-                        rendered_declaration, convention_position + std::string_view{"__thiscall"}.size(),
-                        has_hidden_return_parameter)) {
-                    if (const auto pointee = TypeRendering::native_pointer_pointee_name(*receiver_type))
-                        if (const auto path = context.find_type_source_path_by_source_name(*pointee))
-                            receiver_include_paths.insert(std::filesystem::path{*path}.generic_string());
-                }
-            }
-        }
-
         const auto& source_files = context.generated_source_files;
-        std::set<std::string> include_paths = std::move(receiver_include_paths);
+        std::set<std::string> include_paths;
         /// Matches a primitive alias as a complete C++ identifier, not as part of a longer name.
         /// Checks exact identifier tokens before deciding whether a primitive alias is used in a declaration.
         const auto contains_identifier = [](std::string_view text, std::string_view identifier) {
@@ -3619,7 +3619,7 @@ public:
                                                              bool has_hidden_return_parameter = false) {
         const auto declaration = render_function_declaration(function, source, signature, context,
                                                              has_hidden_return_parameter);
-        auto type_includes = function_type_header_includes(function, source, signature, context, declaration,
+        auto type_includes = function_type_header_includes(function, source, signature, context,
                                                            has_hidden_return_parameter);
         // Every recovered function may use a compiler-spec primitive that is absent from its typed signature, so
         // make the stable project prelude a direct dependency of each read-only function declaration.
@@ -3682,6 +3682,94 @@ public:
     }
 
 private:
+    /// Captures simple scalar/pointer and multidimensional-array ABI facts from the same descriptors that render
+    /// the global declaration. This keeps linker identities exact without parsing the generated C++ text.
+    struct GlobalLinkageDeclaratorShape final {
+        std::string base_type;
+        std::vector<std::uint64_t> array_extents;
+        std::size_t pointer_depth{};
+        bool base_const{};
+    };
+
+    [[nodiscard]] static std::optional<GlobalLinkageDeclaratorShape>
+    global_linkage_declarator_shape(std::string_view type_id, const GeneratedSourceTextContext& context) {
+        if (type_id.empty() || !context.find_type)
+            return std::nullopt;
+        auto* current = context.find_type(type_id);
+        if (current == nullptr)
+            return std::nullopt;
+
+        GlobalLinkageDeclaratorShape shape;
+        std::unordered_set<std::string> visited;
+        bool missing_ghidra_pointee{};
+        while (current != nullptr) {
+            if (!visited.emplace(current->id).second)
+                return std::nullopt;
+            if (current->kind == core::DataTypeKind::typedef_type) {
+                if (current->element_type.empty())
+                    return std::nullopt;
+                current = context.find_type(current->element_type);
+                if (current == nullptr)
+                    return std::nullopt;
+                continue;
+            }
+            if (current->kind == core::DataTypeKind::array) {
+                if (shape.array_extents.size() == 8U || current->element_type.empty())
+                    return std::nullopt;
+                // The C++ emitter gives an unknown-bound standalone array a one-element object extent.
+                shape.array_extents.push_back(std::max<std::uint64_t>(1U, current->element_count));
+                current = context.find_type(current->element_type);
+                if (current == nullptr)
+                    return std::nullopt;
+                continue;
+            }
+            if (current->kind == core::DataTypeKind::pointer) {
+                if (shape.pointer_depth == 8U || current->function_signature ||
+                    (shape.pointer_depth != 0U && current->element_type.empty()))
+                    return std::nullopt;
+                if (current->element_type.empty()) {
+                    if (!current->source_archive || *current->source_archive != "ghidra.gzf")
+                        return std::nullopt;
+                    ++shape.pointer_depth;
+                    shape.base_type = "void_t";
+                    missing_ghidra_pointee = true;
+                    break;
+                }
+                ++shape.pointer_depth;
+                const auto* target = context.find_type(current->element_type);
+                if (target == nullptr) {
+                    if (!current->source_archive || *current->source_archive != "ghidra.gzf")
+                        return std::nullopt;
+                    shape.base_type = "void_t";
+                    missing_ghidra_pointee = true;
+                    break;
+                }
+                if (target->kind == core::DataTypeKind::array ||
+                    target->kind == core::DataTypeKind::function_definition)
+                    return std::nullopt;
+                current = target;
+                continue;
+            }
+
+            const bool intrinsic = current->kind == core::DataTypeKind::void_type ||
+                                   current->kind == core::DataTypeKind::boolean ||
+                                   current->kind == core::DataTypeKind::signed_integer ||
+                                   current->kind == core::DataTypeKind::unsigned_integer ||
+                                   current->kind == core::DataTypeKind::floating_point ||
+                                   current->kind == core::DataTypeKind::unknown;
+            if (!intrinsic || !context.source_type_spelling)
+                return std::nullopt;
+            shape.base_type = context.source_type_spelling(current->id);
+            if (shape.base_type.empty())
+                return std::nullopt;
+            break;
+        }
+
+        if (shape.base_type.empty() || (!missing_ghidra_pointee && shape.array_extents.size() <= 1U))
+            return std::nullopt;
+        return shape;
+    }
+
     /// Recovers the receiver type emitted by the native ABI prototype when canonical metadata omits auto `this`.
     /// Ghidra stores the implicit receiver outside the editable parameter list, but the decompiler C prototype
     /// contains it. Preserve that analyzed type in the materialized C++ declaration instead of replacing it with

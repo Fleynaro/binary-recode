@@ -12,14 +12,66 @@ import recode.runtime.project.state;
 import recode.runtime.workers.task;
 import recode.runtime.task_queue.sqlite_store;
 import recode.runtime.decompilation_index.index;
+import recode.runtime.source_materialization.providers;
+import recode.runtime.source_materialization.file_publisher;
+import recode.observability.telemetry;
 
 export namespace recode::runtime::api {
 
 namespace task_queue = recode::runtime::task_queue;
 namespace decompilation_index = recode::runtime::decompilation_index;
+namespace telemetry = recode::observability::telemetry;
+
+namespace source_materialization_detail {
+
+[[nodiscard]] core::Result<decompilation_index::DependencyEntityKind>
+dependency_kind(core::SourceDependencyEntityKind kind) {
+    switch (kind) {
+    case core::SourceDependencyEntityKind::function:
+        return decompilation_index::DependencyEntityKind::function;
+    case core::SourceDependencyEntityKind::global_symbol:
+        return decompilation_index::DependencyEntityKind::global_symbol;
+    case core::SourceDependencyEntityKind::data_type:
+        return decompilation_index::DependencyEntityKind::data_type;
+    case core::SourceDependencyEntityKind::structure_field:
+        return decompilation_index::DependencyEntityKind::structure_field;
+    case core::SourceDependencyEntityKind::enum_value:
+        return decompilation_index::DependencyEntityKind::enum_value;
+    case core::SourceDependencyEntityKind::function_parameter:
+        return decompilation_index::DependencyEntityKind::function_parameter;
+    case core::SourceDependencyEntityKind::function_return:
+        return decompilation_index::DependencyEntityKind::function_return;
+    case core::SourceDependencyEntityKind::memory_region:
+        return decompilation_index::DependencyEntityKind::memory_region;
+    case core::SourceDependencyEntityKind::call_target:
+        return decompilation_index::DependencyEntityKind::call_target;
+    case core::SourceDependencyEntityKind::other:
+        return decompilation_index::DependencyEntityKind::other;
+    case core::SourceDependencyEntityKind::namespace_id:
+        return decompilation_index::DependencyEntityKind::namespace_id;
+    default:
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Unsupported source dependency entity kind"));
+    }
+}
+
+[[nodiscard]] core::SourceDependencyCoverage source_coverage(
+    decompilation_index::DependencyCoverage coverage) noexcept {
+    switch (coverage) {
+    case decompilation_index::DependencyCoverage::complete:
+        return core::SourceDependencyCoverage::complete;
+    case decompilation_index::DependencyCoverage::partial:
+        return core::SourceDependencyCoverage::partial;
+    case decompilation_index::DependencyCoverage::unknown:
+        return core::SourceDependencyCoverage::unknown;
+    }
+    return core::SourceDependencyCoverage::unknown;
+}
+
+} // namespace source_materialization_detail
 
 /// Exposes a narrow native C++ project API without leaking runtime/service implementation types.
-class ProjectFacade final {
+class ProjectFacade final : public core::contracts::ISourceMaterializationRuntimeAccess {
 public:
     /// Opens a project through a caller-owned runtime core.
     /// @param runtime Runtime core that supplies project services to the facade.
@@ -157,6 +209,105 @@ public:
         return session_->dependency_index();
     }
 
+    /// Creates the runtime-owned generated-source index provider for this active project session.
+    [[nodiscard]] recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider
+    source_materialization_file_index_provider() const {
+        return recode::runtime::source_materialization::ProjectSourceMaterializationFileIndexProvider{
+            session_->dependency_index()};
+    }
+
+    /// Publishes one materialized source generation through the runtime file-index and filesystem providers.
+    [[nodiscard]] core::Result<recode::runtime::source_materialization::ProjectSourceMaterializationPublicationResult>
+    publish_materialized_source_file(const core::SourceMaterializedFile& file,
+                                     const std::filesystem::path& output_root) const {
+        return source_materialization_file_index_provider().publish_materialized_file(file, output_root);
+    }
+
+    /// Removes an unowned prior path and queues direct include users after a moved file publication commits.
+    /// Call this only after optional companion outputs have had a chance to publish at the new path.
+    [[nodiscard]] core::Result<void> complete_materialized_source_file_publication(
+        const core::SourceMaterializedFile& file,
+        const recode::runtime::source_materialization::ProjectSourceMaterializationPublicationResult& publication,
+        const std::filesystem::path& output_root) const {
+        telemetry::Span span{"source.runtime.publication.follow_up", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        if (publication.superseded || !publication.previous_relative_path ||
+            *publication.previous_relative_path == file.relative_path) {
+            span.result(publication.superseded ? "superseded" : "no_path_move");
+            return {};
+        }
+        const std::filesystem::path old_relative_path{*publication.previous_relative_path};
+        if (output_root.empty() || file.source_identity.id.empty() || old_relative_path.empty() ||
+            old_relative_path.is_absolute() || old_relative_path.has_root_name() ||
+            old_relative_path.has_root_directory() ||
+            std::ranges::any_of(old_relative_path, [](const auto& component) {
+                return component.empty() || component == "." || component == "..";
+            })) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Moved generated source has an unsafe previous path");
+            span.fail(error, "invalid_previous_path");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.source.runtime.publication.previous_path", *publication.previous_relative_path);
+        const auto live_query = query();
+        auto current_query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!current_query) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Unable to inspect current owners of a moved generated source file");
+            span.fail(error, "current_query_unavailable");
+            return std::unexpected(error);
+        }
+        const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider
+            current_provider{current_query};
+        const auto current_layout = current_provider.generated_source_file_by_path(*publication.previous_relative_path);
+        if (!current_layout) {
+            span.fail(current_layout.error(), "previous_path_owner_lookup_failed");
+            return std::unexpected(current_layout.error());
+        }
+        std::size_t removed_file_count{};
+        if (!current_layout->has_value()) {
+            const auto old_target = output_root / old_relative_path;
+            const auto removed = recode::runtime::source_materialization::GeneratedSourceFilePublisher::remove(
+                old_target);
+            if (!removed) {
+                span.fail(removed.error(), "previous_source_removal_failed");
+                return std::unexpected(removed.error());
+            }
+            removed_file_count += *removed ? 1U : 0U;
+            if (old_relative_path.extension() == ".cpp") {
+                auto old_masm_relative_path = old_relative_path;
+                old_masm_relative_path.replace_extension(".asm");
+                const auto removed_masm =
+                    recode::runtime::source_materialization::GeneratedSourceFilePublisher::remove(
+                        output_root / old_masm_relative_path);
+                if (!removed_masm) {
+                    span.fail(removed_masm.error(), "previous_masm_removal_failed");
+                    return std::unexpected(removed_masm.error());
+                }
+                removed_file_count += *removed_masm ? 1U : 0U;
+            }
+        }
+        current_query.reset();
+        const std::vector<core::SourceFileIdentity> include_file_seeds{file.source_identity};
+        const auto queued = enqueue_decompilation_refresh({}, {}, false, 20, {}, false, 0U, include_file_seeds);
+        if (!queued) {
+            span.fail(queued.error(), "moved_file_include_refresh_enqueue_failed");
+            return queued;
+        }
+        span.attribute("recode.source.runtime.publication.removed_file_count",
+                       static_cast<std::int64_t>(removed_file_count));
+        span.result("moved_file_follow_up_admitted");
+        return {};
+    }
+
+    /// Creates a request-scoped source-input provider pinned to the supplied immutable project query.
+    [[nodiscard]] recode::runtime::source_materialization::ProjectSourceMaterializationInputProvider
+    source_materialization_input_provider(
+        std::shared_ptr<const core::contracts::IProjectQuery> query) const {
+        return recode::runtime::source_materialization::ProjectSourceMaterializationInputProvider{
+            std::move(query), session_->dependency_index()};
+    }
+
     /// Registers source-layer file regeneration for typed file-only fan-out work.
     void set_generated_source_file_task_publisher(project::GeneratedSourceFileTaskPublisher publisher) {
         session_->set_generated_source_file_task_publisher(std::move(publisher));
@@ -231,6 +382,43 @@ public:
         return session_->dependent_functions(key, after_function_identity, limit);
     }
 
+    /// Queries a bounded reverse-dependency page through materialization's backend-independent dependency key.
+    /// @param dependency Stable materialized-source identity and optional facet.
+    /// @param after_function_identity Exclusive identity cursor, or empty to begin the result page.
+    /// @param limit Maximum returned functions, bounded to 500 by the runtime index.
+    /// @return Function identities and materialized-source coverage evidence, or a query/storage error.
+    [[nodiscard]] core::Result<core::SourceMaterializationDependentFunctionPage>
+    source_dependent_functions(const core::SourceEntityDependency& dependency,
+                               std::string_view after_function_identity, std::uint32_t limit) const override {
+        if (dependency.entity_id.empty() || dependency.entity_id.size() > 4096U || dependency.facet.size() > 256U ||
+            after_function_identity.size() > 512U || limit == 0U || limit > 500U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source dependent-function query exceeds its indexed bounds"));
+        const auto kind = source_materialization_detail::dependency_kind(dependency.entity_kind);
+        if (!kind)
+            return std::unexpected(kind.error());
+        const auto selected = session_->dependent_functions(
+            {*kind, dependency.entity_id, dependency.facet}, after_function_identity, limit);
+        if (!selected)
+            return std::unexpected(selected.error());
+        return core::SourceMaterializationDependentFunctionPage{selected->function_identities,
+                                                                selected->next_cursor,
+                                                                selected->indexed_revision,
+                                                                source_materialization_detail::source_coverage(
+                                                                    selected->coverage)};
+    }
+
+    /// Reads one current serialized durable artifact for a runtime source-materialization provider.
+    [[nodiscard]] core::Result<std::optional<std::string>>
+    source_durable_artifact_json(std::string_view function_identity) const override {
+        const auto artifact = session_->durable_artifact(function_identity);
+        if (!artifact)
+            return std::unexpected(artifact.error());
+        if (!artifact->has_value())
+            return std::optional<std::string>{};
+        return std::optional<std::string>{artifact->value().artifact_json};
+    }
+
     /// Queries a bounded set of source files whose indexed contents use a semantic entity.
     [[nodiscard]] core::Result<decompilation_index::DependentSourceFilePage>
     dependent_source_files(const decompilation_index::DependencyKey& key,
@@ -268,6 +456,152 @@ public:
     [[nodiscard]] core::Result<std::vector<decompilation_index::SourceFileIndexRecord>>
     source_file_records_if_present(std::span<const core::SourceFileIdentity> identities) const {
         return session_->source_file_records_if_present(identities);
+    }
+
+    /// Reads the durable generated-source revision watermark through the runtime source index.
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_project_revision() const override {
+        return session_->latest_source_file_project_revision();
+    }
+
+    /// Reads typed ranges from the exact current generated-source file generation.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map(const core::SourceFileIdentity& identity) const override {
+        return session_->source_file_source_map(identity);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapPage>>
+    source_file_source_map_page(const core::SourceFileIdentity& identity,
+                                std::span<const core::SourceMaterializationSourceMapEntity> entity_filter,
+                                std::optional<std::uint64_t> after_ordinal, std::size_t limit) const override {
+        return session_->source_file_source_map_page(identity, entity_filter, after_ordinal, limit);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationFunctionMapPage>>
+    source_function_map_page(std::string_view function_identity,
+                             core::SourceMaterializationFunctionMapKind map_kind,
+                             std::optional<std::uint64_t> after_ordinal, std::size_t limit) const override {
+        return session_->source_function_map_page(function_identity, map_kind, after_ordinal, limit);
+    }
+
+    /// Reads only the indexed source-map candidates for one cursor in the current generation.
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_candidates(const core::SourceFileIdentity& identity, std::uint32_t line,
+                                      std::uint32_t column) const override {
+        return session_->source_file_source_map_candidates(identity, line, column);
+    }
+
+    [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
+    source_file_source_map_entries_for_lines(const core::SourceFileIdentity& identity,
+                                             std::span<const std::uint32_t> lines,
+                                             std::size_t limit) const override {
+        return session_->source_file_source_map_entries_for_lines(identity, lines, limit);
+    }
+
+    /// Resolves a changed type and its generated declaration owner through the runtime's indexed query provider.
+    [[nodiscard]] core::Result<core::SourceMaterializationTypeRefreshContext>
+    source_data_type_refresh_context(std::string_view type_id) const override {
+        const auto live_query = session_->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Unable to pin the type refresh query snapshot"));
+        auto context = recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider{query}
+                           .data_type_refresh_context(type_id);
+        if (!context)
+            return std::unexpected(context.error());
+        const auto coverage = session_->runtime_dependency_coverage_summary();
+        if (coverage) {
+            if (coverage->complete)
+                context->dependency_coverage = core::SourceDependencyCoverage::complete;
+            else if (coverage->incomplete_functions != 0U)
+                context->dependency_coverage = core::SourceDependencyCoverage::partial;
+        }
+        return context;
+    }
+
+    /// Resolves one namespace subtree and dependency coverage through one revision-pinned indexed query.
+    [[nodiscard]] core::Result<core::SourceMaterializationNamespaceRefreshContext>
+    source_namespace_refresh_context(const core::NamespaceId& namespace_id, std::string_view current_path,
+                                     std::size_t maximum_namespaces) const override {
+        constexpr std::size_t hard_namespace_limit{4096U};
+        telemetry::Span span{"source.runtime.namespace_refresh_context", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.namespace.id_bytes",
+                       static_cast<std::int64_t>(namespace_id.value().size()));
+        span.attribute("recode.source.namespace.refresh_limit", static_cast<std::int64_t>(maximum_namespaces));
+        const auto fail = [&span](const core::Error& error, std::string_view stage)
+            -> core::Result<core::SourceMaterializationNamespaceRefreshContext> {
+            span.fail(error, stage);
+            return std::unexpected(error);
+        };
+        if (namespace_id.empty() || namespace_id.value().size() > 256U || current_path.empty() ||
+            current_path.size() > 4096U || maximum_namespaces == 0U ||
+            maximum_namespaces > hard_namespace_limit)
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "Namespace refresh lookup exceeds its identity or result bounds"),
+                        "invalid_request");
+        const auto live_query = session_->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                          "Unable to pin the namespace refresh query snapshot"),
+                        "query_snapshot_unavailable");
+        const recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider provider{query};
+        core::SourceMaterializationNamespaceRefreshContext context;
+        context.project_revision = provider.current_revision().value;
+        const auto resolved_path = provider.namespace_path_by_identity_checked(namespace_id);
+        if (!resolved_path)
+            return fail(resolved_path.error(), "namespace_identity_read_failed");
+        context.namespace_exists = resolved_path->has_value() && **resolved_path == current_path;
+        if (!context.namespace_exists) {
+            if (resolved_path->has_value())
+                context.current_path = **resolved_path;
+            span.attribute("recode.source.namespace.project_revision",
+                           static_cast<std::int64_t>(context.project_revision));
+            span.result("namespace_identity_or_path_changed");
+            return context;
+        }
+        context.current_path = **resolved_path;
+        auto affected = provider.namespace_ids_in_current_subtree_checked(current_path, maximum_namespaces);
+        if (!affected)
+            return fail(affected.error(), "namespace_subtree_read_failed");
+        if (affected->size() > maximum_namespaces)
+            return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                          "Namespace refresh subtree exceeds its result bound"),
+                        "namespace_subtree_out_of_bounds");
+        context.affected_namespace_ids = std::move(*affected);
+        const auto coverage = session_->runtime_dependency_coverage_summary();
+        if (coverage) {
+            if (coverage->complete)
+                context.dependency_coverage = core::SourceDependencyCoverage::complete;
+            else if (coverage->incomplete_functions != 0U)
+                context.dependency_coverage = core::SourceDependencyCoverage::partial;
+        }
+        span.attribute("recode.source.namespace.project_revision", static_cast<std::int64_t>(context.project_revision));
+        span.attribute("recode.source.namespace.subtree_count",
+                       static_cast<std::int64_t>(context.affected_namespace_ids.size()));
+        span.attribute("recode.source.namespace.dependency_coverage",
+                       static_cast<std::int64_t>(context.dependency_coverage));
+        span.result("namespace_context_loaded");
+        return context;
+    }
+
+    /// Reads linker identities committed with one published generated-source generation.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_file_function_linkages(const core::SourceFileIdentity& identity) const override {
+        return session_->source_file_function_linkages(identity);
+    }
+
+    /// Resolves current generated linker identities for one bounded function batch.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationFunctionLinkage>>
+    source_function_linkages(std::span<const std::string> function_ids) const override {
+        return session_->source_function_linkages(function_ids);
+    }
+
+    /// Resolves exact global linker identities committed with current source generations.
+    [[nodiscard]] core::Result<std::vector<core::SourceMaterializationGlobalLinkage>>
+    source_global_linkages(std::span<const std::string> global_ids) const override {
+        return session_->source_global_linkages(global_ids);
     }
 
     /// Reads compact queue counts for status panels without loading individual task records.
@@ -324,6 +658,7 @@ public:
     /// @param priority Queue scheduling priority; smaller values run before background tasks.
     /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
     /// @param source_overlay_revision Process-local source generation used to fence stale generated-source work.
+    /// @param regenerate_masm_companions Whether this refresh should also settle MASM companions for its source files.
     /// @return Success once the bounded task pages are durable, or a project/index/queue diagnostic.
     [[nodiscard]] core::Result<void> enqueue_decompilation_refresh(
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
@@ -332,11 +667,100 @@ public:
         const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
         bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
         const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
-        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {}) const {
+        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
+        bool regenerate_masm_companions = true) const {
         return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
                                                   priority, on_functions_queued,
                                                   restart_existing_tasks, source_overlay_revision, include_file_seeds,
-                                                  source_file_regeneration_seeds);
+                                                  source_file_regeneration_seeds, regenerate_masm_companions);
+    }
+
+    /// Translates a materialization service refresh plan into bounded durable runtime queue work.
+    /// @param plan Domain dependency, direct-function, and physical-file seeds selected by the materialization service.
+    /// @param force_native_decompilation Whether selected functions must regenerate their native artifacts.
+    /// @param priority Queue scheduling priority; smaller values run before background tasks.
+    /// @param on_functions_queued Optional callback invoked after each bounded function page is durably admitted.
+    /// @param restart_existing_tasks Whether matching queued work should be restarted at the new source overlay.
+    /// @param source_overlay_revision Process-local source generation used to fence stale generated-source work.
+    /// @param include_file_seeds Direct files whose dependents must be regenerated.
+    /// @return Success once the plan's bounded work is durably admitted, or a validation/index/queue diagnostic.
+    [[nodiscard]] core::Result<void> enqueue_source_materialization_refresh_plan(
+        const core::SourceMaterializationRefreshPlan& plan, bool force_native_decompilation = false,
+        std::int32_t priority = 0,
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
+        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
+        const std::vector<core::SourceFileIdentity>& include_file_seeds = {}) const {
+        telemetry::Span span{"source.runtime.refresh_plan.enqueue", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        constexpr std::size_t maximum_refresh_plan_seeds{500U};
+        if (plan.dependency_seeds.size() > maximum_refresh_plan_seeds ||
+            plan.function_seeds.size() > maximum_refresh_plan_seeds ||
+            plan.physical_file_seeds.size() > maximum_refresh_plan_seeds ||
+            include_file_seeds.size() > maximum_refresh_plan_seeds) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Source refresh plan exceeds the 500-seed admission bound");
+            span.fail(error, "refresh_plan_budget_exceeded");
+            return std::unexpected(error);
+        }
+        std::vector<decompilation_index::DependencyKey> refresh_keys;
+        refresh_keys.reserve(plan.dependency_seeds.size());
+        for (const auto& seed : plan.dependency_seeds) {
+            if (seed.entity_id.empty() || seed.entity_id.size() > 4096U || seed.facet.size() > 256U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source refresh plan contains an invalid dependency identity");
+                span.fail(error, "invalid_dependency_seed");
+                return std::unexpected(error);
+            }
+            const auto kind = source_materialization_detail::dependency_kind(seed.entity_kind);
+            if (!kind) {
+                span.fail(kind.error(), "unsupported_dependency_kind");
+                return std::unexpected(kind.error());
+            }
+            refresh_keys.push_back({*kind, seed.entity_id, seed.facet});
+        }
+        for (const auto& function_id : plan.function_seeds)
+            if (function_id.empty() || function_id.size() > 512U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source refresh plan contains an invalid function identity");
+                span.fail(error, "invalid_function_seed");
+                return std::unexpected(error);
+            }
+        for (const auto& identity : plan.physical_file_seeds)
+            if (identity.id.empty() || identity.id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source refresh plan contains an invalid physical-file identity");
+                span.fail(error, "invalid_file_seed");
+                return std::unexpected(error);
+            }
+        for (const auto& identity : include_file_seeds)
+            if (identity.id.empty() || identity.id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source refresh plan contains an invalid include-file identity");
+                span.fail(error, "invalid_include_file_seed");
+                return std::unexpected(error);
+            }
+        span.attribute("recode.source.runtime.refresh_plan.dependency_seed_count",
+                       static_cast<std::int64_t>(refresh_keys.size()));
+        span.attribute("recode.source.runtime.refresh_plan.function_seed_count",
+                       static_cast<std::int64_t>(plan.function_seeds.size()));
+        span.attribute("recode.source.runtime.refresh_plan.physical_file_seed_count",
+                       static_cast<std::int64_t>(plan.physical_file_seeds.size()));
+        span.attribute("recode.source.runtime.refresh_plan.coverage",
+                       static_cast<std::int64_t>(plan.coverage));
+        if (refresh_keys.empty() && plan.function_seeds.empty() && plan.physical_file_seeds.empty() &&
+            include_file_seeds.empty()) {
+            span.result("empty_plan_no_work");
+            return {};
+        }
+        const auto admitted = enqueue_decompilation_refresh(
+            refresh_keys, plan.function_seeds, force_native_decompilation, priority, on_functions_queued,
+            restart_existing_tasks, source_overlay_revision, include_file_seeds, plan.physical_file_seeds);
+        if (!admitted) {
+            span.fail(admitted.error(), "durable_queue_admission_failed");
+            return admitted;
+        }
+        span.result("durable_refresh_plan_admitted");
+        return {};
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.
@@ -433,7 +857,7 @@ public:
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>
-    decode_instruction(const core::contracts::DecodeRequest& request) const {
+    decode_instruction(const core::contracts::DecodeRequest& request) const override {
         return session_->decode_instruction(request);
     }
 
@@ -441,7 +865,7 @@ public:
     /// @param address Starting preferred-image address requested by the Listing renderer.
     /// @param size Number of bytes to copy, bounded by the caller's page size.
     /// @return Exact primary-image bytes or a lifecycle/range diagnostic.
-    [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address address, std::size_t size) const {
+    [[nodiscard]] core::Result<core::Bytes> read_project_memory(core::Address address, std::size_t size) const override {
         return session_->read_project_memory(std::move(address), size);
     }
 
@@ -473,11 +897,9 @@ public:
 
     /// Renames a namespace by stable identity instead of using its current spelling as an entity key.
     [[nodiscard]] core::Result<core::Revision> rename_namespace(
-        const core::NamespaceId& namespace_id, std::string current_path, std::string new_path,
-        std::optional<core::Revision> expected = std::nullopt,
-        std::optional<core::SourceFileIdentity> source_file_seed = std::nullopt) {
-        return session_->rename_namespace(namespace_id, std::move(current_path), std::move(new_path), expected,
-                                           std::move(source_file_seed));
+        const core::SourceMaterializationNamespaceRenameRefreshPlan& plan,
+        std::optional<core::Revision> expected = std::nullopt) {
+        return session_->rename_namespace(plan, expected);
     }
 
     /// Commits one complete data-type descriptor and returns its revision.

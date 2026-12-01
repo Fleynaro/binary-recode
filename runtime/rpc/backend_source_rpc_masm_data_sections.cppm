@@ -2,49 +2,17 @@
 module recode.runtime.rpc.service.backend_source_rpc;
 
 import std;
+import recode.runtime.source_materialization.providers;
 
 namespace recode::runtime::rpc::service {
 namespace {
 
 namespace masm = recode::source_materialization::masm;
 namespace data_sections = recode::source_materialization::masm::data_sections;
+namespace source_materialization = recode::runtime::source_materialization;
 
 constexpr std::size_t maximum_masm_data_section_symbols{131'072U};
-constexpr std::size_t maximum_masm_data_section_data_objects{131'072U};
-constexpr std::size_t maximum_masm_data_section_references{262'144U};
 constexpr std::size_t maximum_masm_data_section_type_descriptors{16'384U};
-constexpr std::size_t maximum_masm_data_object_string_comment_bytes{512U};
-constexpr std::size_t maximum_masm_data_object_display_comment_bytes{192U};
-
-void truncate_masm_comment_text(std::string& value, std::size_t maximum_bytes) {
-    if (value.size() <= maximum_bytes)
-        return;
-    value.resize(maximum_bytes);
-    auto sequence_start = value.size();
-    while (sequence_start > 0U &&
-           (static_cast<unsigned char>(value[sequence_start - 1U]) & 0xC0U) == 0x80U)
-        --sequence_start;
-    if (sequence_start == 0U)
-        return;
-    const auto lead_index = sequence_start - 1U;
-    const auto lead = static_cast<unsigned char>(value[lead_index]);
-    const auto expected_bytes = lead >= 0xF0U && lead <= 0xF4U ? 4U
-                                : lead >= 0xE0U && lead <= 0xEFU ? 3U
-                                : lead >= 0xC2U && lead <= 0xDFU ? 2U
-                                                                  : 1U;
-    if (value.size() - lead_index < expected_bytes)
-        value.resize(lead_index);
-}
-
-[[nodiscard]] bool valid_msvc_link_name(std::string_view value) noexcept {
-    return (!value.empty() && value.size() <= 4096U && value.front() == '?' &&
-                                            std::ranges::all_of(value, [](unsigned char character) {
-                                                return (character >= 'a' && character <= 'z') ||
-                                                       (character >= 'A' && character <= 'Z') ||
-                                                       (character >= '0' && character <= '9') || character == '_' ||
-                                                       character == '@' || character == '$' || character == '?';
-                                            }));
-}
 
 } // namespace
 core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const core::MemoryRegion& region,
@@ -73,11 +41,12 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
 
     const auto live_query = context_.project_state.facade->query();
     const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-    if (!query || query->current_revision().value != requested_revision)
+    if (!query || source_materialization::ProjectSourceMaterializationQueryProvider{query}.current_revision().value != requested_revision)
         return fail(
             core::Error::make(core::DiagnosticCode::conflict, "MASM data-section input revision is no longer current"),
             "pin_revision");
-    const auto current_region = query->memory_region_at(region.range.start);
+    source_materialization::ProjectSourceMaterializationQueryProvider project_provider{query, context_.project_state.facade};
+    const auto current_region = project_provider.memory_region_at(region.range.start);
     if (!current_region)
         return fail(current_region.error(), "read_current_section");
     if (!current_region->has_value() || current_region->value().id != region.id ||
@@ -112,111 +81,43 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
 
     telemetry::Span data_object_span{"source.masm_data_section.capture_data_objects", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
-    constexpr std::size_t data_object_page_size{512U};
-    std::optional<core::Address> data_object_cursor;
-    std::size_t clipped_data_object_count{};
-    for (;;) {
-        if (stop.stop_requested())
-            return fail(core::Error::make(core::DiagnosticCode::cancelled,
-                                          "MASM data-section DataObject capture was cancelled"),
-                        "capture_cancelled");
-        const auto page = query->data_objects_in_range_page(region.range, data_object_cursor, data_object_page_size);
-        if (!page)
-            return fail(page.error(), "capture_section_data_objects");
-        if (page->objects.size() > data_object_page_size || page->objects.size() >
-                maximum_masm_data_section_data_objects - input.data_objects.size())
-            return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "MASM data section exceeds its 131072-DataObject capture limit"),
-                        "bound_data_objects");
-        for (const auto& object : page->objects) {
-            if (object.selection != core::CandidateSelectionState::selected ||
-                object.range.start.space != region.range.start.space || object.range.end.space != region.range.start.space ||
-                object.range.start.offset < region.range.start.offset || object.range.start.offset > region.range.end.offset ||
-                object.range.end.offset < object.range.start.offset)
-                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                              "MASM DataObject page returned a root outside its selected section range"),
-                            "validate_data_object_page");
-            // The indexed query promises only that the root starts in this region. A recovered type can run
-            // past the mapped boundary; clamp its annotation, not the independently streamed section bytes.
-            const auto end = std::min(object.range.end.offset, region.range.end.offset);
-            clipped_data_object_count += end != object.range.end.offset;
-            const auto byte_count = end - object.range.start.offset + 1U;
+    const auto object_capture = project_provider.capture_masm_data_objects(
+        region.range, stop, [&](const core::DataObject& object, std::uint64_t annotation_end) -> core::Result<void> {
+            // The indexed query promises only that a root starts in this region. A recovered type can run past the
+            // mapped boundary; clamp its annotation, not the independently streamed section bytes.
             data_sections::DataObjectRoot root;
             root.offset = object.range.start.offset - region.range.start.offset;
-            root.data_size = byte_count;
+            root.data_size = annotation_end - object.range.start.offset + 1U;
             if (object.type_state == core::FactState::present)
                 root.data_type_id = object.type.value();
             root.string_value = object.string_value;
             if (!object.string_value) {
                 root.display_type_name = object.display;
-                truncate_masm_comment_text(root.display_type_name, maximum_masm_data_object_display_comment_bytes);
+                data_sections::truncate_comment_text(root.display_type_name,
+                                                     data_sections::maximum_data_object_display_comment_bytes);
             }
             root.string_text = object.value_state == core::FactState::present && !object.value.empty()
                                    ? object.value
                                    : object.display;
-            truncate_masm_comment_text(root.string_text, maximum_masm_data_object_string_comment_bytes);
+            data_sections::truncate_comment_text(root.string_text,
+                                                 data_sections::maximum_data_object_string_comment_bytes);
             input.data_objects.push_back(std::move(root));
-        }
-        data_object_span.attribute("recode.source.masm.section.data_object_count",
-                                   static_cast<std::int64_t>(input.data_objects.size()));
-        if (!page->has_more)
-            break;
-        if (!page->next_cursor || (data_object_cursor && *page->next_cursor <= *data_object_cursor))
-            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
-                                          "MASM DataObject range cursor did not advance"),
-                        "validate_data_object_cursor");
-        data_object_cursor = page->next_cursor;
-    }
+            return {};
+        });
+    if (!object_capture)
+        return fail(object_capture.error(), "capture_section_data_objects");
+    data_object_span.attribute("recode.source.masm.section.data_object_count",
+                               static_cast<std::int64_t>(object_capture->object_count));
     data_object_span.attribute("recode.source.masm.section.clipped_data_objects",
-                               static_cast<std::int64_t>(clipped_data_object_count));
+                               static_cast<std::int64_t>(object_capture->clipped_object_count));
     data_object_span.result("captured_indexed_pages");
 
     telemetry::Span symbol_span{"source.masm_data_section.capture_symbols", telemetry::current_operation_id(),
                                 telemetry::SpanKind::internal, "source"};
-    constexpr std::size_t address_page_size{512U};
-    std::vector<std::pair<std::string, core::Address>> section_symbols;
-    std::optional<core::contracts::ProjectModelAddressCursor> symbol_cursor;
-    bool first_symbol_page{true};
-    for (;;) {
-        core::contracts::ProjectModelAddressCursorPageRequest request;
-        request.kind = core::contracts::ProjectModelAddressPageKind::symbols;
-        request.start_address = first_symbol_page ? std::optional<core::Address>{region.range.start} : std::nullopt;
-        request.cursor = first_symbol_page ? std::nullopt : symbol_cursor;
-        request.limit = address_page_size;
-        const auto page = query->project_model_address_cursor_page(request);
-        if (!page)
-            return fail(page.error(), "capture_section_symbols");
-        const auto* symbols = std::get_if<std::vector<core::Symbol>>(&page->rows);
-        if (!symbols)
-            return fail(core::Error::make(core::DiagnosticCode::projection_failure,
-                                          "Address cursor returned a non-symbol page for MASM data generation"),
-                        "validate_symbol_page");
-        bool reached_section_end{};
-        for (const auto& symbol : *symbols) {
-            if (!symbol.address)
-                continue;
-            if (symbol.address->space != region.range.start.space || symbol.address->offset > region.range.end.offset) {
-                reached_section_end = true;
-                break;
-            }
-            if (symbol.address->offset < region.range.start.offset ||
-                (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label))
-                continue;
-            section_symbols.emplace_back(symbol.id.value(), *symbol.address);
-            if (section_symbols.size() > maximum_masm_data_section_symbols)
-                return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                              "MASM data section exceeds its 131072-symbol capture limit"),
-                            "bound_section_symbols");
-        }
-        if (reached_section_end || !page->has_more || !page->next_cursor)
-            break;
-        symbol_cursor = page->next_cursor;
-        first_symbol_page = false;
-    }
-    std::ranges::sort(section_symbols, {}, &std::pair<std::string, core::Address>::first);
-    section_symbols.erase(std::unique(section_symbols.begin(), section_symbols.end(),
-                                      [](const auto& left, const auto& right) { return left.first == right.first; }),
-                          section_symbols.end());
+    auto symbol_capture = project_provider.capture_masm_section_symbols(region.range, stop);
+    if (!symbol_capture)
+        return fail(symbol_capture.error(), "capture_section_symbols");
+    auto section_symbols = std::move(symbol_capture->symbols_by_identity);
     std::vector<std::string> section_global_ids;
     std::vector<core::Address> section_symbol_addresses;
     section_global_ids.reserve(section_symbols.size());
@@ -227,55 +128,38 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     }
     symbol_span.attribute("recode.source.masm.section.global_symbol_id_count",
                           static_cast<std::int64_t>(section_global_ids.size()));
+    symbol_span.attribute("recode.source.masm.section.symbol_page_count",
+                          static_cast<std::int64_t>(symbol_capture->page_count));
     symbol_span.result("captured_address_pages");
 
-    struct ReferenceCandidate final {
-        std::uint64_t source_offset{};
-        std::optional<core::Address> target;
-        std::string target_entity;
-        std::string location_name;
-        bool external{};
-    };
     telemetry::Span reference_span{"source.masm_data_section.capture_references", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "source"};
-    std::vector<ReferenceCandidate> reference_candidates;
-    std::optional<core::ReferenceRangeCursor> reference_cursor;
+    std::vector<masm::DataSectionReferenceCandidate> reference_candidates;
     const core::AddressRange reference_range{region.range.start, region.range.end};
-    constexpr std::size_t reference_page_size{8192U};
-    for (;;) {
-        if (stop.stop_requested())
-            return fail(
-                core::Error::make(core::DiagnosticCode::cancelled, "MASM data-section reference capture was cancelled"),
-                "capture_cancelled");
-        const auto page =
-            query->references_from_range_page_checked(reference_range, reference_cursor, reference_page_size);
-        if (!page)
-            return fail(page.error(), "capture_section_references");
-        for (const auto& reference : page->references) {
+    const auto reference_capture = project_provider.capture_masm_references_in_range(
+        reference_range, stop, [&](const core::Reference& reference) -> core::Result<void> {
             const auto kind = core::effective_reference_kind(reference);
-            if (reference.source.space != region.range.start.space ||
-                reference.source.offset < region.range.start.offset ||
-                reference.source.offset > region.range.end.offset || reference.source_reference ||
+            if (reference.source_reference ||
                 kind == core::ReferenceKind::fallthrough || kind == core::ReferenceKind::scalar ||
                 kind == core::ReferenceKind::stack || reference.location_kind == core::ReferenceLocationKind::stack ||
                 reference.location_kind == core::ReferenceLocationKind::register_location)
-                continue;
+                return {};
             if (!reference.target && !reference.target_entity)
-                continue;
+                return {};
+            if (reference_candidates.size() >= data_sections::maximum_reference_candidates)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "MASM data section exceeds its 262144-reference capture limit"));
             const bool external =
                 reference.external || reference.location_kind == core::ReferenceLocationKind::external;
-            reference_candidates.push_back({reference.source.offset - region.range.start.offset, reference.target,
-                                            reference.target_entity ? reference.target_entity->value() : std::string{},
-                                            external ? reference.location_name : std::string{}, external});
-            if (reference_candidates.size() > maximum_masm_data_section_references)
-                return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                              "MASM data section exceeds its 262144-reference capture limit"),
-                            "bound_section_references");
-        }
-        if (!page->next_cursor)
-            break;
-        reference_cursor = page->next_cursor;
-    }
+            reference_candidates.push_back(
+                {reference.source.offset - region.range.start.offset, reference.target,
+                 reference.target_entity ? reference.target_entity->value() : std::string{},
+                 external ? reference.location_name : std::string{}, external});
+            return {};
+        });
+    if (!reference_capture)
+        return fail(reference_capture.error(), "capture_section_references");
     std::ranges::sort(reference_candidates, [](const auto& left, const auto& right) {
         if (left.source_offset != right.source_offset)
             return left.source_offset < right.source_offset;
@@ -287,6 +171,10 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     });
     reference_span.attribute("recode.source.masm.section.reference_count",
                              static_cast<std::int64_t>(reference_candidates.size()));
+    reference_span.attribute("recode.source.masm.section.reference_row_count",
+                             static_cast<std::int64_t>(reference_capture->reference_row_count));
+    reference_span.attribute("recode.source.masm.section.reference_page_count",
+                             static_cast<std::int64_t>(reference_capture->page_count));
     reference_span.result("captured_reference_pages");
 
     std::vector<core::Address> reference_targets;
@@ -316,7 +204,8 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             const auto count =
                 std::min(core::contracts::maximum_function_prototype_lookup_batch_size, addresses.size() - offset);
             const auto prototypes =
-                query->function_prototypes_at(std::span<const core::Address>{addresses}.subspan(offset, count));
+                project_provider.function_prototypes_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
             if (!prototypes)
                 return fail(prototypes.error(), "resolve_function_pointer_targets");
             for (const auto& prototype : *prototypes)
@@ -344,7 +233,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         for (const auto& id : std::span<const std::string>{section_global_ids}.subspan(offset, count))
             members.push_back(
                 {core::GeneratedSourceEntityKind::global, id, core::GeneratedSourceEntityRole::definition});
-        const auto owners = query->generated_source_member_owners(members);
+        const auto owners = project_provider.generated_source_member_owners(members);
         if (!owners)
             return fail(owners.error(), "resolve_section_global_definitions");
         for (const auto& owner : *owners)
@@ -370,7 +259,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     constexpr std::size_t maximum_nearest_global_request{16'384U};
     for (std::size_t offset{}; offset < unresolved_global_targets.size(); offset += maximum_nearest_global_request) {
         const auto count = std::min(maximum_nearest_global_request, unresolved_global_targets.size() - offset);
-        const auto owners = query->nearest_generated_global_symbols_at_or_before(
+        const auto owners = project_provider.nearest_generated_global_symbols_at_or_before(
             std::span<const core::Address>{unresolved_global_targets}.subspan(offset, count));
         if (!owners)
             return fail(owners.error(), "resolve_global_pointer_targets");
@@ -392,9 +281,23 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         apply_global_symbol_overlays(globals);
         globals_by_id.insert(std::make_move_iterator(globals.begin()), std::make_move_iterator(globals.end()));
     }
-    const auto global_declarations =
-        generated_masm_declarations(query, context_.project_state.descriptor.rootPath, global_identity_ids,
-                                    core::GeneratedSourceEntityKind::global);
+    std::map<std::string, core::SourceMaterializationGlobalLinkage, std::less<>> global_linkages;
+    constexpr std::size_t global_linkage_batch_size{500U};
+    for (std::size_t offset{}; offset < global_identity_ids.size(); offset += global_linkage_batch_size) {
+        const auto count = std::min(global_linkage_batch_size, global_identity_ids.size() - offset);
+        const auto batch = project_provider.source_global_linkages(
+            std::span<const std::string>{global_identity_ids}.subspan(offset, count));
+        if (!batch)
+            return fail(batch.error(), "resolve_global_linkage_metadata");
+        for (const auto& linkage : *batch) {
+            if (linkage.link_name.empty())
+                return fail(core::Error::make(core::DiagnosticCode::unsupported,
+                                              "Generated global ABI cannot be represented for " +
+                                                  linkage.global_id + ": " + linkage.diagnostic),
+                            "resolve_global_linkage_metadata");
+            global_linkages.emplace(linkage.global_id, linkage);
+        }
+    }
 
     std::vector<std::string> function_ids;
     function_ids.reserve(functions_by_entry.size());
@@ -405,17 +308,27 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     }
     std::ranges::sort(function_ids);
     function_ids.erase(std::unique(function_ids.begin(), function_ids.end()), function_ids.end());
-    const auto function_declarations = generated_masm_declarations(
-        query, context_.project_state.descriptor.rootPath, function_ids, core::GeneratedSourceEntityKind::function);
+    std::map<std::string, core::SourceMaterializationFunctionLinkage, std::less<>> function_linkages;
+    constexpr std::size_t function_linkage_batch_size{500U};
+    for (std::size_t offset{}; offset < function_ids.size(); offset += function_linkage_batch_size) {
+        const auto count = std::min(function_linkage_batch_size, function_ids.size() - offset);
+        const auto batch = project_provider.source_function_linkages(
+            std::span<const std::string>{function_ids}.subspan(offset, count));
+        if (!batch)
+            return fail(batch.error(), "resolve_function_linkage_metadata");
+        for (const auto& linkage : *batch) {
+            if (linkage.link_name.empty())
+                return fail(core::Error::make(core::DiagnosticCode::unsupported,
+                                              "Generated function ABI cannot be represented for " +
+                                                  linkage.function_id + ": " + linkage.diagnostic),
+                            "resolve_function_linkage_metadata");
+            function_linkages.emplace(linkage.function_id, linkage);
+        }
+    }
 
-    /// Bounded handoff from declarator recovery to relocation rendering after the type closure is loaded.
-    struct FunctionLinkCandidate final {
-        /// The ABI returned by the same path that names the function's PROC definition.
-        MasmFunctionSignature recovered;
-        /// Current namespace-qualified name for MSVC decoration and readable comments.
-        std::string display_name;
-    };
-    std::map<core::Address, FunctionLinkCandidate> function_links;
+    /// Bounded handoff from generation metadata to relocation rendering.
+    std::map<core::Address, masm::DataSectionFunctionTarget> function_links;
+    // This snapshot resolves current namespace renames for diagnostics only; generated source files are not loaded.
     const auto source_text_context = generated_source_text_context(query, {}, false, false);
     std::vector<std::string> type_ids;
     std::unordered_set<std::string> visited_type_ids;
@@ -424,7 +337,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
             type_ids.emplace_back(id);
     };
     for (const auto& [id, global] : globals_by_id) {
-        if (global_declarations.contains(id))
+        if (global_linkages.contains(id))
             add_type_id(global.type_id);
     }
     for (const auto& root : input.data_objects)
@@ -433,298 +346,139 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
         if (prototype.external)
             continue;
         const auto id = prototype.identity.value();
-        const auto declaration = function_declarations.find(id);
-        if (declaration == function_declarations.end())
+        const auto linkage = function_linkages.find(id);
+        if (linkage == function_linkages.end())
             continue;
-        core::FunctionSnapshot function;
-        function.key.entity = prototype.identity;
-        function.key.entry = entry;
-        function.name = prototype.name;
-        function.namespace_name = prototype.namespace_name;
-        function.signature = prototype.signature;
-        auto recovered = recover_masm_function_signature(function, declaration->second, query);
-        if (!recovered)
-            continue;
-        add_type_id(recovered->signature.return_type.value());
-        for (const auto& parameter : recovered->signature.parameters)
-            add_type_id(parameter.type.value());
-        auto effective_name = function.name;
-        if (const auto rename = context_.source_state.function_renames.find(id);
-            rename != context_.source_state.function_renames.end())
-            effective_name = rename->second.second;
-        const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-            effective_name, function.namespace_name, source_text_context.source_namespace_name);
-        function_links.emplace(entry, FunctionLinkCandidate{std::move(*recovered), qualified_name});
+        function_links.emplace(entry,
+                               masm::DataSectionFunctionTarget{entry, false, prototype.namespace_name,
+                                                               linkage->second.link_name,
+                                                               linkage->second.qualified_name});
     }
-    if (type_ids.size() > maximum_masm_data_section_type_descriptors)
-        return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                      "MASM data-section type closure exceeds its 16384-descriptor limit"),
-                    "bound_type_closure");
-    std::vector<core::DataTypeDescriptor> types;
-    for (std::size_t cursor{}; cursor < type_ids.size();) {
-        if (stop.stop_requested())
-            return fail(
-                core::Error::make(core::DiagnosticCode::cancelled, "MASM data-section type capture was cancelled"),
-                "capture_cancelled");
-        const auto count =
-            std::min(core::contracts::maximum_project_model_type_descriptor_lookup_count, type_ids.size() - cursor);
-        const auto page =
-            query->data_types_by_identity_checked(std::span<const std::string>{type_ids}.subspan(cursor, count));
-        if (!page)
-            return fail(page.error(), "capture_mangler_types");
-        types.insert(types.end(), page->begin(), page->end());
-        for (const auto& type : *page) {
-            add_type_id(type.element_type);
-            for (const auto& field : type.fields)
-                add_type_id(field.type_id);
-            if (type.function_signature) {
-                add_type_id(type.function_signature->return_type);
-                for (const auto& parameter : type.function_signature->parameters)
-                    add_type_id(parameter.type_id);
-            }
+    std::vector<masm::DataSectionFunctionTarget> function_targets;
+    function_targets.reserve(functions_by_entry.size());
+    for (const auto& [entry, prototype] : functions_by_entry) {
+        if (const auto linked = function_links.find(entry); linked != function_links.end()) {
+            function_targets.push_back(linked->second);
+            continue;
         }
-        if (type_ids.size() > maximum_masm_data_section_type_descriptors)
-            return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "MASM data-section type closure exceeds its 16384-descriptor limit"),
-                        "bound_type_closure");
-        cursor += count;
+        auto display_name = prototype.name;
+        if (!prototype.external) {
+            if (const auto rename = context_.source_state.function_renames.find(prototype.identity.value());
+                rename != context_.source_state.function_renames.end())
+                display_name = rename->second.second;
+        }
+        const auto qualified_name = prototype.external
+                                        ? source::TypeRendering::source_qualified_function_name(
+                                              display_name, prototype.namespace_name)
+                                        : source::TypeRendering::source_qualified_function_name(
+                                              display_name, prototype.namespace_name,
+                                              source_text_context.source_namespace_name);
+        function_targets.push_back({entry, prototype.external, prototype.namespace_name, {}, qualified_name});
+    }
+    std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
+    recode::services::source_materialization::TypeDependencyClosureOptions type_closure_options;
+    type_closure_options.maximum_type_count = maximum_masm_data_section_type_descriptors;
+    type_closure_options.expand_all_aggregate_fields = true;
+    type_closure_options.stop_token = stop;
+    type_closure_options.limit_error_code = core::DiagnosticCode::resource_unavailable;
+    const auto type_closure = TypeDependencyClosure::resolve(
+        visited_type_ids, std::move(type_ids), type_cache,
+        [&project_provider](std::span<const std::string> ids) {
+            return project_provider.data_types_by_identity_checked(ids);
+        },
+        {}, {}, type_closure_options);
+    if (!type_closure)
+        return fail(type_closure.error(), type_closure.error().code == core::DiagnosticCode::cancelled
+                                             ? "capture_cancelled"
+                                             : "capture_mangler_types");
+    span.attribute("recode.source.masm.section.type_lookup_batches",
+                   static_cast<std::int64_t>(type_closure->batch_count));
+    std::vector<core::DataTypeDescriptor> types;
+    types.reserve(type_cache.size());
+    for (auto& [id, descriptor] : type_cache) {
+        static_cast<void>(id);
+        if (descriptor)
+            types.push_back(std::move(*descriptor));
     }
     std::ranges::sort(types, {}, &core::DataTypeDescriptor::id);
     types.erase(std::unique(types.begin(), types.end(),
                             [](const auto& left, const auto& right) { return left.id == right.id; }),
                 types.end());
-    const auto type_name_for_data_object = [&types](std::string_view id) -> std::string_view {
-        const auto found = std::ranges::find(types, id, &core::DataTypeDescriptor::id);
-        if (found == types.end())
-            return {};
-        return !found->source_name.empty() ? std::string_view{found->source_name} : std::string_view{found->name};
-    };
-    for (auto& root : input.data_objects) {
-        const auto name = type_name_for_data_object(root.data_type_id);
-        if (source::TypeRendering::is_string_type_name(name) && (root.string_value || !root.string_text.empty())) {
-            root.string_value = true;
-            root.unicode_string = source::TypeRendering::is_unicode_string_type_name(name);
-            root.display_type_name.clear();
-        }
-    }
+    const auto object_summary = data_sections::classify_data_object_strings(input.data_objects, types);
+    span.attribute("recode.source.masm.section.string_objects",
+                   static_cast<std::int64_t>(object_summary.string_count));
+    span.attribute("recode.source.masm.section.unicode_string_objects",
+                   static_cast<std::int64_t>(object_summary.unicode_string_count));
     input.data_types = types;
 
-    std::map<std::string, std::string, std::less<>> global_link_names;
-    struct GlobalOwner final {
-        /// Stable identity retains deterministic ordering for exact-start aliases.
-        std::string id;
-        /// Linker spelling computed from the managed storage declaration.
-        std::string link_name;
-        /// Qualified source name used in section comments.
-        std::string display_name;
-        /// Address space containing the mapped object.
-        std::string space;
-        /// Exact start address; unknown-size symbols only resolve at this address.
-        std::uint64_t address{};
-        /// Known storage extent, not the distance to the next global.
-        std::uint32_t size{};
-    };
-    std::vector<GlobalOwner> global_owners;
-    global_owners.reserve(globals_by_id.size());
+    std::vector<masm::DataGlobalOwnerCandidate> global_owner_candidates;
+    global_owner_candidates.reserve(globals_by_id.size());
     for (const auto& [id, global] : globals_by_id) {
-        const auto declaration = global_declarations.find(id);
-        if (declaration == global_declarations.end())
+        const auto linkage = global_linkages.find(id);
+        if (linkage == global_linkages.end())
             continue;
-        const auto qualified_name =
-            source::TypeRendering::source_qualified_function_name(global.name, global.namespace_name);
-        const auto link_name = masm_global_link_name(qualified_name, global.type_id, types, declaration->second);
-        if (!link_name || !valid_msvc_link_name(*link_name))
+        if (!masm::valid_msvc_link_name(linkage->second.link_name))
             continue;
-        global_link_names.insert_or_assign(id, *link_name);
-        global_owners.push_back({id, *link_name, qualified_name, global.space, global.address, global.size});
+        global_owner_candidates.push_back(
+            {id, linkage->second.link_name, linkage->second.qualified_name,
+             core::Address{core::AddressSpaceId{global.space}, global.address}, global.size});
         if (core::Address{core::AddressSpaceId{global.space}, global.address}.space == region.range.start.space &&
             global.address >= region.range.start.offset && global.address <= region.range.end.offset) {
-            input.symbols.push_back({global.address - region.range.start.offset, data_sections::assembler_link_name(*link_name),
-                                     data_sections::SymbolKind::global, qualified_name, global.type_id, global.size});
+            input.symbols.push_back({global.address - region.range.start.offset,
+                                     data_sections::assembler_link_name(linkage->second.link_name),
+                                     data_sections::SymbolKind::global, linkage->second.qualified_name,
+                                     global.type_id, global.size});
         }
     }
     if (input.symbols.size() > maximum_masm_data_section_symbols)
         return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                       "MASM data section exceeds its 131072 emitted-label limit"),
                     "bound_emitted_symbols");
-    std::ranges::sort(global_owners, [](const auto& left, const auto& right) {
-        if (left.space != right.space)
-            return left.space < right.space;
-        if (left.address != right.address)
-            return left.address < right.address;
-        return left.id < right.id;
-    });
-
-    std::map<core::Address, std::string> function_link_names;
-    for (const auto& [entry, candidate] : function_links)
-        function_link_names.emplace(entry, masm_function_link_name(entry, candidate.display_name,
-                                                                   &candidate.recovered, types));
-
     std::map<std::string, core::Symbol, std::less<>> external_symbols;
     for (std::size_t offset{}; offset < external_symbol_ids.size();
          offset += core::contracts::maximum_project_model_symbol_descriptor_lookup_count) {
         const auto count = std::min(core::contracts::maximum_project_model_symbol_descriptor_lookup_count,
                                     external_symbol_ids.size() - offset);
-        const auto page = query->symbols_by_identity_checked(
+        const auto page = project_provider.symbols_by_identity_checked(
             std::span<const std::string>{external_symbol_ids}.subspan(offset, count));
         if (!page)
             return fail(page.error(), "resolve_imported_api_names");
         for (const auto& symbol : *page)
             external_symbols.insert_or_assign(symbol.id.value(), symbol);
     }
+    std::vector<masm::DataSectionExternalTarget> external_targets;
+    external_targets.reserve(external_symbols.size());
+    for (const auto& [id, symbol] : external_symbols)
+        external_targets.push_back({id, symbol.kind == core::SymbolKind::external, symbol.namespace_name,
+                                    symbol.name, symbol.external_identity});
 
-    // References do not carry the width of the stored field. Read clustered source bytes in bounded windows and
-    // accept a relocation only when the bytes prove an x64 VA pointer or a 32-bit PE RVA. This prevents an RVA
-    // plus its adjacent 32-bit size field from being consumed as one 8-byte pointer.
-    constexpr std::size_t reference_byte_window_limit{64U * 1024U};
-    std::vector<std::uint8_t> reference_byte_window;
-    std::uint64_t reference_byte_window_start{std::numeric_limits<std::uint64_t>::max()};
-    const auto read_reference_encoding =
-        [&](std::size_t candidate_index,
-            std::uint64_t target_address) -> core::Result<std::optional<data_sections::ReferenceFieldEncoding>> {
-        const auto source_offset = reference_candidates[candidate_index].source_offset;
-        if (source_offset > section_size || section_size - static_cast<std::size_t>(source_offset) < 4U)
-            return std::optional<data_sections::ReferenceFieldEncoding>{};
-
-        const auto source_window_offset = source_offset - reference_byte_window_start;
-        const bool cached = reference_byte_window_start != std::numeric_limits<std::uint64_t>::max() &&
-                            source_offset >= reference_byte_window_start &&
-                            source_window_offset <= reference_byte_window.size() &&
-                            std::min<std::size_t>(8U, section_size - static_cast<std::size_t>(source_offset)) <=
-                                reference_byte_window.size() - static_cast<std::size_t>(source_window_offset);
-        if (!cached) {
-            const auto maximum_end = std::min<std::uint64_t>(section_size, source_offset + reference_byte_window_limit);
-            auto read_end = std::min<std::uint64_t>(section_size, source_offset + 8U);
-            for (auto index = candidate_index; index < reference_candidates.size(); ++index) {
-                const auto next_offset = reference_candidates[index].source_offset;
-                if (next_offset < source_offset || next_offset > maximum_end ||
-                    next_offset - source_offset > reference_byte_window_limit - 8U)
-                    break;
-                if (next_offset <= section_size && section_size - static_cast<std::size_t>(next_offset) >= 4U)
-                    read_end = std::max(read_end, std::min<std::uint64_t>(section_size, next_offset + 8U));
-            }
-            reference_byte_window_start = source_offset;
-            reference_byte_window.resize(static_cast<std::size_t>(read_end - source_offset));
-            const core::Address address{region.range.start.space, region.range.start.offset + source_offset};
-            const auto bytes =
-                context_.project_state.facade->read_project_memory(address, reference_byte_window.size());
+    const auto overlays = masm::plan_data_section_reference_overlays(
+        reference_candidates, function_targets, external_targets, std::move(global_owner_candidates), section_size,
+        input.pointer_size, context_.query_state.preferred_image_base,
+        [&](std::uint64_t offset, std::span<std::uint8_t> destination) -> core::Result<void> {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "MASM data-section reference capture was cancelled"));
+            if (destination.size() > 64U * 1024U || offset > section_size ||
+                destination.size() > section_size - static_cast<std::size_t>(offset))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "MASM reference-byte read exceeds its bounded section"));
+            const core::Address address{region.range.start.space, region.range.start.offset + offset};
+            const auto bytes = project_provider.read_project_memory(address, destination.size());
             if (!bytes)
                 return std::unexpected(bytes.error());
             const auto values = bytes->values();
-            if (values.size() != reference_byte_window.size())
+            if (values.size() != destination.size())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Project memory returned incomplete MASM reference bytes"));
-            std::ranges::copy(values, reference_byte_window.begin());
-        }
-        const auto byte_offset = static_cast<std::size_t>(source_offset - reference_byte_window_start);
-        const auto bytes = std::span<const std::uint8_t>{reference_byte_window}.subspan(byte_offset);
-        return data_sections::match_reference_field_encoding(
-            bytes, target_address, context_.query_state.preferred_image_base, input.pointer_size);
-    };
-
-    std::size_t candidate_cursor{};
-    while (candidate_cursor < reference_candidates.size()) {
-        const auto source_offset = reference_candidates[candidate_cursor].source_offset;
-        auto group_end = candidate_cursor + 1U;
-        while (group_end < reference_candidates.size() &&
-               reference_candidates[group_end].source_offset == source_offset)
-            ++group_end;
-        const auto& first = reference_candidates[candidate_cursor];
-        bool ambiguous{};
-        for (auto index = candidate_cursor + 1U; index < group_end; ++index) {
-            const auto& current = reference_candidates[index];
-            if (current.target != first.target || current.target_entity != first.target_entity ||
-                current.external != first.external) {
-                ambiguous = true;
-                break;
-            }
-        }
-        if (!ambiguous && source_offset <= section_size && 4U <= section_size - source_offset) {
-            const auto imported = external_symbols.find(first.target_entity);
-            const auto prototype = first.target ? functions_by_entry.find(*first.target) : functions_by_entry.end();
-            const bool imported_function = prototype != functions_by_entry.end() && prototype->second.external;
-            if (first.external || imported_function ||
-                (imported != external_symbols.end() && imported->second.kind == core::SymbolKind::external)) {
-                std::string library =
-                    imported == external_symbols.end() ? std::string{"external"} : imported->second.namespace_name;
-                std::string api = imported == external_symbols.end() ? first.location_name : imported->second.name;
-                if (imported_function) {
-                    const auto& metadata = prototype->second;
-                    library = metadata.namespace_name.empty() ? std::string{"external"} : metadata.namespace_name;
-                    api = source::TypeRendering::source_qualified_function_name(metadata.name, metadata.namespace_name);
-                }
-                if (imported != external_symbols.end() && !imported->second.external_identity.empty()) {
-                    const auto split = imported->second.external_identity.find('!');
-                    if (split != std::string::npos) {
-                        library = imported->second.external_identity.substr(0U, split);
-                        api = imported->second.external_identity.substr(split + 1U);
-                    }
-                }
-                if (api.empty())
-                    api = first.location_name.empty() ? first.target_entity : first.location_name;
-                if (input.pointer_size <= section_size - source_offset)
-                    input.import_slots.push_back(
-                        {source_offset, input.pointer_size, std::move(library), std::move(api)});
-            } else if (first.target && !first.external) {
-                const auto encoding = read_reference_encoding(candidate_cursor, first.target->offset);
-                if (!encoding)
-                    return fail(encoding.error(), "read_reference_field_bytes");
-                if (!encoding->has_value()) {
-                    candidate_cursor = group_end;
-                    continue;
-                }
-                if (const auto function = function_link_names.find(*first.target);
-                    function != function_link_names.end()) {
-                    const auto metadata = functions_by_entry.find(*first.target);
-                    const auto display = metadata == functions_by_entry.end()
-                                             ? std::string{}
-                                             : source::TypeRendering::source_qualified_function_name(
-                                                   metadata->second.name, metadata->second.namespace_name,
-                                                   source_text_context.source_namespace_name);
-                    input.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
-                                                 data_sections::assembler_link_name(function->second),
-                                                 data_sections::SymbolKind::function, display, 0});
-                } else if (prototype != functions_by_entry.end() && !prototype->second.external) {
-                    auto display_name = prototype->second.name;
-                    const auto identity = prototype->second.identity.value();
-                    if (const auto rename = context_.source_state.function_renames.find(identity);
-                        rename != context_.source_state.function_renames.end())
-                        display_name = rename->second.second;
-                    const auto qualified_name = source::TypeRendering::source_qualified_function_name(
-                        display_name, prototype->second.namespace_name, source_text_context.source_namespace_name);
-                    input.unresolved_reference_fields.push_back(
-                        {source_offset, encoding->value().width,
-                         "Function pointer to " + qualified_name + "; source declaration is not materialized"});
-                } else {
-                    const GlobalOwner* owner{};
-                    const auto owner_end = std::upper_bound(global_owners.begin(), global_owners.end(),
-                                                            std::pair{first.target->space.name(), first.target->offset},
-                                                            [](const auto& address, const GlobalOwner& candidate) {
-                                                                return address.first < candidate.space ||
-                                                                       (address.first == candidate.space &&
-                                                                        address.second < candidate.address);
-                                                            });
-                    if (owner_end != global_owners.begin()) {
-                        const auto& possible = *std::prev(owner_end);
-                        const auto offset = first.target->offset - possible.address;
-                        // Keep unowned padding and code interiors as original bytes, not false relocations
-                        // through the closest preceding (and potentially unrelated) data declaration.
-                        if (possible.space == first.target->space.name() && (offset == 0U || offset < possible.size))
-                            owner = std::addressof(possible);
-                    }
-                    if (owner && first.target->offset - owner->address <=
-                                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                        const auto addend = static_cast<std::int64_t>(first.target->offset - owner->address);
-                        input.relocations.push_back({source_offset, encoding->value().width, encoding->value().encoding,
-                                                     data_sections::assembler_link_name(owner->link_name),
-                                                     data_sections::SymbolKind::global,
-                                                     owner->display_name, addend});
-                    }
-                }
-            }
-        }
-        candidate_cursor = group_end;
-    }
+            std::ranges::copy(values, destination.begin());
+            return {};
+        });
+    if (!overlays)
+        return fail(overlays.error(), "plan_section_relocations");
+    input.relocations = std::move(overlays->relocations);
+    input.import_slots = std::move(overlays->import_slots);
+    input.unresolved_reference_fields = std::move(overlays->unresolved_fields);
 
     if (input.relocations.size() > input.maximum_relocations ||
         input.import_slots.size() > maximum_masm_data_section_symbols)
@@ -734,14 +488,15 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
 
     telemetry::Span publication_span{"source.masm_data_section.publish", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
-    const auto output_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" / "asm" /
-                             (data_sections::safe_section_file_stem(artifact_name) + ".asm");
-    std::error_code write_error;
+    const source_materialization::ProjectGeneratedArtifactProvider artifact_provider{
+        context_.project_state.descriptor.rootPath};
+    const auto output_relative_path = std::string{"asm/"} +
+                                      data_sections::safe_section_file_stem(artifact_name) + ".asm";
     std::optional<core::Error> render_error;
     std::optional<data_sections::StreamSummary> summary;
     try {
-        source::GeneratedSourceRepository::write_generated_stream(
-            output_path,
+        const auto published = artifact_provider.publish_stream(
+            output_relative_path,
             [&](std::ostream& output) {
                 const data_sections::ByteReader read_bytes =
                     [&](std::uint64_t offset, std::span<std::uint8_t> destination) -> core::Result<void> {
@@ -753,7 +508,7 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                                  "MASM section byte read exceeds its bounded range"));
                     const core::Address address{region.range.start.space, region.range.start.offset + offset};
-                    const auto bytes = context_.project_state.facade->read_project_memory(address, destination.size());
+                    const auto bytes = project_provider.read_project_memory(address, destination.size());
                     if (!bytes)
                         return std::unexpected(bytes.error());
                     const auto values = bytes->values();
@@ -774,8 +529,13 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
                     throw RpcError{-32001, rendered.error().message};
                 }
                 summary = std::move(*rendered);
-            },
-            write_error, &publication_span);
+            });
+        if (!published) {
+            if (render_error)
+                return fail(std::move(*render_error), "render_section");
+            return fail(published.error(), "publish_section");
+        }
+        publication_span.attribute("recode.source.masm.section.file_changed", *published);
     } catch (const RpcError& error) {
         if (render_error)
             return fail(std::move(*render_error), "render_section");
@@ -783,10 +543,6 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     } catch (const std::exception& error) {
         return fail(core::Error::make(core::DiagnosticCode::io_failure, error.what()), "publish_section");
     }
-    if (write_error)
-        return fail(core::Error::make(core::DiagnosticCode::io_failure,
-                                      "Unable to publish MASM data section: " + write_error.message()),
-                    "publish_section");
     if (!summary || !summary->compile_ready)
         return fail(core::Error::make(core::DiagnosticCode::projection_failure,
                                       "MASM data-section renderer did not produce a compile-ready artifact"),
@@ -800,6 +556,12 @@ core::Result<void> BackendSourceRpcService::regenerate_masm_data_section(const c
     publication_span.result("published");
     span.attribute("recode.source.masm.section.global_labels", static_cast<std::int64_t>(input.symbols.size()));
     span.attribute("recode.source.masm.section.reference_targets", static_cast<std::int64_t>(reference_targets.size()));
+    span.attribute("recode.source.masm.section.exact_global_owner_matches",
+                   static_cast<std::int64_t>(overlays->exact_global_owner_matches));
+    span.attribute("recode.source.masm.section.interior_global_owner_matches",
+                   static_cast<std::int64_t>(overlays->interior_global_owner_matches));
+    span.attribute("recode.source.masm.section.outside_global_owner_extent",
+                   static_cast<std::int64_t>(overlays->outside_global_owner_extents));
     span.attribute("recode.source.masm.section.input_fingerprint_bytes",
                    static_cast<std::int64_t>(input_fingerprint.size()));
     span.result("compile_ready");

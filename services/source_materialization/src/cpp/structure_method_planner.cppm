@@ -76,7 +76,7 @@ public:
         return members;
     }
 
-    /// Chooses either the validated explicit path or the deterministic namespace-based default pair.
+    /// Validates and normalizes an explicit relative header path, or chooses the deterministic default pair.
     [[nodiscard]] static core::Result<core::SourceMaterializationStructureMethodFilePaths>
     file_paths(const core::DataTypeDescriptor& type, std::optional<std::string_view> validated_header_path) {
         if (type.kind != core::DataTypeKind::structure)
@@ -85,16 +85,30 @@ public:
 
         std::filesystem::path header_path;
         if (validated_header_path) {
-            if (validated_header_path->empty())
+            constexpr std::size_t maximum_path_bytes{4096U};
+            constexpr std::size_t maximum_path_components{128U};
+            if (validated_header_path->empty() || validated_header_path->size() > maximum_path_bytes ||
+                validated_header_path->find('\0') != std::string_view::npos ||
+                validated_header_path->find(':') != std::string_view::npos)
                 return invalid<core::SourceMaterializationStructureMethodFilePaths>(
-                    "The validated structure-method header path must not be empty");
+                    "The structure-method header path is empty or exceeds its path-size budget");
             std::string normalized{*validated_header_path};
             std::ranges::replace(normalized, '\\', '/');
-            header_path = std::filesystem::path{normalized}.lexically_normal();
-            if (header_path.is_absolute() || header_path.has_root_name() || header_path.has_root_directory() ||
-                header_path.extension() != ".h")
+            const std::filesystem::path candidate{normalized};
+            if (candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory() ||
+                candidate.extension() != ".h")
                 return invalid<core::SourceMaterializationStructureMethodFilePaths>(
-                    "The validated structure-method path must be a relative `.h` file");
+                    "The structure-method path must be a relative `.h` file");
+            std::size_t component_count{};
+            for (const auto& component : candidate) {
+                if (++component_count > maximum_path_components)
+                    return invalid<core::SourceMaterializationStructureMethodFilePaths>(
+                        "The structure-method path cannot exceed 128 path components");
+                if (component == "." || component == "..")
+                    return invalid<core::SourceMaterializationStructureMethodFilePaths>(
+                        "The structure-method path cannot contain `.` or `..` components");
+            }
+            header_path = candidate.lexically_normal();
         } else {
             header_path = "functions/structures";
             const auto rendered_namespace = TypeRendering::source_namespace_name(type.namespace_name);

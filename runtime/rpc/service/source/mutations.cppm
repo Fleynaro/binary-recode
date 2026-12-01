@@ -4,6 +4,7 @@ export module recode.runtime.rpc.service.source.mutations;
 
 import recode.core;
 import recode.runtime.api.project;
+import recode.runtime.source_materialization.providers;
 import recode.observability.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
@@ -18,6 +19,7 @@ export namespace recode::runtime::rpc::service::source {
 namespace core = recode::core;
 namespace api = recode::runtime::api;
 namespace telemetry = recode::observability::telemetry;
+using recode::runtime::source_materialization::ProjectSourceMaterializationQueryProvider;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
@@ -105,13 +107,8 @@ struct SourceMutationContext final {
     std::function<JsonValue(std::string_view)> publish_global_header;
     /// Callback that invalidates cached generated artifacts for a function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
-    /// Callback that queues indexed callers after a process-local global overlay changes.
-    std::function<void(std::string_view)> enqueue_global_symbol_dependents;
     /// Callback that retrieves a pinned generated source and mapping handle for a function.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
-    /// Callback that resolves the signature used to render a function declaration.
-    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
-        function_signature_for_source;
     /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> build_type_mutation_result;
     /// Callback that returns the supported width of an integer bit-field type.
@@ -148,7 +145,7 @@ public:
             const auto query = context.facade->query();
             if (!query)
                 throw RpcError{-32001, "The project query is unavailable while resolving a function identity"};
-            const auto projected = query->function_by_identity(function_id);
+            const auto projected = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(function_id);
             if (!projected)
                 throw RpcError{-32001, "Function identity lookup failed: " + projected.error().message};
             if (!projected->has_value())
@@ -167,13 +164,13 @@ public:
                 auto query = live_query ? live_query->pinned_snapshot() : nullptr;
                 if (!query)
                     throw RpcError{-32001, "Function signature assignment lost its project snapshot"};
-                const auto current_function = query->function_by_identity(original_function.key.entity.value());
+                const auto current_function = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(original_function.key.entity.value());
                 if (!current_function || !current_function->has_value())
                     throw RpcError{-32001, "Function changed before its signature could be committed"};
                 if (!mutation_detail::same_optional_signature(current_function->value().signature,
                                                                original_function.signature))
                     throw RpcError{-32001, "Function signature changed before this source edit could be committed"};
-                const auto expected_revision = query->current_revision();
+                const auto expected_revision = ProjectSourceMaterializationQueryProvider{query}.current_revision();
                 query.reset();
 
                 const core::contracts::CommandRequest request{
@@ -205,7 +202,7 @@ public:
                 params.find("targetKind") == nullptr ? std::string{} : params.at("targetKind").string();
             const auto owner_type_id =
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
-            if (!context.facade || !context.facade->query()->data_type(target))
+            if (!context.facade || !ProjectSourceMaterializationQueryProvider{context.facade->query()}.data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
             if (target_kind == "global") {
                 auto global_identity = id;
@@ -225,16 +222,15 @@ public:
                 }
                 if (!known_global)
                     throw RpcError{-32602, "Unknown global variable: " + id};
-                const auto type = context.facade->query()->data_type(target);
+                const auto type = ProjectSourceMaterializationQueryProvider{context.facade->query()}.data_type(target);
                 if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::unknown ||
                     type->kind == core::DataTypeKind::function_definition)
                     throw RpcError{-32602, "A global variable requires a concrete object data type"};
                 context.global_type_overrides[global_identity] = target;
                 ++context.source_revision;
-                // Publish while the source artifact that exposed this global can still repair a stale header cache.
-                // Queue only functions that read it afterward; the durable tasks apply the session type overlay.
+                // Queue one service-planned refresh with the declaration owner and only indexed users of the
+                // global; the durable file task applies the session type overlay to the current generation.
                 auto result = context.publish_global_header(global_identity);
-                context.enqueue_global_symbol_dependents(global_identity);
                 return result;
             }
             if (target_kind == "return-type") {
@@ -242,7 +238,9 @@ public:
                 const auto artifact = context.generated_function_artifact(function);
                 if (!artifact || !artifact->signature)
                     throw RpcError{-32602, "Function return type has no recoverable signature: " + owner_type_id};
-                auto signature = *artifact->signature;
+                // A cached native artifact can predate a parameter-type edit. Preserve the current indexed
+                // signature and use the artifact only when analysis has no canonical signature yet.
+                auto signature = function.signature ? *function.signature : *artifact->signature;
                 signature.return_type = core::DataTypeId{target};
                 const auto committed = commit_function_signature(
                     function, std::move(signature),
@@ -271,7 +269,7 @@ public:
                     const auto artifact = context.generated_function_artifact(function);
                     if (!artifact || artifact->source.empty())
                         throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
-                    recovered_signature = context.function_signature_for_source(function, artifact->source);
+                    recovered_signature = artifact->signature;
                     if (!recovered_signature)
                         throw RpcError{-32602, "Function parameter signature could not be recovered: " + id};
                 }
@@ -304,7 +302,7 @@ public:
                     throw RpcError{-32602, "Unknown generated local variable: " + id};
                 if (!owner_type_id.empty() && owner_type_id != id.substr(0, separator))
                     throw RpcError{-32602, "Local variable owner does not match its function scope: " + id};
-                const auto type = context.facade->query()->data_type(target);
+                const auto type = ProjectSourceMaterializationQueryProvider{context.facade->query()}.data_type(target);
                 if (!type || type->kind == core::DataTypeKind::void_type ||
                     type->kind == core::DataTypeKind::unknown || type->kind == core::DataTypeKind::function_definition)
                     throw RpcError{-32602, "A local variable requires a concrete object data type"};
@@ -440,7 +438,7 @@ public:
                                                  : target_kind == "typedef" ? std::string_view{id}
                                                                              : std::string_view{};
             if (!type_owner_identity.empty()) {
-                auto candidate = context.facade->query()->data_type(type_owner_identity);
+                auto candidate = ProjectSourceMaterializationQueryProvider{context.facade->query()}.data_type(type_owner_identity);
                 if (candidate) {
                     auto type = std::move(*candidate);
                     if (target_kind == "typedef") {
@@ -503,7 +501,7 @@ public:
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
             if (owner_type_identity.empty())
                 throw RpcError{-32602, "Bit-field width edit requires ownerTypeId from source/resolveSymbol"};
-            auto type = context.facade->query()->data_type(owner_type_identity);
+            auto type = ProjectSourceMaterializationQueryProvider{context.facade->query()}.data_type(owner_type_identity);
             if (!type)
                 throw RpcError{-32602, "Unknown bit-field owner type: " + owner_type_identity};
             const auto field = std::ranges::find_if(type->fields, [&](const auto& candidate) { return candidate.id == id; });
@@ -544,7 +542,7 @@ public:
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
             if (owner_type_identity.empty())
                 throw RpcError{-32602, "Enum value edit requires ownerTypeId from source/resolveSymbol"};
-            auto type = context.facade->query()->data_type(owner_type_identity);
+            auto type = ProjectSourceMaterializationQueryProvider{context.facade->query()}.data_type(owner_type_identity);
             if (!type)
                 throw RpcError{-32602, "Unknown enum owner type: " + owner_type_identity};
             const auto enum_value = std::ranges::find_if(
@@ -572,7 +570,7 @@ public:
             auto live_query = context.facade->query();
             if (!live_query)
                 throw RpcError{-32001, "No project is open"};
-            auto symbol = live_query->symbol_by_identity(id);
+            auto symbol = ProjectSourceMaterializationQueryProvider{live_query}.symbol_by_identity(id);
             if (symbol && symbol->address &&
                 (symbol->kind == core::SymbolKind::data || symbol->kind == core::SymbolKind::label)) {
                 auto assign_comment = [&](const core::Symbol& current, core::Revision expected_revision) {
@@ -587,7 +585,7 @@ public:
                     return context.facade->execute(request);
                 };
                 auto current = std::move(symbol);
-                auto committed = assign_comment(*current, live_query->current_revision());
+                auto committed = assign_comment(*current, ProjectSourceMaterializationQueryProvider{live_query}.current_revision());
                 constexpr std::size_t maximum_revision_conflict_retries = 40U;
                 std::size_t revision_conflict_retries{};
                 while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
@@ -598,10 +596,10 @@ public:
                     const auto pinned_query = live_query ? live_query->pinned_snapshot() : nullptr;
                     if (!pinned_query)
                         throw RpcError{-32001, "The project query is unavailable while retrying the global comment"};
-                    current = pinned_query->symbol_by_identity(id);
+                    current = ProjectSourceMaterializationQueryProvider{pinned_query}.symbol_by_identity(id);
                     if (!current)
                         throw RpcError{-32001, "Global comment target disappeared during the update: " + id};
-                    committed = assign_comment(*current, pinned_query->current_revision());
+                    committed = assign_comment(*current, ProjectSourceMaterializationQueryProvider{pinned_query}.current_revision());
                 }
                 if (!committed)
                     throw RpcError{-32001, committed.error().message};
@@ -613,7 +611,7 @@ public:
             }
             const auto type_owner_identity =
                 requested_owner.empty() ? std::string_view{id} : std::string_view{requested_owner};
-            if (auto candidate = live_query->data_type(type_owner_identity)) {
+            if (auto candidate = ProjectSourceMaterializationQueryProvider{live_query}.data_type(type_owner_identity)) {
                 auto type = std::move(*candidate);
                 if (type.id == id) {
                     type.comment = comment;
@@ -681,8 +679,8 @@ public:
                     auto signature = candidate.signature;
                     if (!signature) {
                         const auto artifact = context.generated_function_artifact(candidate);
-                        if (artifact && !artifact->source.empty())
-                            signature = context.function_signature_for_source(candidate, artifact->source);
+                        if (artifact)
+                            signature = artifact->signature;
                     }
                     return signature;
                 };
@@ -708,7 +706,7 @@ public:
                     core::ProjectId{context.project_id},
                     core::CorrelationId{"rpc-set-function-comment-correlation-" + id},
                     std::nullopt,
-                    initial_query->current_revision(),
+                    ProjectSourceMaterializationQueryProvider{initial_query}.current_revision(),
                     core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
                 auto committed = context.facade->execute(request);
                 constexpr std::size_t maximum_revision_conflict_retries = 40U;
@@ -727,7 +725,7 @@ public:
                     const auto pinned_query = live_query ? live_query->pinned_snapshot() : nullptr;
                     if (!pinned_query)
                         throw RpcError{-32001, "The project query is unavailable while retrying the function comment"};
-                    auto projected = pinned_query->function_by_identity(function_id);
+                    auto projected = ProjectSourceMaterializationQueryProvider{pinned_query}.function_by_identity(function_id);
                     if (!projected)
                         throw RpcError{-32001, "Function comment target could not be refreshed: " +
                                                    projected.error().message};
@@ -738,7 +736,7 @@ public:
                     if (!current_signature)
                         throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
                     apply_comment(*current_signature);
-                    request.expected_revision = pinned_query->current_revision();
+                    request.expected_revision = ProjectSourceMaterializationQueryProvider{pinned_query}.current_revision();
                     request.payload = core::contracts::AssignFunctionSignature{
                         current_function.key, std::move(*current_signature)};
                     committed = context.facade->execute(request);
@@ -788,14 +786,14 @@ public:
                     throw RpcError{-32001, "The project query is unavailable while renaming a symbol"};
             }
             if (query) {
-                if (auto type = query->data_type(id)) {
+                if (auto type = ProjectSourceMaterializationQueryProvider{query}.data_type(id)) {
                     span.attribute("recode.symbol.kind", std::string{"type"});
                     const auto qualified_name = split_qualified_name(name);
                     if (!qualified_name)
                         throw RpcError{-32602, "Type name must be a valid C++ qualified name"};
                     const auto& [leaf_name, namespace_name] = *qualified_name;
                     const auto canonical_name = core::events::source_data_type_identifier(leaf_name, type->kind);
-                    const auto same_name = query->data_type_by_name(namespace_name, canonical_name);
+                    const auto same_name = ProjectSourceMaterializationQueryProvider{query}.data_type_by_name(namespace_name, canonical_name);
                     if (!same_name)
                         throw RpcError{-32001, "Unable to check the type name before rename: " +
                                                    same_name.error().message};
@@ -847,7 +845,7 @@ public:
                     core::ProjectId{context.project_id},
                     core::CorrelationId{"rpc-rename-global-correlation-" + id},
                     std::nullopt,
-                    project_query->current_revision(),
+                    ProjectSourceMaterializationQueryProvider{project_query}.current_revision(),
                     core::contracts::RenameSymbol{
                         core::EntityId{resolved_project_global ? resolved_project_global->identity : id},
                         qualified_name->first,
@@ -873,10 +871,9 @@ public:
                 }
                 found_symbol = true;
                 ++context.source_revision;
-                // Publish before fanout invalidates the cached artifact that may be the only source of this global's
-                // declaration metadata. The reverse-index queue then regenerates only functions that use this ID.
+                // One service-planned refresh queues the declaration file and indexed users together. Runtime
+                // invalidates only those users before their durable source tasks reuse cached presentation artifacts.
                 auto result = context.publish_global_header(id);
-                context.enqueue_global_symbol_dependents(id);
                 span.result("renamed");
                 return result;
             }
@@ -884,7 +881,7 @@ public:
             // exhaustive type-child fallback below, which is reserved for legacy field/enum/embedded-parameter IDs.
             if (operation == "rename" && query && id.find(".parameter.") == std::string::npos &&
                 id.find(".local.") == std::string::npos) {
-                const auto projected = query->function_by_identity(id);
+                const auto projected = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(id);
                 if (!projected)
                     throw RpcError{-32001, "Function rename target could not be resolved: " + projected.error().message};
                 if (projected->has_value()) {
@@ -896,7 +893,7 @@ public:
                     if (function_namespace.empty()) {
                         function_namespace = function.namespace_name;
                         if (!function.namespace_id.empty()) {
-                            const auto namespace_path = query->namespace_path_by_id_checked(function.namespace_id);
+                            const auto namespace_path = ProjectSourceMaterializationQueryProvider{query}.namespace_path_by_identity_checked(function.namespace_id);
                             if (!namespace_path)
                                 throw RpcError{-32001, "Unable to resolve the function namespace before rename: " +
                                                            namespace_path.error().message};
@@ -911,7 +908,7 @@ public:
                         core::ProjectId{context.project_id},
                         core::CorrelationId{"rpc-rename-correlation-" + id},
                         std::nullopt,
-                        query->current_revision(),
+                        ProjectSourceMaterializationQueryProvider{query}.current_revision(),
                         core::contracts::RenameFunction{function.key, qualified_name->first, "user",
                                                         function_namespace}};
                     const auto committed = context.facade->execute(request);
@@ -929,7 +926,7 @@ public:
                 const auto owner_type_identity =
                     params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
                 if (!owner_type_identity.empty()) {
-                    auto candidate = query->data_type(owner_type_identity);
+                    auto candidate = ProjectSourceMaterializationQueryProvider{query}.data_type(owner_type_identity);
                     if (!candidate)
                         throw RpcError{-32602, "Unknown type-member owner: " + owner_type_identity};
                     auto type = std::move(*candidate);
@@ -1116,7 +1113,7 @@ public:
                 if (!query)
                     throw RpcError{-32001, "Generated symbol rename requires a current project query"};
                 // Resolve one function by its indexed identity; parameter/local work is limited to that owner.
-                const auto projected = query->function_by_identity(function_id);
+                const auto projected = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(function_id);
                 if (!projected)
                     throw RpcError{-32001, "Generated symbol rename target could not be refreshed: " +
                                                projected.error().message};
@@ -1131,7 +1128,7 @@ public:
                             function_namespace = function.namespace_name;
                             if (!function.namespace_id.empty()) {
                                 // This is one exact namespace-identity index lookup.
-                                const auto namespace_path = query->namespace_path_by_id_checked(function.namespace_id);
+                                const auto namespace_path = ProjectSourceMaterializationQueryProvider{query}.namespace_path_by_identity_checked(function.namespace_id);
                                 if (!namespace_path)
                                     throw RpcError{-32001, "Unable to resolve the function namespace before rename: " +
                                                                namespace_path.error().message};
@@ -1145,7 +1142,7 @@ public:
                             core::ProjectId{context.project_id},
                             core::CorrelationId{"rpc-rename-correlation-" + id},
                             std::nullopt,
-                            query->current_revision(),
+                            ProjectSourceMaterializationQueryProvider{query}.current_revision(),
                             core::contracts::RenameFunction{function.key, leaf_name, "user", function_namespace}};
                         const auto committed = context.facade->execute(request);
                         if (!committed)
@@ -1227,7 +1224,7 @@ public:
             const auto owner = [&]() -> std::optional<core::FunctionSnapshot> {
                 if (!query)
                     return std::nullopt;
-                const auto selected = query->function_by_identity(owner_id);
+                const auto selected = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(owner_id);
                 if (!selected || !selected->has_value())
                     return std::nullopt;
                 return **selected;
@@ -1296,7 +1293,7 @@ public:
             const auto query = context.facade ? context.facade->query() : nullptr;
             if (!query)
                 throw RpcError{-32001, "The renamed function variable's owner query is unavailable"};
-            const auto owner_result = query->function_by_identity(owner_id);
+            const auto owner_result = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(owner_id);
             if (!owner_result)
                 throw RpcError{-32001, "The renamed function variable's owner could not be refreshed: " +
                                            owner_result.error().message};
@@ -1327,7 +1324,7 @@ public:
         const auto owner = [&]() -> std::optional<core::FunctionSnapshot> {
             if (!query)
                 return std::nullopt;
-            const auto selected = query->function_by_identity(id);
+            const auto selected = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(id);
             if (!selected || !selected->has_value())
                 return std::nullopt;
             return **selected;
@@ -1379,26 +1376,56 @@ private:
         if (variable.id.value().empty())
             throw RpcError{-32602, "A committed variable requires a stable identity"};
         variable.committed = true;
-        std::vector<core::VariableDescription> variables;
-        for (const auto& existing : function.variables)
-            if (existing.committed && existing.id != variable.id)
-                variables.push_back(existing);
-        variables.push_back(std::move(variable));
-        const auto& selected = variables.back();
-        const auto revision = context.facade->query()->current_revision();
-        const core::contracts::CommandRequest request{
-            core::CommandId{"rpc-source-variable-" + std::string{action} + "-" + selected.id.value() + "-" +
-                            std::to_string(context.source_version())},
-            core::ProjectId{context.project_id},
-            core::CorrelationId{"rpc-source-variable-correlation-" + selected.id.value()},
-            std::nullopt,
-            revision,
-            core::contracts::AssignFunctionVariables{function.key, std::move(variables)}};
-        const auto committed = context.facade->execute(request);
-        if (!committed)
-            throw RpcError{-32602, committed.error().message};
-        if (committed->status != core::contracts::CommandStatus::completed)
-            throw RpcError{-32001, "The committed local-variable edit did not complete"};
+        constexpr std::size_t maximum_revision_retries{32U};
+        const auto retry_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        for (std::size_t attempt{};; ++attempt) {
+            auto live_query = context.facade->query();
+            auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!query)
+                throw RpcError{-32001, "Local variable assignment lost its project snapshot"};
+            const auto current_function = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(
+                function.key.entity.value());
+            if (!current_function || !current_function->has_value())
+                throw RpcError{-32001, "Local variable owner disappeared before its edit could be committed"};
+
+            // Rebase the selected edit on the latest owner snapshot so a concurrent unrelated project commit does
+            // not make this replacement command stale or discard another committed variable on the same function.
+            std::vector<core::VariableDescription> variables;
+            for (const auto& existing : current_function->value().variables)
+                if (existing.committed && existing.id != variable.id)
+                    variables.push_back(existing);
+            variables.push_back(variable);
+            const auto revision = ProjectSourceMaterializationQueryProvider{query}.current_revision();
+            query.reset();
+
+            const core::contracts::CommandRequest request{
+                core::CommandId{"rpc-source-variable-" + std::string{action} + "-" + variable.id.value() + "-" +
+                                std::to_string(context.source_version()) + "-" + std::to_string(attempt)},
+                core::ProjectId{context.project_id},
+                core::CorrelationId{"rpc-source-variable-correlation-" + variable.id.value()},
+                std::nullopt,
+                revision,
+                core::contracts::AssignFunctionVariables{function.key, std::move(variables)}};
+            const auto committed = context.facade->execute(request);
+            if (committed) {
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "The committed local-variable edit did not complete"};
+                if (attempt != 0U)
+                    telemetry::log(
+                        telemetry::Severity::debug, "rpc",
+                        "Retried local variable assignment after a concurrent project revision change",
+                        std::array{telemetry::Field{"recode.source.variable.action", std::string{action}},
+                                   telemetry::Field{"recode.rpc.revision_conflict_retry",
+                                                    static_cast<std::int64_t>(attempt)}});
+                return;
+            }
+            const auto& error = committed.error();
+            if (error.code != core::DiagnosticCode::conflict ||
+                error.message.find("Project revision changed before commit") == std::string::npos ||
+                attempt >= maximum_revision_retries || std::chrono::steady_clock::now() >= retry_deadline)
+                throw RpcError{-32602, error.message};
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
     }
 
     /// Renames one signature parameter by stable function-scoped ordinal and commits the complete resulting ABI.
@@ -1432,8 +1459,6 @@ private:
             const auto artifact = context.generated_function_artifact(*function);
             if (artifact) {
                 signature = artifact->signature;
-                if (!signature && context.function_signature_for_source)
-                    signature = context.function_signature_for_source(*function, artifact->source);
             }
         }
         if (!signature || ordinal >= signature->parameters.size())
@@ -1451,13 +1476,13 @@ private:
             auto query = live_query ? live_query->pinned_snapshot() : nullptr;
             if (!query)
                 throw RpcError{-32001, "Parameter rename lost its project snapshot"};
-            const auto current_function = query->function_by_identity(function_id);
+            const auto current_function = ProjectSourceMaterializationQueryProvider{query}.function_by_identity(function_id);
             if (!current_function || !current_function->has_value())
                 throw RpcError{-32001, "Parameter rename target disappeared before commit: " + function_id};
             if (!mutation_detail::same_optional_signature(current_function->value().signature,
                                                            original_function.signature))
                 throw RpcError{-32001, "Function signature changed before this parameter rename could be committed"};
-            const auto revision = query->current_revision();
+            const auto revision = ProjectSourceMaterializationQueryProvider{query}.current_revision();
             query.reset();
             const core::contracts::CommandRequest request{
                 core::CommandId{"rpc-source-parameter-rename-" + std::string{parameter_id} + "-" +

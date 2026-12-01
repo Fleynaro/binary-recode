@@ -7,8 +7,11 @@ import recode.core.address;
 import recode.core.data_type;
 import recode.core.diagnostics;
 import recode.core.memory_region;
+import recode.services.source_materialization.type_rendering;
 
 export namespace recode::source_materialization::masm::data_sections {
+
+namespace cpp_materialization = recode::services::source_materialization;
 
 /// Maximum captured bytes in one independently materialized PE data region.
 inline constexpr std::size_t maximum_section_bytes{64U * 1024U * 1024U};
@@ -172,6 +175,67 @@ struct DataObjectRoot final {
     bool unicode_string{};
     std::string string_text;
 };
+
+/// Bounds human-readable data-object annotations emitted into the generated MASM companion.
+inline constexpr std::size_t maximum_data_object_string_comment_bytes{512U};
+inline constexpr std::size_t maximum_data_object_display_comment_bytes{192U};
+/// Maximum compact reference candidates retained before data-section relocation planning.
+inline constexpr std::size_t maximum_reference_candidates{262'144U};
+
+/// Counts the typed string roots selected for special MASM comment rendering.
+struct DataObjectPreparationSummary final {
+    std::size_t string_count{};
+    std::size_t unicode_string_count{};
+};
+
+/// Truncates one UTF-8 comment without leaving a partial trailing code point.
+inline void truncate_comment_text(std::string& value, std::size_t maximum_bytes) {
+    if (value.size() <= maximum_bytes)
+        return;
+    value.resize(maximum_bytes);
+    auto sequence_start = value.size();
+    while (sequence_start > 0U &&
+           (static_cast<unsigned char>(value[sequence_start - 1U]) & 0xC0U) == 0x80U)
+        --sequence_start;
+    if (sequence_start == 0U)
+        return;
+    const auto lead_index = sequence_start - 1U;
+    const auto lead = static_cast<unsigned char>(value[lead_index]);
+    const auto expected_bytes = lead >= 0xF0U && lead <= 0xF4U ? 4U
+                                : lead >= 0xE0U && lead <= 0xEFU ? 3U
+                                : lead >= 0xC2U && lead <= 0xDFU ? 2U
+                                                                  : 1U;
+    if (value.size() - lead_index < expected_bytes)
+        value.resize(lead_index);
+}
+
+/// Applies source-type string classification to a bounded set of captured Listing roots.
+/// The root order is preserved, and descriptor lookup is O(types + roots) with a temporary index bounded by the
+/// already bounded type closure.
+[[nodiscard]] inline DataObjectPreparationSummary classify_data_object_strings(
+    std::span<DataObjectRoot> roots, std::span<const core::DataTypeDescriptor> types) {
+    std::unordered_map<std::string_view, std::string_view> names_by_id;
+    names_by_id.reserve(types.size());
+    for (const auto& type : types) {
+        const auto& spelling = type.source_name.empty() ? type.name : type.source_name;
+        names_by_id.try_emplace(type.id, spelling);
+    }
+
+    DataObjectPreparationSummary summary;
+    for (auto& root : roots) {
+        const auto type = names_by_id.find(root.data_type_id);
+        if (type == names_by_id.end() ||
+            !cpp_materialization::TypeRendering::is_string_type_name(type->second) ||
+            (!root.string_value && root.string_text.empty()))
+            continue;
+        root.string_value = true;
+        root.unicode_string = cpp_materialization::TypeRendering::is_unicode_string_type_name(type->second);
+        root.display_type_name.clear();
+        ++summary.string_count;
+        summary.unicode_string_count += root.unicode_string;
+    }
+    return summary;
+}
 
 /// One reference-proven relocation field in the original byte stream.
 struct Relocation final {

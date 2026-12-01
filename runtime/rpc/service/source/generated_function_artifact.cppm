@@ -78,6 +78,91 @@ namespace rpc = recode::runtime::rpc;
     return static_cast<std::uint32_t>(parsed);
 }
 
+/// Serializes one ABI storage location as a stable address-space, offset and width tuple.
+[[nodiscard]] rpc::JsonValue storage_location_json(const core::StorageLocation& location) {
+    return rpc::JsonValue::Object{{"space", std::string{location.space.name()}},
+                                  {"offset", std::to_string(location.offset)},
+                                  {"size", static_cast<std::int64_t>(location.size)}};
+}
+
+/// Restores a bounded storage-location vector from one versioned signature record.
+[[nodiscard]] std::vector<core::StorageLocation> parse_storage_locations(const rpc::JsonValue& value,
+                                                                          std::string_view label) {
+    if (!value.is_array())
+        throw std::runtime_error("Generated artifact " + std::string(label) + " must be an array");
+    std::vector<core::StorageLocation> result;
+    result.reserve(value.array().size());
+    for (const auto& item : value.array()) {
+        if (!item.is_object() || !item.at("space").is_string())
+            throw std::runtime_error("Generated artifact " + std::string(label) + " contains an invalid location");
+        result.emplace_back(item.at("space").string(), parse_u64(item.at("offset"), "ABI storage offset"),
+                            parse_u32(item.at("size"), "ABI storage size"));
+    }
+    return result;
+}
+
+/// Persists the exact typed ABI snapshot recovered from native decompiler input for later source-map and MASM use.
+[[nodiscard]] rpc::JsonValue function_signature_json(const core::FunctionSignature& signature) {
+    rpc::JsonValue::Array parameters;
+    parameters.reserve(signature.parameters.size());
+    for (const auto& parameter : signature.parameters) {
+        rpc::JsonValue::Array storage;
+        storage.reserve(parameter.storage.size());
+        for (const auto& location : parameter.storage)
+            storage.emplace_back(storage_location_json(location));
+        parameters.emplace_back(rpc::JsonValue::Object{
+            {"name", parameter.name}, {"typeId", parameter.type.value()}, {"storage", std::move(storage)},
+            {"ordinal", static_cast<std::int64_t>(parameter.ordinal)}, {"indirect", parameter.indirect},
+            {"comment", parameter.comment}, {"id", parameter.id}});
+    }
+    rpc::JsonValue::Array return_storage;
+    return_storage.reserve(signature.return_storage.size());
+    for (const auto& location : signature.return_storage)
+        return_storage.emplace_back(storage_location_json(location));
+    return rpc::JsonValue::Object{
+        {"parameters", std::move(parameters)}, {"comment", signature.comment},
+        {"returnTypeId", signature.return_type.value()}, {"returnStorage", std::move(return_storage)},
+        {"callingConvention", rpc::JsonValue::Object{{"name", signature.calling_convention.name},
+                                                       {"compilerSpecId", signature.calling_convention.compiler_spec_id}}},
+        {"variadic", signature.variadic}, {"noReturn", signature.no_return},
+        {"inlineHint", signature.inline_hint}, {"thisCall", signature.this_call}, {"source", signature.source}};
+}
+
+/// Restores the exact typed ABI snapshot retained with one generated-source presentation.
+[[nodiscard]] core::FunctionSignature parse_function_signature(const rpc::JsonValue& value) {
+    if (!value.is_object() || !value.at("parameters").is_array() || !value.at("returnTypeId").is_string() ||
+        !value.at("callingConvention").is_object())
+        throw std::runtime_error("Generated artifact function signature has an invalid shape");
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{value.at("returnTypeId").string()};
+    signature.return_storage = parse_storage_locations(value.at("returnStorage"), "return storage");
+    signature.comment = value.at("comment").string();
+    const auto& calling_convention = value.at("callingConvention");
+    signature.calling_convention.name = calling_convention.at("name").string();
+    signature.calling_convention.compiler_spec_id = calling_convention.at("compilerSpecId").string();
+    signature.variadic = value.at("variadic").boolean();
+    signature.no_return = value.at("noReturn").boolean();
+    signature.inline_hint = value.at("inlineHint").boolean();
+    signature.this_call = value.at("thisCall").boolean();
+    signature.source = value.at("source").string();
+    signature.parameters.reserve(value.at("parameters").array().size());
+    for (const auto& parameter : value.at("parameters").array()) {
+        if (!parameter.is_object() || !parameter.at("typeId").is_string() || !parameter.at("ordinal").is_integer() ||
+            !parameter.at("indirect").is_boolean())
+            throw std::runtime_error("Generated artifact function parameter has an invalid shape");
+        core::FunctionParameter restored;
+        restored.name = parameter.at("name").string();
+        restored.type = core::DataTypeId{parameter.at("typeId").string()};
+        restored.storage = parse_storage_locations(parameter.at("storage"), "parameter storage");
+        restored.ordinal = parse_u32(parameter.at("ordinal"), "parameter ordinal");
+        restored.indirect = parameter.at("indirect").boolean();
+        restored.comment = parameter.at("comment").string();
+        restored.id = parameter.at("id").string();
+        signature.parameters.push_back(std::move(restored));
+    }
+    return signature;
+}
+
 /// Converts a local variable binding into a versioned JSON object, including ABI pieces and live-range scope.
 /// @param variable Generated local identity and recovered storage/type facts.
 /// @return Portable object that can be restored without retaining a native decompiler pointer.
@@ -254,8 +339,10 @@ struct GeneratedFunctionArtifact final {
     // version 24 counts arity through named C++ casts in call arguments;
     // version 25 preserves initialized bytes for unmodeled read-only mappings; version 26 retains import-call ABI
     // bindings required when grouped implementations are rebuilt from durable function artifacts.
-    // Version 27 rebuilds ordinary source composed before typed member-to-pointer repair.
-    static constexpr std::int64_t presentation_schema_version{27};
+    // Version 27 rebuilds ordinary source composed before typed member-to-pointer repair; version 28 retains C
+    // language linkage recovered from native decompiler input so MASM never has to inspect generated C++; version 29
+    // persists the exact recovered typed ABI so source maps and later file workers do not parse generated C++.
+    static constexpr std::int64_t presentation_schema_version{29};
 
     /// Reports whether a durable source presentation was produced by the current source-generation rules.
     /// Older schemas remain parseable as cached data, but their generated source must be rebuilt from native input.
@@ -267,6 +354,26 @@ struct GeneratedFunctionArtifact final {
                schema_version->integer() == presentation_schema_version;
     }
 
+    /// Reports whether cached generated source reflects the current typed signature.
+    /// Signature origin metadata is excluded because it describes provenance, not emitted C++ bytes.
+    [[nodiscard]] static bool source_signature_matches(
+        const JsonValue& presentation,
+        const std::optional<recode::core::FunctionSignature>& current_signature) {
+        if (!current_signature)
+            return true;
+        if (!presentation.is_object())
+            return false;
+        const auto* stored_signature = presentation.find("signature");
+        if (stored_signature == nullptr || !stored_signature->is_object())
+            return false;
+
+        auto expected = generated_function_artifact_detail::function_signature_json(*current_signature);
+        auto stored = *stored_signature;
+        expected.object().erase("source");
+        stored.object().erase("source");
+        return expected.stringify() == stored.stringify();
+    }
+
     /// Complete generated C source for this function.
     std::string source;
     /// Whether this presentation retains the debugger-only High-Pcode graph and source-navigation mappings.
@@ -275,6 +382,8 @@ struct GeneratedFunctionArtifact final {
     bool high_pcode_complete{true};
     /// Whether native ABI recovery found a hidden first parameter for aggregate return storage.
     bool has_hidden_return_parameter{};
+    /// Whether the source declaration recovered from native decompiler input has C language linkage.
+    bool c_linkage{};
     /// High-level P-code representation used for debugger inspection.
     std::string high_pcode;
     /// Function signature applied to the function.
@@ -311,7 +420,7 @@ struct GeneratedFunctionArtifact final {
     JsonValue::Array instruction_coverage_mappings;
 
     /// Converts every RPC-ready field to JSON so the durable sidecar can replace the process-local LRU after restart.
-    /// @return Versioned portable projection; the signature is restored from the canonical or inferred prototype.
+    /// @return Versioned portable projection including the exact typed signature captured during native generation.
     [[nodiscard]] JsonValue to_json() const {
         JsonValue::Array serialized_globals;
         for (const auto& global : globals)
@@ -338,7 +447,10 @@ struct GeneratedFunctionArtifact final {
         return JsonValue::Object{
             {"schemaVersion", presentation_schema_version}, {"source", source},
             {"highPcodeComplete", high_pcode_complete},
-            {"hasHiddenReturnParameter", has_hidden_return_parameter}, {"highPcode", high_pcode},
+            {"hasHiddenReturnParameter", has_hidden_return_parameter}, {"cLinkage", c_linkage},
+            {"signature", signature ? generated_function_artifact_detail::function_signature_json(*signature)
+                                    : JsonValue{}},
+            {"highPcode", high_pcode},
             {"highPcodeOperations", high_pcode_operations}, {"highPcodeValues", high_pcode_values},
             {"highPcodeLocalVariables", high_pcode_local_variables}, {"sourceLocalTypes", source_local_types},
             {"localSymbolBindings", std::move(serialized_locals)},
@@ -350,9 +462,54 @@ struct GeneratedFunctionArtifact final {
             {"instructionMappings", instruction_mappings}, {"instructionCoverageMappings", instruction_coverage_mappings}};
     }
 
+    /// Restores only the bounded fields needed for a durable source-text cache hit.
+    /// Graph and navigation arrays are intentionally left unloaded; their consumers rebuild from native provenance.
+    /// @param value Persisted presentation for the current generated-source schema.
+    /// @param recovered_signature Compatibility fallback for source presentations without a typed signature field.
+    /// @param dependencies Indexed callee dependencies that matched the current project snapshot.
+    /// @return A source-only artifact that retains the exact ABI linkage facts used by MASM generation.
+    /// @throws std::runtime_error when a persisted source-only field has an invalid type.
+    [[nodiscard]] static GeneratedFunctionArtifact from_source_text_json(
+        const JsonValue& value, std::optional<recode::core::FunctionSignature> recovered_signature,
+        std::vector<GeneratedFunctionCalleeDependency> dependencies) {
+        if (!value.is_object())
+            throw std::runtime_error("Generated artifact source-text presentation must be an object");
+        const auto* source_text = value.find("source");
+        if (source_text == nullptr || !source_text->is_string())
+            throw std::runtime_error("Generated artifact source-text presentation must contain source text");
+
+        GeneratedFunctionArtifact artifact;
+        artifact.source = source_text->string();
+        if (const auto* signature = value.find("signature"); signature != nullptr && !signature->is_null())
+            artifact.signature = generated_function_artifact_detail::parse_function_signature(*signature);
+        else
+            artifact.signature = std::move(recovered_signature);
+        artifact.callee_dependencies = std::move(dependencies);
+        artifact.high_pcode_complete = false;
+        if (const auto* hidden_return = value.find("hasHiddenReturnParameter"); hidden_return != nullptr) {
+            if (!hidden_return->is_boolean())
+                throw std::runtime_error("Generated artifact hidden return flag must be a boolean");
+            artifact.has_hidden_return_parameter = hidden_return->boolean();
+        }
+        if (const auto* c_linkage = value.find("cLinkage"); c_linkage != nullptr) {
+            if (!c_linkage->is_boolean())
+                throw std::runtime_error("Generated artifact C-linkage state must be a boolean");
+            artifact.c_linkage = c_linkage->boolean();
+        }
+        if (const auto* local_variables = value.find("highPcodeLocalVariables");
+            local_variables != nullptr && local_variables->is_array())
+            artifact.high_pcode_local_variables = local_variables->array();
+        if (const auto* source_local_types = value.find("sourceLocalTypes"); source_local_types != nullptr) {
+            if (!source_local_types->is_array())
+                throw std::runtime_error("Generated artifact source local types must be an array");
+            artifact.source_local_types = source_local_types->array();
+        }
+        return artifact;
+    }
+
     /// Restores one RPC-ready projection after checking its schema and reconstructing strongly typed local bindings.
     /// @param value Parsed JSON object produced by `to_json`.
-    /// @param recovered_signature Canonical explicit or durable inferred prototype associated with this function.
+    /// @param recovered_signature Compatibility fallback for artifact rows without a persisted signature.
     /// @return Reusable generated artifact detached from the current process cache.
     /// @throws std::runtime_error when schema, graph arrays, globals, or local bindings are malformed.
     [[nodiscard]] static GeneratedFunctionArtifact from_json(const JsonValue& value,
@@ -375,7 +532,15 @@ struct GeneratedFunctionArtifact final {
                 throw std::runtime_error("Generated artifact hidden return flag must be a boolean");
             artifact.has_hidden_return_parameter = hidden_return->boolean();
         }
-        artifact.signature = std::move(recovered_signature);
+        if (const auto* c_linkage = value.find("cLinkage"); c_linkage != nullptr) {
+            if (!c_linkage->is_boolean())
+                throw std::runtime_error("Generated artifact C-linkage state must be a boolean");
+            artifact.c_linkage = c_linkage->boolean();
+        }
+        if (const auto* signature = value.find("signature"); signature != nullptr && !signature->is_null())
+            artifact.signature = generated_function_artifact_detail::parse_function_signature(*signature);
+        else
+            artifact.signature = std::move(recovered_signature);
         artifact.high_pcode_operations = value.at("highPcodeOperations").array();
         artifact.high_pcode_values = value.at("highPcodeValues").array();
         artifact.high_pcode_local_variables = value.at("highPcodeLocalVariables").array();

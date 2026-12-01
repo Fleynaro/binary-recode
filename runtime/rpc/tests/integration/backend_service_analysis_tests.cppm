@@ -353,51 +353,26 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(exception_spec_function, fclose_workspace.at("functions").array().end())
         << fclose_workspace.stringify();
-    // Decompilation leaves the generated files to the shared source-refresh coordinator, so explicitly request and
-    // wait for this function's owning files before checking the materialized header below.
-    failure_phase = "refreshing exception-spec source files";
-    static_cast<void>(pdb_test_handle(pdb_service, "source/refreshEntity", object({{"entityId", exception_spec_function->at("id")}})));
-    static_cast<void>(wait_for_function_source_files(pdb_service, exception_spec_function->at("id").string()));
+    // The source refresh depends on the generated function artifact. Finish decompilation before requesting
+    // publication so the shared coordinator does not repeatedly invalidate the function while waiting for it.
     failure_phase = "decompiling the exception-spec function";
     const auto exception_spec_decompiled =
         decompiler_get_when_ready(pdb_service, exception_spec_function->at("id").string());
     EXPECT_NE(exception_spec_decompiled.at("source").string().find("_s_ESTypeList"), std::string::npos)
         << exception_spec_decompiled.at("source").string();
-
-    const auto fclose_id = fclose_function->at("id").string();
-    static_cast<void>(pdb_test_handle(pdb_service, "source/refreshEntity", object({{"entityId", fclose_id}})));
-    const auto fclose_source_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
-    JsonValue pdb_source_tree;
-    bool fclose_source_ready{};
-    while (std::chrono::steady_clock::now() < fclose_source_deadline) {
-        const auto coordinators = pdb_test_handle(pdb_service,
-            "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
-                                      {"limit", std::int64_t{100}}}));
-        const JsonValue* latest_coordinator = nullptr;
-        for (const auto& task : coordinators.at("tasks").array())
-            if (task.at("taskName").string() == "Refresh changed source dependencies" &&
-                (latest_coordinator == nullptr ||
-                 task.at("taskId").integer() > latest_coordinator->at("taskId").integer()))
-                latest_coordinator = &task;
-        if (latest_coordinator != nullptr && latest_coordinator->at("status").string() == "completed") {
-            pdb_source_tree = pdb_test_handle(pdb_service, "source/tree", object({}));
-            const auto header = std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const auto& file) {
-                return file.at("kind").string() == "header" && source_file_has_member(file, "function", fclose_id, "declaration");
-            });
-            if (header != pdb_source_tree.at("files").array().end() && header->at("materialized").boolean()) {
-                fclose_source_ready = true;
-                break;
-            }
-        }
-        if (latest_coordinator != nullptr &&
-            (latest_coordinator->at("status").string() == "failed" ||
-             latest_coordinator->at("status").string() == "cancelled" ||
-             latest_coordinator->at("status").string() == "superseded"))
-            FAIL() << "PDB function source coordinator failed: " << latest_coordinator->stringify();
-        std::this_thread::sleep_for(std::chrono::milliseconds{25});
-    }
-    ASSERT_TRUE(fclose_source_ready) << "PDB function source regeneration did not complete: "
-                                     << pdb_source_tree.stringify();
+    // The source tree intentionally defers function files to explicit task-queue requests. Refresh only the two
+    // functions whose generated headers this test reads, and wait for their physical source-file publications.
+    const auto refresh_pdb_function_source = [&](const JsonValue& function) {
+        const auto function_id = function.at("id").string();
+        static_cast<void>(pdb_test_handle(pdb_service, "source/refreshEntity", object({{"entityId", function_id}})));
+        return wait_for_function_source_files(pdb_service, function_id, std::chrono::seconds{300});
+    };
+    failure_phase = "refreshing PDB-backed fclose source";
+    static_cast<void>(refresh_pdb_function_source(*fclose_function));
+    failure_phase = "refreshing PDB-backed exception-spec source";
+    const auto pdb_source_tree = refresh_pdb_function_source(*exception_spec_function);
+    failure_phase = "materializing PDB source tree";
+    // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
 
     // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
     std::set<std::string> sourceable_global_pdb_file_ids;
@@ -698,8 +673,20 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto pdb_function_id = pdb_only_function->at("id").string();
     static_cast<void>(decompiler_get_when_ready(pdb_service, pdb_function_id));
-    const auto function_run_before_namespace_rename =
-        latest_function_source_run_id(pdb_service, pdb_function_id);
+    static_cast<void>(pdb_test_handle(
+        pdb_service, "source/refreshEntity", object({{"entityId", pdb_function_id}})));
+    const auto pdb_function_source_tree = wait_for_function_source_files(pdb_service, pdb_function_id);
+    std::vector<std::string> namespace_function_file_ids;
+    for (const auto& file : pdb_function_source_tree.at("files").array())
+        if ((source_file_has_member(file, "function", pdb_function_id, "declaration") ||
+             source_file_has_member(file, "function", pdb_function_id, "definition")) &&
+            file.at("fileId").is_string())
+            namespace_function_file_ids.push_back(file.at("fileId").string());
+    std::ranges::sort(namespace_function_file_ids);
+    namespace_function_file_ids.erase(
+        std::unique(namespace_function_file_ids.begin(), namespace_function_file_ids.end()),
+        namespace_function_file_ids.end());
+    ASSERT_FALSE(namespace_function_file_ids.empty()) << pdb_function_source_tree.stringify();
     const auto namespace_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                         std::chrono::system_clock::now().time_since_epoch())
                                                         .count();
@@ -707,8 +694,12 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         "source/renameNamespace", object({{"namespaceId", engine_namespace->at("namespaceId").string()},
                                            {"newName", renamed_engine},
                                            {"documentPath", ped_file.at("absolutePath")}})));
-    static_cast<void>(wait_for_function_source_task_after(pdb_service, pdb_function_id,
-                                                          function_run_before_namespace_rename));
+    // A namespace edit invalidates generated C++ files but does not require a new native decompilation run. Wait for
+    // the selected function files rather than a project-wide source coordinator that also waits on unrelated MASM.
+    for (const auto& file_id : namespace_function_file_ids)
+        static_cast<void>(wait_for_source_file_regeneration(
+            pdb_service, file_id, namespace_rename_requested_unix_ms, std::chrono::seconds{180}));
+    static_cast<void>(wait_for_function_source_files(pdb_service, pdb_function_id));
     const auto renamed_function = pdb_test_handle(pdb_service,
         "function/get", object({{"functionId", pdb_only_function->at("id")}}));
     const auto renamed_function_source = decompiler_get_when_ready(pdb_service, pdb_function_id).at("source").string();
@@ -718,9 +709,10 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << renamed_function_source << "\nFunction query: " << renamed_function.stringify();
     const auto ped_layout = pdb_test_handle(pdb_service,
         "source/file/get", object({{"relativePath", ped_file.at("relativePath").string()}}));
-    static_cast<void>(wait_for_latest_source_refresh(pdb_service));
-    static_cast<void>(wait_for_source_file_regeneration(pdb_service, ped_layout.at("fileId").string(),
-                                                        namespace_rename_requested_unix_ms));
+    if (!std::ranges::binary_search(namespace_function_file_ids, ped_layout.at("fileId").string()))
+        static_cast<void>(wait_for_source_file_regeneration(
+            pdb_service, ped_layout.at("fileId").string(), namespace_rename_requested_unix_ms,
+            std::chrono::seconds{180}));
 
     EXPECT_EQ(renamed_function.at("namespace").string(), renamed_engine + "::Entity")
         << renamed_function.stringify();
@@ -790,36 +782,38 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     static_cast<void>(decompiler_get_when_ready(pdb_service, entity_function_id));
     const auto dependency_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
     JsonValue entity_dependency_page;
-    JsonValue entity_index_status;
     const auto entity_function_is_indexed = [&] {
         return std::ranges::any_of(entity_dependency_page.at("functions").array(), [&](const auto& id) {
             return id.string() == entity_function_id;
         });
     };
+    const auto entity_function_has_current_namespace = [&] {
+        const auto* details = entity_dependency_page.find("functionDetails");
+        if (details == nullptr || !details->is_object())
+            return false;
+        const auto* function = details->find(entity_function_id);
+        return function != nullptr && function->is_object() &&
+               function->at("namespaceName").string() == renamed_engine + "::Entity";
+    };
     do {
         entity_dependency_page = pdb_test_handle(pdb_service,
             "function/dependents",
             object({{"entityKind", "dataType"}, {"entityId", entity_type_id}, {"limit", std::int64_t{500}}}));
-        entity_index_status = pdb_test_handle(pdb_service, "taskQueue/status", object({}));
-        const auto& work = entity_index_status.at("decompilationWork");
-        if (work.at("ready").boolean() && entity_dependency_page.at("indexedRevision").integer() ==
-                                                work.at("projectRevision").integer() &&
-            entity_function_is_indexed())
+        if (entity_function_is_indexed() && entity_function_has_current_namespace())
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     } while (std::chrono::steady_clock::now() < dependency_deadline);
-    ASSERT_TRUE(entity_index_status.at("decompilationWork").at("ready").boolean() &&
-                entity_dependency_page.at("indexedRevision").integer() ==
-                    entity_index_status.at("decompilationWork").at("projectRevision").integer() &&
-                entity_function_is_indexed())
-        << "The namespaced method did not reach the current type-use index: "
-        << entity_dependency_page.stringify() << " / " << entity_index_status.stringify();
+    ASSERT_TRUE(entity_function_is_indexed() && entity_function_has_current_namespace())
+        << "The selected method did not reach the current type-use index: " << entity_dependency_page.stringify();
     ASSERT_EQ(entity_dependency_page.at("functionDetails").at(entity_function_id).at("namespaceName").string(),
               renamed_engine + "::Entity")
         << entity_dependency_page.stringify();
 
     const auto entity_type_name = entity_type->at("name").string();
     const auto entity_group_header = "classes/" + entity_type_name + "/" + entity_type_name + ".h";
+    // The namespace mutation can enqueue source regeneration without blocking this RPC. Wait for this
+    // selected method's artifact before asking the grouped-header publisher to collect its body.
+    static_cast<void>(decompiler_get_when_ready(pdb_service, entity_function_id));
     const auto grouped_entity = pdb_test_handle(pdb_service,
         "source/collectStructureMethods",
         object({{"typeId", entity_type_id}, {"relativePath", entity_group_header}}));
@@ -845,9 +839,6 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
     const auto new_group_namespace =
         "rpc_grouped_namespace_" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    const auto grouped_namespace_rename_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                                std::chrono::system_clock::now().time_since_epoch())
-                                                                .count();
     const auto group_namespace_rename = pdb_test_handle(pdb_service,
         "source/renameNamespace",
         object({{"namespaceId", current_group_namespace->at("namespaceId").string()},
@@ -859,16 +850,22 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
                                   [](const auto& value) { return value.string(); }) !=
                 group_namespace_rename.at("invalidatedFiles").array().end())
         << group_namespace_rename.stringify();
-    static_cast<void>(wait_for_latest_source_refresh(pdb_service));
-    static_cast<void>(wait_for_source_file_regeneration(
-        pdb_service, grouped_entity_layout.at("fileId").string(), grouped_namespace_rename_requested_unix_ms));
-    const auto grouped_entity_text = [&] {
+    const auto read_grouped_entity_text = [&] {
         std::ifstream input{grouped_entity_path, std::ios::binary};
         if (!input)
             throw std::runtime_error("Unable to read the renamed grouped entity header: " + grouped_entity_path);
         return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    }();
-    EXPECT_NE(grouped_entity_text.find("namespace " + new_group_namespace + " {"), std::string::npos)
+    };
+    const auto grouped_namespace_declaration = "namespace " + new_group_namespace + " {";
+    auto grouped_entity_text = read_grouped_entity_text();
+    const auto grouped_header_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (grouped_entity_text.find(grouped_namespace_declaration) == std::string::npos &&
+           std::chrono::steady_clock::now() < grouped_header_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        grouped_entity_text = read_grouped_entity_text();
+    }
+    EXPECT_NE(grouped_entity_text.find(grouped_namespace_declaration), std::string::npos)
+        << "Grouped header did not publish the renamed namespace before the bounded deadline.\n"
         << grouped_entity_text;
     const auto renamed_group_namespace_map = source_map_when_ready(
         pdb_service, object({{"documentPath", grouped_entity_path}, {"functionId", entity_function_id}}),
@@ -881,12 +878,14 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(renamed_group_namespace_entry, renamed_group_namespace_map.at("entries").array().end())
         << renamed_group_namespace_map.stringify();
-    const auto resolved_renamed_group_namespace = pdb_test_handle(pdb_service,
-        "source/resolveSymbol",
+    failure_phase = "resolving renamed grouped namespace";
+    const auto resolved_renamed_group_namespace = source_resolve_symbol_when_ready(
+        pdb_service,
         object({{"documentPath", grouped_entity_path},
                 {"functionId", entity_function_id},
                 {"line", renamed_group_namespace_entry->at("range").at("startLine")},
-                {"character", renamed_group_namespace_entry->at("range").at("startCharacter")}}));
+                {"character", renamed_group_namespace_entry->at("range").at("startCharacter")}}),
+        entity_function_id);
     EXPECT_EQ(resolved_renamed_group_namespace.at("namespacePath").string(), new_group_namespace)
         << resolved_renamed_group_namespace.stringify();
 

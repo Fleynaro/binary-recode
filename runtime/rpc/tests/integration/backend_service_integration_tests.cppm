@@ -293,7 +293,8 @@ protected:
         }
     }
 
-    /// Requests project-wide function decompilation through its durable coordinator before checking generated files.
+    /// Requests or reuses project-wide source generation before checking generated files, even when no native
+    /// artifacts are pending: source-file publication has its own durable work and is not implied by an empty backlog.
     /// @return A refreshed generated-source tree after the queue coordinator and children complete.
     /// @throws std::runtime_error If queue work reports errors or remains active past the bounded test wait.
     [[nodiscard]] static JsonValue wait_for_generated_source_tree() {
@@ -306,7 +307,8 @@ protected:
     /// @return A refreshed generated-source tree whose function artifacts have been materialized.
     /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
     [[nodiscard]] static JsonValue wait_for_generated_source_tree(BackendService& backend,
-                                                                 std::chrono::seconds timeout = std::chrono::seconds{60}) {
+                                                                 std::chrono::seconds timeout = std::chrono::seconds{60},
+                                                                 bool ensure_current_files = true) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         auto before = backend.handle("taskQueue/status", object({}));
         while (!before.at("decompilationWork").at("ready").boolean() &&
@@ -316,7 +318,7 @@ protected:
         }
         if (!before.at("decompilationWork").at("ready").boolean())
             throw std::runtime_error("Function indexing did not finish before the generated-source wait expired");
-        if (before.at("decompilationWork").at("pendingFunctions").integer() > 0) {
+        if (before.at("decompilationWork").at("pendingFunctions").integer() > 0 || ensure_current_files) {
             const auto started = backend.handle("taskQueue/startDecompileAll", object({}));
             const auto task_id = started.at("taskId").integer();
             JsonValue status;
@@ -542,7 +544,8 @@ protected:
 
             }
             // Source-tree publication can admit a new coordinator after the entity refresh initially completes.
-            // Observe every currently active coordinator rather than pinning the wait to the older task ID.
+            // Keep coordinator state for diagnostics and for a selected file that has not been admitted yet; an
+            // unrelated project's active coordinator must not hold this function's bounded wait open.
             last_coordinator_page = backend.handle(
                 "taskQueue/list", object({{"taskKind", "source_refresh"}, {"status", "all"},
                                           {"limit", std::int64_t{100}}}));
@@ -568,11 +571,6 @@ protected:
             if (matching_coordinator != nullptr) {
                 last_matching_coordinator = *matching_coordinator;
             }
-            if (active_coordinator != nullptr) {
-                last_matching_coordinator = *active_coordinator;
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
-                continue;
-            }
             if (retry_wait_coordinator != nullptr)
                 last_matching_coordinator = *retry_wait_coordinator;
             if (matching_coordinator != nullptr) {
@@ -583,22 +581,11 @@ protected:
                                              matching_coordinator->stringify());
             }
             last_tree = backend.handle("source/tree", object({}));
-            const auto generation_status = backend.handle("source/tree/status", object({}));
-            const auto generation_state = generation_status.at("state").string();
-            if (generation_state == "queued" || generation_state == "running") {
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
-                continue;
-            }
-            if (generation_state == "partial" && retry_wait_coordinator != nullptr) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
-                continue;
-            }
-            if (generation_state == "partial")
-                throw std::runtime_error("Generated source publication failed: " + generation_status.stringify());
             const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
                 return file.at("kind").string() == "implementation" && source_file_has_member(file, "function", function_id, "definition");
             });
-            if (source_file == last_tree.at("files").array().end() && retry_wait_coordinator != nullptr) {
+            if (source_file == last_tree.at("files").array().end() &&
+                (active_coordinator != nullptr || retry_wait_coordinator != nullptr)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds{25});
                 continue;
             }
@@ -647,10 +634,7 @@ protected:
                                                              });
                 if (file_task == last_file_task_page.at("tasks").array().end()) {
                     if (!file->at("materialized").boolean()) {
-                        const auto queue_status = backend.handle("taskQueue/status", object({}));
-                        const auto& counts = queue_status.at("counts");
-                        if (counts.at("pending").integer() != 0 || counts.at("running").integer() != 0 ||
-                            counts.at("retryWait").integer() != 0) {
+                        if (active_coordinator != nullptr || retry_wait_coordinator != nullptr) {
                             regeneration_tasks_complete = false;
                             continue;
                         }
@@ -687,8 +671,15 @@ protected:
                 std::this_thread::sleep_for(std::chrono::milliseconds{25});
                 continue;
             }
-            if (source_file->at("materialized").boolean() &&
-                (header_file == last_tree.at("files").array().end() || header_file->at("materialized").boolean()) &&
+            const auto has_durable_file = [](const JsonValue& file) {
+                if (!file.at("materialized").boolean())
+                    return false;
+                std::error_code error;
+                return std::filesystem::is_regular_file(
+                    std::filesystem::path{file.at("absolutePath").string()}, error);
+            };
+            if (has_durable_file(*source_file) &&
+                (header_file == last_tree.at("files").array().end() || has_durable_file(*header_file)) &&
                 regeneration_tasks_complete)
                 return last_tree;
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
@@ -712,10 +703,15 @@ protected:
                 const std::filesystem::path path{file->at("absolutePath").string()};
                 std::error_code error;
                 const bool exists = std::filesystem::is_regular_file(path, error);
-                return object({{"relativePath", file->at("relativePath")},
+                std::error_code parent_error;
+                const bool parent_exists = std::filesystem::is_directory(path.parent_path(), parent_error);
+                return object({{"absolutePath", file->at("absolutePath")},
+                               {"relativePath", file->at("relativePath")},
                                {"materialized", file->at("materialized")},
                                {"isRegularFile", exists},
-                               {"statusError", error ? error.message() : std::string{}}});
+                               {"parentIsDirectory", parent_exists},
+                               {"statusError", error ? error.message() : std::string{}},
+                               {"parentStatusError", parent_error ? parent_error.message() : std::string{}}});
             };
             file_status = object({{"source", file_details(source_file, last_tree.at("files").array())},
                                   {"header", file_details(header_file, last_tree.at("files").array())}});

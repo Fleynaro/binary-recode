@@ -32,6 +32,8 @@ struct SourceMappingContext final {
     bool functions_match_document{};
     /// Optional editor cursor; when supplied, type mapping returns only the selected typed entry.
     std::optional<std::pair<std::uint32_t, std::uint32_t>> cursor_position;
+    /// Optional zero-based lines whose semantic/debugger instruction mappings are requested.
+    std::span<const std::uint32_t> instruction_mapping_lines;
     /// Source spelling resolver shared with generated-file rendering, including collision suffixes.
     std::function<std::string(const core::DataTypeDescriptor&)> source_type_name;
     /// Converts stored namespace paths to their effective names for this pinned project revision.
@@ -40,8 +42,8 @@ struct SourceMappingContext final {
     std::function<std::string(std::string_view)> source_namespace_name;
     /// Resolves a current namespace path to its stable ID for namespace declaration mappings.
     std::function<std::optional<core::NamespaceId>(std::string_view)> namespace_id_by_current_path;
-    /// Callback that resolves a data-type identity to its descriptor.
-    std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
+    /// Bounded descriptors loaded by the indexed type-closure provider for the selected physical file.
+    std::span<const core::DataTypeDescriptor* const> type_dependency_closure;
     /// Callback that renders the selected type descriptors as a generated file.
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_declarations;
     /// Callback that returns generated-source entries for one global shard.
@@ -77,7 +79,7 @@ public:
             for (const auto& file : context.generated_source_files) {
                 if (normalized_path.find(file.relative_path) == std::string::npos)
                     continue;
-                if (!context.find_type || !context.render_type_declarations)
+                if (!context.render_type_declarations)
                     throw std::logic_error("Source-map type callbacks are not configured");
                 std::vector<std::string> owned_type_ids;
                 for (const auto& member : file.members)
@@ -87,46 +89,10 @@ public:
                 if (owned_type_ids.empty())
                     continue;
                 std::vector<core::DataTypeDescriptor> bound_types;
-                constexpr std::size_t maximum_source_map_type_closure = 50'000U;
-                std::vector<std::string> pending_type_ids;
-                pending_type_ids.reserve(owned_type_ids.size());
-                std::unordered_set<std::string> owner_type_ids;
-                std::unordered_set<std::string> discovered_type_ids;
-                owner_type_ids.reserve(owned_type_ids.size());
-                discovered_type_ids.reserve(owned_type_ids.size() * 2U);
-                const auto enqueue_type = [&](std::string_view type_id) {
-                    if (type_id.empty() || !discovered_type_ids.emplace(type_id).second)
-                        return;
-                    if (pending_type_ids.size() >= maximum_source_map_type_closure)
-                        throw std::logic_error("Source-map type dependency closure exceeds the 50,000-type limit");
-                    pending_type_ids.emplace_back(type_id);
-                };
-                for (const auto& type_id : owned_type_ids) {
-                    owner_type_ids.emplace(type_id);
-                    enqueue_type(type_id);
-                }
-                // Include only declarations owned by this file plus referenced type descriptors and pointer/array/
-                // typedef wrappers needed to locate the exact displayed type token. Never scan the project catalog.
-                for (std::size_t index{}; index < pending_type_ids.size(); ++index) {
-                    const auto& type_id = pending_type_ids[index];
-                    const auto type = context.find_type(type_id);
-                    if (!type)
-                        continue;
-                    if (owner_type_ids.contains(type_id)) {
-                        for (const auto& field : type->fields)
-                            enqueue_type(field.type_id);
-                        if (type->function_signature) {
-                            enqueue_type(type->function_signature->return_type);
-                            for (const auto& parameter : type->function_signature->parameters)
-                                enqueue_type(parameter.type_id);
-                        }
-                    }
-                    if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
-                        enqueue_type(type->element_type);
-                    else if (type->kind == core::DataTypeKind::typedef_type)
-                        enqueue_type(type->element_type);
-                    bound_types.push_back(*type);
-                }
+                bound_types.reserve(context.type_dependency_closure.size());
+                for (const auto* descriptor : context.type_dependency_closure)
+                    if (descriptor != nullptr)
+                        bound_types.push_back(*descriptor);
                 const auto source = context.render_type_declarations(bound_types, file.relative_path);
                 if (context.materialization_service == nullptr)
                     throw std::logic_error("Source-materialization contract is not configured");
@@ -273,16 +239,60 @@ public:
             if (!context.function_entries)
                 throw std::logic_error("Source-map function callback is not configured");
             auto function_map = context.function_entries(function, path, include_high_pcode_source_nodes);
-            const auto append_array = [](JsonValue::Array& destination, const JsonValue* source) {
+            const auto append_array = [&](JsonValue::Array& destination, const JsonValue* source,
+                                          bool filter_by_mapping_line) {
                 if (source == nullptr || !source->is_array())
                     return;
-                destination.insert(destination.end(), source->array().begin(), source->array().end());
+                if (!filter_by_mapping_line || context.instruction_mapping_lines.empty()) {
+                    destination.insert(destination.end(), source->array().begin(), source->array().end());
+                    return;
+                }
+                if (context.materialization_service == nullptr)
+                    throw std::logic_error("Source-materialization contract is not configured");
+                std::vector<core::SourceMaterializationRangeCandidate> candidates;
+                candidates.reserve(source->array().size());
+                for (const auto& candidate : source->array()) {
+                    core::SourceMaterializationRangeCandidate mapped;
+                    mapped.range = {1U, 0U, 0U, 0U};
+                    const auto* range = candidate.find("range");
+                    if (range != nullptr && range->is_object()) {
+                        const auto* start = range->find("startLine");
+                        const auto* start_character = range->find("startCharacter");
+                        const auto* end = range->find("endLine");
+                        const auto* end_character = range->find("endCharacter");
+                        if (start != nullptr && start->is_integer() && start->integer() >= 0 &&
+                            start_character != nullptr && start_character->is_integer() &&
+                            start_character->integer() >= 0 && end != nullptr && end->is_integer() &&
+                            end->integer() >= 0 && end_character != nullptr && end_character->is_integer() &&
+                            end_character->integer() >= 0 &&
+                            static_cast<std::uint64_t>(start->integer()) <= std::numeric_limits<std::uint32_t>::max() &&
+                            static_cast<std::uint64_t>(start_character->integer()) <=
+                                std::numeric_limits<std::uint32_t>::max() &&
+                            static_cast<std::uint64_t>(end->integer()) <= std::numeric_limits<std::uint32_t>::max() &&
+                            static_cast<std::uint64_t>(end_character->integer()) <=
+                                std::numeric_limits<std::uint32_t>::max())
+                            mapped.range = {static_cast<std::uint32_t>(start->integer()),
+                                            static_cast<std::uint32_t>(start_character->integer()),
+                                            static_cast<std::uint32_t>(end->integer()),
+                                            static_cast<std::uint32_t>(end_character->integer())};
+                    }
+                    candidates.push_back(mapped);
+                }
+                const auto selected = context.materialization_service->select_source_map_lines(
+                    candidates, context.instruction_mapping_lines,
+                    core::contracts::maximum_source_materialization_owner_map_entries);
+                if (!selected)
+                    throw std::logic_error("Source-map line selection failed: " + selected.error().message);
+                if (selected->truncated)
+                    throw std::logic_error("Source-map line selection exceeded its 250000-record budget");
+                for (const auto index : selected->candidate_indexes)
+                    destination.push_back(source->array()[index]);
             };
-            append_array(entries, function_map.find("entries"));
-            append_array(mappings, function_map.find("instructionMappings"));
-            append_array(coverage_mappings, function_map.find("instructionCoverageMappings"));
+            append_array(entries, function_map.find("entries"), false);
+            append_array(mappings, function_map.find("instructionMappings"), true);
+            append_array(coverage_mappings, function_map.find("instructionCoverageMappings"), true);
             if (include_high_pcode_source_nodes && std::filesystem::path(path).extension() == ".cpp")
-                append_array(high_pcode_source_nodes, function_map.find("highPcodeSourceNodes"));
+                append_array(high_pcode_source_nodes, function_map.find("highPcodeSourceNodes"), true);
         }
         JsonValue::Object response{{"documentPath", path},
                                    {"sourceVersion", static_cast<std::int64_t>(context.source_version)},

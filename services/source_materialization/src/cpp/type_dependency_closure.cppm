@@ -21,6 +21,14 @@ struct TypeDependencyClosureStats final {
     std::size_t fallback_lookup_count{};
 };
 
+/// Bounded traversal policy for a materialization's selected type dependency closure.
+struct TypeDependencyClosureOptions final {
+    std::size_t maximum_type_count{50'000U};
+    bool expand_all_aggregate_fields{};
+    std::stop_token stop_token;
+    core::DiagnosticCode limit_error_code{core::DiagnosticCode::invalid_argument};
+};
+
 /// Resolves the declaration dependencies needed by one generated source file.
 class TypeDependencyClosure final {
 public:
@@ -38,40 +46,45 @@ public:
     resolve(const std::unordered_set<std::string>& owner_type_ids, std::vector<std::string> pending_type_ids,
             std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>& cache,
             const BatchLookup& batch_lookup, const SingleLookup& single_lookup,
-            const std::unordered_set<std::string>& expand_aggregate_field_type_ids = {}) {
-        constexpr std::size_t maximum_type_dependency_closure{50'000U};
+            const std::unordered_set<std::string>& expand_aggregate_field_type_ids = {},
+            const TypeDependencyClosureOptions& options = {}) {
         constexpr std::size_t batch_size{core::contracts::maximum_project_model_type_descriptor_lookup_count};
-        if (!batch_lookup)
+        if (!batch_lookup || options.maximum_type_count == 0U)
             return invalid("Selected source type dependency closure has invalid inputs or exceeds the 50,000-type limit.");
+        const auto limit_exceeded = [&]() -> core::Result<TypeDependencyClosureStats> {
+            return std::unexpected(core::Error::make(
+                options.limit_error_code,
+                "Selected source type dependency closure exceeds its configured type-count limit."));
+        };
 
         TypeDependencyClosureStats stats;
         if (pending_type_ids.empty())
             return stats;
 
         std::unordered_set<std::string> scheduled_type_ids;
-        scheduled_type_ids.reserve(std::min(maximum_type_dependency_closure,
+        scheduled_type_ids.reserve(std::min(options.maximum_type_count,
                                             pending_type_ids.size() + owner_type_ids.size() + 32U));
         for (const auto& type_id : pending_type_ids)
             if (!type_id.empty() && scheduled_type_ids.emplace(type_id).second &&
-                scheduled_type_ids.size() > maximum_type_dependency_closure)
-                return invalid("Selected source type dependency closure exceeds the 50,000-type limit.");
+                scheduled_type_ids.size() > options.maximum_type_count)
+                return limit_exceeded();
 
         const auto enqueue_type = [&](std::string_view type_id) -> bool {
             if (type_id.empty() || !scheduled_type_ids.emplace(type_id).second)
                 return true;
-            if (scheduled_type_ids.size() > maximum_type_dependency_closure)
+            if (scheduled_type_ids.size() > options.maximum_type_count)
                 return false;
             pending_type_ids.emplace_back(type_id);
             return true;
         };
-        cache.reserve(cache.size() + std::min(maximum_type_dependency_closure, pending_type_ids.size()) + 32U);
+        cache.reserve(cache.size() + std::min(options.maximum_type_count, pending_type_ids.size()) + 32U);
 
         const auto enqueue_declarations = [&](std::string_view type_id,
                                               const core::DataTypeDescriptor& descriptor) -> bool {
             // A referenced union's member types are needed for layout-aware source repairs (for example, selecting
             // the unique scalar member when native C text casts an integer into a recovered union). Structure
             // bodies remain owner-only to avoid recursively loading unrelated aggregate layouts.
-            if (owner_type_ids.contains(std::string{type_id}) ||
+            if (options.expand_all_aggregate_fields || owner_type_ids.contains(std::string{type_id}) ||
                 expand_aggregate_field_type_ids.contains(std::string{type_id}) ||
                 descriptor.kind == core::DataTypeKind::union_type) {
                 if (!enqueue_type(descriptor.element_type))
@@ -96,6 +109,9 @@ public:
         };
 
         while (!pending_type_ids.empty()) {
+            if (options.stop_token.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Selected source type dependency closure was cancelled"));
             std::vector<std::string> batch;
             batch.reserve(batch_size);
             while (!pending_type_ids.empty() && batch.size() < batch_size) {
@@ -103,7 +119,7 @@ public:
                 pending_type_ids.pop_back();
                 if (const auto cached = cache.find(type_id); cached != cache.end()) {
                     if (cached->second && !enqueue_declarations(type_id, *cached->second))
-                        return invalid("Selected source type dependency closure exceeds the 50,000-type limit.");
+                        return limit_exceeded();
                     continue;
                 }
                 batch.push_back(std::move(type_id));
@@ -151,7 +167,7 @@ public:
                     cache.try_emplace(type_id, std::optional<core::DataTypeDescriptor>{std::move(selected->second)});
                 static_cast<void>(inserted);
                 if (cached->second && !enqueue_declarations(type_id, *cached->second))
-                    return invalid("Selected source type dependency closure exceeds the 50,000-type limit.");
+                    return limit_exceeded();
             }
         }
         return stats;
