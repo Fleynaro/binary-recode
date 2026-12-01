@@ -751,17 +751,16 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                                       static_cast<std::int64_t>(missing_function_linkages.size()));
     if (!missing_function_linkages.empty()) {
         // Link names must come from the generation that emits each C++ definition. A referenced function without a
-        // current row has not finished C++ source materialization yet. Publish those selected C++ files through the
-        // shared coordinator, but leave MASM to this waiting companion: making the dependency refresh wait on its own
-        // descendants' MASM companions creates a retry cycle before their linker identities can be published.
+        // current row has not finished C++ source materialization yet. First publish the bounded referenced-function
+        // source closure, then let that coordinator generate its MASM companions after all of those C++ linkage rows
+        // are current. This avoids retry cycles while still producing companions for every called function.
         if (schedule_missing_dependencies) {
             const auto queued = context_.project_state.facade->enqueue_decompilation_refresh(
-                {}, missing_function_linkages, false, 0, {}, true, 0U, {}, {}, false);
+                {}, missing_function_linkages, false, 0, {}, true, 0U, {}, {}, true, false);
             if (!queued) {
                 const core::Error diagnostic = core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
-                    "MASM companion is waiting for referenced function linker metadata",
-                    queued.error().message);
+                    "MASM companion is waiting for referenced function linker metadata", queued.error().message);
                 referenced_linkage_span.fail(diagnostic, "referenced_source_refresh_enqueue");
                 throw RpcError{-32001, diagnostic.message + ": " + diagnostic.remediation};
             }

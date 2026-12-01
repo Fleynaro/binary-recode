@@ -489,6 +489,119 @@ TEST_F(BackendServiceIntegrationTest, MasmCallUsesPublishedConstructorDefinition
     EXPECT_NE(caller.find("CALL " + identity + '\n'), std::string::npos) << caller;
 }
 
+/// Verifies a caller-only source refresh publishes MASM for its newly materialized callees after their C++ linkage
+/// metadata is ready. This protects the deferred dependency-refresh path from leaving called functions without ASM.
+TEST_F(BackendServiceIntegrationTest, MasmCallRefreshesCalledFunctionCompanions) {
+    const auto isolated_root = project_root_ / "masm-called-function-companions";
+    ScopedRpcProjectDirectory isolated_project{isolated_root};
+    BackendService isolated_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
+    const auto created = isolated_service.handle(
+        "project/create", object({{"project", object({{"id", "rpc-masm-called-function-companions"},
+                                                      {"name", "MASM called-function companions"},
+                                                      {"rootPath", isolated_root.string()},
+                                                      {"binaryPath", fixture_path_.string()},
+                                                      {"architecture", "x86-64"},
+                                                      {"compiler", "windows-msvc"},
+                                                      {"fixtureProfile", "test-analyzers-integration"},
+                                                      {"analysisComplete", false}})}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+
+    const auto catalog = isolated_service.handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array())
+        if (analyzer.at("id").string() != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer.at("id").string());
+    static_cast<void>(
+        start_analysis_when_idle(isolated_service, object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}})));
+
+    const std::array<std::string_view, 2> names{"mutual_beta", "mutual_alpha"};
+    std::string function_rvas;
+    for (const auto name : names) {
+        if (!function_rvas.empty())
+            function_rvas.push_back(';');
+        function_rvas += std::format("0x{:X}", fixture_symbols().function_rva(name));
+    }
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    static_cast<void>(start_analysis_when_idle(
+        isolated_service,
+        object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
+                {"settings", object({{"pdb-universal",
+                                      object({{"pdbPath", pdb_path.string()}, {"functionRvas", function_rvas}})}})}})));
+
+    const auto caller_entry = fixture_function_entry("mutual_beta");
+    const auto callee_entry = fixture_function_entry("mutual_alpha");
+    const auto workspace = isolated_service.handle("workspace/load", object({}));
+    const auto function_id_for_entry = [&](std::string_view entry) {
+        const auto function = std::ranges::find_if(workspace.at("functions").array(), [&](const auto& candidate) {
+            return candidate.at("entry").string() == entry;
+        });
+        if (function == workspace.at("functions").array().end())
+            throw std::runtime_error("Isolated MASM fixture is missing function entry " + std::string{entry});
+        return function->at("id").string();
+    };
+    const auto caller_id = function_id_for_entry(caller_entry);
+    const auto callee_id = function_id_for_entry(callee_entry);
+
+    // Deliberately refresh only the caller. Its MASM task must discover and materialize the callee on demand.
+    static_cast<void>(isolated_service.handle("source/refreshEntity", object({{"entityId", caller_id}})));
+    static_cast<void>(wait_for_function_source_files(isolated_service, caller_id));
+
+    const auto read_companion = [&](const std::string& function_id) {
+        const auto tree = wait_for_function_source_files(isolated_service, function_id);
+        const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "implementation" &&
+                   source_file_has_member(file, "function", function_id, "definition");
+        });
+        if (source_file == tree.at("files").array().end())
+            throw std::runtime_error("Generated source inventory has no implementation for function " + function_id);
+        const auto layout = isolated_service.handle(
+            "source/file/get", object({{"relativePath", source_file->at("relativePath").string()}}));
+        auto companion_path = isolated_root / "recode" / source_file->at("relativePath").string();
+        companion_path.replace_extension(".asm");
+        const auto file_id = layout.at("fileId").string();
+        const auto task_name = "Regenerate MASM companion: " + file_id;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        std::string last_task;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto tasks =
+                isolated_service.handle("taskQueue/list", object({{"queue", "masm_generation"},
+                                                                  {"taskKind", "regenerate_masm_companion"},
+                                                                  {"status", "all"},
+                                                                  {"query", file_id},
+                                                                  {"limit", std::int64_t{20}}}));
+            const auto task = std::ranges::find_if(tasks.at("tasks").array(), [&](const auto& candidate) {
+                return candidate.at("taskName").string() == task_name;
+            });
+            if (task != tasks.at("tasks").array().end()) {
+                last_task = task->stringify();
+                const auto status = task->at("status").string();
+                if (status == "failed" || status == "cancelled" || status == "superseded")
+                    throw std::runtime_error("MASM companion ended as " + status + ": " + last_task);
+                if (status == "completed") {
+                    std::ifstream input{companion_path, std::ios::binary};
+                    if (!input)
+                        throw std::runtime_error("MASM companion task completed without publishing " +
+                                                 companion_path.string() + ": " + last_task);
+                    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for MASM companion " + companion_path.string() +
+                                 (last_task.empty() ? std::string{} : "; task=" + last_task));
+    };
+
+    const auto callee_assembly = read_companion(callee_id);
+    const auto caller_assembly = read_companion(caller_id);
+    const auto public_position = callee_assembly.find("PUBLIC ");
+    ASSERT_NE(public_position, std::string::npos) << callee_assembly;
+    const auto symbol_start = public_position + std::string_view{"PUBLIC "}.size();
+    const auto identity = callee_assembly.substr(symbol_start, callee_assembly.find('\n', symbol_start) - symbol_start);
+    EXPECT_NE(caller_assembly.find("EXTERN " + identity + ":PROC\n"), std::string::npos) << caller_assembly;
+    EXPECT_NE(caller_assembly.find("CALL " + identity + '\n'), std::string::npos) << caller_assembly;
+}
+
 /// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
     const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";

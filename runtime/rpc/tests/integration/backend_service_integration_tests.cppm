@@ -154,10 +154,10 @@ protected:
         // These regressions need symbols and declarations present only in the expanded analyzer integration image.
         const bool needs_expanded_fixture =
             test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
-            test_name.starts_with("GeneratedLocalArray") ||
-            test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
-            test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
-            test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup") ||
+            test_name.starts_with("GeneratedLocalArray") || test_name.starts_with("FunctionReportGeneration") ||
+            test_name.starts_with("GeneratedSourceMaps") || test_name.starts_with("SourceBreakpointMapping") ||
+            test_name.starts_with("PdbUniversal") || test_name.starts_with("ListingMaterializesDenseInstructions") ||
+            test_name.starts_with("DependentLookup") ||
             test_name == "NamespaceRenamePersistsAcrossNestedAndAncestorSourceRefreshes" ||
             test_name == "GeneratedCallInstructionMapsToCallExpression" ||
             test_name == "SparseModeInstructionMappingsUseExactOperationStatementOwners" ||
@@ -169,7 +169,8 @@ protected:
             test_name == "NonresidentFunctionPrototypeMutationUsesBoundedSnapshot" ||
             test_name == "GenericSourceFileSharesTypeFunctionAndGlobalMembers" ||
             test_name == "RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter" ||
-            test_name == "GeneratedFunctionHeadersImportUsedPrimitiveAliases";
+            test_name == "GeneratedFunctionHeadersImportUsedPrimitiveAliases" ||
+            test_name == "MasmCallRefreshesCalledFunctionCompanions";
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;

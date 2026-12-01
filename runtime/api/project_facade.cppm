@@ -678,19 +678,19 @@ public:
     /// @param source_overlay_revision Process-local source generation used to fence stale generated-source work.
     /// @param regenerate_masm_companions Whether this refresh should also settle MASM companions for its source files.
     /// @return Success once the bounded task pages are durable, or a project/index/queue diagnostic.
-    [[nodiscard]] core::Result<void> enqueue_decompilation_refresh(
-        const std::vector<decompilation_index::DependencyKey>& refresh_keys,
-        const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
-        std::int32_t priority = 0,
-        const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
-        bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
-        const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
-        const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
-        bool regenerate_masm_companions = true) const {
-        return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
-                                                  priority, on_functions_queued,
-                                                  restart_existing_tasks, source_overlay_revision, include_file_seeds,
-                                                  source_file_regeneration_seeds, regenerate_masm_companions);
+    [[nodiscard]] core::Result<void>
+    enqueue_decompilation_refresh(const std::vector<decompilation_index::DependencyKey>& refresh_keys,
+                                  const std::vector<std::string>& direct_refresh_functions,
+                                  bool force_native_decompilation, std::int32_t priority = 0,
+                                  const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
+                                  bool restart_existing_tasks = false, std::uint64_t source_overlay_revision = 0U,
+                                  const std::vector<core::SourceFileIdentity>& include_file_seeds = {},
+                                  const std::vector<core::SourceFileIdentity>& source_file_regeneration_seeds = {},
+                                  bool regenerate_masm_companions = true, bool parallel_masm_companions = true) const {
+        return session_->enqueue_mutation_refresh(
+            refresh_keys, direct_refresh_functions, force_native_decompilation, priority, on_functions_queued,
+            restart_existing_tasks, source_overlay_revision, include_file_seeds, source_file_regeneration_seeds,
+            regenerate_masm_companions, parallel_masm_companions);
     }
 
     /// Translates a materialization service refresh plan into bounded durable runtime queue work.
