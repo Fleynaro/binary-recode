@@ -3003,9 +3003,9 @@ private:
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
         project_state_.facade = std::move(*opened);
         {
-            // `source_revision` is a process-local overlay, but source-file project revisions are durable. Restore its
-            // smallest safe offset with one indexed watermark read so a reopened project cannot publish below a newer
-            // source snapshot left by the prior backend process.
+            // `source_revision` is a process-local overlay, while source-file project revisions and per-file
+            // generations are durable. Restore its smallest safe offset from both indexed watermarks so a reopened
+            // project cannot publish below a newer source snapshot left by the prior backend process.
             telemetry::Span revision_span{"source.project_revision.restore", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "source"};
             const auto project_query = project_state_.facade->query();
@@ -3017,14 +3017,23 @@ private:
                 throw RpcError{-32001, "Unable to read the generated-source revision watermark: " +
                                            latest_file_revision.error().message};
             }
+            const auto latest_file_generation = project_state_.facade->latest_source_file_generation();
+            if (!latest_file_generation) {
+                revision_span.fail(latest_file_generation.error(), "source_file_generation_watermark");
+                throw RpcError{-32001, "Unable to read the generated-source generation watermark: " +
+                                           latest_file_generation.error().message};
+            }
             const auto canonical_revision = project_query->current_revision().value;
-            source_state_.source_revision = *latest_file_revision > canonical_revision
-                                                ? *latest_file_revision - canonical_revision
+            const auto durable_source_watermark = std::max(*latest_file_revision, *latest_file_generation);
+            source_state_.source_revision = durable_source_watermark > canonical_revision
+                                                ? durable_source_watermark - canonical_revision
                                                 : 0U;
             revision_span.attribute("recode.source.project_revision.canonical",
                                     static_cast<std::int64_t>(canonical_revision));
             revision_span.attribute("recode.source.project_revision.latest_file",
                                     static_cast<std::int64_t>(*latest_file_revision));
+            revision_span.attribute("recode.source.project_revision.latest_generation",
+                                    static_cast<std::int64_t>(*latest_file_generation));
             revision_span.attribute("recode.source.project_revision.restored_overlay",
                                     static_cast<std::int64_t>(source_state_.source_revision));
             revision_span.result("restored");

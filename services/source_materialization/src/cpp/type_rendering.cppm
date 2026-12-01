@@ -28,6 +28,21 @@ public:
     using SourceNamespaceNameRenderer = std::function<std::string(std::string_view)>;
     using SourceTypeNameRenderer = std::function<std::string(const core::DataTypeDescriptor&)>;
 
+    /// Reports whether a GZF pointer's unknown pointee is emitted as `void_t*` for the target ABI.
+    /// C++ declaration rendering and ABI name encoding share this rule so a missing imported pointee
+    /// contract cannot turn into a different linker type than the declaration that was actually emitted.
+    [[nodiscard]] static bool emits_opaque_ghidra_pointer_as_void(
+        const core::DataTypeDescriptor& pointer, const core::DataTypeDescriptor* pointee,
+        std::uint32_t target_pointer_size) noexcept {
+        if (pointer.kind != core::DataTypeKind::pointer || !pointer.source_archive ||
+            *pointer.source_archive != "ghidra.gzf" ||
+            (pointer.size != 0U && target_pointer_size != 0U && pointer.size != target_pointer_size))
+            return false;
+        return (!pointee && !is_ghidra_null_type_identity(pointer.element_type)) ||
+               (pointee && pointee->kind == core::DataTypeKind::unknown &&
+                !has_intrinsic_source_spelling(*pointee));
+    }
+
     /// Returns the source spelling selected for one stable type identity.
     /// @param type Canonical descriptor whose source name is emitted.
     /// @param render_type_name Optional project-wide collision resolver.
@@ -970,9 +985,8 @@ public:
                     *target->source_archive == "ghidra.gzf")
                     // A GZF function definition is a function type; only its explicit pointer wrapper adds `*`.
                     result = qualified_name(*target, render_namespace, render_type_name) + "*";
-                else if ((!target && !is_ghidra_null_type_identity(type->element_type)) ||
-                         (target && target->kind == core::DataTypeKind::unknown &&
-                          !has_intrinsic_source_spelling(*target)))
+                else if (emits_opaque_ghidra_pointer_as_void(
+                             *type, target ? std::addressof(*target) : nullptr, target_pointer_size))
                     // A pointer to an absent or opaque GZF element has no recoverable pointee contract. Keep the
                     // pointer usable without inventing an object type; named typedefs such as wchar16 are retained.
                     result = "void_t*";
@@ -1080,10 +1094,8 @@ public:
                     return result;
                 }
                 const auto target = resolver(type->element_type);
-                if (type->source_archive && *type->source_archive == "ghidra.gzf" &&
-                    ((!target && !is_ghidra_null_type_identity(type->element_type)) ||
-                     (target && target->kind == core::DataTypeKind::unknown &&
-                      !has_intrinsic_source_spelling(*target)))) {
+                if (emits_opaque_ghidra_pointer_as_void(
+                        *type, target ? std::addressof(*target) : nullptr, target_pointer_size)) {
                     // A pointer to an absent or opaque GZF element has no recoverable pointee contract. Keep the
                     // pointer usable without inventing an object type; named typedefs such as wchar16 are retained.
                     result = append_declarator("void_t*", current_declarator);

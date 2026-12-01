@@ -3358,6 +3358,24 @@ public:
         return dependency_index_detail::parse_u64(rows->front().front(), "source-file project revision");
     }
 
+    /// Returns the highest per-file generation already published by this project through an indexed maximum read.
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_generation() const {
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT generation FROM source_file_state WHERE project_id=? "
+            "ORDER BY generation DESC LIMIT 1;",
+            std::array<std::string, 1>{project_id_});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return 0U;
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Source-file generation watermark returned a malformed row"));
+        return dependency_index_detail::parse_u64(rows->front().front(), "source-file generation");
+    }
+
     /// Reads trigger-maintained source publication health through the project primary key.
     [[nodiscard]] core::Result<SourceFileIndexSummary> source_file_index_summary() const {
         std::scoped_lock lock{mutex_};
@@ -5027,6 +5045,7 @@ private:
                 "source_id);"
                 "CREATE INDEX IF NOT EXISTS source_file_state_project_revision ON source_file_state(project_id,"
                 "project_revision DESC);"
+                "CREATE INDEX IF NOT EXISTS source_file_state_generation ON source_file_state(project_id,generation DESC);"
                 "CREATE TABLE IF NOT EXISTS source_file_dependencies(project_id TEXT NOT NULL,source_id TEXT NOT NULL,"
                 "edge_kind TEXT NOT NULL CHECK(edge_kind IN ('entity','included_file')),"
                 "entity_kind TEXT NOT NULL,entity_id TEXT NOT NULL,facet TEXT NOT NULL,"

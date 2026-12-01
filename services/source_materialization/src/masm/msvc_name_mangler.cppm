@@ -5,6 +5,7 @@ import std;
 import recode.core.data_type;
 import recode.core.diagnostics;
 import recode.core.function_signature;
+import recode.services.source_materialization.type_rendering;
 
 export namespace recode::source_materialization::masm {
 
@@ -252,6 +253,51 @@ private:
         return found == types.end() ? nullptr : std::addressof(*found);
     }
 
+    /// Resolves an exact source spelling to one unambiguous canonical descriptor in the bounded type closure.
+    [[nodiscard]] static const core::DataTypeDescriptor* find_source_type(
+        std::string_view spelling, std::span<const core::DataTypeDescriptor> types) {
+        spelling = trim(spelling);
+        if (spelling.starts_with("::"))
+            spelling.remove_prefix(2U);
+        if (spelling.empty())
+            return nullptr;
+        const bool qualified = spelling.find("::") != std::string_view::npos;
+        const auto select_unique = [&types](const auto& matches)
+            -> std::pair<const core::DataTypeDescriptor*, bool> {
+            const core::DataTypeDescriptor* match{};
+            for (const auto& type : types) {
+                if (!matches(type))
+                    continue;
+                if (match != nullptr && match->id != type.id)
+                    return {nullptr, true};
+                match = std::addressof(type);
+            }
+            return {match, false};
+        };
+
+        // Prefer the project's exact namespace/name identity over source-name metadata. A pointer and its typedef
+        // can both retain the same recovered source spelling; treating those as equally authoritative makes the
+        // alias ambiguous and falls back to encoding `DWORD` as a user-defined aggregate.
+        if (qualified) {
+            const auto [match, ambiguous] = select_unique(
+                [spelling](const auto& type) { return qualified_type_name(type) == spelling; });
+            if (match != nullptr || ambiguous)
+                return match;
+        } else {
+            const auto [match, ambiguous] = select_unique(
+                [spelling](const auto& type) { return type.name == spelling; });
+            if (match != nullptr || ambiguous)
+                return match;
+        }
+
+        const auto [match, ambiguous] = select_unique([spelling](const auto& type) {
+            const auto source_name = trim(type.source_name);
+            return source_name == spelling ||
+                   (source_name.starts_with("::") && source_name.substr(2U) == spelling);
+        });
+        return ambiguous ? nullptr : match;
+    }
+
     [[nodiscard]] static bool is_referenceable(std::string_view code) noexcept {
         // MSVC only emits back-references for compound encodings and extended built-in encodings. One-letter
         // fundamental types stay literal even when repeated (for example, two `int` parameters are `HH`).
@@ -475,8 +521,23 @@ private:
             }
         }
 
+        // Ghidra uses this stable identity for its undefined/void base type but does not persist a descriptor for it.
+        // Pointer chains such as `ghidra.type.0**` therefore need the same canonical void encoding as an explicit
+        // void descriptor, without requiring the runtime provider to invent a database row.
+        if (type_id == "ghidra.type.0")
+            return parameter_position ? std::nullopt : std::optional<std::string>{"X"};
+
+        // CodeView's T_64PVOID simple type has a stable void-pointer identity. Some imported type closures retain
+        // an implementation pointee descriptor (for example, an eight-byte scalar) even though C++ source renders
+        // this identity as `void_t*`. Preserve the source ABI identity instead of recursively encoding that storage
+        // placeholder as `__int64*`.
+        if (type_id == "type.pdb.primitive.void_pointer")
+            return record_type_back_reference("PEAX", context, save_type_back_reference, type_id);
+
         const auto* type = find_type(type_id, types);
         if (type == nullptr) {
+            if (const auto source = source_type_code(type_id, types, parameter_position, context, path))
+                return record_type_back_reference(std::move(*source), context, save_type_back_reference, type_id);
             auto transient = transient_type_code(type_id, parameter_position, std::addressof(context));
             return transient ? std::optional<std::string>{record_type_back_reference(
                                    std::move(*transient), context, save_type_back_reference, type_id)}
@@ -507,7 +568,10 @@ private:
                     // Ghidra archives preserve Windows' distinct unsigned-long type under the spelling `ulong`.
                     // The C++ source renderer intentionally emits that type as `unsigned long` on Windows, whose
                     // MSVC code is K; encoding it as uint4/I makes MASM references miss the compiled C++ symbol.
-                    return type->name == "unsigned long" || type->source_name == "ulong" ? "K" : "I";
+                    return type->name == "unsigned long" || type->name == "ulong" ||
+                                   type->source_name == "ulong"
+                               ? "K"
+                               : "I";
                 if (type->size == 8U)
                     return record_type_back_reference("_K", context, save_type_back_reference, type_id);
                 return std::nullopt;
@@ -518,6 +582,9 @@ private:
             case core::DataTypeKind::pointer: {
                 if (type->element_type.empty()) return std::nullopt;
                 const auto* element_type = find_type(type->element_type, types);
+                if (recode::services::source_materialization::TypeRendering::
+                        emits_opaque_ghidra_pointer_as_void(*type, element_type, 8U))
+                    return record_type_back_reference("PEAX", context, save_type_back_reference, type_id);
                 std::unordered_set<std::string_view> visited_aliases;
                 while (element_type != nullptr && element_type->kind == core::DataTypeKind::typedef_type &&
                        !element_type->element_type.empty() && visited_aliases.emplace(element_type->id).second)
@@ -528,6 +595,12 @@ private:
                                       *code, context, save_type_back_reference, type_id)}
                                 : std::nullopt;
                 }
+                if (element_type != nullptr && element_type->kind == core::DataTypeKind::array) {
+                    const auto array = array_type_code(element_type->id, types, context);
+                    return array ? std::optional<std::string>{record_type_back_reference(
+                                       "PEA" + *array, context, save_type_back_reference, type_id)}
+                                 : std::nullopt;
+                }
                 const auto element = type_code(type->element_type, types, false, context, path, false);
                 return element ? std::optional<std::string>{record_type_back_reference(
                                      "PEA" + *element, context, save_type_back_reference, type_id)}
@@ -535,6 +608,17 @@ private:
             }
             case core::DataTypeKind::array: {
                 if (!parameter_position || type->element_type.empty()) return std::nullopt;
+                const auto* element_type = find_type(type->element_type, types);
+                std::unordered_set<std::string_view> visited_aliases;
+                while (element_type != nullptr && element_type->kind == core::DataTypeKind::typedef_type &&
+                       !element_type->element_type.empty() && visited_aliases.emplace(element_type->id).second)
+                    element_type = find_type(element_type->element_type, types);
+                if (element_type != nullptr && element_type->kind == core::DataTypeKind::array) {
+                    const auto array = array_type_code(element_type->id, types, context);
+                    return array ? std::optional<std::string>{record_type_back_reference(
+                                       "PEA" + *array, context, save_type_back_reference, type_id)}
+                                 : std::nullopt;
+                }
                 const auto element = type_code(type->element_type, types, false, context, path, false);
                 return element ? std::optional<std::string>{record_type_back_reference(
                                      "PEA" + *element, context, save_type_back_reference, type_id)}
@@ -560,6 +644,10 @@ private:
                 return record_type_back_reference(std::move(*code), context, save_type_back_reference, type_id);
             }
             case core::DataTypeKind::unknown:
+                if (type->id == "ghidra.type.0")
+                    return parameter_position
+                               ? std::nullopt
+                               : std::optional<std::string>{"X"};
                 if (type->name == "wchar_t" || type->name == "wchar" || type->name == "wchar_t_" ||
                     type->source_name == "wchar_t" || type->source_name == "wchar_t_" ||
                     type->source_name == "wchar")
@@ -586,6 +674,88 @@ private:
                 return std::nullopt;
         }
         return std::nullopt;
+    }
+
+    /// Encodes a transient source spelling through an exact project typedef or primitive descriptor when present.
+    [[nodiscard]] static std::optional<std::string> source_type_code(
+        std::string_view spelling, std::span<const core::DataTypeDescriptor> types, bool parameter_position,
+        TypeEncodingContext& context, std::unordered_set<std::string_view>* path) {
+        spelling = trim(spelling);
+        if (spelling.empty() || spelling.find('(') != std::string_view::npos ||
+            spelling.find('[') != std::string_view::npos)
+            return std::nullopt;
+        if (spelling.starts_with("const "))
+            spelling = trim(spelling.substr(6U));
+
+        std::size_t pointer_depth{};
+        while (!spelling.empty() && spelling.back() == '*') {
+            if (++pointer_depth > 16U)
+                return std::nullopt;
+            spelling = trim(spelling.substr(0U, spelling.size() - 1U));
+        }
+        auto base = spelling;
+        if (base.starts_with("struct "))
+            base = trim(base.substr(7U));
+        else if (base.starts_with("class "))
+            base = trim(base.substr(6U));
+        const auto* type = find_source_type(base, types);
+        if (type == nullptr)
+            return std::nullopt;
+
+        auto code = type_code(type->id, types, pointer_depth == 0U && parameter_position, context, path, false);
+        if (!code || pointer_depth == 0U)
+            return code;
+        std::string result;
+        result.reserve(pointer_depth * 3U + code->size());
+        for (std::size_t index{}; index < pointer_depth; ++index)
+            result += "PEA";
+        result += *code;
+        return result;
+    }
+
+    /// Encodes an actual array type retained beneath a pointer or a multidimensional parameter.
+    /// @param type_id Array descriptor at the outermost dimension.
+    /// @param types Bounded type closure used to walk nested arrays and aliases.
+    /// @param context Shared aggregate/name substitutions for the enclosing function signature.
+    /// @return MSVC's rank, dimensions, and element encoding; unresolved, incomplete, cyclic, or oversized arrays fail.
+    [[nodiscard]] static std::optional<std::string> array_type_code(
+        std::string_view type_id, std::span<const core::DataTypeDescriptor> types, TypeEncodingContext& context) {
+        std::vector<std::uint64_t> extents;
+        std::unordered_set<std::string_view> visited;
+        const auto* type = find_type(type_id, types);
+        while (type != nullptr) {
+            while (type != nullptr && type->kind == core::DataTypeKind::typedef_type) {
+                if (type->element_type.empty() || !visited.emplace(type->id).second)
+                    return std::nullopt;
+                type = find_type(type->element_type, types);
+            }
+            if (type == nullptr || type->kind != core::DataTypeKind::array)
+                break;
+            if (type->element_count == 0U || type->element_count > 1'048'576U || extents.size() == 8U ||
+                !visited.emplace(type->id).second || type->element_type.empty())
+                return std::nullopt;
+            extents.push_back(type->element_count);
+            type = find_type(type->element_type, types);
+        }
+        if (type == nullptr || extents.empty())
+            return std::nullopt;
+
+        const auto rank = array_dimension_code(extents.size());
+        if (!rank)
+            return std::nullopt;
+        std::string result{"Y"};
+        result += *rank;
+        for (const auto extent : extents) {
+            const auto dimension = array_dimension_code(extent);
+            if (!dimension)
+                return std::nullopt;
+            result += *dimension;
+        }
+        const auto element = type_code(type->id, types, false, context);
+        if (!element)
+            return std::nullopt;
+        result += *element;
+        return result;
     }
 
     [[nodiscard]] static std::optional<std::string> global_type_code(
@@ -809,7 +979,7 @@ private:
             base_code = "_K";
         } else if (identity == "type.pdb.primitive.void_pointer") {
             base_code = "X";
-            pointer_depth = 1U;
+            ++pointer_depth;
         } else if (identity == "float" || identity == "float4") {
             base_code = "M";
         } else if (identity == "double" || identity == "float8") {

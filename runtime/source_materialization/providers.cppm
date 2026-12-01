@@ -2188,6 +2188,10 @@ public:
         return dependency_index_->latest_source_file_project_revision();
     }
 
+    [[nodiscard]] auto latest_source_file_generation() const {
+        return dependency_index_->latest_source_file_generation();
+    }
+
     [[nodiscard]] auto source_map_snapshot(const core::SourceFileIdentity& identity) const {
         return dependency_index_->source_file_source_map(identity);
     }
@@ -2248,8 +2252,33 @@ public:
         // only those roots from this bounded file input, and only when the spelling names one unique project type.
         // This lets the materializer map members using current snapshot metadata even when a cached native artifact
         // has an older scalar signature; no generated source text is parsed here.
-        const auto descriptor_is_loaded = [&input](std::string_view id) {
-            return std::ranges::any_of(input.types, [id](const auto& type) { return type.id == id; });
+        // Preserve the first slot for each identity, but refresh it whenever an indexed query returns the
+        // authoritative project descriptor. Source inputs can carry a cached descriptor with the same stable ID
+        // but an older kind/alias target; mangling must follow the pinned SQLite snapshot, not that stale copy.
+        std::unordered_map<std::string, std::size_t> signature_type_indices;
+        signature_type_indices.reserve(input.types.size() + 64U);
+        for (std::size_t index{}; index < input.types.size(); ++index)
+            signature_type_indices.try_emplace(input.types[index].id, index);
+        std::size_t signature_type_closure_conflict_count{};
+        const auto descriptor_is_loaded = [&signature_type_indices](std::string_view id) {
+            return signature_type_indices.contains(std::string{id});
+        };
+        const auto upsert_signature_type = [&input, &signature_type_indices,
+                                            &signature_type_closure_conflict_count](const auto& descriptor) {
+            const auto loaded = signature_type_indices.find(descriptor.id);
+            if (loaded == signature_type_indices.end()) {
+                const auto index = input.types.size();
+                input.types.push_back(descriptor);
+                signature_type_indices.emplace(descriptor.id, index);
+                return index;
+            }
+            auto& current = input.types[loaded->second];
+            if (current.kind != descriptor.kind || current.name != descriptor.name ||
+                current.namespace_name != descriptor.namespace_name || current.element_type != descriptor.element_type ||
+                current.size != descriptor.size)
+                ++signature_type_closure_conflict_count;
+            current = descriptor;
+            return loaded->second;
         };
         const auto signature_type_name = [](std::string_view spelling)
             -> std::optional<std::pair<std::string, std::string>> {
@@ -2287,6 +2316,7 @@ public:
             return std::pair{std::string{name_space}, std::string{name}};
         };
         std::set<std::pair<std::string, std::string>> unresolved_signature_type_names;
+        std::vector<std::string> resolved_signature_type_roots;
         const auto collect_signature_type_name = [&](std::string_view spelling) {
             if (descriptor_is_loaded(spelling))
                 return;
@@ -2330,10 +2360,11 @@ public:
                     ++signature_name_alias_lookup_count;
                 if (!selected->has_value())
                     return false;
-                if (!descriptor_is_loaded(selected->value().id)) {
-                    input.types.push_back(std::move(**selected));
+                resolved_signature_type_roots.push_back(selected->value().id);
+                const bool was_loaded = descriptor_is_loaded(selected->value().id);
+                (void)upsert_signature_type(**selected);
+                if (!was_loaded)
                     ++signature_name_resolved_count;
-                }
                 return true;
             };
             auto resolved = lookup(name_space, name, false);
@@ -2367,6 +2398,88 @@ public:
                        static_cast<std::int64_t>(signature_name_alias_lookup_count));
         span.attribute("recode.source.provider.signature_name_resolved_count",
                        static_cast<std::int64_t>(signature_name_resolved_count));
+
+        // Linkage mangling consumes the same canonical aliases as source rendering. Load their bounded pointer,
+        // array, typedef, and nested function-type closure here, in indexed batches, so the pure materializer never
+        // guesses that an imported typedef is a user-defined aggregate from a transient source spelling.
+        constexpr std::size_t maximum_signature_type_closure{4096U};
+        constexpr std::size_t signature_type_batch_size{400U};
+        std::vector<std::string> pending_signature_type_ids;
+        std::unordered_set<std::string> requested_signature_type_ids;
+        const auto enqueue_signature_type = [&](std::string_view type_id) {
+            if (!type_id.starts_with("type.") && !type_id.starts_with("ghidra.type."))
+                return true;
+            if (!requested_signature_type_ids.emplace(type_id).second)
+                return true;
+            if (requested_signature_type_ids.size() > maximum_signature_type_closure)
+                return false;
+            pending_signature_type_ids.emplace_back(type_id);
+            return true;
+        };
+        for (const auto& type_id : resolved_signature_type_roots)
+            if (!enqueue_signature_type(type_id))
+                return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                              "Function signature type closure exceeds its 4096-type budget"),
+                            "signature_type_budget_exceeded");
+        const auto collect_signature_type_roots = [&](const core::FunctionSignature& signature) {
+            if (!enqueue_signature_type(signature.return_type.value()))
+                return false;
+            for (const auto& parameter : signature.parameters)
+                if (!enqueue_signature_type(parameter.type.value()))
+                    return false;
+            return true;
+        };
+        for (const auto& function : input.functions)
+            if (function.signature && !collect_signature_type_roots(*function.signature))
+                return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                              "Function signature type closure exceeds its 4096-type budget"),
+                            "signature_type_budget_exceeded");
+        for (const auto& artifact : input.function_artifacts)
+            if (artifact.signature && !collect_signature_type_roots(*artifact.signature))
+                return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                              "Function signature type closure exceeds its 4096-type budget"),
+                            "signature_type_budget_exceeded");
+
+        std::size_t signature_type_closure_batch_count{};
+        for (std::size_t cursor{}; cursor < pending_signature_type_ids.size();) {
+            if (stop.stop_requested())
+                return fail(core::Error::make(core::DiagnosticCode::cancelled,
+                                              "Signature type loading was cancelled between indexed batches"),
+                            "signature_type_closure_cancelled");
+            const auto count = std::min(signature_type_batch_size, pending_signature_type_ids.size() - cursor);
+            const auto selected = query_->data_types_by_identity_checked(
+                std::span<const std::string>{pending_signature_type_ids}.subspan(cursor, count));
+            if (!selected)
+                return fail(selected.error(), "signature_type_batch_query_failed");
+            for (const auto& type : *selected) {
+                const auto descriptor_index = upsert_signature_type(type);
+                const auto& descriptor = input.types[descriptor_index];
+                if ((descriptor.kind == core::DataTypeKind::pointer || descriptor.kind == core::DataTypeKind::array ||
+                     descriptor.kind == core::DataTypeKind::typedef_type) &&
+                    !descriptor.element_type.empty() && !enqueue_signature_type(descriptor.element_type))
+                    return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                  "Function signature type closure exceeds its 4096-type budget"),
+                                "signature_type_budget_exceeded");
+                if (descriptor.kind == core::DataTypeKind::function_definition && descriptor.function_signature) {
+                    if (!enqueue_signature_type(descriptor.function_signature->return_type) ||
+                        !std::ranges::all_of(descriptor.function_signature->parameters,
+                                             [&](const auto& parameter) {
+                                                 return enqueue_signature_type(parameter.type_id);
+                                             }))
+                        return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                      "Function signature type closure exceeds its 4096-type budget"),
+                                    "signature_type_budget_exceeded");
+                }
+            }
+            cursor += count;
+            ++signature_type_closure_batch_count;
+        }
+        span.attribute("recode.source.provider.signature_type_closure_count",
+                       static_cast<std::int64_t>(requested_signature_type_ids.size()));
+        span.attribute("recode.source.provider.signature_type_closure_batch_count",
+                       static_cast<std::int64_t>(signature_type_closure_batch_count));
+        span.attribute("recode.source.provider.signature_type_closure_conflict_count",
+                       static_cast<std::int64_t>(signature_type_closure_conflict_count));
 
         std::vector<std::string> function_ids;
         function_ids.reserve(input.functions.size());

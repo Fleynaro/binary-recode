@@ -2845,6 +2845,11 @@ public:
         for (const auto& artifact : input.function_artifacts)
             if (!artifacts_by_function_id.emplace(artifact.function_id, std::addressof(artifact)).second)
                 return invalid("Materialization input contains duplicate function source artifacts");
+        std::unordered_map<std::string, const core::Decompilation*> decompilations_by_function_id;
+        decompilations_by_function_id.reserve(input.decompilations.size());
+        for (const auto& decompilation : input.decompilations)
+            decompilations_by_function_id.emplace(decompilation.function.entity.value(),
+                                                  std::addressof(decompilation));
 
         std::vector<core::GeneratedSourceFile> generated_source_files = input.generated_source_files;
         if (input.file.kind == core::GeneratedSourceFileKind::header &&
@@ -3254,12 +3259,19 @@ public:
                     continue;
                 const auto function = functions_by_id.find(member.entity_id);
                 const auto artifact = artifacts_by_function_id.find(member.entity_id);
-                const auto* signature = function != functions_by_id.end() && function->second->signature
-                                            ? std::addressof(*function->second->signature)
-                                            : artifact != artifacts_by_function_id.end() &&
-                                                      artifact->second->signature.has_value()
-                                                  ? std::addressof(*artifact->second->signature)
-                                                  : nullptr;
+                const auto decompilation = decompilations_by_function_id.find(member.entity_id);
+                // Function source rendering prefers the canonical snapshot signature, then the artifact signature,
+                // then the decompilation's recovered signature. Resolve linkage from that same effective signature
+                // so MASM cannot decorate a different ABI than the C++ declaration emitted beside it.
+                const auto* signature =
+                    function != functions_by_id.end() && function->second->signature
+                        ? std::addressof(*function->second->signature)
+                    : artifact != artifacts_by_function_id.end() && artifact->second->signature
+                        ? std::addressof(*artifact->second->signature)
+                    : decompilation != decompilations_by_function_id.end() &&
+                              decompilation->second->recovered_signature
+                        ? std::addressof(*decompilation->second->recovered_signature)
+                        : nullptr;
                 const bool c_linkage = artifact != artifacts_by_function_id.end() && artifact->second->c_linkage;
                 std::string qualified_name;
                 if (artifact != artifacts_by_function_id.end())

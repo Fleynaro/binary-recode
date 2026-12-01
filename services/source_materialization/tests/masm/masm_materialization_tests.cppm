@@ -1002,6 +1002,66 @@ TEST(MsvcNameMangler, ResolvesRecoveredBuiltinAliasesAndPdbVoidPointerForFunctio
     EXPECT_EQ(*name, "?consume_pvoid@@YAXPEAX@Z");
 }
 
+TEST(MsvcNameMangler, PreservesPdbVoidPointerIdentityWhenItsDescriptorHasAStoragePointee) {
+    core::DataTypeDescriptor unsigned64;
+    unsigned64.id = "type.uint8";
+    unsigned64.name = "uint8";
+    unsigned64.kind = core::DataTypeKind::unsigned_integer;
+    unsigned64.size = 8U;
+
+    core::DataTypeDescriptor pdb_void_pointer;
+    pdb_void_pointer.id = "type.pdb.primitive.void_pointer";
+    pdb_void_pointer.name = "PdbVoidPointer";
+    pdb_void_pointer.kind = core::DataTypeKind::pointer;
+    pdb_void_pointer.size = 8U;
+    // Imported PDB closures can retain a storage placeholder as the element descriptor. The stable CodeView ID
+    // still denotes `void*`, which must match the generated C++ declaration's MSVC decoration.
+    pdb_void_pointer.element_type = unsigned64.id;
+
+    core::DataTypeDescriptor pdb_void_pointer_pointer;
+    pdb_void_pointer_pointer.id = "type.pdb.primitive.void_pointer*";
+    pdb_void_pointer_pointer.name = "PdbVoidPointer*";
+    pdb_void_pointer_pointer.kind = core::DataTypeKind::pointer;
+    pdb_void_pointer_pointer.size = 8U;
+    pdb_void_pointer_pointer.element_type = pdb_void_pointer.id;
+
+    const std::array types{unsigned64, pdb_void_pointer, pdb_void_pointer_pointer};
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{pdb_void_pointer.id};
+    signature.parameters.push_back({"value", core::DataTypeId{pdb_void_pointer.id}});
+    signature.parameters.push_back({"storage", core::DataTypeId{pdb_void_pointer_pointer.id}});
+
+    const auto decorated = masm::MsvcNameMangler{}.function("pdb_void_pointer_identity", &signature, types);
+    ASSERT_TRUE(decorated) << decorated.error().message;
+    EXPECT_EQ(*decorated, "?pdb_void_pointer_identity@@YAPEAXPEAXPEAPEAX@Z");
+}
+
+TEST(MsvcNameMangler, MatchesCppEmissionForOpaqueGzfVoidPointers) {
+    core::DataTypeDescriptor undefined64;
+    undefined64.id = "type.undefined8";
+    undefined64.name = "undefined8";
+    undefined64.kind = core::DataTypeKind::unknown;
+    undefined64.size = 8U;
+
+    core::DataTypeDescriptor opaque_pointer;
+    opaque_pointer.id = "ghidra.type.288230376151711805";
+    opaque_pointer.name = "ghidra_type_288230376151711805";
+    opaque_pointer.kind = core::DataTypeKind::pointer;
+    opaque_pointer.element_type = undefined64.id;
+    // Imported GZF pointer descriptors can omit the pointer width and point at an opaque undefined8 row.
+    // TypeRendering emits this shape as `void_t*`; MASM must decorate the same ABI as PEAX.
+    opaque_pointer.source_archive = "ghidra.gzf";
+
+    const std::array types{undefined64, opaque_pointer};
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{opaque_pointer.id};
+    signature.parameters.push_back({"value", core::DataTypeId{opaque_pointer.id}});
+
+    const auto decorated = masm::MsvcNameMangler{}.function("opaque_gzf_pointer", &signature, types);
+    ASSERT_TRUE(decorated) << decorated.error().message;
+    EXPECT_EQ(*decorated, "?opaque_gzf_pointer@@YAPEAXPEAX@Z");
+}
+
 TEST(MsvcNameMangler, EncodesFixedAndEmptyVariadicParameterLists) {
     core::DataTypeDescriptor void_type;
     void_type.id = "type.void";
@@ -1402,6 +1462,108 @@ TEST(MsvcNameMangler, EncodesAggregateReturnsAndCompleteParameterBackReferences)
     const auto pointer_return_name = masm::MsvcNameMangler{}.function("pointer_two", &pointer_return, types);
     ASSERT_TRUE(pointer_return_name) << pointer_return_name.error().message;
     EXPECT_EQ(*pointer_return_name, "?pointer_two@@YAPEAUS@@PEAU1@0@Z");
+}
+
+TEST(MsvcNameMangler, EncodesPointerToArraySignaturesAndUnknownVoidPointerPointees) {
+    core::DataTypeDescriptor byte_type;
+    byte_type.id = "type.byte";
+    byte_type.name = "undefined1";
+    byte_type.kind = core::DataTypeKind::unknown;
+    byte_type.size = 1U;
+
+    core::DataTypeDescriptor array_type;
+    array_type.id = "type.byte[32]";
+    array_type.name = "undefined1[32]";
+    array_type.kind = core::DataTypeKind::array;
+    array_type.size = 32U;
+    array_type.element_count = 32U;
+    array_type.element_type = byte_type.id;
+
+    core::DataTypeDescriptor array_pointer_type;
+    array_pointer_type.id = "type.byte(*)[32]";
+    array_pointer_type.name = "undefined1 (*)[32]";
+    array_pointer_type.kind = core::DataTypeKind::pointer;
+    array_pointer_type.size = 8U;
+    array_pointer_type.element_type = array_type.id;
+
+    core::DataTypeDescriptor transient_void;
+    transient_void.id = "type.void";
+    transient_void.name = "void";
+    transient_void.kind = core::DataTypeKind::void_type;
+
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "ghidra.type.0*";
+    void_pointer.name = "unknown*";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.size = 8U;
+    void_pointer.element_type = "ghidra.type.0";
+
+    core::DataTypeDescriptor void_pointer_pointer;
+    void_pointer_pointer.id = "ghidra.type.0**";
+    void_pointer_pointer.name = "unknown**";
+    void_pointer_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer_pointer.size = 8U;
+    void_pointer_pointer.element_type = void_pointer.id;
+
+    // The real Ghidra migration omits a descriptor row for ghidra.type.0; a pointer-to-pointer signature must still
+    // encode its terminal void identity through the canonical fallback.
+    const std::array types{byte_type, array_type, array_pointer_type, transient_void, void_pointer,
+                           void_pointer_pointer};
+    core::FunctionSignature array_copy;
+    array_copy.return_type = core::DataTypeId{array_pointer_type.id};
+    array_copy.parameters.push_back({"source", core::DataTypeId{array_pointer_type.id}});
+    const auto array_name = masm::MsvcNameMangler{}.function("copy", &array_copy, types);
+    ASSERT_TRUE(array_name) << array_name.error().message;
+    EXPECT_EQ(*array_name, "?copy@@YAPEAY0CA@EPEAY0CA@E@Z");
+
+    core::FunctionSignature pointer_update;
+    pointer_update.return_type = core::DataTypeId{"type.void"};
+    pointer_update.parameters.push_back({"context", core::DataTypeId{"type.pdb.primitive.void_pointer*"}});
+    const auto pointer_name = masm::MsvcNameMangler{}.function("update", &pointer_update, types);
+    ASSERT_TRUE(pointer_name) << pointer_name.error().message;
+    EXPECT_EQ(*pointer_name, "?update@@YAXPEAPEAX@Z");
+
+    pointer_update.parameters.front().type = core::DataTypeId{void_pointer_pointer.id};
+    const auto unknown_pointer_name = masm::MsvcNameMangler{}.function("update", &pointer_update, types);
+    ASSERT_TRUE(unknown_pointer_name) << unknown_pointer_name.error().message;
+    EXPECT_EQ(*unknown_pointer_name, "?update@@YAXPEAPEAX@Z");
+}
+
+TEST(MsvcNameMangler, EncodesTransientQualifiedTypedefPointersFromProjectDescriptors) {
+    core::DataTypeDescriptor unsigned_long;
+    unsigned_long.id = "ghidra.type.129";
+    unsigned_long.name = "ulong";
+    unsigned_long.kind = core::DataTypeKind::unsigned_integer;
+    unsigned_long.size = 4U;
+
+    core::DataTypeDescriptor dword;
+    dword.id = "ghidra.type.360287970189639690";
+    dword.name = "DWORD";
+    dword.namespace_name = "WinDef_h";
+    dword.kind = core::DataTypeKind::typedef_type;
+    dword.element_type = unsigned_long.id;
+
+    core::DataTypeDescriptor dword_pointer;
+    dword_pointer.id = "ghidra.type.288230376151711760";
+    dword_pointer.name = "DWORD*";
+    dword_pointer.namespace_name = "WinDef_h";
+    dword_pointer.source_name = "::WinDef_h::DWORD";
+    dword_pointer.kind = core::DataTypeKind::pointer;
+    dword_pointer.element_type = dword.id;
+
+    // The pointer's recovered source_name can equal the typedef's spelling. The exact qualified typedef identity
+    // must win so the emitted pointer uses the primitive ABI code (`PEAK`) instead of an aggregate tag.
+    const std::array types{unsigned_long, dword, dword_pointer};
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"::WinDef_h::DWORD*"};
+    signature.parameters = {{"param_1", core::DataTypeId{"::WinDef_h::DWORD*"}},
+                            {"param_2", core::DataTypeId{"uint4"}},
+                            {"param_3", core::DataTypeId{"int1*"}},
+                            {"param_4", core::DataTypeId{"uint8"}}};
+
+    const auto decorated = masm::MsvcNameMangler{}.function("FUN_14000a650", &signature, types);
+    ASSERT_TRUE(decorated) << decorated.error().message;
+    EXPECT_EQ(*decorated, "?FUN_14000a650@@YAPEAKPEAKIPEAC_K@Z");
 }
 
 // The nested callback signature reuses aggregate pointers already seen by the outer function, as MSVC's

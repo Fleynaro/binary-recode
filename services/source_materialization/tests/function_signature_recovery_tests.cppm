@@ -165,6 +165,19 @@ TEST(FunctionSignatureRecovery, ResolvesCompilerVoidPointerWithoutAProjectTypeRo
     EXPECT_EQ((*recovered)->signature.parameters.front().type.value(), "type.pdb.primitive.void_pointer");
 }
 
+TEST(FunctionSignatureRecovery, PreservesPointerIndirectionOnCompilerVoidPointerTypes) {
+    SourceMaterializationService service;
+    const auto recovered = service.recover_function_signature(
+        {.source = "void update(type.pdb.primitive.void_pointer *param_1, "
+                   "type.pdb.primitive.void_pointer **param_2) { }",
+         .function_name = "update"});
+
+    ASSERT_TRUE(recovered && *recovered);
+    ASSERT_EQ((*recovered)->signature.parameters.size(), 2U);
+    EXPECT_EQ((*recovered)->signature.parameters[0].type.value(), "type.pdb.primitive.void_pointer*");
+    EXPECT_EQ((*recovered)->signature.parameters[1].type.value(), "type.pdb.primitive.void_pointer**");
+}
+
 TEST(FunctionSignatureRecovery, RequiresEveryParameterTypeToResolve) {
     SourceMaterializationService service;
     const auto recovered = service.recover_function_signature(

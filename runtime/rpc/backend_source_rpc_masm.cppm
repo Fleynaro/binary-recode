@@ -867,30 +867,42 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
             global_linkages_by_id.emplace(linkage.global_id, linkage);
         }
     }
-    std::unordered_set<std::string> external_function_ids;
-    for (const auto& function : referenced_functions)
-        if (function.external || function.body.ranges().empty())
-            external_function_ids.emplace(function.key.entity.value());
-    for (const auto& symbol : referenced_symbols)
-        if (!external_function_ids.contains(symbol.id.value())) {
-            if (symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
-                !symbol.name.empty()) {
-                std::string import_link_name{"__imp_"};
-                import_link_name += symbol.name;
-                link_names_by_entity.try_emplace(symbol.id.value(), std::move(import_link_name));
-            } else if (symbol.kind != core::SymbolKind::label && symbol.kind != core::SymbolKind::data &&
-                       masm::valid_msvc_link_name(symbol.external_identity))
-                link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
-        }
-    std::unordered_map<std::string, const core::Symbol*> referenced_symbols_by_id;
-    referenced_symbols_by_id.reserve(referenced_symbols.size());
-    for (const auto& symbol : referenced_symbols)
-        referenced_symbols_by_id.emplace(symbol.id.value(), std::addressof(symbol));
     const auto is_import_symbol = [](const core::Symbol& symbol) {
         return symbol.source == core::SymbolSource::import &&
                (symbol.kind == core::SymbolKind::external ||
                 (symbol.kind == core::SymbolKind::data && symbol.name.starts_with("__imp_")));
     };
+    const auto import_link_name = [](const core::Symbol& symbol) -> std::optional<std::string> {
+        if (symbol.source != core::SymbolSource::import || symbol.name.empty())
+            return std::nullopt;
+        if (symbol.kind == core::SymbolKind::data && symbol.name.starts_with("__imp_"))
+            return symbol.name;
+        if (symbol.kind != core::SymbolKind::external)
+            return std::nullopt;
+        if (symbol.name.starts_with("__imp_"))
+            return symbol.name;
+        return "__imp_" + symbol.name;
+    };
+    std::unordered_set<std::string> external_function_ids;
+    for (const auto& function : referenced_functions)
+        if (function.external || function.body.ranges().empty())
+            external_function_ids.emplace(function.key.entity.value());
+    std::size_t mapped_import_symbol_count{};
+    for (const auto& symbol : referenced_symbols)
+        if (const auto link_name = import_link_name(symbol)) {
+            link_names_by_entity.try_emplace(symbol.id.value(), *link_name);
+            ++mapped_import_symbol_count;
+        } else if (!external_function_ids.contains(symbol.id.value()) &&
+                   symbol.kind != core::SymbolKind::label && symbol.kind != core::SymbolKind::data &&
+                   masm::valid_msvc_link_name(symbol.external_identity)) {
+            link_names_by_entity.try_emplace(symbol.id.value(), symbol.external_identity);
+        }
+    masm_span.attribute("recode.source.masm.import_symbol_count",
+                        static_cast<std::int64_t>(mapped_import_symbol_count));
+    std::unordered_map<std::string, const core::Symbol*> referenced_symbols_by_id;
+    referenced_symbols_by_id.reserve(referenced_symbols.size());
+    for (const auto& symbol : referenced_symbols)
+        referenced_symbols_by_id.emplace(symbol.id.value(), std::addressof(symbol));
     const auto has_import_symbol_at = [&](const core::Address& address) {
         const auto ids = reference_symbol_ids_by_address.find(address);
         if (ids == reference_symbol_ids_by_address.end())
@@ -1228,10 +1240,10 @@ void BackendSourceRpcService::publish_masm_companion(const core::SourceMateriali
                 converted.kind = masm::ReferenceKind::local_data;
             else if (use_section_offset)
                 converted.kind = masm::ReferenceKind::section_offset;
-            else if (exact_function_owner || masm::is_function_reference(reference.kind))
-                converted.kind = masm::ReferenceKind::function;
             else if (effective_link_name.starts_with("__imp_"))
                 converted.kind = masm::ReferenceKind::import_pointer;
+            else if (exact_function_owner || masm::is_function_reference(reference.kind))
+                converted.kind = masm::ReferenceKind::function;
             else
                 converted.kind = masm::ReferenceKind::global;
             if (const auto readable = readable_reference_names_by_id.find(target_id);

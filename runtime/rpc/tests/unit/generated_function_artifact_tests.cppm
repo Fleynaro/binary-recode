@@ -11,6 +11,7 @@ import recode.runtime.rpc.tests.scoped_rpc_project;
 import recode.runtime.decompilation_index.snapshot;
 import recode.runtime.source_materialization.providers;
 import recode.services.source_materialization;
+import recode.source_materialization.msvc_name_mangler;
 import recode.runtime.rpc.service.backend_source_rpc;
 import recode.runtime.rpc.service.source.project_metadata;
 import std;
@@ -111,6 +112,107 @@ TEST(RuntimeRpcSourceMapTypeClosure, ResolvesImportedPointerSpellingToCanonicalT
     EXPECT_EQ(receiver_type->entity_id, "engine::Ped_*");
     EXPECT_EQ(receiver_type->referenced_type_id, "engine::Ped_*");
     EXPECT_EQ(receiver_type->related_entity_id, "FUN_140002080.parameter.0");
+}
+
+/// Keeps globally qualified typedef pointers resolvable through the runtime provider used by MASM mangling.
+TEST(RuntimeRpcSourceMaterializationInputProvider, LoadsQualifiedTypedefClosureForFunctionMangling) {
+    ScopedRpcProject project;
+    core::DataTypeDescriptor windows_ulong;
+    windows_ulong.id = "ghidra.type.129";
+    windows_ulong.name = "ulong";
+    windows_ulong.kind = core::DataTypeKind::unsigned_integer;
+    windows_ulong.size = 4U;
+    windows_ulong.source_name = "ulong";
+    ASSERT_TRUE(project.facade()->upsert_data_type(std::move(windows_ulong)));
+
+    core::DataTypeDescriptor dword;
+    dword.id = "ghidra.type.360287970189639690";
+    dword.name = "DWORD";
+    dword.namespace_name = "WinDef_h";
+    dword.kind = core::DataTypeKind::typedef_type;
+    dword.element_type = "ghidra.type.129";
+    dword.size = 4U;
+    ASSERT_TRUE(project.facade()->upsert_data_type(std::move(dword)));
+
+    core::DataTypeDescriptor dword_pointer;
+    dword_pointer.id = "ghidra.type.288230376151711760";
+    dword_pointer.name = "DWORD*";
+    dword_pointer.namespace_name = "WinDef_h";
+    dword_pointer.kind = core::DataTypeKind::pointer;
+    dword_pointer.element_type = "ghidra.type.360287970189639690";
+    dword_pointer.size = 8U;
+    ASSERT_TRUE(project.facade()->upsert_data_type(std::move(dword_pointer)));
+
+    core::FunctionSignature canonical_signature;
+    canonical_signature.return_type = core::DataTypeId{"ghidra.type.288230376151711760"};
+    canonical_signature.parameters = {
+        core::FunctionParameter{.name = "value", .type = core::DataTypeId{"ghidra.type.288230376151711760"},
+                                .ordinal = 0U},
+    };
+    core::FunctionSnapshot canonical_function;
+    canonical_function.key = core::FunctionKey{core::EntityId{"FUN_14000a650"},
+                                               core::Address{core::AddressSpaceId{"ram"}, 0x14000a650U}};
+    canonical_function.signature = canonical_signature;
+    const auto query = project.facade()->query();
+    core::SourceMaterializationInput canonical_input;
+    canonical_input.project_revision = query->current_revision().value;
+    canonical_input.file.kind = core::GeneratedSourceFileKind::implementation;
+    canonical_input.functions.push_back(std::move(canonical_function));
+    // Simulate a stale cached declaration carrying the right stable identity but the wrong persisted shape.
+    // Provider reads from its pinned project snapshot must replace it before the mangler sees the descriptor.
+    core::DataTypeDescriptor stale_dword;
+    stale_dword.id = "ghidra.type.360287970189639690";
+    stale_dword.name = "DWORD";
+    stale_dword.namespace_name = "WinDef_h";
+    stale_dword.kind = core::DataTypeKind::structure;
+    stale_dword.size = 4U;
+    canonical_input.types.push_back(std::move(stale_dword));
+    const auto provider = project.facade()->source_materialization_input_provider(query);
+    const auto canonical_populated = provider.populate(canonical_input, {});
+    ASSERT_TRUE(canonical_populated) << canonical_populated.error().message;
+    EXPECT_NE(std::ranges::find(canonical_input.types, "ghidra.type.288230376151711760",
+                                &core::DataTypeDescriptor::id), canonical_input.types.end());
+    EXPECT_NE(std::ranges::find(canonical_input.types, "ghidra.type.360287970189639690",
+                                &core::DataTypeDescriptor::id), canonical_input.types.end());
+    EXPECT_NE(std::ranges::find(canonical_input.types, "ghidra.type.129", &core::DataTypeDescriptor::id),
+              canonical_input.types.end());
+    const auto canonical_dword = std::ranges::find(canonical_input.types, "ghidra.type.360287970189639690",
+                                                   &core::DataTypeDescriptor::id);
+    ASSERT_NE(canonical_dword, canonical_input.types.end());
+    EXPECT_EQ(canonical_dword->kind, core::DataTypeKind::typedef_type);
+    EXPECT_EQ(canonical_dword->element_type, "ghidra.type.129");
+    const auto canonical_decorated = recode::source_materialization::masm::MsvcNameMangler{}.function(
+        "FUN_14000a650", &canonical_signature, canonical_input.types);
+    ASSERT_TRUE(canonical_decorated) << canonical_decorated.error().message;
+    EXPECT_EQ(*canonical_decorated, "?FUN_14000a650@@YAPEAKPEAK@Z");
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"::WinDef_h::DWORD*"};
+    signature.parameters = {
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"::WinDef_h::DWORD*"}, .ordinal = 0U},
+        core::FunctionParameter{.name = "param_2", .type = core::DataTypeId{"uint4"}, .ordinal = 1U},
+        core::FunctionParameter{.name = "param_3", .type = core::DataTypeId{"int1*"}, .ordinal = 2U},
+        core::FunctionParameter{.name = "param_4", .type = core::DataTypeId{"uint8"}, .ordinal = 3U},
+    };
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"FUN_14000a650"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x14000a650U}};
+    function.signature = signature;
+
+    core::SourceMaterializationInput input;
+    input.project_revision = query->current_revision().value;
+    input.file.kind = core::GeneratedSourceFileKind::implementation;
+    input.functions.push_back(std::move(function));
+    const auto populated = provider.populate(input, {});
+    ASSERT_TRUE(populated) << populated.error().message;
+
+    EXPECT_NE(std::ranges::find(input.types, "ghidra.type.360287970189639690", &core::DataTypeDescriptor::id),
+              input.types.end());
+    EXPECT_NE(std::ranges::find(input.types, "ghidra.type.129", &core::DataTypeDescriptor::id), input.types.end());
+    const auto decorated = recode::source_materialization::masm::MsvcNameMangler{}.function(
+        "FUN_14000a650", &signature, input.types);
+    ASSERT_TRUE(decorated) << decorated.error().message;
+    EXPECT_EQ(*decorated, "?FUN_14000a650@@YAPEAKPEAKIPEAC_K@Z");
 }
 
 /// Verifies a call-site ABI lookup can recover source from the native artifact before RPC presentation publication.

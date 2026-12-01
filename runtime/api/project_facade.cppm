@@ -481,6 +481,11 @@ public:
         return session_->latest_source_file_project_revision();
     }
 
+    /// Reads the durable per-file source-generation watermark through the runtime source index.
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_generation() const override {
+        return session_->latest_source_file_generation();
+    }
+
     /// Reads typed ranges from the exact current generated-source file generation.
     [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
     source_file_source_map(const core::SourceFileIdentity& identity) const override {

@@ -36,6 +36,9 @@ public:
     [[nodiscard]] core::Result<std::uint64_t> latest_source_file_project_revision() const override {
         return unused_source_runtime_access<std::uint64_t>();
     }
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_generation() const override {
+        return unused_source_runtime_access<std::uint64_t>();
+    }
     [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
     source_file_source_map(const core::SourceFileIdentity&) const override {
         return unused_source_runtime_access<std::optional<core::SourceMaterializationSourceMapSnapshot>>();
@@ -4249,6 +4252,41 @@ TEST(SourceMaterializationService, UsesFunctionPrototypeWhenArtifactHasNoStoredS
     ASSERT_EQ(result->files.size(), 1U);
     EXPECT_NE(result->files.front().content.find("::int32 update(::int32 value)"), std::string::npos)
         << result->files.front().content;
+}
+
+TEST(SourceMaterializationService, UsesTheEffectiveRenderedSignatureForFunctionLinkage) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    core::DataTypeDescriptor signed_integer;
+    signed_integer.id = "type.i32";
+    signed_integer.name = "int32";
+    signed_integer.kind = core::DataTypeKind::signed_integer;
+    signed_integer.size = 4U;
+    core::DataTypeDescriptor unsigned_integer;
+    unsigned_integer.id = "type.u32";
+    unsigned_integer.name = "uint32";
+    unsigned_integer.kind = core::DataTypeKind::unsigned_integer;
+    unsigned_integer.size = 4U;
+
+    core::FunctionSignature snapshot_signature;
+    snapshot_signature.return_type = core::DataTypeId{signed_integer.id};
+    snapshot_signature.parameters.push_back({"value", core::DataTypeId{signed_integer.id}});
+    input.functions.front().signature = snapshot_signature;
+
+    core::FunctionSignature artifact_signature;
+    artifact_signature.return_type = core::DataTypeId{unsigned_integer.id};
+    input.function_artifacts = {core::SourceMaterializationFunctionArtifact{
+        input.functions.front().key.entity.value(), "uint4 update(void) { return 0; }\n", artifact_signature, {}}};
+    input.types = {signed_integer, unsigned_integer};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    ASSERT_EQ(result->files.front().function_linkages.size(), 1U);
+    EXPECT_NE(result->files.front().content.find("::int32 update(::int32 value)"), std::string::npos)
+        << result->files.front().content;
+    EXPECT_EQ(result->files.front().function_linkages.front().link_name, "?update@game@@YAHH@Z");
 }
 
 TEST(SourceMaterializationService, FunctionBodyDependenciesAreIndexedOnlyByImplementationFiles) {

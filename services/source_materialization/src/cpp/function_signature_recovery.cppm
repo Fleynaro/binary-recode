@@ -169,6 +169,7 @@ public:
                 if (pointee.starts_with("::"))
                     pointee.remove_prefix(2U);
                 if (pointee == "bool" || pointee == "code" || pointee == "float4" || pointee == "float8" ||
+                    pointee == "type.pdb.primitive.void_pointer" ||
                     TypeRendering::builtin_type_identity_from_source(pointee) || resolve_project_spelling(pointee) ||
                     TypeRendering::canonical_type_identity_from_source(pointee, resolve_project_identity))
                     return core::DataTypeId{normalized};

@@ -4008,6 +4008,14 @@ public:
         return dependency_index_->latest_source_file_project_revision();
     }
 
+    /// Reads the indexed maximum generation of any published generated-source file.
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_generation() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project source dependency index is unavailable"));
+        return dependency_index_->latest_source_file_generation();
+    }
+
     [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
     source_file_source_map(const core::SourceFileIdentity& identity) const {
         if (!dependency_index_)

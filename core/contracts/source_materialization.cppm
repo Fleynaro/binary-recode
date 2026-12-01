@@ -63,6 +63,8 @@ public:
 
     /// Reads the indexed maximum revision of any published generated-source file.
     [[nodiscard]] virtual Result<std::uint64_t> latest_source_file_project_revision() const = 0;
+    /// Reads the indexed maximum per-file generation so a reopened runtime can restore monotonic publication IDs.
+    [[nodiscard]] virtual Result<std::uint64_t> latest_source_file_generation() const = 0;
     /// Reads typed source-map ranges committed with the current physical-file generation.
     [[nodiscard]] virtual Result<std::optional<SourceMaterializationSourceMapSnapshot>>
     source_file_source_map(const SourceFileIdentity& identity) const = 0;

@@ -63,6 +63,9 @@ public:
     [[nodiscard]] core::Result<std::uint64_t> latest_source_file_project_revision() const override {
         return unused_source_runtime_access<std::uint64_t>();
     }
+    [[nodiscard]] core::Result<std::uint64_t> latest_source_file_generation() const override {
+        return unused_source_runtime_access<std::uint64_t>();
+    }
     [[nodiscard]] core::Result<std::optional<core::SourceMaterializationSourceMapSnapshot>>
     source_file_source_map(const core::SourceFileIdentity&) const override {
         return unused_source_runtime_access<std::optional<core::SourceMaterializationSourceMapSnapshot>>();
@@ -2269,6 +2272,10 @@ TEST(RuntimeDependencyIndex, SourceFileIndexUnifiesEntityAndIncludeEdgesByPhysic
     const auto latest_source_revision = (*opened)->latest_source_file_project_revision();
     ASSERT_TRUE(latest_source_revision) << (latest_source_revision ? "" : latest_source_revision.error().message);
     EXPECT_EQ(*latest_source_revision, 10U);
+    const auto latest_source_generation = (*opened)->latest_source_file_generation();
+    ASSERT_TRUE(latest_source_generation)
+        << (latest_source_generation ? "" : latest_source_generation.error().message);
+    EXPECT_EQ(*latest_source_generation, 3U);
     const auto revision_plan = (*query_connection)->query_text_rows(
         "EXPLAIN QUERY PLAN SELECT project_revision FROM source_file_state WHERE project_id=? "
         "ORDER BY project_revision DESC LIMIT 1;",
@@ -2280,6 +2287,17 @@ TEST(RuntimeDependencyIndex, SourceFileIndexUnifiesEntityAndIncludeEdgesByPhysic
             revision_plan_text.append(cell).push_back(' ');
     EXPECT_NE(revision_plan_text.find("source_file_state_project_revision"), std::string::npos);
     EXPECT_EQ(revision_plan_text.find("SCAN source_file_state"), std::string::npos);
+    const auto generation_plan = (*query_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT generation FROM source_file_state WHERE project_id=? "
+        "ORDER BY generation DESC LIMIT 1;",
+        std::array<std::string, 1>{"project:source-file-index"});
+    ASSERT_TRUE(generation_plan) << (generation_plan ? "" : generation_plan.error().message);
+    std::string generation_plan_text;
+    for (const auto& row : *generation_plan)
+        for (const auto& cell : row)
+            generation_plan_text.append(cell).push_back(' ');
+    EXPECT_NE(generation_plan_text.find("source_file_state_generation"), std::string::npos);
+    EXPECT_EQ(generation_plan_text.find("SCAN source_file_state"), std::string::npos);
     const auto moved_include_page = (*opened)->query_dependent_source_files(
         decompilation_index::SourceFileDependencyKind::included_file, {}, header.source_identity, {}, 10U);
     ASSERT_TRUE(moved_include_page) << (moved_include_page ? "" : moved_include_page.error().message);
