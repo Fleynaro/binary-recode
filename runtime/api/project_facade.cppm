@@ -331,7 +331,7 @@ public:
         session_->set_generated_source_file_task_publisher(std::move(publisher));
     }
 
-    /// Registers the source-layer callback used after coordinated C++ publication to regenerate one MASM companion.
+    /// Registers the source-layer callback used after each C++ file publication to regenerate its MASM companion.
     void set_generated_masm_companion_task_publisher(project::GeneratedMasmCompanionTaskPublisher publisher) {
         session_->set_generated_masm_companion_task_publisher(std::move(publisher));
     }

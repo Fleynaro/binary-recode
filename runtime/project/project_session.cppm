@@ -1342,11 +1342,21 @@ struct RegenerateSourceFileTask final {
     std::uint64_t source_cache_generation_id{};
     /// Approximate output size in 64 KiB work units, computed from file metadata only.
     std::uint32_t estimated_work_units{1U};
-    /// Defers MASM until a source-refresh coordinator has published all current C++ files.
+    /// Keeps MASM out of the C++ publisher so the task dispatcher can enqueue a companion as soon as this file is ready.
     bool defer_masm_companion{};
+    /// Requests one independent MASM task immediately after this file's C++ publication succeeds.
+    bool enqueue_masm_companion_after_source{};
+    /// Source overlay revision used to give the companion task the same materialized-input identity as its C++ task.
+    std::uint64_t companion_source_overlay_revision{};
+    /// Whether a matching failed companion task may be retried for this source refresh.
+    bool companion_restart_if_terminal{};
+    /// Force token that fences the companion task to the same full source refresh as its C++ task.
+    std::uint64_t companion_forced_generation_id{};
+    /// Preserves the coordinator's source-task scheduling priority for its paired MASM task.
+    std::int32_t companion_priority{100};
 };
 
-/// Carries one generated implementation identity to the bounded post-publication MASM companion phase.
+/// Carries one generated implementation identity to its bounded post-publication MASM companion task.
 struct RegenerateMasmCompanionTask final {
     recode::core::SourceFileIdentity identity;
     std::uint32_t estimated_work_units{1U};
@@ -2097,24 +2107,36 @@ parse_source_refresh_impact_task(std::string_view payload) {
                                            std::to_string(forced_generation_id));
 }
 
-/// Serializes execution data for one generated-file regeneration; cache scope is execution-only state.
+/// Serializes execution data for one generated-file regeneration and any paired MASM scheduling metadata.
 [[nodiscard]] std::string serialize_regenerate_source_file_task(const RegenerateSourceFileTask& task) {
-    const nlohmann::json payload{{"schemaVersion", 4},
+    const nlohmann::json payload{{"schemaVersion", 5},
                                  {"fileId", task.identity.id},
                                  {"sourceCacheGenerationId", task.source_cache_generation_id},
-                                 {"deferMasmCompanion", task.defer_masm_companion}};
-    return "regenerate-source-file-v4;" + payload.dump();
+                                 {"deferMasmCompanion", task.defer_masm_companion},
+                                 {"enqueueMasmCompanionAfterSource", task.enqueue_masm_companion_after_source},
+                                 {"companionSourceOverlayRevision", task.companion_source_overlay_revision},
+                                 {"companionRestartIfTerminal", task.companion_restart_if_terminal},
+                                 {"companionForcedGenerationId", task.companion_forced_generation_id},
+                                 {"companionPriority", task.companion_priority}};
+    return "regenerate-source-file-v5;" + payload.dump();
 }
 
 /// Parses the current file identity plus optional execution-only cache scope.
 [[nodiscard]] std::optional<RegenerateSourceFileTask>
 parse_regenerate_source_file_task(std::string_view payload) {
-    constexpr std::string_view prefix{"regenerate-source-file-v4;"};
-    if (!payload.starts_with(prefix))
+    constexpr std::string_view version_four_prefix{"regenerate-source-file-v4;"};
+    constexpr std::string_view version_five_prefix{"regenerate-source-file-v5;"};
+    const bool version_four = payload.starts_with(version_four_prefix);
+    const bool version_five = payload.starts_with(version_five_prefix);
+    if (!version_four && !version_five)
         return std::nullopt;
+    // Version four task rows may still be active when a backend restarts; those rows retain the coordinator's old
+    // end-of-phase MASM scheduling behavior, while all new tasks use the per-file paired scheduling metadata below.
+    const auto prefix = version_four ? version_four_prefix : version_five_prefix;
     const auto json = nlohmann::json::parse(payload.substr(prefix.size()), nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
-        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 4 ||
+        !json["schemaVersion"].is_number_integer() ||
+        json["schemaVersion"].get<int>() != (version_four ? 4 : 5) ||
         !json.contains("fileId") || !json["fileId"].is_string() ||
         json["fileId"].get_ref<const std::string&>().empty() ||
         json["fileId"].get_ref<const std::string&>().size() > 4096U ||
@@ -2134,8 +2156,56 @@ parse_regenerate_source_file_task(std::string_view payload) {
     } else {
         return std::nullopt;
     }
-    return RegenerateSourceFileTask{{json["fileId"].get<std::string>()}, source_cache_generation_id, 1U,
-                                    json["deferMasmCompanion"].get<bool>()};
+    RegenerateSourceFileTask task{{json["fileId"].get<std::string>()}, source_cache_generation_id, 1U,
+                                  json["deferMasmCompanion"].get<bool>()};
+    if (version_four)
+        return task;
+    if (!json.contains("enqueueMasmCompanionAfterSource") ||
+        !json["enqueueMasmCompanionAfterSource"].is_boolean() ||
+        !json.contains("companionSourceOverlayRevision") ||
+        !(json["companionSourceOverlayRevision"].is_number_unsigned() ||
+          json["companionSourceOverlayRevision"].is_number_integer()) ||
+        !json.contains("companionRestartIfTerminal") || !json["companionRestartIfTerminal"].is_boolean() ||
+        !json.contains("companionForcedGenerationId") ||
+        !(json["companionForcedGenerationId"].is_number_unsigned() ||
+          json["companionForcedGenerationId"].is_number_integer()) ||
+        !json.contains("companionPriority") ||
+        !(json["companionPriority"].is_number_unsigned() || json["companionPriority"].is_number_integer()))
+        return std::nullopt;
+    const auto read_nonnegative = [](const nlohmann::json& value) -> std::optional<std::uint64_t> {
+        if (value.is_number_unsigned())
+            return value.get<std::uint64_t>();
+        if (!value.is_number_integer())
+            return std::nullopt;
+        const auto signed_value = value.get<std::int64_t>();
+        if (signed_value < 0)
+            return std::nullopt;
+        return static_cast<std::uint64_t>(signed_value);
+    };
+    const auto overlay_revision = read_nonnegative(json["companionSourceOverlayRevision"]);
+    const auto forced_generation = read_nonnegative(json["companionForcedGenerationId"]);
+    if (!overlay_revision || !forced_generation)
+        return std::nullopt;
+    std::optional<std::int32_t> companion_priority;
+    const auto& priority = json["companionPriority"];
+    if (priority.is_number_unsigned()) {
+        const auto value = priority.get<std::uint64_t>();
+        if (value <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+            companion_priority = static_cast<std::int32_t>(value);
+    } else if (priority.is_number_integer()) {
+        const auto value = priority.get<std::int64_t>();
+        if (value >= std::numeric_limits<std::int32_t>::min() &&
+            value <= std::numeric_limits<std::int32_t>::max())
+            companion_priority = static_cast<std::int32_t>(value);
+    }
+    if (!companion_priority)
+        return std::nullopt;
+    task.enqueue_masm_companion_after_source = json["enqueueMasmCompanionAfterSource"].get<bool>();
+    task.companion_source_overlay_revision = *overlay_revision;
+    task.companion_restart_if_terminal = json["companionRestartIfTerminal"].get<bool>();
+    task.companion_forced_generation_id = *forced_generation;
+    task.companion_priority = *companion_priority;
+    return task;
 }
 
 /// Serializes one stable source identity for post-publication MASM generation.
@@ -2404,15 +2474,20 @@ make_regenerate_source_file_task_request(const RegenerateSourceFileTask& task, s
                                          std::uint64_t source_overlay_revision = 0U,
                                          bool restart_if_terminal = false,
                                          std::uint64_t forced_generation_id = 0U,
-                                         std::uint64_t source_cache_generation_id = 0U) {
+                                         std::uint64_t source_cache_generation_id = 0U,
+                                         bool enqueue_masm_companion_after_source = false) {
     const auto resource_key = source_file_task_resource_key(task.identity);
+    const bool schedule_masm_companion = enqueue_masm_companion_after_source &&
+                                         is_generated_cpp_source_file(task.identity);
     const nlohmann::json parameters{{"fileId", task.identity.id}};
     return {.queue_name = "decompilation",
             .task_kind = "regenerate_source_file",
             .deduplication_key = resource_key,
             .function_identity = resource_key,
             .payload_json = serialize_regenerate_source_file_task(
-                {task.identity, source_cache_generation_id, task.estimated_work_units, task.defer_masm_companion}),
+                {task.identity, source_cache_generation_id, task.estimated_work_units, task.defer_masm_companion,
+                 schedule_masm_companion, source_overlay_revision, restart_if_terminal,
+                 forced_generation_id, priority}),
             .input_fingerprint = source_file_regeneration_fingerprint(task.identity, project_revision,
                                                                      source_overlay_revision,
                                                                      forced_generation_id),
@@ -2817,7 +2892,7 @@ namespace listing = recode::runtime::storage::listing;
 using GeneratedSourceFileTaskPublisher = std::function<core::Result<void>(
     const core::SourceFileIdentity&, std::uint64_t, std::string_view, std::uint64_t, bool, std::stop_token)>;
 
-/// Rebuilds one current `.cpp` file's MASM sidecar after a coordinator has completed its C++ publication phase.
+/// Rebuilds one current `.cpp` file's MASM sidecar after that file's C++ publication completes.
 /// `false` reports that referenced C++ link identities are still being published; the durable task yields and retries.
 using GeneratedMasmCompanionTaskPublisher = std::function<core::Result<bool>(
     const core::SourceFileIdentity&, std::uint64_t, std::string_view, bool, std::stop_token)>;
@@ -3467,7 +3542,7 @@ public:
         generated_source_file_task_publisher_ = std::move(publisher);
     }
 
-    /// Registers the source-layer callback used by the post-publication MASM companion queue phase.
+    /// Registers the source-layer callback used by post-publication MASM companion tasks.
     void set_generated_masm_companion_task_publisher(GeneratedMasmCompanionTaskPublisher publisher) {
         std::scoped_lock lock{generated_source_task_publisher_mutex_};
         generated_masm_companion_task_publisher_ = std::move(publisher);
@@ -3604,7 +3679,7 @@ public:
         return static_cast<bool>(generated_source_file_task_publisher_);
     }
 
-    /// Returns whether the source composition root registered the ordered MASM companion phase.
+    /// Returns whether the source composition root registered MASM companion generation.
     [[nodiscard]] bool masm_companion_regeneration_enabled() const {
         std::scoped_lock lock{generated_source_task_publisher_mutex_};
         return static_cast<bool>(generated_masm_companion_task_publisher_);
@@ -6465,7 +6540,7 @@ private:
                     requests.push_back(project_session_detail::make_regenerate_source_file_task_request(
                         {identity, 0U, work_units, defer_masm},
                         state.project_revision, 100, std::nullopt, 0U, true,
-                        state.force_all ? state.worklist_run_id : 0U, state.worklist_run_id));
+                        state.force_all ? state.worklist_run_id : 0U, state.worklist_run_id, defer_masm));
                 }
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
@@ -6503,6 +6578,16 @@ private:
             status_span.result("page_in_progress");
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         }
+        if (!masm_phase) {
+            const auto masm_active = source_page_has_active_masm_companions(state.page_source_files);
+            if (!masm_active)
+                return std::unexpected(masm_active.error());
+            status_span.attribute("recode.task_queue.masm_page_active", *masm_active);
+            if (*masm_active) {
+                status_span.result("waiting_for_parallel_masm_page");
+                return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            }
+        }
         status_span.result("page_complete");
         const auto errors = file_counts->failed + file_counts->cancelled + file_counts->superseded;
         state.failed_source_files += errors;
@@ -6525,6 +6610,39 @@ private:
         if (!yielded)
             return std::unexpected(yielded.error());
         return task_queue::TaskHandlerResult{"decompile_all_functions_step", true, true};
+    }
+
+    /// Bounds the parallel MASM fan-out to the current source-file page by waiting only for its active CPP companions.
+    /// Completed and failed tasks are terminal here; the later MASM pass reuses completed results and retries failures.
+    [[nodiscard]] core::Result<bool> source_page_has_active_masm_companions(
+        std::span<const core::SourceFileIdentity> source_files) const {
+        telemetry::Span span{"task_queue.source_file_page.masm_barrier", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.source.file.page_size", static_cast<std::int64_t>(source_files.size()));
+        std::vector<std::string> cpp_resource_keys;
+        cpp_resource_keys.reserve(source_files.size());
+        for (const auto& identity : source_files)
+            if (project_session_detail::is_generated_cpp_source_file(identity))
+                cpp_resource_keys.push_back(project_session_detail::source_file_task_resource_key(identity));
+        span.attribute("recode.source.masm.page_companion_count",
+                       static_cast<std::int64_t>(cpp_resource_keys.size()));
+        if (cpp_resource_keys.empty() || !masm_companion_regeneration_enabled()) {
+            span.result("no_parallel_companions");
+            return false;
+        }
+        const auto counts = task_queue_->task_page_counts("masm_generation", "regenerate_masm_companion",
+                                                          cpp_resource_keys);
+        if (!counts) {
+            span.fail(counts.error(), "masm_companion_page_counts");
+            return std::unexpected(counts.error());
+        }
+        // Missing rows are possible only for work admitted by an older source-task payload or a failed C++ publish;
+        // the bounded final MASM pass remains responsible for those identities.
+        const bool active = counts->active() != 0U;
+        span.attribute("recode.source.masm.page_task_count", static_cast<std::int64_t>(counts->total()));
+        span.attribute("recode.source.masm.page_active_count", static_cast<std::int64_t>(counts->active()));
+        span.result(active ? "companions_active" : "companions_settled_or_deferred");
+        return active;
     }
 
     /// Stages current owner files for a bounded set of function identities using the indexed member-owner query.
@@ -6781,7 +6899,7 @@ private:
                         (state.restart_existing_tasks || state.options.force_native_decompilation)
                             ? state.worklist_run_id
                             : 0U,
-                        state.worklist_run_id));
+                        state.worklist_run_id, defer_masm && state.regenerate_masm_companions));
                 }
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
@@ -6810,6 +6928,13 @@ private:
                            : "Source-refresh coordinator lost one or more globally shared file regeneration tasks"));
         if (counts->active() != 0U)
             return yield(std::chrono::milliseconds{500});
+        if (!masm_phase) {
+            const auto masm_active = source_page_has_active_masm_companions(state.page_source_files);
+            if (!masm_active)
+                return std::unexpected(masm_active.error());
+            if (*masm_active)
+                return yield(std::chrono::milliseconds{500});
+        }
         const auto errors = counts->failed + counts->cancelled + counts->superseded;
         if (!masm_phase) {
             state.discovered_source_files += selected_files.size();
@@ -7413,14 +7538,38 @@ private:
                                                  ? parsed->source_cache_generation_id
                                                  : *legacy_source_cache_generation;
         span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
-        span.attribute("recode.source.file.identity_bytes", static_cast<std::int64_t>(parsed->identity.id.size()));
         span.attribute("recode.source.file.cache_generation_id",
                        static_cast<std::int64_t>(source_cache_generation));
+        span.attribute("recode.source.masm.enqueue_after_source",
+                       parsed->enqueue_masm_companion_after_source);
         const auto output = publisher(parsed->identity, task.requested_revision, task.input_fingerprint,
                                       source_cache_generation, parsed->defer_masm_companion, stop);
         if (!output) {
             span.fail(output.error(), "source_file_publication");
             return std::unexpected(output.error());
+        }
+        if (parsed->enqueue_masm_companion_after_source) {
+            // Linkage rows are committed with this exact C++ source generation. Dispatch its independent MASM task
+            // now so it can run while other source-file tasks are still rendering, rather than after their cohort.
+            if (!masm_generation_dispatcher_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "MASM companion scheduling is enabled but its task dispatcher is unavailable"));
+            const auto estimated_work_units = project_session_detail::estimate_source_file_work_units(
+                parsed->identity, config_.directory.parent_path().parent_path() / "recode");
+            const auto companion_request = project_session_detail::make_regenerate_masm_companion_task_request(
+                {parsed->identity, estimated_work_units, false}, task.requested_revision,
+                parsed->companion_priority,
+                parsed->companion_source_overlay_revision, parsed->companion_restart_if_terminal,
+                parsed->companion_forced_generation_id);
+            const auto enqueued = task_queue_->enqueue_page(std::span{&companion_request, 1U});
+            if (!enqueued) {
+                span.fail(enqueued.error(), "masm_companion_scheduling");
+                return std::unexpected(enqueued.error());
+            }
+            span.attribute("recode.source.masm.child_task_count", static_cast<std::int64_t>(enqueued->size()));
+            masm_generation_dispatcher_->enable_dispatch();
+            masm_generation_dispatcher_->wake();
         }
         span.result("published");
         return task_queue::TaskHandlerResult{"source_file_regenerated", false};

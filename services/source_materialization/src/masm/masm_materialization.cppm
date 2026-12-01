@@ -1365,8 +1365,8 @@ public:
                 std::vector<std::string_view> operand_symbols;
                 std::vector<std::uint64_t> relocated_reference_targets;
                 const auto rendered = render_instruction(rendered_instruction, local_branch_target,
-                                                          input.preferred_image_base, operand_symbols,
-                                                          relocated_reference_targets);
+                                                          instruction_addresses, input.preferred_image_base,
+                                                          operand_symbols, relocated_reference_targets);
                 for (const auto symbol : operand_symbols)
                     used_operand_symbols.emplace(symbol);
                 if (std::ranges::contains(operand_symbols, std::string_view{"__ImageBase"}))
@@ -1566,11 +1566,11 @@ private:
     /// @param operand_symbols Receives views into `instruction` for linker identities used by rendered operands.
     /// @param relocated_reference_targets Receives addresses whose original operand literals were replaced.
     /// @return Assembler source, or no value for unavailable Listing text.
-    [[nodiscard]] static std::optional<std::string> render_instruction(const Instruction& instruction,
-                                                                        bool local_branch_target,
-                                                                        std::uint64_t preferred_image_base,
-                                                                        std::vector<std::string_view>& operand_symbols,
-                                                                       std::vector<std::uint64_t>& relocated_reference_targets) {
+    [[nodiscard]] static std::optional<std::string> render_instruction(
+        const Instruction& instruction, bool local_branch_target,
+        std::span<const core::Address> local_instruction_addresses, std::uint64_t preferred_image_base,
+        std::vector<std::string_view>& operand_symbols,
+        std::vector<std::uint64_t>& relocated_reference_targets) {
         const auto first = instruction.assembly.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
             return std::nullopt;
@@ -1632,6 +1632,18 @@ private:
             operand_symbols.emplace_back("__ImageBase");
             relocated_reference_targets.push_back(preferred_image_base);
         }
+
+        // Listing text can encode an address-taken instruction inside this same procedure as an absolute VA.
+        // Keeping that VA in a generated object points back into the original image, while MASM rejects LEA
+        // with a bare absolute memory expression. Use the already-emitted local label so the address relocates
+        // to the corresponding instruction in this object. The lookup is O(log N) in this function's bounded,
+        // sorted instruction-address list.
+        if (normalized_mnemonic == "LEA")
+            if (const auto local_target = local_lea_instruction_target(instruction, result,
+                                                                        local_instruction_addresses)) {
+                static_cast<void>(replace_address_literal(result, local_target->offset, label_for(*local_target)));
+                relocated_reference_targets.push_back(local_target->offset);
+            }
 
         for (const auto& reference : instruction.references) {
             if (!valid_symbol(reference.link_name) || reference.kind == ReferenceKind::external)
@@ -1763,6 +1775,48 @@ private:
             }
         }
         return replaced;
+    }
+
+    /// Finds a direct absolute LEA target when it names an instruction in the current procedure.
+    [[nodiscard]] static std::optional<core::Address> local_lea_instruction_target(
+        const Instruction& instruction, std::string_view assembly,
+        std::span<const core::Address> local_instruction_addresses) {
+        const auto open = assembly.find('[');
+        if (open == std::string_view::npos)
+            return std::nullopt;
+        const auto close = assembly.find(']', open + 1U);
+        if (close == std::string_view::npos)
+            return std::nullopt;
+        auto token = assembly.substr(open + 1U, close - open - 1U);
+        const auto first = token.find_first_not_of(" \t");
+        if (first == std::string_view::npos)
+            return std::nullopt;
+        token.remove_prefix(first);
+        const auto last = token.find_last_not_of(" \t");
+        token = token.substr(0U, last + 1U);
+
+        int radix{10};
+        if (token.starts_with("0x") || token.starts_with("0X")) {
+            token.remove_prefix(2U);
+            radix = 16;
+        } else if (token.ends_with('h') || token.ends_with('H')) {
+            token.remove_suffix(1U);
+            radix = 16;
+        } else {
+            // Unqualified values in decoded assembly are not unambiguously addresses.
+            return std::nullopt;
+        }
+        if (token.empty())
+            return std::nullopt;
+        std::uint64_t offset{};
+        const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), offset, radix);
+        if (error != std::errc{} || end != token.data() + token.size())
+            return std::nullopt;
+
+        const core::Address target{instruction.address.space, offset};
+        return std::ranges::binary_search(local_instruction_addresses, target)
+                   ? std::optional<core::Address>{target}
+                   : std::nullopt;
     }
 
     [[nodiscard]] static bool valid_symbol(std::string_view name) noexcept {

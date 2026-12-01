@@ -89,6 +89,20 @@ TEST(MasmMaterialization, ConvertsCapturedListingRowsAndIndexesInstructions) {
     EXPECT_EQ(reference_addresses, (std::vector<core::Address>{entry, local_target}));
 }
 
+TEST(MasmMaterialization, RelocatesAbsoluteLeaToAnInstructionInTheSameProcedure) {
+    auto input = mixed_input();
+    auto& address_taken_instruction = input.functions.front().instructions[3U];
+    address_taken_instruction.assembly = "LEA RDX, [140001012h]";
+    address_taken_instruction.references.clear();
+
+    const auto output = masm::MaterializationService{}.materialize(input);
+
+    ASSERT_TRUE(output) << output.error().message;
+    EXPECT_TRUE(output->compile_ready);
+    EXPECT_NE(output->content.find("LEA RDX, [L_ram_140001012]"), std::string::npos);
+    EXPECT_EQ(output->content.find("LEA RDX, [140001012h]"), std::string::npos);
+}
+
 TEST(MasmMaterialization, AppliesPersistedFunctionLinkageByStableIdentity) {
     auto input = mixed_input();
     input.functions.front().msvc_link_name.clear();

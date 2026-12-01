@@ -68,7 +68,7 @@ void set_primary_test_artifact_identity(recode::runtime::project::ProjectConfig&
         const auto identity = function.key.entity.value();
         const auto token = core::sha256_digest_hex(identity);
         core::GeneratedSourceFile header;
-        header.id = "test-function-header:" + token;
+        header.id = "test-function-header:" + token + ".h";
         header.relative_path = "functions/test/" + token + ".h";
         header.kind = core::GeneratedSourceFileKind::header;
         header.members.push_back({core::GeneratedSourceEntityKind::function, identity,
@@ -76,7 +76,7 @@ void set_primary_test_artifact_identity(recode::runtime::project::ProjectConfig&
         files.push_back(std::move(header));
 
         core::GeneratedSourceFile implementation;
-        implementation.id = "test-function-implementation:" + token;
+        implementation.id = "test-function-implementation:" + token + ".cpp";
         implementation.relative_path = "functions/test/" + token + ".cpp";
         implementation.kind = core::GeneratedSourceFileKind::implementation;
         implementation.members.push_back({core::GeneratedSourceEntityKind::function, identity,
@@ -1871,7 +1871,7 @@ TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAd
     const auto functions = session->query()->functions();
     const auto local_function_count = std::ranges::count_if(
         functions, [](const auto& function) { return !function.external; });
-    ASSERT_GT(local_function_count, 1U);
+    ASSERT_GT(local_function_count, 2U);
 
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
     const auto enabled = session->enable_decompilation_processing();
@@ -2072,15 +2072,15 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     const auto functions = session->query()->functions();
     const auto local_function_count = static_cast<std::uint64_t>(std::ranges::count_if(
         functions, [](const auto& function) { return !function.external; }));
-    ASSERT_GT(local_function_count, 0U);
+    ASSERT_GT(local_function_count, 1U);
     const auto preexisting_function = std::ranges::find_if(functions, [](const auto& function) {
         return !function.external;
     });
     ASSERT_NE(preexisting_function, functions.end());
     const auto preexisting_function_id = preexisting_function->key.entity.value();
     const auto preexisting_function_token = core::sha256_digest_hex(preexisting_function_id);
-    const auto preexisting_header_id = "test-function-header:" + preexisting_function_token;
-    const auto preexisting_implementation_id = "test-function-implementation:" + preexisting_function_token;
+    const auto preexisting_header_id = "test-function-header:" + preexisting_function_token + ".h";
+    const auto preexisting_implementation_id = "test-function-implementation:" + preexisting_function_token + ".cpp";
     std::atomic_uint32_t project_header_callback_count{};
     std::atomic_bool project_headers_published{};
     std::atomic_bool source_file_published_before_headers{};
@@ -2088,6 +2088,10 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     std::atomic_bool source_file_published_before_function_tasks_settled{};
     std::atomic_bool preexisting_function_source_published{};
     std::atomic_uint32_t source_file_publication_count{};
+    std::atomic_uint32_t cpp_source_publication_count{};
+    std::atomic_uint32_t masm_companion_publication_count{};
+    std::atomic_bool masm_started_before_all_cpp_sources{};
+    std::atomic_bool unexpected_masm_source_identity{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
         project_header_callback_count.fetch_add(1U, std::memory_order_relaxed);
@@ -2110,9 +2114,27 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         const auto progress = session_observer->runtime_dependency_backfill_progress();
         if (!progress || !progress->has_value() || !progress->value().enumeration_complete)
             source_file_published_before_initial_backfill.store(true, std::memory_order_release);
+        if (identity.id.starts_with("test-function-implementation:")) {
+            const auto cpp_count = cpp_source_publication_count.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+            if (cpp_count == 2U) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+                while (masm_companion_publication_count.load(std::memory_order_acquire) == 0U &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+        }
         source_file_publication_count.fetch_add(1U, std::memory_order_release);
         return core::Result<void>{};
     });
+    session->set_generated_masm_companion_task_publisher(
+        [&](const core::SourceFileIdentity& identity, std::uint64_t, std::string_view, bool, std::stop_token) {
+            if (!identity.id.starts_with("test-function-implementation:"))
+                unexpected_masm_source_identity.store(true, std::memory_order_release);
+            if (cpp_source_publication_count.load(std::memory_order_acquire) < local_function_count)
+                masm_started_before_all_cpp_sources.store(true, std::memory_order_release);
+            masm_companion_publication_count.fetch_add(1U, std::memory_order_release);
+            return core::Result<bool>{true};
+        });
     session->set_generated_source_function_layout_preparer(
         [&](std::span<const core::FunctionSnapshot> page, core::Revision revision) {
             return prepare_test_function_source_layouts(*session_observer, page, revision);
@@ -2181,11 +2203,30 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     EXPECT_TRUE(parent->value().persistent);
     EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire), 1U);
     EXPECT_FALSE(source_file_published_before_headers.load(std::memory_order_acquire));
-    const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{120};
+    const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
     while ((source_file_publication_count.load(std::memory_order_acquire) == 0U ||
             !preexisting_function_source_published.load(std::memory_order_acquire)) &&
            std::chrono::steady_clock::now() < publication_deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    if (source_file_publication_count.load(std::memory_order_acquire) == 0U) {
+        const auto source_tasks = session->runtime_task_page(0, 500U, std::nullopt, std::nullopt, std::nullopt,
+                                                             "regenerate_source_file");
+        const auto function_tasks = session->runtime_task_page(0, 500U, std::nullopt, std::nullopt, std::nullopt,
+                                                               "decompile_function");
+        if (source_tasks)
+            for (const auto& source_task : *source_tasks)
+                std::clog << "source task " << source_task.task_id << " " << source_task.status << " "
+                          << source_task.last_error << '\n';
+        if (function_tasks)
+            for (const auto& function_task : *function_tasks)
+                if (function_task.status != "completed")
+                    std::clog << "function task " << function_task.task_id << " " << function_task.status << " "
+                              << function_task.last_error << '\n';
+        const auto current_parent = session->runtime_decompile_all_task();
+        if (current_parent && current_parent->has_value())
+            std::clog << "source refresh parent " << current_parent->value().status << " "
+                      << current_parent->value().result_key << " " << current_parent->value().last_error << '\n';
+    }
     EXPECT_GT(source_file_publication_count.load(std::memory_order_acquire), 0U)
         << "The coordinator must regenerate source files after the artifact phase";
     EXPECT_TRUE(preexisting_function_source_published.load(std::memory_order_acquire))
@@ -2194,7 +2235,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
         << "No physical source file may be regenerated while function tasks remain active";
     EXPECT_FALSE(source_file_published_before_initial_backfill.load(std::memory_order_acquire));
 
-    const auto completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    const auto completion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
     bool coordinator_completed{};
     while (!coordinator_completed && std::chrono::steady_clock::now() < completion_deadline) {
         const auto current_parent = session->runtime_decompile_all_task();
@@ -2211,6 +2252,12 @@ TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart)
     }
     EXPECT_TRUE(coordinator_completed)
         << "The coordinator must complete only after all deduplicated source-file tasks settle";
+    EXPECT_TRUE(masm_started_before_all_cpp_sources.load(std::memory_order_acquire))
+        << "A MASM companion should start while a later C++ file publication is still blocked; cpp="
+        << cpp_source_publication_count.load(std::memory_order_acquire) << "/" << local_function_count
+        << ", masm=" << masm_companion_publication_count.load(std::memory_order_acquire);
+    EXPECT_FALSE(unexpected_masm_source_identity.load(std::memory_order_acquire));
+    EXPECT_EQ(masm_companion_publication_count.load(std::memory_order_acquire), local_function_count);
 
     session->close();
     session.reset();
